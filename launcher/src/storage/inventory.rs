@@ -1226,25 +1226,37 @@ mod eviction_tests {
         let storage = Storage::at(&home.0).unwrap();
         let root = Root::open(&home.0).unwrap();
         let trash = Path::new("rust/.trash-1");
-        let entries = vec![
-            Entry::fixed(&root, trash, Category::RustCompiler).unwrap(),
-            Entry::fixed(&root, Path::new("rust/kept"), Category::OtherCaches).unwrap(),
-            Entry::fixed(&root, trash, Category::OtherCaches).unwrap(),
-        ];
+        let entries = || {
+            vec![
+                Entry::fixed(&root, trash, Category::RustCompiler).unwrap(),
+                Entry::fixed(&root, Path::new("rust/kept"), Category::OtherCaches).unwrap(),
+                Entry::fixed(&root, trash, Category::OtherCaches).unwrap(),
+            ]
+        };
+        let payload = allocated_bytes(&home.0.join("rust/.trash-1/payload")).unwrap();
+        let before = storage.apply(entries(), None, false).unwrap();
         let report = storage
-            .apply(entries, Some(Category::RustCompiler), false)
+            .apply(entries(), Some(Category::RustCompiler), false)
             .unwrap();
         // A clear removes the files and keeps the folders.
         assert!(!home.0.join("rust/.trash-1/payload").exists());
-        let row = |category| {
+        let row = |report: &Report, category| {
             report
                 .rows
                 .iter()
                 .find(|row| row.category == category)
                 .unwrap()
         };
-        let (rust, other) = (row(Category::RustCompiler), row(Category::OtherCaches));
-        assert!(rust.freed_bytes >= 8192, "{}", rust.freed_bytes);
+        let before_rust = row(&before, Category::RustCompiler);
+        let after_trash = allocated_bytes(&home.0.join("rust/.trash-1")).unwrap();
+        let (rust, other) = (
+            row(&report, Category::RustCompiler),
+            row(&report, Category::OtherCaches),
+        );
+        assert!(payload > 0);
+        assert_eq!(rust.bytes, before_rust.bytes);
+        assert_eq!(rust.freed_bytes, before_rust.bytes - after_trash);
+        assert_eq!(rust.freed_bytes, payload);
         assert_eq!(other.freed_bytes, rust.freed_bytes);
         assert_eq!(other.remaining_bytes, other.bytes - rust.freed_bytes);
     }
