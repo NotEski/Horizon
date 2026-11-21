@@ -767,6 +767,8 @@ def selected_builds(artifacts, packages=None):
             # Records from before tools/fast_bins.py (one selection for every fast program) are built as the harness
             # builds them now, so their old selection isn't compiled as well. A --bins build is its packages'
             # programs, named, since the shared selection's --bins would build every package's.
+            # Removable once every runner's harnesses have run since tools/fast_bins.py and recorded the shared
+            # selection (one full parity-main per runner), and no open branch predates it.
             shared = [part for package in fast_bins.PACKAGES for part in ("-p", package)]
             names = [name] if name else [target for (other, target), package in (packages or {}).items()
                                          if other == "bin" and package in selected]
