@@ -856,28 +856,6 @@ fn write_camera_draft(dir: &std::path::Path, stem: &str, json: &[u8]) -> std::io
     Err(std::io::Error::other("too many camera path drafts"))
 }
 
-#[cfg(test)]
-mod camera_draft_tests {
-    use super::write_camera_draft;
-
-    #[test]
-    fn long_stems_stay_within_255_bytes_and_number_without_overwriting() {
-        let dir = tempfile::tempdir().unwrap();
-        let long_ascii = "a".repeat(250);
-        let first = write_camera_draft(dir.path(), &long_ascii, b"{\"v\":1}").unwrap();
-        let second = write_camera_draft(dir.path(), &long_ascii, b"{\"v\":2}").unwrap();
-        assert!(first.file_name().unwrap().len() <= 255);
-        assert!(second.file_name().unwrap().len() <= 255);
-        assert_ne!(first, second);
-        assert_eq!(std::fs::read(&first).unwrap(), b"{\"v\":1}");
-        assert_eq!(std::fs::read(&second).unwrap(), b"{\"v\":2}");
-
-        let long_utf8 = "é".repeat(125); // 250 bytes, 2-byte chars
-        let utf8 = write_camera_draft(dir.path(), &long_utf8, b"{}").unwrap();
-        assert!(utf8.file_name().unwrap().len() <= 255);
-    }
-}
-
 /// A replay a mod opened (`replay_open`) saves into the archive it was opened from only: the file
 /// at its path now must be that same file, not one put in its place since. Other replays (the
 /// replays list, `/studio replay open`) save to their path as before.
@@ -916,5 +894,27 @@ fn note_written(
         && let Some(written) = written
     {
         *archive = Some(written);
+    }
+}
+
+#[cfg(test)]
+mod camera_draft_tests {
+    use super::write_camera_draft;
+
+    #[test]
+    fn long_stems_stay_within_255_bytes_and_number_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_ascii = "a".repeat(250);
+        let first = write_camera_draft(dir.path(), &long_ascii, b"{\"v\":1}").unwrap();
+        let second = write_camera_draft(dir.path(), &long_ascii, b"{\"v\":2}").unwrap();
+        assert!(first.file_name().unwrap().len() <= 255);
+        assert!(second.file_name().unwrap().len() <= 255);
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"{\"v\":1}");
+        assert_eq!(std::fs::read(&second).unwrap(), b"{\"v\":2}");
+
+        let long_utf8 = "é".repeat(125); // 250 bytes, 2-byte chars
+        let utf8 = write_camera_draft(dir.path(), &long_utf8, b"{}").unwrap();
+        assert!(utf8.file_name().unwrap().len() <= 255);
     }
 }
