@@ -290,6 +290,7 @@ fn scheduled_tasks() -> Result<Vec<String>, String> {
     if started.is_err() && started != RPC_E_CHANGED_MODE {
         return Err(windows::core::Error::from(started).to_string());
     }
+    // Errors become text, and every interface is released, before COM is.
     let names = unsafe {
         (|| {
             let service: ITaskService =
@@ -315,11 +316,12 @@ fn scheduled_tasks() -> Result<Vec<String>, String> {
             }
             Ok::<_, windows::core::Error>(names)
         })()
+        .map_err(|e| e.to_string())
     };
     if started.is_ok() {
         unsafe { CoUninitialize() };
     }
-    names.map_err(|e| e.to_string())
+    names
 }
 
 /// The server runtime's links in the launcher's data, which a move leaves out and makes again
@@ -346,16 +348,19 @@ impl RuntimeLinks {
         };
         let releases = root.join("releases");
         let mut links = Self::default();
-        // A linked data or runtime folder is the copy's to refuse.
-        if !(plain_dir(launcher) && plain_dir(&root)) {
-            return Ok(links);
-        }
         let refused = |link: &Path| {
             format!(
                 "{} is a link Horizon did not make; remove it, or set the servers up again, before moving data",
                 link.display()
             )
         };
+        // A linked data folder is the copy's to refuse; a linked runtime is refused here.
+        if is_link(&root) {
+            return Err(refused(&root));
+        }
+        if !(plain_dir(launcher) && plain_dir(&root)) {
+            return Ok(links);
+        }
         let current = root.join("current");
         if is_link(&current) {
             // Read once; its whole text must name `releases/<tag>` before any folder is looked at.
@@ -364,6 +369,16 @@ impl RuntimeLinks {
                 Some(Component::Normal(tag)) => tag.to_owned(),
                 _ => return Err(refused(&current)),
             };
+            // Alone it must still be one plain name: a verbatim path can end in one that a join
+            // would read as rooted.
+            let mut parts = Path::new(&tag).components();
+            let single = matches!(
+                (parts.next(), parts.next()),
+                (Some(Component::Normal(name)), None) if name == tag.as_os_str()
+            );
+            if !single || tag.to_string_lossy().contains(['/', '\\']) {
+                return Err(refused(&current));
+            }
             if !(ours(&text, &Path::new("releases").join(&tag))
                 && plain_dir(&releases)
                 && plain_dir(&releases.join(&tag)))

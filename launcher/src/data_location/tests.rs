@@ -505,6 +505,18 @@ fn server_runtime_current_elsewhere_is_refused() {
     fs::remove_dir(root.join("current")).unwrap();
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn a_linked_server_runtime_is_refused() {
+    let f = Fixture::new("build");
+    let elsewhere = f.source.launcher.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    dir_link(&elsewhere, &f.source.launcher.join("server-runtime"));
+    let error = migrate(&f.source, &f.target(), &f.bootstrap, |_| {}).unwrap_err();
+    assert!(error.contains("a link Horizon did not make"), "{error}");
+    assert_eq!(fs::read(&f.bootstrap).unwrap(), f.pointer);
+}
+
 #[cfg(unix)]
 #[test]
 fn server_game_files_through_a_linked_folder_are_refused() {
