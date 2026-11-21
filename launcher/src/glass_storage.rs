@@ -41,32 +41,46 @@ fn counted(bytes: Option<u64>, pending: bool) -> String {
     }
 }
 
-impl Launcher {
-    pub(super) fn refresh_storage(&mut self, clear: Option<Category>, all: bool) {
-        self.storage_work(move |storage| storage.report(clear, all));
-    }
+/// Whether a lowered limit's cleanup is owed after the limit moves from `old` to `new`: owed
+/// from a lower or new cap until it runs, and no longer with no limit.
+fn trim_owed(owed: bool, old: Option<u64>, new: u64) -> bool {
+    new != 0 && (owed || tightens(old, new))
+}
 
-    /// A lowered or newly set cache limit: frees what is over it, then counts again, under one
-    /// hold of the build lock so the count cannot find that cleanup busy. One asked for while a
-    /// count runs starts when that count ends.
-    fn trim_storage(&mut self) {
+/// Whether a count asked for (no Clear) runs the owed cleanup first. A cleanup the build lock
+/// refused stays owed, so Recount or the next visit runs it rather than only counting (#19481).
+fn trims(owed: bool, clear: Option<Category>, all: bool) -> bool {
+    owed && clear.is_none() && !all
+}
+
+/// Whether the cleanup is still owed once storage work ends: only a cleanup that ran settles it.
+fn still_owed(owed: bool, trimming: bool, succeeded: bool) -> bool {
+    owed && !(trimming && succeeded)
+}
+
+impl Launcher {
+    /// Counts storage (after a Clear, when asked). With a lowered limit's cleanup owed, a plain
+    /// count frees what is over the limit first, then counts, under one hold of the build lock so
+    /// the count cannot find that cleanup busy.
+    pub(super) fn refresh_storage(&mut self, clear: Option<Category>, all: bool) {
         if self.storage_pending {
-            self.storage_trim_queued = true;
             return;
         }
-        self.storage_work(|storage| {
-            storage.evict()?;
-            storage.report(None, false)
-        });
+        self.storage_trimming = trims(self.storage_trim_owed, clear, all);
+        if self.storage_trimming {
+            self.storage_work(|storage| {
+                storage.evict()?;
+                storage.report(None, false)
+            });
+        } else {
+            self.storage_work(move |storage| storage.report(clear, all));
+        }
     }
 
     fn storage_work(
         &mut self,
         work: impl FnOnce(&storage::Storage) -> Result<storage::Report, storage::Error> + Send + 'static,
     ) {
-        if self.storage_pending {
-            return;
-        }
         self.storage_pending = true;
         self.storage_tried = self.storage_visit;
         // The last failure is stale once the count is tried again: the running count shows instead.
@@ -84,6 +98,8 @@ impl Launcher {
     /// A finished measurement or Clear from the worker.
     pub(super) fn storage_arrived(&mut self, result: Result<Box<storage::Report>, String>) {
         self.storage_pending = false;
+        let trimming = std::mem::take(&mut self.storage_trimming);
+        self.storage_trim_owed = still_owed(self.storage_trim_owed, trimming, result.is_ok());
         match result {
             Ok(report) => {
                 self.storage_report = Some(*report);
@@ -91,8 +107,10 @@ impl Launcher {
             }
             Err(error) => self.storage_error = Some(error),
         }
-        if std::mem::take(&mut self.storage_trim_queued) {
-            self.trim_storage();
+        // Asked for while other work ran: it runs now. One that just failed waits for Recount
+        // or the next visit, not a retry loop against a held lock.
+        if self.storage_trim_owed && !trimming {
+            self.refresh_storage(None, false);
         }
     }
 
@@ -175,8 +193,13 @@ impl Launcher {
                         let old = this.settings.cache_limit_gib.replace(value);
                         match this.settings.save() {
                             // The cleanup reads the saved limit.
-                            Ok(()) if tightens(old, value) => this.trim_storage(),
-                            Ok(()) => {}
+                            Ok(()) => {
+                                this.storage_trim_owed =
+                                    trim_owed(this.storage_trim_owed, old, value);
+                                if this.storage_trim_owed {
+                                    this.refresh_storage(None, false);
+                                }
+                            }
                             Err(error) => this.storage_error = Some(error),
                         }
                         cx.notify();
@@ -543,6 +566,39 @@ mod tests {
         assert!(
             !count_now(false, false, true, true),
             "failed this visit: not every frame"
+        );
+    }
+
+    /// #19481: a lowered limit's cleanup the build lock refused stays owed, and the next count
+    /// (Recount, the next visit) runs it; only a cleanup that ran, or no limit, settles it.
+    #[test]
+    fn a_refused_cleanup_stays_owed_until_it_runs() {
+        let owed = trim_owed(false, Some(25), 10);
+        assert!(owed);
+        // The cleanup ran into a busy build lock.
+        let owed = still_owed(owed, true, false);
+        assert!(owed, "a busy cleanup is not dropped");
+        assert!(trims(owed, None, false), "Recount and a revisit run it");
+        assert!(
+            !trims(owed, Some(Category::RustCompiler), false),
+            "a Clear stays a Clear"
+        );
+        assert!(
+            still_owed(owed, false, true),
+            "a plain count settles nothing"
+        );
+        assert!(
+            trim_owed(owed, Some(10), 10),
+            "picking the same limit keeps it owed"
+        );
+        assert!(
+            !still_owed(owed, true, true),
+            "a cleanup that ran settles it"
+        );
+        assert!(!trim_owed(owed, Some(10), 0), "no limit owes nothing");
+        assert!(
+            !trim_owed(false, Some(10), 50),
+            "a higher limit owes nothing"
         );
     }
 

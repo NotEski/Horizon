@@ -710,7 +710,7 @@ impl Storage {
             )
         );
         // Also refuse an external Cargo holding a target lock before starting a cleanup.
-        self.lease.bytes()?;
+        self.lease.check_target()?;
         if clear.is_some() || all {
             use horizon_platform::mod_package::runtime_leases::{
                 cleanup::Cleanup, Error as LeaseError,
@@ -781,12 +781,14 @@ impl Storage {
         retain: bool,
     ) -> Result<(Report, Vec<Allocated>), Error> {
         // Validate every descendant before any deletion and deduplicate allocated blocks per row.
-        // Each entry is walked once; only a cleared row's entries are walked again.
+        // Each entry is walked once; after a clear, only the entries sharing files with one it
+        // tried are walked again.
         let mut surveyed = entries
             .iter()
             .map(Entry::survey)
             .collect::<Result<Vec<_>, Error>>()?;
-        let mut fresh = vec![false; entries.len()];
+        let mut tried = Vec::new();
+        let mut refused = Vec::new();
         let mut rows = Vec::new();
         for category in Category::ALL {
             let bytes = allocated_of(entries, &surveyed, category);
@@ -800,6 +802,7 @@ impl Storage {
         }
         for (index, entry) in entries.iter().enumerate() {
             if all || clear == Some(entry.category) {
+                tried.push(index);
                 let result = if entry.path == self.root.join("native/target") {
                     self.lease.clear().map(|_| ())
                 } else {
@@ -810,16 +813,9 @@ impl Storage {
                     Err(
                         error @ (Error::Busy | Error::UnprovenExclusion | Error::IncompleteUnit),
                     ) if retain => {
-                        let row = rows
-                            .iter_mut()
-                            .find(|row| row.category == entry.category)
-                            .unwrap();
-                        surveyed[index] = entry.survey()?;
-                        fresh[index] = true;
-                        row.kept.push(Kept {
-                            bytes: sum_new(&surveyed[index], &mut HashSet::new()),
-                            reason: native_mods::cache_error(error),
-                        });
+                        // Its size is taken once every clear has ended: a later one may remove
+                        // files it shares (a `.trash-*` listed under two rows).
+                        refused.push((index, native_mods::cache_error(error)));
                         // A busy build may be using subsequent build-tool units too. Stop
                         // this clear attempt rather than deleting more after contention.
                         if matches!(entry.access()?, Access::BuildTools) {
@@ -830,13 +826,20 @@ impl Storage {
                 }
             }
         }
-        for (index, entry) in entries.iter().enumerate() {
-            if (all || clear == Some(entry.category)) && !fresh[index] {
-                surveyed[index] = entry.survey()?;
-            }
+        resurvey_all(entries, &mut surveyed, &tried)?;
+        for (index, reason) in refused {
+            rows.iter_mut()
+                .find(|row| row.category == entries[index].category)
+                .unwrap()
+                .kept
+                .push(Kept {
+                    bytes: sum_new(&surveyed[index], &mut HashSet::new()),
+                    reason,
+                });
         }
-        for row in &mut rows {
-            if all || clear == Some(row.category) {
+        // Every row, not only the cleared one: a unit listed under two rows leaves both.
+        if !tried.is_empty() {
+            for row in &mut rows {
                 let remaining = allocated_of(entries, &surveyed, row.category);
                 row.freed_bytes = row.bytes.saturating_sub(remaining);
                 row.remaining_bytes = remaining;
@@ -881,6 +884,23 @@ fn resurvey(entries: &[Entry], surveyed: &mut [Allocated], index: usize) -> Resu
     let cleared = &entries[index].path;
     for (entry, items) in entries.iter().zip(surveyed.iter_mut()) {
         if entry.path.starts_with(cleared) || cleared.starts_with(&entry.path) {
+            *items = entry.survey()?;
+        }
+    }
+    Ok(())
+}
+
+/// [`resurvey`] for every index in `cleared`, walking each affected entry once.
+fn resurvey_all(
+    entries: &[Entry],
+    surveyed: &mut [Allocated],
+    cleared: &[usize],
+) -> Result<(), Error> {
+    for (entry, items) in entries.iter().zip(surveyed.iter_mut()) {
+        if cleared.iter().any(|&index| {
+            let cleared = &entries[index].path;
+            entry.path.starts_with(cleared) || cleared.starts_with(&entry.path)
+        }) {
             *items = entry.survey()?;
         }
     }
@@ -1159,6 +1179,61 @@ mod eviction_tests {
             row.kept.iter().map(|kept| kept.bytes).sum::<u64>(),
             row.bytes
         );
+    }
+
+    /// #19481: a count walks the Cargo target once, through the inventory, not again to check
+    /// its locks.
+    #[test]
+    fn a_count_walks_the_cargo_target_once() {
+        let home = crate::storage::tests::Home::new();
+        home.seed("native/target/release/.cargo-lock");
+        home.seed("native/target/release/deps/libgame.rlib");
+        let storage = Storage::at(&home.0).unwrap();
+        crate::native_cache::SIZED.with(|s| s.borrow_mut().clear());
+        crate::storage::SURVEYS.with(|s| s.borrow_mut().clear());
+        storage.report(None, false).unwrap();
+        let sized = crate::native_cache::SIZED.with(|s| s.borrow().clone());
+        assert!(sized.is_empty(), "{sized:?}");
+        let target = home.0.join("native/target");
+        let walked: Vec<_> = crate::storage::SURVEYS
+            .with(|s| s.borrow().clone())
+            .into_iter()
+            .filter(|path| path.starts_with(&target))
+            .collect();
+        assert_eq!(walked, [target.join("release")]);
+    }
+
+    /// #19481: a `.trash-*` listed under two rows and cleared through one leaves neither row
+    /// counting it.
+    #[test]
+    fn a_clear_through_one_listing_empties_both_rows() {
+        let home = crate::storage::tests::Home::new();
+        home.seed("rust/.trash-1/payload");
+        home.seed("rust/kept/payload");
+        let storage = Storage::at(&home.0).unwrap();
+        let root = Root::open(&home.0).unwrap();
+        let trash = Path::new("rust/.trash-1");
+        let entries = vec![
+            Entry::fixed(&root, trash, Category::RustCompiler).unwrap(),
+            Entry::fixed(&root, Path::new("rust/kept"), Category::OtherCaches).unwrap(),
+            Entry::fixed(&root, trash, Category::OtherCaches).unwrap(),
+        ];
+        let report = storage
+            .apply(entries, Some(Category::RustCompiler), false)
+            .unwrap();
+        // A clear removes the files and keeps the folders.
+        assert!(!home.0.join("rust/.trash-1/payload").exists());
+        let row = |category| {
+            report
+                .rows
+                .iter()
+                .find(|row| row.category == category)
+                .unwrap()
+        };
+        let (rust, other) = (row(Category::RustCompiler), row(Category::OtherCaches));
+        assert!(rust.freed_bytes >= 8192, "{}", rust.freed_bytes);
+        assert_eq!(other.freed_bytes, rust.freed_bytes);
+        assert_eq!(other.remaining_bytes, other.bytes - rust.freed_bytes);
     }
 
     #[test]

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 pub mod eviction;
 mod inventory;
+#[cfg(any(windows, test))]
+mod listing;
 pub mod policy;
 pub use inventory::{Report, Row};
 
@@ -361,7 +363,6 @@ fn walk_children(
         FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_BOTH_DIR_INFO,
     };
     /// The bytes one listing call may fill.
     const LISTING: usize = 64 * 1024;
@@ -382,13 +383,12 @@ fn walk_children(
         return Err(Error::Unsafe(path.to_owned()));
     }
     let volume = info.dwVolumeSerialNumber as u64;
-    let name_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
-    // 8-byte aligned, as the records are, and a whole record longer than a call may fill: the
-    // fixed part of a record starting near the end is still read from inside the buffer.
-    let mut buffer =
-        vec![0u64; (LISTING + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>()).div_ceil(8)];
+    // 8-byte aligned, as the records are.
+    let mut buffer = vec![0u64; LISTING / 8];
     let mut class = FileIdBothDirectoryRestartInfo;
     loop {
+        // The call does not say how much it filled: zeroed, the buffer holds only its records.
+        buffer.fill(0);
         // The buffer outlives the call, which writes at most LISTING bytes into it.
         let listed = unsafe {
             GetFileInformationByHandleEx(handle, class, buffer.as_mut_ptr().cast(), LISTING as u32)
@@ -409,54 +409,25 @@ fn walk_children(
             return Err(error.into());
         }
         class = FileIdBothDirectoryInfo;
-        let base = buffer.as_ptr().cast::<u8>();
-        let mut offset = 0usize;
-        loop {
-            if offset + name_at > LISTING {
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
-            }
-            // Inside the buffer (checked above, with the extra record's room); unaligned reads
-            // ask nothing of the records' alignment.
-            let record = unsafe {
-                base.add(offset)
-                    .cast::<FILE_ID_BOTH_DIR_INFO>()
-                    .read_unaligned()
-            };
-            let length = record.FileNameLength as usize;
-            if offset + name_at + length > LISTING {
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
-            }
-            // Inside the filled part of the buffer, checked above.
-            let name: Vec<u16> = (0..length / 2)
-                .map(|i| unsafe {
-                    base.add(offset + name_at + 2 * i)
-                        .cast::<u16>()
-                        .read_unaligned()
-                })
-                .collect();
-            let dot = u16::from(b'.');
-            if name != [dot] && name != [dot, dot] {
-                let child = path.join(std::ffi::OsString::from_wide(&name));
-                if record.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    if links != Links::GameMade {
-                        return Err(Error::Unsafe(child));
-                    }
-                } else if record.FileId == 0 {
-                    walk_into(&child, seen, links, found)?;
-                } else {
-                    let id = (volume, record.FileId as u64);
-                    if seen.insert(id) {
-                        found.push((id, record.AllocationSize.max(0) as u64));
-                        if record.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                            walk_children(&child, seen, links, found)?;
-                        }
+        // LISTING bytes of the buffer's own allocation, initialized.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), LISTING) };
+        for child in listing::parse(bytes)? {
+            let path = path.join(std::ffi::OsString::from_wide(&child.name));
+            if child.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if links != Links::GameMade {
+                    return Err(Error::Unsafe(path));
+                }
+            } else if child.id == 0 {
+                walk_into(&path, seen, links, found)?;
+            } else {
+                let id = (volume, child.id);
+                if seen.insert(id) {
+                    found.push((id, child.bytes));
+                    if child.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        walk_children(&path, seen, links, found)?;
                     }
                 }
             }
-            if record.NextEntryOffset == 0 {
-                break;
-            }
-            offset += record.NextEntryOffset as usize;
         }
     }
 }
