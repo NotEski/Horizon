@@ -1719,3 +1719,66 @@ fn a_seek_to_the_clock_reports_it_and_a_seek_past_a_leave_ends_the_replay_once()
         ]
     );
 }
+
+/// A seek forward across a recorded relative teleport of the player is rebuilt: the player
+/// lands where a fresh open sought there puts it, not on wherever the game's ticks had moved it.
+#[test]
+#[ignore = "daily"]
+fn a_forward_seek_across_a_relative_teleport_lands_where_a_rebuild_does() {
+    use horizon_protocol::packets::play;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("hop.mcpr");
+    let at = |relatives, position| {
+        play::Clientbound::PlayerPosition(play::PlayerPosition {
+            teleport: 0,
+            position,
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives,
+        })
+    };
+    let height = |game: &crate::game::Game<'_>| game.player.as_ref().unwrap().position;
+    with_heard(|game| {
+        // The session's air, read off a replay's session first.
+        let ids = root.path().join("ids.mcpr");
+        write_recording(&ids, 1_000, &[]);
+        let answer = game.open_studio_replay(&ids.display().to_string()).unwrap();
+        assert_eq!(answer["ok"], true);
+        let column = air_column(game);
+        assert!(game.close_studio_replay());
+        write_packets(
+            &path,
+            1_000,
+            vec![
+                (0, login_packet()),
+                (0, column),
+                (0, at(0, [8.5, 80.0, 8.5])),
+                (500, at(play::relative::Y, [0.0, 2.0, 0.0])),
+            ],
+        );
+
+        let answer = game
+            .open_studio_replay(&path.display().to_string())
+            .unwrap();
+        assert_eq!(answer["ok"], true);
+        for _ in 0..10 {
+            game.tick_remote_level().unwrap();
+        }
+        assert!(height(game).y < 80.0, "the game's ticks moved the player");
+        let session = game.replay.connections;
+        game.seek_studio_replay(600).unwrap();
+        assert_eq!(game.replay.connections, session + 1, "rebuilt");
+        let sought = height(game);
+        assert!(game.close_studio_replay());
+
+        let answer = game
+            .open_studio_replay(&path.display().to_string())
+            .unwrap();
+        assert_eq!(answer["ok"], true);
+        game.seek_studio_replay(600).unwrap();
+        assert_eq!(sought, height(game), "as a fresh open sought there");
+        assert_eq!(sought.y, 82.0);
+        assert!(game.close_studio_replay());
+    });
+}

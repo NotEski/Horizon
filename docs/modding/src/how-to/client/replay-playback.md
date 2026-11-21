@@ -44,7 +44,7 @@ After a seek, the recording's packets up to the position the seek applied have b
 the game cannot decode or apply is skipped), and the next `replay_advanced` reports exactly that position. A standalone replay sought back starts again from a fresh
 session; what the game keeps outside that session may carry over (today the difficulty shown, and the backing state
 of a screen a packet opened). State that came only from the client's own simulation between packets (an entity
-moving between its updates, particles) is not promised either way, nor is a recorded relative move that lands on it. How the game gets there, and how long it takes,
+moving between its updates, particles) is not promised either way. How the game gets there, and how long it takes,
 is not part of the contract: today a seek forward costs only the packets between the clock and the target, so an
 exporter that pauses and seeks one later position per frame pays for each frame's packets once, while a seek back in a
 standalone replay replays every packet from the start.

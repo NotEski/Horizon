@@ -72,7 +72,7 @@ pub trait ReplayClientHost {
     /// keeps outside that session may carry over (today the difficulty shown, and the backing
     /// state of a screen a packet opened). State that came only from the client's own
     /// simulation between packets (an entity moving between its updates, particles) is not
-    /// promised either way, nor is a recorded relative move that lands on it. How the game gets there, and how long it takes, is not part of this
+    /// promised either way. How the game gets there, and how long it takes, is not part of this
     /// contract: today a seek forward costs the packets between the clock and the target,
     /// while a seek back in a standalone replay replays every packet from the start.
     /// A standalone replay seeks either way; one that doesn't own its session only forward
