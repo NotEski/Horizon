@@ -507,7 +507,8 @@ def compiled_once(artifacts: list[dict], target: Path) -> None:
 def official_link(artifacts: list[dict], target: Path, folder: Path) -> Path:
     """The folder the client's executable links the official parts from: every rlib this build compiled, linked or
     copied there, never shipped. rustc takes each crate the game's library holds from that library, so only the
-    parts' own crates end up in the executable."""
+    parts' own crates end up in the executable. Cargo names a library's `.rmeta` only (the build's `--emit=metadata`
+    is in RUSTFLAGS, which Cargo's output listing reads), so the rlib is the file beside it."""
     if folder.exists():
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
@@ -515,8 +516,9 @@ def official_link(artifacts: list[dict], target: Path, folder: Path) -> Path:
         if message["reason"] != "compiler-artifact":
             continue
         for name in message["filenames"]:
-            file = Path(name)
-            if name.endswith(".rlib") and file.is_relative_to(target):
+            file = Path(name).with_suffix(".rlib")
+            if name.endswith((".rlib", ".rmeta")) and file.is_relative_to(target) and file.is_file() \
+                    and not (folder / file.name).exists():
                 try:
                     os.link(file, folder / file.name)
                 except OSError:
@@ -558,6 +560,10 @@ def build(out: Path, server: bool) -> None:
                    *(f"{GAME}/{flag}" if previous == "--features" else flag
                      for previous, flag in zip([None, *features], features))]
         flags = " ".join([rustflags, *rpath])
+        # The release profile's thin LTO never reaches the dylib build: a dylib root builds every crate as plain
+        # objects. horizon-official, an rlib root, would make the crates only it uses bitcode only, which rustc
+        # refuses with prefer-dynamic on Windows and the executable's plain link can't use anywhere.
+        environment["CARGO_PROFILE_RELEASE_LTO"] = "false"
     messages = run(
         command,
         cwd=staged,

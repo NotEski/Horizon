@@ -532,9 +532,10 @@ class AllocatorSelectionTests(unittest.TestCase):
             self.assertIn("-C prefer-dynamic", kwargs["env"]["RUSTFLAGS"])
             self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", kwargs["env"])
             commands.append(command)
+            environments.append(kwargs["env"])
             raise Captured
 
-        commands = []
+        commands, environments = [], []
         # The timing report only when the workflow asks for one (dry runs): writing it can fail a build that compiled.
         for timings, server in ((None, False), ("1", False), (None, True)):
             with patch.object(prebuilt_game, "stage", return_value=Path("staged")), \
@@ -556,6 +557,29 @@ class AllocatorSelectionTests(unittest.TestCase):
         self.assertEqual(client[client.index("--features") + 1], f"{prebuilt_game.GAME}/system-allocator")
         self.assertEqual(server[:2], ["cargo", "rustc"])
         self.assertNotIn(prebuilt_game.OFFICIAL, server)
+        # An rlib root would make the parts' own crates bitcode only (`-C linker-plugin-lto`), which rustc refuses with
+        # prefer-dynamic on Windows; the server's dylib-only build keeps the profile as it is.
+        self.assertEqual(environments[0].get("CARGO_PROFILE_RELEASE_LTO"), "false")
+        self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", environments[2])
+
+    def test_the_official_link_folder_takes_the_rlib_beside_the_metadata_cargo_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target" / "host"
+            deps = target / "release/deps"
+            deps.mkdir(parents=True)
+            for name in ("libhorizon_official-1.rlib", "libhorizon_official-1.rmeta", "libserde-2.rlib", "libserde-2.rmeta"):
+                (deps / name).write_bytes(name.encode())
+            # Cargo lists only the metadata when RUSTFLAGS carries --emit=metadata; a dylib has no rlib beside it.
+            artifacts = [
+                {"reason": "compiler-artifact", "filenames": [str(deps / "libhorizon_official-1.rmeta")]},
+                {"reason": "compiler-artifact", "filenames": [str(deps / "libserde-2.rlib"), str(deps / "libserde-2.rmeta")]},
+                {"reason": "compiler-artifact", "filenames": [str(deps / "horizon_mod_host.dll")]},
+                {"reason": "build-script-executed"},
+            ]
+            folder = prebuilt_game.official_link(artifacts, target, root / "official-link")
+            self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                             ["libhorizon_official-1.rlib", "libserde-2.rlib"])
 
     def test_a_crate_shared_with_the_official_parts_compiled_twice_stops_the_build(self):
         target = Path("target-dir")
