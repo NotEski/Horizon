@@ -242,7 +242,11 @@ impl Launcher {
                                     this.refresh_storage(None, false);
                                 }
                             }
-                            Err(error) => this.storage_error = Some(error),
+                            // Unsaved, the limit stays what it was: picking it again is a change.
+                            Err(error) => {
+                                this.settings.cache_limit_gib = old;
+                                this.storage_error = Some(error);
+                            }
                         }
                         cx.notify();
                     });
