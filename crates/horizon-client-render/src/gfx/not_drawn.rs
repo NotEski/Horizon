@@ -25,6 +25,8 @@ pub enum NotDrawn {
     GivenUp,
     /// A scaled screenshot's frame ran out of video memory; tried again smaller.
     ScreenshotNoMemory,
+    /// A scaled screenshot's frame, drawn into a texture of its own: the window kept its last.
+    ScreenshotOnly,
     /// A refusal without a reason of its own.
     Other,
 }
@@ -42,18 +44,22 @@ impl NotDrawn {
             Self::Validation => "acquire_validation",
             Self::GivenUp => "given_up",
             Self::ScreenshotNoMemory => "screenshot_no_memory",
+            Self::ScreenshotOnly => "screenshot_only",
             Self::Other => "other",
         }
     }
 
-    /// The reason after a frame: none once one was drawn, the exit's when it was refused (an
-    /// exit that named none reads `Other`, never a stale reason), unchanged after an error.
+    /// The reason after a frame: none once one reached the window, the exit's when it was
+    /// refused (an exit that named none reads `Other`, never a stale reason), `ScreenshotOnly`
+    /// when a scaled screenshot drew its own texture instead, unchanged after an error.
     pub(super) fn settle<E>(
         last: Option<Self>,
         refusal: Option<Self>,
         rendered: &Result<bool, E>,
+        scaled: bool,
     ) -> Option<Self> {
         match rendered {
+            Ok(true) if scaled => Some(Self::ScreenshotOnly),
             Ok(true) => None,
             Ok(false) => Some(refusal.unwrap_or(Self::Other)),
             Err(_) => last,
@@ -69,14 +75,19 @@ mod tests {
     fn a_drawn_frame_clears_the_reason_a_refused_one_sets_it() {
         let refused: Result<bool, ()> = Ok(false);
         let drawn: Result<bool, ()> = Ok(true);
-        let last = NotDrawn::settle(None, Some(NotDrawn::AcquireTimeout), &refused);
+        let last = NotDrawn::settle(None, Some(NotDrawn::AcquireTimeout), &refused, false);
         assert_eq!(last, Some(NotDrawn::AcquireTimeout));
         // A refusal whose exit named nothing is not read as the previous one.
         assert_eq!(
-            NotDrawn::settle(last, None, &refused),
+            NotDrawn::settle(last, None, &refused, false),
             Some(NotDrawn::Other)
         );
-        assert_eq!(NotDrawn::settle(last, None, &Err(())), last);
-        assert_eq!(NotDrawn::settle(last, None, &drawn), None);
+        assert_eq!(NotDrawn::settle(last, None, &Err(()), false), last);
+        // A scaled screenshot drawn into its own texture showed the window nothing.
+        assert_eq!(
+            NotDrawn::settle(last, None, &drawn, true),
+            Some(NotDrawn::ScreenshotOnly)
+        );
+        assert_eq!(NotDrawn::settle(last, None, &drawn, false), None);
     }
 }

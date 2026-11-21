@@ -141,7 +141,7 @@ const STATUS_REPLY: &[Field] = &[
     f(
         "not_drawn",
         "string|null",
-        "why the last frame was not drawn (suspended, acquire_timeout, occluded, outdated, lost, ...); null when it was",
+        "why the last frame was not drawn (suspended, acquire_timeout, occluded, outdated, lost, screenshot_only, ...); null when it was",
     ),
     f("ticks", "integer", "game ticks so far"),
     f("day_time", "integer", "the world's time of day, ticks"),

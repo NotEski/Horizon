@@ -115,15 +115,17 @@ mod tests {
         let (mut pending, mut request) = (None, None);
         let start = Instant::now();
         begin(&mut pending, &mut request, "a.png".into(), &tx, start).unwrap();
-        // The world icon's request took the slot meanwhile.
+        // A background request (F2's, the world icon's) to the same path took the slot meanwhile.
         request = Some(ScreenshotRequest {
-            path: "icon.png".into(),
+            path: "a.png".into(),
             size: Some([64, 64]),
             scaled: false,
             background: true,
         });
         expire(&mut pending, Some(&mut request), None, start + WAIT);
         assert!(pending.is_none());
-        assert_eq!(request.unwrap().path, PathBuf::from("icon.png"));
+        let kept = request.expect("the background request is still queued");
+        assert!(kept.background);
+        assert_eq!(kept.path, PathBuf::from("a.png"));
     }
 }
