@@ -171,6 +171,11 @@ pub(super) fn apply(
                 m.extra.sitting_pose = flags & 1 != 0;
                 m.extra.tame = flags & 4 != 0;
             }
+            // TamableAnimal.DATA_OWNERUUID_ID: the owner follows its flags.
+            // An empty value clears the cached owner on the client.
+            (Species::Wolf | Species::Cat | Species::Parrot, 19, Value::OptUuid(owner)) => {
+                m.extra.owner = owner.map(horizon_client::lan::playerdata::uuid_ints);
+            }
             // Cat.IS_LYING and RELAX_STATE_ONE.
             (Species::Cat, 21, Value::Bool(lying)) => m.extra.flag = *lying,
             (Species::Cat, 22, Value::Bool(relaxing)) => m.extra.relax_one = *relaxing,
