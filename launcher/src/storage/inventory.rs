@@ -1240,13 +1240,13 @@ mod eviction_tests {
             .unwrap();
         // A clear removes the files and keeps the folders.
         assert!(!home.0.join("rust/.trash-1/payload").exists());
-        let row = |report: &Report, category| {
+        fn row(report: &Report, category: Category) -> &Row {
             report
                 .rows
                 .iter()
                 .find(|row| row.category == category)
                 .unwrap()
-        };
+        }
         let before_rust = row(&before, Category::RustCompiler);
         let after_trash = allocated_bytes(&home.0.join("rust/.trash-1")).unwrap();
         let (rust, other) = (
