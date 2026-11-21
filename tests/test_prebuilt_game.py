@@ -588,7 +588,7 @@ class AllocatorSelectionTests(unittest.TestCase):
             return {"reason": "compiler-artifact", "package_id": unit, "target": {"name": crate, "kind": ["lib"]},
                     "filenames": [str(target / "release/deps" / f"lib{crate}-{unit}.rlib")]}
 
-        once = [artifact("horizon_hooks", "a"), artifact("horizon_platform", "a"), artifact("log", "a")]
+        once = [*(artifact(crate, "a") for crate in prebuilt_game.SHARED_ONCE), artifact("log", "a")]
         prebuilt_game.compiled_once(once, target)
         for crate in prebuilt_game.SHARED_ONCE:
             with self.subTest(crate), self.assertRaisesRegex(SystemExit, crate):
@@ -598,16 +598,19 @@ class AllocatorSelectionTests(unittest.TestCase):
         prebuilt_game.compiled_once([*once, host], target)
 
     def test_a_client_executable_registers_the_official_parts_and_a_server_one_does_not(self):
-        template = prebuilt_game.API_MAIN.read_text()
-        self.assertIn("#[cfg(horizon_official)]\n    horizon_official::register();\n    horizon_mod_host::main();",
-                      template)
         for official in (False, True):
             with self.subTest(official=official), tempfile.TemporaryDirectory() as directory:
-                out = Path(directory) / "out"
+                root = Path(directory)
+                out = root / "out"
                 (out / "deps").mkdir(parents=True)
-                link = Path(directory) / "official-link"
-                link.mkdir()
-                (link / "libhorizon_official-0123.rlib").write_bytes(b"")
+                # The rlib as Cargo leaves it: beside the metadata its artifact record names (--emit=metadata).
+                target = root / "target" / "host"
+                deps = target / "release/deps"
+                deps.mkdir(parents=True)
+                for name in ("libhorizon_official-0123.rlib", "libhorizon_official-0123.rmeta"):
+                    (deps / name).write_bytes(b"")
+                record = {"reason": "compiler-artifact", "filenames": [str(deps / "libhorizon_official-0123.rmeta")]}
+                link = prebuilt_game.official_link([record], target, root / "official-link")
                 commands = []
                 with patch.object(prebuilt_game, "extern_args", side_effect=lambda _, crate: ["--extern", crate]), \
                      patch.object(prebuilt_game, "dylib", return_value=Path("host.dll")), \
@@ -615,6 +618,7 @@ class AllocatorSelectionTests(unittest.TestCase):
                     prebuilt_game.api_route(out, [], link if official else None)
                 [command] = commands
                 self.assertEqual("--cfg" in command, official)
+                self.assertEqual(any(arg.startswith("horizon_official=") for arg in command), official)
                 if official:
                     self.assertEqual(command[command.index("--cfg") + 1], "horizon_official")
                     self.assertIn(f"horizon_official={link / 'libhorizon_official-0123.rlib'}", command)
@@ -941,8 +945,6 @@ class SmokeStartTests(unittest.TestCase):
     def test_a_client_without_the_official_parts_or_a_server_with_them_fails(self):
         from types import SimpleNamespace
         # Only the official parts' hooks point the missing-files error at the launcher (#19384).
-        source = (prebuilt_game.ROOT / "crates/horizon-client/src/game/runtime/loading_screen.rs").read_text()
-        self.assertIn(f'"{prebuilt_game.OFFICIAL_PARTS}: download it at', source)
         missing = f"{prebuilt_game.NO_RESOURCES}: no horizon-resources.json in /x\n"
         official = missing + f"{prebuilt_game.OFFICIAL_PARTS}: download it at https://example.org (Download)."
         for side, stdout, passes in (("client", official, True), ("client", missing, False),

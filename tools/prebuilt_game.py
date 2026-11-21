@@ -44,9 +44,9 @@ GAME = "horizon-mod-host"
 # Horizon's official parts (docs/layers.md, "What players get"): a client's executable registers them, built with
 # the game's library but linked into the executable only.
 OFFICIAL = "horizon-official"
-# Crates the parts and the game's library must share, never compile twice: the hooks' registries, and the facade
-# the parts reach them through.
-SHARED_ONCE = ("horizon_hooks", "horizon_platform")
+# Crates the parts and the game's library must share, never compile twice: the hooks' registries, the facade the
+# parts reach them through, and the two crates both the game and a part use (Play with Friends, telemetry).
+SHARED_ONCE = ("horizon_hooks", "horizon_platform", "horizon_friends", "horizon_telemetry")
 # What a start without prepared files prints only when the official parts registered with the game's hooks:
 # horizon-official-servers' `get_the_game` (loading_screen.rs `missing_resources`).
 OFFICIAL_PARTS = "Horizon is started from its launcher"
