@@ -1584,8 +1584,9 @@ fn a_replay_sought_forward_in_steps_shows_what_a_rebuild_there_shows() {
             "{:?}",
             forward.0
         );
-        // Drawn where it was added: the game's own ticks, which run while the replay is
-        // paused, carry it to where the sync at 600 sends it, as after an advance.
+        // Drawn where it was added on the seek's frame, whichever way the seek went: the game's
+        // own ticks (they run while the replay is paused) then carry it to where the sync at
+        // 600 sends it.
         assert_eq!(forward.1, Some([0.5, 64.0, 0.5]));
         assert_eq!(forward.2.as_deref(), Some("minecraft:stone"));
         let ticked = |game: &mut crate::game::Game<'_>| {
