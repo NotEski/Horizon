@@ -42,8 +42,9 @@ fn lock_path(root: &Path) -> PathBuf {
     root.with_extension("lock")
 }
 
-/// What a retiring prune writes into a lock file before unlinking it. Live lock files stay
-/// empty, so a game that waited on the retired file knows to open the new one.
+/// What a prune writes into a lock file whose root it retired. Live lock files stay empty.
+/// Retiring keeps the file's name (Windows can't reuse the name of an unlinked file another
+/// handle still has open); only the cleanup of a lock whose root is gone unlinks one.
 const DEAD: &[u8] = b"retired";
 
 /// A shared hold on a root's lock file; `None` leaves only the in-process pin.
@@ -60,7 +61,7 @@ fn lock_shared(root: &Path) -> Option<fs::File> {
             root.display()
         );
     };
-    for _ in 0..20 {
+    for _ in 0..50 {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -77,6 +78,18 @@ fn lock_shared(root: &Path) -> Option<fs::File> {
                 if file.metadata().is_ok_and(|m| m.len() == 0) {
                     return Some(file);
                 }
+                // Marked: its root was retired, so whatever now has the root's name was built
+                // after, and the caller examines it as any other. Clear the mark under the
+                // exclusive lock and hold again. A file the cleanup unlinked is cleared in
+                // vain, and the next open by name makes a new one.
+                let _ = file.unlock();
+                match file.try_lock() {
+                    Ok(()) => {
+                        let _ = file.set_len(0);
+                    }
+                    // Another game clearing it, or a prune: wait a moment for either.
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
             }
             // Windows refuses to open a file whose deletion waits on another handle.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -88,7 +101,7 @@ fn lock_shared(root: &Path) -> Option<fs::File> {
             }
         }
     }
-    failed(std::io::Error::other("its lock file kept being retired"));
+    failed(std::io::Error::other("its lock file stayed busy"));
     None
 }
 
@@ -116,13 +129,11 @@ fn lock_exclusive(root: &Path) -> std::io::Result<Exclusive> {
     }
 }
 
-/// Marks a held lock file dead and unlinks it; dropping the handle then releases it.
-fn retire_lock(root: &Path, lock: Option<fs::File>) {
-    if let Some(mut file) = lock {
-        use std::io::Write;
-        let _ = file.write_all(DEAD);
-        let _ = fs::remove_file(lock_path(root));
-    }
+/// Marks a held lock file dead; dropping the handle then releases it.
+fn mark_dead(lock: &mut fs::File) {
+    use std::io::Write;
+    let _ = lock.set_len(0);
+    let _ = lock.write_all(DEAD);
 }
 
 /// Extend a pinned root's life through the handoff to its readers.
@@ -158,16 +169,20 @@ pub(super) fn prune_roots(roots: &Path, current: &Path, keep: std::time::Duratio
         return;
     };
     let old_layout = roots.join(STAMP).exists();
-    // Newest first, so the roots the cap keeps are the most recently built or used.
+    // Newest first, so the roots the cap keeps are the most recently built or used. Lock
+    // files last, so the locks of roots this prune retires go in the same prune.
     let mut paths: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path != current)
-        .map(|path| (last_use_age(&path), path))
+        .map(|path| {
+            let lock = path.extension().is_some_and(|e| e == "lock");
+            (lock, last_use_age(&path), path)
+        })
         .collect();
-    paths.sort_by_key(|(age, _)| age.unwrap_or(std::time::Duration::MAX));
+    paths.sort_by_key(|(lock, age, _)| (*lock, age.unwrap_or(std::time::Duration::MAX)));
     let mut recent = MAX_RECENT_ROOTS;
-    for (_, path) in paths {
+    for (_, _, path) in paths {
         let doomed = match retire_root(&path, old_layout, keep, &mut recent) {
             Ok(Some(doomed)) => doomed,
             Ok(None) => continue,
@@ -254,10 +269,12 @@ fn retire_root(
         let root = path.with_file_name(root);
         let gone = || fs::symlink_metadata(&root).is_err();
         if gone()
-            && let Exclusive::Free(lock @ Some(_)) = lock_exclusive(&root)?
+            && let Exclusive::Free(Some(mut lock)) = lock_exclusive(&root)?
             && gone()
         {
-            retire_lock(&root, lock);
+            // Marked first: a game that opened it before the unlink reopens by name.
+            mark_dead(&mut lock);
+            fs::remove_file(path)?;
         }
         return Ok(None);
     }
@@ -300,7 +317,9 @@ fn retire_root(
     }
     let doomed = aside(path)?;
     let _ = fs::remove_file(used);
-    retire_lock(path, lock);
+    if let Some(mut lock) = lock {
+        mark_dead(&mut lock);
+    }
     Ok(Some(doomed))
 }
 
@@ -493,12 +512,35 @@ mod tests {
                 hold
             });
             let doomed = aside(&root).unwrap();
-            retire_lock(&root, Some(pruning));
+            let mut pruning = pruning;
+            mark_dead(&mut pruning);
+            drop(pruning);
             fs::remove_dir_all(doomed).unwrap();
             let _hold = reuse.join().unwrap();
             assert_eq!(fs::read(root.join(STAMP)).unwrap(), b"new");
             assert!(matches!(lock_exclusive(&root).unwrap(), Exclusive::Held));
         });
+    }
+
+    #[test]
+    fn a_root_rebuilt_under_a_retired_name_is_held_again() {
+        let scratch = tempfile::tempdir().unwrap();
+        let current = scratch.path().join("00000000000000aa");
+        let root = aged_root(scratch.path(), "00000000000000bb", 2 * KEEP_ROOTS);
+        fs::File::create(lock_path(&root)).unwrap();
+        let doomed = retire_root(&root, false, KEEP_ROOTS, &mut 0)
+            .unwrap()
+            .unwrap();
+        fs::remove_dir_all(doomed).unwrap();
+        assert_eq!(fs::read(lock_path(&root)).unwrap(), DEAD);
+        // Another game takes the same stamp and builds the root again.
+        let other = lock_shared(&root).unwrap();
+        aged_root(scratch.path(), "00000000000000bb", 2 * KEEP_ROOTS);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert!(root.is_dir());
+        drop(other);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert!(!root.exists() && !lock_path(&root).exists());
     }
 
     #[test]
