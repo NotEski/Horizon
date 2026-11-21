@@ -1223,6 +1223,11 @@ mod eviction_tests {
         let home = crate::storage::tests::Home::new();
         home.seed("rust/.trash-1/payload");
         home.seed("rust/kept/payload");
+        // A clear makes these locks in a unit root, and on NTFS the folder's own allocation grows
+        // once they exist: start from that state so only the payload is freed.
+        for lock in [".cargo-lock", ".package-cache", ".package-cache-mutate"] {
+            fs::write(home.0.join("rust/.trash-1").join(lock), []).unwrap();
+        }
         let storage = Storage::at(&home.0).unwrap();
         let root = Root::open(&home.0).unwrap();
         let trash = Path::new("rust/.trash-1");
