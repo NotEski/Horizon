@@ -96,16 +96,17 @@ def needs_tooling(changes):
     )
 
 
-# What the mod point check (tools/check_mod_points_unchanged.py, verify's `mod points` part) reads: the game module and
+# What the mod API check (tools/check_mod_api_unchanged.py, verify's `mod API` part) reads: the game module and
 # the generator's crates, the check itself and the surface report beside it, and what decides the set of crates it walks
 # (manifests and the lockfile; the unknown-change stand-in is Cargo.lock). The generator also reads every `#[replaceable]` function in a lower crate, so a
 # changed Rust file under crates/ that mentions the attribute, before or after, counts too (mentions_replaceable).
-MOD_POINT_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-")
+MOD_API_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-")
 # The network NBT's tag ids and limits are in the core hash every wasm mod is checked by; the other core inputs live in
 # crates/horizon-mod-*.
-MOD_POINT_FILES = {"crates/horizon-client/src/game.rs", "tools/check_mod_points_unchanged.py", "Cargo.lock",
-                   ".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/surface_report.py",
-                   "tools/ci/surface.toml", "crates/horizon-core/src/nbt.rs"}
+MOD_API_FILES = {"crates/horizon-client/src/game.rs", "tools/check_mod_api_unchanged.py",
+                 "tools/mod_api_removed_internals.txt", "Cargo.lock",
+                 ".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/surface_report.py",
+                 "tools/ci/surface.toml", "crates/horizon-core/src/nbt.rs"}
 PATHS_PER_GREP = 200
 
 
@@ -122,10 +123,10 @@ def mentions_replaceable(base, head, paths):
     return False
 
 
-def needs_mod_points(paths, mentions=lambda rust_files: False):
-    """Whether a change can alter the mod point catalog or the generated mod API. `mentions` answers for the changed
+def needs_mod_api(paths, mentions=lambda rust_files: False):
+    """Whether a change can alter the generated mod API. `mentions` answers for the changed
     Rust files under crates/ that no listed path already covers."""
-    if any(path.startswith(MOD_POINT_PREFIXES) and not path.endswith(".md") or path in MOD_POINT_FILES
+    if any(path.startswith(MOD_API_PREFIXES) and not path.endswith(".md") or path in MOD_API_FILES
            or path.startswith("crates/") and path.endswith("Cargo.toml") or path == "Cargo.toml" for path in paths):
         return True
     rust_files = [path for path in paths if path.startswith("crates/") and path.endswith(".rs")]
@@ -178,5 +179,5 @@ if __name__ == "__main__":
         print(f"required={str(needs(paths)).lower()}")
         print(f"server_build={str(needs_server_build(paths)).lower()}")
         if not args.launcher:
-            mod_points = needs_mod_points(paths, lambda files: mentions_replaceable(args.base, args.head, files))
-            print(f"mod_points={str(mod_points).lower()}")
+            mod_api = needs_mod_api(paths, lambda files: mentions_replaceable(args.base, args.head, files))
+            print(f"mod_api={str(mod_api).lower()}")
