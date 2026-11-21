@@ -140,8 +140,10 @@ pub fn horizon_label(version: &str) -> String {
 
 /// The native mods turned on in game folder `home`, read from their `.hmod`s. One that can't be
 /// read always counts, with its file name and no version, so it needs a build (which says why):
-/// the on/off list is keyed by the manifest id, which an unreadable file can't give. One in the
-/// format from before the SDK never counts: no build can take it (`native_mods::stage_installed`).
+/// the on/off list is keyed by the manifest id, which an unreadable file can't give. One that
+/// declares the removed `[[inject]]` gives its id ([`retired_inject`]) and counts only when on. One
+/// in the format from before the SDK never counts: no build can take it
+/// (`native_mods::stage_installed`).
 pub fn enabled(home: &Path) -> Vec<Mod> {
     let mut out = Vec::new();
     for path in hmods(home) {
@@ -154,7 +156,11 @@ pub fn enabled(home: &Path) -> Vec<Mod> {
                 }
             }
             Err(_) if legacy_format(&path) => {}
-            Err(_) => out.push((stem(&path), String::new(), None)),
+            Err(_) => match retired_inject(&path) {
+                Some(id) if java::is_enabled(home, &id) => out.push((id, String::new(), None)),
+                Some(_) => {}
+                None => out.push((stem(&path), String::new(), None)),
+            },
         }
     }
     out
@@ -242,6 +248,11 @@ pub fn asks_for_build<'a>(files: impl IntoIterator<Item = &'a Installed>) -> boo
 /// Whether the native `.hmod` at `path` is in the format from before the `.hmod` SDK.
 pub fn legacy_format(path: &Path) -> bool {
     horizon_platform::mod_package::index::native::legacy_format(path)
+}
+
+/// The manifest id of the `.hmod` at `path` when it declares the removed `[[inject]]`.
+pub fn retired_inject(path: &Path) -> Option<String> {
+    horizon_platform::mod_package::index::native::retired_inject(path)
 }
 
 /// Whether the browser-tracked `file` (relative to the game folder `home`) is a native mod that

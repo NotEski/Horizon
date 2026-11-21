@@ -64,6 +64,24 @@ pub fn legacy_format(path: &Path) -> bool {
     })
 }
 
+/// The manifest id of the flat `.hmod` at `path` when its manifest declares the removed `[[inject]]`
+/// ([`crate::manifest::INJECT_REMOVED`]), which no read of the package accepts any more. It lets
+/// the on/off list, keyed by that id, say whether the player still wants it.
+pub fn retired_inject(path: &Path) -> Option<String> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+    let mut text = String::new();
+    zip.by_name(crate::manifest::MANIFEST)
+        .ok()?
+        .take(crate::manifest::MAX_MANIFEST + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    let table = toml::from_str::<toml::Table>(&text).ok()?;
+    if !table.contains_key("inject") {
+        return None;
+    }
+    table.get("id")?.as_str().map(str::to_owned)
+}
+
 /// A flat native mod and its checked, archive-relative files.
 pub struct Bundle {
     pub manifest: crate::Manifest,
