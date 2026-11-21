@@ -40,6 +40,10 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
+fn i64_at(bytes: &[u8], at: usize) -> i64 {
+    i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
 fn malformed() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -82,7 +86,8 @@ pub(super) fn parse(buffer: &[u8]) -> std::io::Result<Vec<Listed>> {
                 name,
                 attributes: u32_at(record, ATTRIBUTES),
                 id: u64_at(record, FILE_ID),
-                bytes: u64_at(record, ALLOCATION).min(i64::MAX as u64),
+                // A signed size: a negative one counts nothing, never 8 EiB.
+                bytes: u64::try_from(i64_at(record, ALLOCATION)).unwrap_or(0),
             });
         }
         let next = u32_at(record, NEXT) as usize;
@@ -140,6 +145,13 @@ mod tests {
         assert_eq!(names, ["lib.rs", "target"]);
         assert_eq!((children[0].id, children[0].bytes), (7, 4096));
         assert_eq!(children[0].attributes, 0x20);
+    }
+
+    #[test]
+    fn a_negative_allocation_counts_nothing() {
+        let mut negative = record("a", 0, None);
+        negative[ALLOCATION..ALLOCATION + 8].copy_from_slice(&(-1i64).to_le_bytes());
+        assert_eq!(parse(&listing(&[negative])).unwrap()[0].bytes, 0);
     }
 
     #[test]

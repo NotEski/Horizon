@@ -41,10 +41,42 @@ fn counted(bytes: Option<u64>, pending: bool) -> String {
     }
 }
 
-/// Whether a lowered limit's cleanup is owed after the limit moves from `old` to `new`: owed
-/// from a lower or new cap until it runs, and no longer with no limit.
-fn trim_owed(owed: bool, old: Option<u64>, new: u64) -> bool {
-    new != 0 && (owed || tightens(old, new))
+/// The cleanups lowered limits ask for, by generation: each lower or new cap asks for one,
+/// and one that ran settles the requests made before it started. A cleanup the build lock
+/// refused settles nothing, and one that started before a newer limit was saved leaves that
+/// limit's cleanup owed (#19481).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Trims {
+    asked: u64,
+    settled: u64,
+}
+
+impl Trims {
+    fn owed(self) -> bool {
+        self.asked > self.settled
+    }
+
+    /// The limit moved from `old` (unset: the default) to `new` (0: no limit), already saved.
+    fn limit_moved(&mut self, old: Option<u64>, new: u64) {
+        if new == 0 {
+            self.settled = self.asked;
+        } else if tightens(old, new) {
+            self.asked += 1;
+        }
+    }
+
+    /// The generation a cleanup starting now settles. It reads the limit when it runs, after
+    /// every limit saved up to now.
+    fn start(self) -> u64 {
+        self.asked
+    }
+
+    /// A cleanup started at `generation` ended.
+    fn ended(&mut self, generation: u64, succeeded: bool) {
+        if succeeded {
+            self.settled = self.settled.max(generation);
+        }
+    }
 }
 
 /// Whether a count asked for (no Clear) runs the owed cleanup first. A cleanup the build lock
@@ -53,9 +85,18 @@ fn trims(owed: bool, clear: Option<Category>, all: bool) -> bool {
     owed && clear.is_none() && !all
 }
 
-/// Whether the cleanup is still owed once storage work ends: only a cleanup that ran settles it.
-fn still_owed(owed: bool, trimming: bool, succeeded: bool) -> bool {
-    owed && !(trimming && succeeded)
+/// What a Clear of `asked` (None: Clear all) can free at most: the row's size, or for all, the
+/// report's total, where a unit listed under two rows counts once (#19481).
+fn up_to(report: &storage::Report, asked: Option<Category>) -> u64 {
+    match asked {
+        None => report.remaining_bytes,
+        Some(category) => report
+            .rows
+            .iter()
+            .filter(|row| row.category == category)
+            .map(|row| row.remaining_bytes)
+            .sum(),
+    }
 }
 
 impl Launcher {
@@ -66,8 +107,9 @@ impl Launcher {
         if self.storage_pending {
             return;
         }
-        self.storage_trimming = trims(self.storage_trim_owed, clear, all);
-        if self.storage_trimming {
+        self.storage_trimming =
+            trims(self.storage_trims.owed(), clear, all).then(|| self.storage_trims.start());
+        if self.storage_trimming.is_some() {
             self.storage_work(|storage| {
                 storage.evict()?;
                 storage.report(None, false)
@@ -98,8 +140,11 @@ impl Launcher {
     /// A finished measurement or Clear from the worker.
     pub(super) fn storage_arrived(&mut self, result: Result<Box<storage::Report>, String>) {
         self.storage_pending = false;
-        let trimming = std::mem::take(&mut self.storage_trimming);
-        self.storage_trim_owed = still_owed(self.storage_trim_owed, trimming, result.is_ok());
+        let trimming = self.storage_trimming.take();
+        let succeeded = result.is_ok();
+        if let Some(generation) = trimming {
+            self.storage_trims.ended(generation, succeeded);
+        }
         match result {
             Ok(report) => {
                 self.storage_report = Some(*report);
@@ -107,9 +152,10 @@ impl Launcher {
             }
             Err(error) => self.storage_error = Some(error),
         }
-        // Asked for while other work ran: it runs now. One that just failed waits for Recount
-        // or the next visit, not a retry loop against a held lock.
-        if self.storage_trim_owed && !trimming {
+        // Asked for while other work ran, or a newer limit saved while a cleanup ran: it runs
+        // now. One that just failed waits for Recount or the next visit, not a retry loop
+        // against a held lock.
+        if self.storage_trims.owed() && (trimming.is_none() || succeeded) {
             self.refresh_storage(None, false);
         }
     }
@@ -122,13 +168,10 @@ impl Launcher {
                     "A native build or cache cleanup is running. Try again when it finishes.",
                 ));
         let mut card = div().flex().flex_col().p(px(8.)).gap(px(12.));
-        let total_bytes = self.storage_report.as_ref().map(|report| {
-            report
-                .rows
-                .iter()
-                .map(|row| row.remaining_bytes)
-                .sum::<u64>()
-        });
+        let total_bytes = self
+            .storage_report
+            .as_ref()
+            .map(|report| up_to(report, None));
         let total = counted(total_bytes, self.storage_pending);
         // Nothing to clear is not a press: Clear dims at nothing, as while a build runs, and
         // while nothing is counted it can't say what it would free.
@@ -194,9 +237,8 @@ impl Launcher {
                         match this.settings.save() {
                             // The cleanup reads the saved limit.
                             Ok(()) => {
-                                this.storage_trim_owed =
-                                    trim_owed(this.storage_trim_owed, old, value);
-                                if this.storage_trim_owed {
+                                this.storage_trims.limit_moved(old, value);
+                                if this.storage_trims.owed() {
                                     this.refresh_storage(None, false);
                                 }
                             }
@@ -474,11 +516,10 @@ impl Launcher {
     /// The question before a manual Clear: which files, and how much space they hold now.
     fn storage_confirmation(&self, asked: Option<Category>, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let rows = self.storage_report.iter().flat_map(|report| &report.rows);
-        let bytes: u64 = rows
-            .filter(|row| asked.is_none_or(|category| row.category == category))
-            .map(|row| row.remaining_bytes)
-            .sum();
+        let bytes = self
+            .storage_report
+            .as_ref()
+            .map_or(0, |report| up_to(report, asked));
         let size = storage::format_bytes(bytes);
         let question = match asked {
             None => trf(
@@ -573,33 +614,69 @@ mod tests {
     /// (Recount, the next visit) runs it; only a cleanup that ran, or no limit, settles it.
     #[test]
     fn a_refused_cleanup_stays_owed_until_it_runs() {
-        let owed = trim_owed(false, Some(25), 10);
-        assert!(owed);
-        // The cleanup ran into a busy build lock.
-        let owed = still_owed(owed, true, false);
-        assert!(owed, "a busy cleanup is not dropped");
-        assert!(trims(owed, None, false), "Recount and a revisit run it");
+        let mut trims_ = Trims::default();
+        trims_.limit_moved(Some(25), 10);
+        assert!(trims_.owed());
+        let busy = trims_.start();
+        trims_.ended(busy, false);
+        assert!(trims_.owed(), "a busy cleanup is not dropped");
         assert!(
-            !trims(owed, Some(Category::RustCompiler), false),
+            trims(trims_.owed(), None, false),
+            "Recount and a revisit run it"
+        );
+        assert!(
+            !trims(trims_.owed(), Some(Category::RustCompiler), false),
             "a Clear stays a Clear"
         );
-        assert!(
-            still_owed(owed, false, true),
-            "a plain count settles nothing"
-        );
-        assert!(
-            trim_owed(owed, Some(10), 10),
-            "picking the same limit keeps it owed"
-        );
-        assert!(
-            !still_owed(owed, true, true),
-            "a cleanup that ran settles it"
-        );
-        assert!(!trim_owed(owed, Some(10), 0), "no limit owes nothing");
-        assert!(
-            !trim_owed(false, Some(10), 50),
-            "a higher limit owes nothing"
-        );
+        trims_.limit_moved(Some(10), 10);
+        assert!(trims_.owed(), "picking the same limit keeps it owed");
+        let ran = trims_.start();
+        trims_.ended(ran, true);
+        assert!(!trims_.owed(), "a cleanup that ran settles it");
+        trims_.limit_moved(Some(10), 50);
+        assert!(!trims_.owed(), "a higher limit asks nothing");
+        trims_.limit_moved(Some(50), 25);
+        trims_.limit_moved(Some(25), 0);
+        assert!(!trims_.owed(), "no limit settles what was owed");
+    }
+
+    /// #19481: a cleanup that started at 25 GB and ends after 10 GB was saved leaves the 10 GB
+    /// cleanup owed.
+    #[test]
+    fn a_newer_limit_outlasts_the_cleanup_already_running() {
+        let mut trims_ = Trims::default();
+        trims_.limit_moved(None, 25);
+        trims_.limit_moved(Some(50), 25);
+        let running = trims_.start();
+        trims_.limit_moved(Some(25), 10);
+        trims_.ended(running, true);
+        assert!(trims_.owed());
+        let next = trims_.start();
+        trims_.ended(next, true);
+        assert!(!trims_.owed());
+    }
+
+    /// #19481: Clear all offers the report's total, which counts a unit in two rows once, not
+    /// the sum of the rows.
+    #[test]
+    fn clear_all_offers_the_total_not_the_rows_sum() {
+        let row = |category, remaining_bytes| storage::Row {
+            category,
+            bytes: remaining_bytes,
+            freed_bytes: 0,
+            remaining_bytes,
+            kept: Vec::new(),
+        };
+        let report = storage::Report {
+            rows: vec![
+                row(Category::RustCompiler, 300),
+                row(Category::OtherCaches, 200),
+            ],
+            total_bytes: 400,
+            remaining_bytes: 400,
+        };
+        assert_eq!(up_to(&report, None), 400);
+        assert_eq!(up_to(&report, Some(Category::OtherCaches)), 200);
     }
 
     #[test]

@@ -473,7 +473,7 @@ fn allocation(path: &Path, _meta: &fs::Metadata) -> Result<((u64, u64), u64), Er
             info.dwVolumeSerialNumber as u64,
             ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         ),
-        standard.AllocationSize as u64,
+        u64::try_from(standard.AllocationSize).unwrap_or(0),
     ))
 }
 

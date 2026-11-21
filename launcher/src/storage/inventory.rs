@@ -38,7 +38,10 @@ pub struct Kept {
 #[derive(Serialize)]
 pub struct Report {
     pub rows: Vec<Row>,
+    /// Before any clear, each file once: a unit listed under two rows counts once here.
     pub total_bytes: u64,
+    /// What is left, each file once: the Storage total and what Clear all can free at most.
+    pub remaining_bytes: u64,
 }
 
 impl Category {
@@ -557,6 +560,7 @@ impl Storage {
             .iter()
             .map(Entry::survey)
             .collect::<Result<Vec<_>, Error>>()?;
+        let total_bytes = allocated_all(&surveyed);
         let mut seen = HashSet::new();
         let units: Vec<_> = entries
             .iter()
@@ -692,7 +696,8 @@ impl Storage {
             row.remaining_bytes = allocated_of(&entries, &surveyed, row.category);
             row.freed_bytes = row.bytes.saturating_sub(row.remaining_bytes);
         }
-        report.total_bytes = report.rows.iter().map(|row| row.bytes).sum();
+        report.total_bytes = total_bytes;
+        report.remaining_bytes = allocated_all(&surveyed);
         Ok(report)
     }
 
@@ -787,6 +792,7 @@ impl Storage {
             .iter()
             .map(Entry::survey)
             .collect::<Result<Vec<_>, Error>>()?;
+        let total_bytes = allocated_all(&surveyed);
         let mut tried = Vec::new();
         let mut refused = Vec::new();
         let mut rows = Vec::new();
@@ -846,9 +852,8 @@ impl Storage {
             }
         }
         let report = Report {
-            total_bytes: rows
-                .iter()
-                .fold(0u64, |total, row| total.saturating_add(row.bytes)),
+            total_bytes,
+            remaining_bytes: allocated_all(&surveyed),
             rows,
         };
         Ok((report, surveyed))
@@ -864,6 +869,14 @@ fn allocated(entries: &[Entry], category: Category) -> Result<u64, Error> {
         .try_fold(0u64, |bytes, entry| {
             Ok(bytes.saturating_add(entry.bytes(&mut seen)?))
         })
+}
+
+/// Every entry's walk summed, each file once across all rows.
+fn allocated_all(surveyed: &[Allocated]) -> u64 {
+    let mut seen = HashSet::new();
+    surveyed.iter().fold(0u64, |bytes, items| {
+        bytes.saturating_add(sum_new(items, &mut seen))
+    })
 }
 
 /// `allocated` from walks already made: `surveyed[i]` belongs to `entries[i]`.
@@ -1234,6 +1247,41 @@ mod eviction_tests {
         assert!(rust.freed_bytes >= 8192, "{}", rust.freed_bytes);
         assert_eq!(other.freed_bytes, rust.freed_bytes);
         assert_eq!(other.remaining_bytes, other.bytes - rust.freed_bytes);
+    }
+
+    /// #19481: a `.trash-*` listed under two rows counts once in the total and in what Clear
+    /// all can free, before and after a clear.
+    #[test]
+    fn a_unit_in_two_rows_counts_once_in_the_total() {
+        let home = crate::storage::tests::Home::new();
+        home.seed("rust/.trash-1/payload");
+        home.seed("rust/kept/payload");
+        let storage = Storage::at(&home.0).unwrap();
+        let root = Root::open(&home.0).unwrap();
+        let entries = || {
+            let trash = Path::new("rust/.trash-1");
+            vec![
+                Entry::fixed(&root, trash, Category::RustCompiler).unwrap(),
+                Entry::fixed(&root, Path::new("rust/kept"), Category::RustCompiler).unwrap(),
+                Entry::fixed(&root, trash, Category::OtherCaches).unwrap(),
+            ]
+        };
+        let once = allocated_bytes(&home.0.join("rust/.trash-1")).unwrap()
+            + allocated_bytes(&home.0.join("rust/kept")).unwrap();
+        let counted = storage.apply(entries(), None, false).unwrap();
+        let rows: u64 = counted.rows.iter().map(|row| row.remaining_bytes).sum();
+        assert!(rows > once, "the trash is in two rows");
+        assert_eq!(counted.total_bytes, once);
+        assert_eq!(counted.remaining_bytes, once);
+        let cleared = storage
+            .apply(entries(), Some(Category::RustCompiler), false)
+            .unwrap();
+        assert_eq!(cleared.total_bytes, once);
+        // The folders a clear keeps, each once.
+        let left = allocated_bytes(&home.0.join("rust/.trash-1")).unwrap()
+            + allocated_bytes(&home.0.join("rust/kept")).unwrap();
+        assert!(left < once);
+        assert_eq!(cleared.remaining_bytes, left);
     }
 
     #[test]

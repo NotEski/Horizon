@@ -320,11 +320,11 @@ struct Launcher {
     /// The Settings visit (`storage_visit`) the last count or cleanup started in: a count that
     /// failed is tried again on the next visit, not on every frame of this one.
     storage_tried: u64,
-    /// A lowered cache limit's cleanup has not run yet (a count was running, or the build lock
-    /// was busy): the next count runs it first, and it is owed until it succeeds.
-    storage_trim_owed: bool,
-    /// The running storage work is that cleanup.
-    storage_trimming: bool,
+    /// The cleanups lowered cache limits asked for and those that ran: one still owed (a count
+    /// was running, the build lock was busy, a newer limit came) runs before the next count.
+    storage_trims: crate::glass_storage::Trims,
+    /// The running storage work is such a cleanup, settling the requests up to this generation.
+    storage_trimming: Option<u64>,
     /// A Clear the player still has to confirm: `Some(None)` is Clear all.
     storage_confirm: Option<Option<storage::Category>>,
     storage_error: Option<String>,
