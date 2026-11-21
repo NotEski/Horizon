@@ -331,6 +331,11 @@ impl Game<'_> {
                 }
             }
             TimelineAction::Seek(time_ms) => {
+                // The timeline can still act once the replay is gone (a drag let go after a
+                // failed read or a recorded leave closed it).
+                if !self.replay.playing() {
+                    return;
+                }
                 let time_ms = if self.replay.standalone {
                     time_ms
                 } else {
