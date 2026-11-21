@@ -899,8 +899,9 @@ mod tests {
     }
 
     /// `LevelRef::remove_block_entity`: the chest's block entity goes and its block stays; an
-    /// aborted transaction puts it back with its items and identity, unless a block set in the
-    /// transaction took its place, and an end gateway's with its beam.
+    /// aborted transaction puts it back with its items and identity, also under a state the
+    /// transaction turned it to, unless a block set in the transaction took its place, and an
+    /// end gateway's with its beam.
     #[test]
     #[ignore = "daily"]
     fn removing_a_block_entity_keeps_its_block() {
@@ -997,6 +998,42 @@ mod tests {
                 Some(BlockEntity::Chest(items)) if items.iter().all(Option::is_none)
             ));
             assert!(!game.world.block_names.contains_key(&(1, 64, 1)));
+
+            // A write that only turns the chest keeps its block: the abort puts the removed
+            // chest back with its items and identity, under the turned state.
+            let turned = game
+                .pack
+                .assets
+                .registry
+                .resolve(&horizon_world::chunk::BlockState {
+                    name: "minecraft:chest".into(),
+                    properties: [("facing".into(), "east".into())].into_iter().collect(),
+                })
+                .unwrap();
+            assert_ne!(turned, chest);
+            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(1, 64, 1))
+            {
+                items[0] = Some(horizon_items::items::ItemStack::new("minecraft:diamond", 3));
+            }
+            let generation = game.world.block_entities.generation(&(1, 64, 1));
+            let _: Result<(), ()> = game.transaction(|game, _| {
+                assert!(game.level_remove_block_entity(level, pos));
+                assert_eq!(
+                    game.level_set_block(level, pos, turned, mod_api::BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                Err(())
+            });
+            assert_eq!(game.world.block(1, 64, 1), turned);
+            assert_eq!(
+                game.world.block_entities.generation(&(1, 64, 1)),
+                generation
+            );
+            assert!(matches!(
+                game.world.block_entities.get(&(1, 64, 1)),
+                Some(BlockEntity::Chest(items)) if items[0].as_ref().is_some_and(|s| s.count == 3)
+            ));
+            game.world.set(1, 64, 1, chest).unwrap();
             game.world
                 .block_names
                 .insert((1, 64, 1), Tag::String("Loot".into()));

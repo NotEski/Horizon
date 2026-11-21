@@ -28,9 +28,9 @@
 //! commit, and mods hear of joins and leaves at the root commit (`transactions/entities.rs`).
 use super::{BlockEntity, BlockStateId, Game, machines::HopperState};
 use horizon_client::block_entity_anim::EndGateway;
-use horizon_client_render::block_entities::TickerRegistration;
 use horizon_client::fast_hash::FxHashMap;
 use horizon_client::{items::ItemStack, world::BlockEntityExtras};
+use horizon_client_render::block_entities::TickerRegistration;
 use horizon_mod_runtime::attachments::{Attachments, Holder};
 use mod_api::{Transaction, TransactionLifecycle, TransactionSeal};
 use std::collections::HashMap;
@@ -103,8 +103,9 @@ pub(super) struct Level {
     /// The block entities this transaction removed (`journal_remove_block_entity`): an abort
     /// puts them back as `block_entities` keeps them.
     removed_block_entities: std::collections::HashSet<Pos>,
-    /// The positions a block write this transaction doesn't keep changed (`LevelRef::set_block`
-    /// stores at once): an abort leaves the block and a block entity that write made there.
+    /// The positions where a block write this transaction doesn't keep put another block
+    /// (`LevelRef::set_block` stores at once): an abort leaves the block and a block entity that
+    /// write made there.
     unjournaled_blocks: std::collections::HashSet<Pos>,
     /// Each item slot (block entity, slot) a slot-only write changed, as it was before this
     /// transaction first wrote it, for a block entity not kept whole in `block_entities`: a
@@ -663,12 +664,14 @@ impl Game<'_> {
         let Some(level) = self.transactions.last_mut() else {
             return;
         };
-        level
-            .block_entities
-            .entry(pos)
-            .or_insert_with(|| {
-                Kept::capture(&self.world, &self.hoppers, &self.be_anims.gateway_servers, pos)
-            });
+        level.block_entities.entry(pos).or_insert_with(|| {
+            Kept::capture(
+                &self.world,
+                &self.hoppers,
+                &self.be_anims.gateway_servers,
+                pos,
+            )
+        });
     }
     /// Puts back the block entity at `pos` that a transaction removed, as `kept` holds it, with
     /// its generation and ticker, where none stands there now.
@@ -693,8 +696,18 @@ impl Game<'_> {
                 (Some(a), Some(b)) if a.name == b.name
             )
     }
-    /// Notes that a block write the open transaction doesn't keep changed the block at `pos`.
-    pub(in crate::game) fn note_unjournaled_block(&mut self, pos: [i32; 3]) {
+    /// Notes that a block write the open transaction doesn't keep put another block at `pos`.
+    /// A write that changes only the state's properties (a chest turned) keeps the block, and
+    /// an abort still puts back the block entity the transaction removed there.
+    pub(in crate::game) fn note_unjournaled_block(
+        &mut self,
+        pos: [i32; 3],
+        before: BlockStateId,
+        after: BlockStateId,
+    ) {
+        if self.same_block(before, after) {
+            return;
+        }
         if let Some(level) = self.transactions.last_mut() {
             level.unjournaled_blocks.insert((pos[0], pos[1], pos[2]));
         }
@@ -1157,7 +1170,7 @@ impl Game<'_> {
             if kept.entity.is_some() && !self.same_block(kept.block, block) {
                 continue;
             }
-            // Another block entity than the kept one, where such a write changed the block (stone,
+            // Another block entity than the kept one, where such a write replaced the block (stone,
             // then a chest again), is that write's: it and its own side data stay.
             if level.unjournaled_blocks.contains(&pos)
                 && self.world.block_entities.generation(&pos) != kept.generation
