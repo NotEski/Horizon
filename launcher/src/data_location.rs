@@ -223,9 +223,13 @@ pub fn use_real_data_folder() -> Result<()> {
             roots.launcher.display()
         ));
     }
-    roots.launcher = fs::canonicalize(&roots.launcher)
+    let linked_launcher = roots.launcher.clone();
+    roots.launcher = fs::canonicalize(&linked_launcher)
         .map(plain_drive)
-        .map_err(|e| problem(&roots.launcher, e))?;
+        .map_err(|e| problem(&linked_launcher, e))?;
+    if roots.build == linked_launcher {
+        roots.build = roots.launcher.clone();
+    }
     roots = validate_roots(&roots)?;
     tool_safe(&roots.build)?;
     for root in [&roots.launcher, &roots.game, &roots.build] {
