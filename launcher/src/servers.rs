@@ -217,48 +217,50 @@ const LAUNCHD_PREFIX: &str = "dev.horizon.server.";
 pub(crate) fn registered_services() -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
-        let output = crate::process::command("schtasks")
-            .args(["/Query", "/FO", "CSV", "/NH"])
+        // Root-folder tasks only, where horizon-server registers them; names, not localized text.
+        // (`Get-ScheduledTask -TaskPath` fails when nothing matches, so the path is filtered.)
+        let query = format!(
+            "$ErrorActionPreference='Stop'; Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -like '{SERVICE_PREFIX}*' }} | ForEach-Object TaskName"
+        );
+        let output = crate::process::command("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &query])
             .output()
-            .map_err(|e| format!("schtasks: {e}"))?;
+            .map_err(|e| format!("powershell: {e}"))?;
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("schtasks: {}", error.trim()));
+            return Err(format!("Get-ScheduledTask: {}", error.trim()));
         }
-        let mut found: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter_map(|line| line.split(',').next())
-            .map(|name| name.trim_matches('"').trim_start_matches('\\'))
-            .filter(|name| name.starts_with(SERVICE_PREFIX))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
             .map(str::to_string)
-            .collect();
-        found.sort();
-        found.dedup();
-        Ok(found)
+            .collect())
     }
     #[cfg(not(windows))]
     {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut folders = Vec::new();
         #[cfg(target_os = "macos")]
-        folders.push((
+        let folders = [(
             home.ok_or("HOME is not set")?.join("Library/LaunchAgents"),
             LAUNCHD_PREFIX,
             ".plist",
-        ));
+        )];
         #[cfg(not(target_os = "macos"))]
-        {
+        let folders = {
             let config = std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .or_else(|| home.map(|home| home.join(".config")))
                 .ok_or("HOME is not set")?;
-            folders.push((config.join("systemd/user"), SERVICE_PREFIX, ".service"));
-            folders.push((
-                PathBuf::from("/etc/systemd/system"),
-                SERVICE_PREFIX,
-                ".service",
-            ));
-        }
+            [
+                (config.join("systemd/user"), SERVICE_PREFIX, ".service"),
+                (
+                    PathBuf::from("/etc/systemd/system"),
+                    SERVICE_PREFIX,
+                    ".service",
+                ),
+            ]
+        };
         let mut found = Vec::new();
         for (folder, prefix, suffix) in folders {
             let entries = match fs::read_dir(&folder) {
@@ -288,10 +290,17 @@ pub(crate) struct RuntimeLinks {
 }
 
 impl RuntimeLinks {
-    /// The links in the runtime of the launcher's data at `launcher`. A `current` or game-files
-    /// link that points anywhere else is refused, as any link a move can't make again.
-    pub(crate) fn find(launcher: &Path) -> Result<Self, String> {
+    /// The links in the runtime of the launcher's data at `launcher` (its checked, canonical
+    /// path; `written` is how the launcher spelled it when it made the links, perhaps through a
+    /// linked parent folder). A `current` or game-files link that points anywhere else is
+    /// refused, as any link a move can't make again.
+    pub(crate) fn find(launcher: &Path, written: &Path) -> Result<Self, String> {
         let root = launcher.join(RUNTIME);
+        let ours = |link: &Path, inside: &Path| {
+            [launcher, written]
+                .into_iter()
+                .any(|spelling| links_to(link, &spelling.join(RUNTIME).join(inside)))
+        };
         let releases = root.join("releases");
         let mut links = Self::default();
         // A linked data or runtime folder is the copy's to refuse.
@@ -310,8 +319,9 @@ impl RuntimeLinks {
                 .ok()
                 .and_then(|target| target.file_name().map(ToOwned::to_owned))
                 .filter(|tag| {
-                    let release = releases.join(tag);
-                    plain_dir(&releases) && plain_dir(&release) && links_to(&current, &release)
+                    plain_dir(&releases)
+                        && plain_dir(&releases.join(tag))
+                        && ours(&current, &Path::new("releases").join(tag))
                 })
                 .ok_or_else(|| refused(&current))?;
             links.release = Some(tag);
@@ -319,7 +329,6 @@ impl RuntimeLinks {
         if !plain_dir(&releases) {
             return Ok(links);
         }
-        let files = root.join("game-files/horizon-client");
         for entry in fs::read_dir(&releases).map_err(|e| format!("{}: {e}", releases.display()))? {
             let entry = entry.map_err(|e| format!("{}: {e}", releases.display()))?;
             let local = entry.path().join(".local");
@@ -327,7 +336,7 @@ impl RuntimeLinks {
             if !plain_dir(&entry.path()) || !plain_dir(&local) || !is_link(&link) {
                 continue;
             }
-            if !links_to(&link, &files) {
+            if !ours(&link, Path::new("game-files/horizon-client")) {
                 return Err(refused(&link));
             }
             links.game_files.push(entry.file_name());

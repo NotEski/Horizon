@@ -505,6 +505,33 @@ fn server_runtime_current_elsewhere_is_refused() {
     fs::remove_dir(root.join("current")).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn server_links_spelled_through_a_linked_parent_move() {
+    let f = Fixture::new("build");
+    // The launcher spelled its folder through a link above it, as `~/.local/share` can be.
+    let alias = f.temp.0.join("alias");
+    std::os::unix::fs::symlink(f.temp.0.join("source"), &alias).unwrap();
+    let spelled = Roots {
+        launcher: alias.join("launcher"),
+        ..f.source.clone()
+    };
+    let root = spelled.launcher.join("server-runtime");
+    fs::create_dir_all(root.join("releases/v1/.local")).unwrap();
+    fs::create_dir_all(root.join("game-files/horizon-client")).unwrap();
+    dir_link(
+        &root.join("game-files/horizon-client"),
+        &root.join("releases/v1/.local/horizon-client"),
+    );
+    dir_link(&root.join("releases/v1"), &root.join("current"));
+    let roots = migrate(&spelled, &f.target(), &f.bootstrap, |_| {}).unwrap();
+    let moved = roots.launcher.join("server-runtime");
+    assert_eq!(
+        fs::read_link(moved.join("current")).unwrap(),
+        moved.join("releases/v1")
+    );
+}
+
 #[test]
 fn real_files_where_other_launchers_links_go_are_moved() {
     let f = Fixture::new("build");

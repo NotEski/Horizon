@@ -358,6 +358,8 @@ fn migrate_locked(
     prepare: impl FnOnce(&Roots, &Roots) -> Result<()>,
     _lease: &MigrationLease,
 ) -> Result<Roots> {
+    // How the launcher spelled its folder, which the links it made may name.
+    let written = source.launcher.clone();
     let source = validate_roots(source)?;
     if let Some(current) = resolve_at(bootstrap)? {
         if current != source {
@@ -415,7 +417,7 @@ fn migrate_locked(
         // Preparing links other launchers' files into the launcher's data and links them again
         // each time; they are never followed or copied. The server runtime's links are made
         // again below, to the same release.
-        let runtime = crate::servers::RuntimeLinks::find(&source.launcher)?;
+        let runtime = crate::servers::RuntimeLinks::find(&source.launcher, &written)?;
         let mut skip = runtime.paths(&source.launcher);
         skip.extend(crate::sources::linked_layout_links(&source.launcher));
         copy_tree(
