@@ -197,7 +197,7 @@ pub(crate) fn check_layers(adapter: &wgpu::Adapter, layers: u32) -> Result<(u32,
     // A pack past the arrays terrain.wgsl binds takes more, where the GPU samples enough.
     match super::layer_split(max, gl, requested, layers) {
         Ok(split) => Ok((super::SPRITE_ARRAYS, split)),
-        Err(_) if limits.max_sampled_textures_per_shader_stage >= super::MORE_ARRAYS_TEXTURES => {
+        Err(_) if super::sprite_arrays_for(&limits) == super::MORE_SPRITE_ARRAYS => {
             let more = super::MORE_SPRITE_ARRAYS;
             Ok((
                 more,
