@@ -11,16 +11,70 @@ fn answer(pending: &mut Option<Option<Category>>, accept: bool) -> Option<Option
     accept.then_some(asked)
 }
 
+/// Whether Settings counts storage now: when nothing was counted yet, or when the last count
+/// failed in an earlier visit (`tried_this_visit` false). A count that failed (a build or the
+/// startup cleanup held the build lock) is tried again when Storage is opened again (#19481),
+/// once per visit rather than on every frame.
+pub(crate) fn count_now(
+    counted: bool,
+    pending: bool,
+    failed: bool,
+    tried_this_visit: bool,
+) -> bool {
+    !pending && if failed { !tried_this_visit } else { !counted }
+}
+
+/// Whether the cache limit moving from `old` (unset: the default) to `new` (0: no limit) lowers
+/// or sets the cap, so that what is over it should be freed now rather than at the next build or
+/// start.
+fn tightens(old: Option<u64>, new: u64) -> bool {
+    let old = old.unwrap_or(storage::policy::DEFAULT_LIMIT_GIB);
+    new != 0 && (old == 0 || new < old)
+}
+
+/// What a size reads before it is known: counting, or not counted when the count failed.
+fn counted(bytes: Option<u64>, pending: bool) -> String {
+    match bytes {
+        Some(bytes) => storage::format_bytes(bytes),
+        None if pending => tr("Calculating…").to_string(),
+        None => tr("Not counted").to_string(),
+    }
+}
+
 impl Launcher {
     pub(super) fn refresh_storage(&mut self, clear: Option<Category>, all: bool) {
+        self.storage_work(move |storage| storage.report(clear, all));
+    }
+
+    /// A lowered or newly set cache limit: frees what is over it, then counts again, under one
+    /// hold of the build lock so the count cannot find that cleanup busy. One asked for while a
+    /// count runs starts when that count ends.
+    fn trim_storage(&mut self) {
+        if self.storage_pending {
+            self.storage_trim_queued = true;
+            return;
+        }
+        self.storage_work(|storage| {
+            storage.evict()?;
+            storage.report(None, false)
+        });
+    }
+
+    fn storage_work(
+        &mut self,
+        work: impl FnOnce(&storage::Storage) -> Result<storage::Report, storage::Error> + Send + 'static,
+    ) {
         if self.storage_pending {
             return;
         }
         self.storage_pending = true;
+        self.storage_tried = self.storage_visit;
+        // The last failure is stale once the count is tried again: the running count shows instead.
+        self.storage_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = storage::Storage::open()
-                .and_then(|storage| storage.report(clear, all))
+                .and_then(|storage| work(&storage))
                 .map(Box::new)
                 .map_err(native_mods::cache_error);
             let _ = tx.send(Msg::Storage(result));
@@ -36,6 +90,9 @@ impl Launcher {
                 self.storage_error = None;
             }
             Err(error) => self.storage_error = Some(error),
+        }
+        if std::mem::take(&mut self.storage_trim_queued) {
+            self.trim_storage();
         }
     }
 
@@ -54,10 +111,10 @@ impl Launcher {
                 .map(|row| row.remaining_bytes)
                 .sum::<u64>()
         });
-        let total =
-            total_bytes.map_or_else(|| tr("Calculating…").to_string(), storage::format_bytes);
-        // Nothing to clear is not a press: Clear dims at nothing, as while a build runs.
-        let all_blocked = blocked || total_bytes == Some(0);
+        let total = counted(total_bytes, self.storage_pending);
+        // Nothing to clear is not a press: Clear dims at nothing, as while a build runs, and
+        // while nothing is counted it can't say what it would free.
+        let all_blocked = blocked || total_bytes.is_none_or(|bytes| bytes == 0);
         card = card.child(ui::setting_row(
             tr("Launcher caches"),
             Some(
@@ -107,15 +164,20 @@ impl Launcher {
                 (100, "100 GB"),
                 (0, "No limit"),
             ],
-            self.settings.cache_limit_gib.unwrap_or(25),
+            self.settings
+                .cache_limit_gib
+                .unwrap_or(storage::policy::DEFAULT_LIMIT_GIB),
             &t,
             {
                 let this = cx.entity().downgrade();
                 move |value, _, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.settings.cache_limit_gib = Some(value);
-                        if let Err(error) = this.settings.save() {
-                            this.storage_error = Some(error);
+                        let old = this.settings.cache_limit_gib.replace(value);
+                        match this.settings.save() {
+                            // The cleanup reads the saved limit.
+                            Ok(()) if tightens(old, value) => this.trim_storage(),
+                            Ok(()) => {}
+                            Err(error) => this.storage_error = Some(error),
                         }
                         cx.notify();
                     });
@@ -154,12 +216,12 @@ impl Launcher {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(row.map_or_else(
-                    || tr("Calculating…").to_string(),
-                    |row| storage::format_bytes(row.remaining_bytes),
+                .child(counted(
+                    row.map(|row| row.remaining_bytes),
+                    self.storage_pending,
                 ))
                 .child(tr(category_about(category)));
-            let row_blocked = blocked || row.is_some_and(|row| row.remaining_bytes == 0);
+            let row_blocked = blocked || row.is_none_or(|row| row.remaining_bytes == 0);
             if let Some(row) = row {
                 for kept in &row.kept {
                     detail = detail.child(div().child(trf(
@@ -462,6 +524,51 @@ fn category_about(category: Category) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #19481: a count that failed (the build lock busy) is tried again on the next visit,
+    /// once, and a count that worked is not repeated.
+    #[test]
+    fn a_failed_count_is_tried_again_on_the_next_visit_only() {
+        assert!(count_now(false, false, false, false), "first visit counts");
+        assert!(!count_now(false, true, false, false), "one count at a time");
+        assert!(
+            !count_now(true, false, false, false),
+            "counted stays counted"
+        );
+        assert!(
+            count_now(false, false, true, false),
+            "failed earlier: again"
+        );
+        assert!(count_now(true, false, true, false), "a failed Clear: again");
+        assert!(
+            !count_now(false, false, true, true),
+            "failed this visit: not every frame"
+        );
+    }
+
+    #[test]
+    fn a_size_not_being_counted_does_not_read_calculating() {
+        assert_eq!(counted(None, true), tr("Calculating…"));
+        assert_eq!(counted(None, false), tr("Not counted"));
+        assert_ne!(counted(None, false), counted(None, true));
+        assert_eq!(
+            counted(Some(2_000_000), false),
+            storage::format_bytes(2_000_000)
+        );
+    }
+
+    /// #19481: lowering the limit frees what is over it now; raising or removing it frees nothing.
+    #[test]
+    fn a_lower_or_new_limit_cleans_up_and_a_higher_one_does_not() {
+        assert!(tightens(None, 10), "below the default");
+        assert!(!tightens(None, storage::policy::DEFAULT_LIMIT_GIB));
+        assert!(!tightens(None, 50));
+        assert!(tightens(Some(100), 50));
+        assert!(tightens(Some(0), 100), "no limit to a limit");
+        assert!(!tightens(Some(10), 0), "a limit to no limit");
+        assert!(!tightens(Some(10), 25));
+        assert!(!tightens(Some(10), 10));
+    }
 
     #[test]
     fn cancel_clears_nothing_and_accept_clears_what_was_asked() {

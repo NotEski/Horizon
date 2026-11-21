@@ -124,6 +124,8 @@ impl Launcher {
             disk: Vec::new(),
             storage_report: None,
             storage_pending: false,
+            storage_tried: 0,
+            storage_trim_queued: false,
             storage_confirm: None,
             storage_error: None,
             storage_revoke: None,

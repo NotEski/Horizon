@@ -253,13 +253,11 @@ impl Entry {
         }
     }
 
-    /// The space the entry takes, each file once across `seen`.
+    /// The space the entry takes, each file once across `seen`: a fresh walk, the reference the
+    /// tests hold surveys to.
+    #[cfg(test)]
     fn bytes(&self, seen: &mut HashSet<(u64, u64)>) -> Result<u64, Error> {
         walk(&self.path, seen, self.links)
-    }
-
-    fn bytes_alone(&self) -> Result<u64, Error> {
-        self.bytes(&mut HashSet::new())
     }
 
     /// Walks the entry once; sums over the result cost no disk access.
@@ -727,14 +725,15 @@ impl Storage {
             }
         }
         let entries = self.entries()?;
-        let mut report = self.apply_retaining(entries, clear, all, true)?;
+        let (mut report, surveyed) = self.apply_surveyed(&entries, clear, all, true)?;
         if clear.is_none() && !all {
-            for entry in self.entries()? {
+            // The walks the rows were summed from: a unit is not walked again for its own size.
+            for (entry, items) in entries.iter().zip(&surveyed) {
                 if let Err(error) = entry
                     .access()
                     .and_then(|access| access.check(crate::cache_cleanup::Proof::Lease))
                 {
-                    let bytes = entry.bytes_alone()?;
+                    let bytes = sum_new(items, &mut HashSet::new());
                     if bytes > 0 {
                         report
                             .rows
@@ -770,10 +769,27 @@ impl Storage {
         all: bool,
         retain: bool,
     ) -> Result<Report, Error> {
+        Ok(self.apply_surveyed(&entries, clear, all, retain)?.0)
+    }
+
+    /// [`Self::apply_retaining`], also returning each entry's walk as it is after the clear.
+    fn apply_surveyed(
+        &self,
+        entries: &[Entry],
+        clear: Option<Category>,
+        all: bool,
+        retain: bool,
+    ) -> Result<(Report, Vec<Allocated>), Error> {
         // Validate every descendant before any deletion and deduplicate allocated blocks per row.
+        // Each entry is walked once; only a cleared row's entries are walked again.
+        let mut surveyed = entries
+            .iter()
+            .map(Entry::survey)
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut fresh = vec![false; entries.len()];
         let mut rows = Vec::new();
         for category in Category::ALL {
-            let bytes = allocated(&entries, category)?;
+            let bytes = allocated_of(entries, &surveyed, category);
             rows.push(Row {
                 category,
                 bytes,
@@ -782,7 +798,7 @@ impl Storage {
                 kept: Vec::new(),
             });
         }
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
             if all || clear == Some(entry.category) {
                 let result = if entry.path == self.root.join("native/target") {
                     self.lease.clear().map(|_| ())
@@ -798,8 +814,10 @@ impl Storage {
                             .iter_mut()
                             .find(|row| row.category == entry.category)
                             .unwrap();
+                        surveyed[index] = entry.survey()?;
+                        fresh[index] = true;
                         row.kept.push(Kept {
-                            bytes: entry.bytes_alone()?,
+                            bytes: sum_new(&surveyed[index], &mut HashSet::new()),
                             reason: native_mods::cache_error(error),
                         });
                         // A busy build may be using subsequent build-tool units too. Stop
@@ -812,22 +830,29 @@ impl Storage {
                 }
             }
         }
+        for (index, entry) in entries.iter().enumerate() {
+            if (all || clear == Some(entry.category)) && !fresh[index] {
+                surveyed[index] = entry.survey()?;
+            }
+        }
         for row in &mut rows {
             if all || clear == Some(row.category) {
-                let remaining = allocated(&entries, row.category)?;
+                let remaining = allocated_of(entries, &surveyed, row.category);
                 row.freed_bytes = row.bytes.saturating_sub(remaining);
                 row.remaining_bytes = remaining;
             }
         }
-        Ok(Report {
+        let report = Report {
             total_bytes: rows
                 .iter()
                 .fold(0u64, |total, row| total.saturating_add(row.bytes)),
             rows,
-        })
+        };
+        Ok((report, surveyed))
     }
 }
 
+#[cfg(test)]
 fn allocated(entries: &[Entry], category: Category) -> Result<u64, Error> {
     let mut seen = HashSet::new();
     entries
@@ -1103,6 +1128,36 @@ mod eviction_tests {
         assert_eq!(
             allocated_of(&entries, &surveyed, Category::PrebuiltGames),
             kept
+        );
+    }
+
+    /// #19481: a count walks each unit once; a unit it can't clear takes its kept size from the
+    /// same walk.
+    #[test]
+    fn a_count_walks_each_unit_once() {
+        let home = crate::storage::tests::Home::new();
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        home.seed(&format!("native/source/{revision}/lib.rs"));
+        home.seed("rust/toolchain/bin/rustc");
+        let storage = Storage::at(&home.0).unwrap();
+        crate::storage::SURVEYS.with(|s| s.borrow_mut().clear());
+        let report = storage.report(None, false).unwrap();
+        let walked = crate::storage::SURVEYS.with(|s| s.borrow().clone());
+        let mut once = walked.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(walked.len(), once.len(), "{walked:?}");
+        assert!(walked.contains(&home.0.join("native/source").join(revision)));
+        // Outside the launcher's data folder, nothing can prove the source unused: it is kept.
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.category == Category::BuildFiles)
+            .unwrap();
+        assert!(row.bytes >= 8192);
+        assert_eq!(
+            row.kept.iter().map(|kept| kept.bytes).sum::<u64>(),
+            row.bytes
         );
     }
 
