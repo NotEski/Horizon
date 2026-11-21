@@ -93,15 +93,14 @@ pub fn prepare_paths(stage: &Roots, source: &Roots, target: &Roots) -> Result<()
 
 /// Refuse live games/build tools even if the window that started them has already exited.
 fn ensure_idle(source: &Roots) -> Result<(), String> {
-    // A background service runs the server runtime's program from the launcher's data (or one
-    // on PATH, which can't be told apart here), so any installed one stops the move.
-    if let Some(server) = crate::servers::list()
-        .into_iter()
-        .find(|e| e.host.is_none() && crate::servers::service_installed(&e.dir))
-    {
+    // A background service may run the server runtime's program from the launcher's data, and
+    // which one it runs can't be told without running it, so any registered one stops the move.
+    let services = crate::servers::registered_services()
+        .map_err(|e| format!("Couldn't check for background servers: {e}"))?;
+    if !services.is_empty() {
         return Err(format!(
-            "Turn off running in the background for {} on the Servers page before moving data.",
-            server.name
+            "Turn off running in the background on the Servers page, or run `horizon-server --dir <server folder> service uninstall` (add --system for a system service), before moving data: {}",
+            services.join(", ")
         ));
     }
     #[cfg(windows)]

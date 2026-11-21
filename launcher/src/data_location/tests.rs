@@ -491,8 +491,9 @@ fn server_runtime_current_elsewhere_is_refused() {
     let f = Fixture::new("build");
     let outside = Temp::new();
     fs::write(outside.0.join("sentinel"), b"untouched").unwrap();
+    // No `releases` folder: `current` is still checked on its own.
     let root = f.source.launcher.join("server-runtime");
-    fs::create_dir_all(root.join("releases/v1")).unwrap();
+    fs::create_dir_all(&root).unwrap();
     dir_link(&outside.0, &root.join("current"));
     let error = migrate(&f.source, &f.target(), &f.bootstrap, |_| {}).unwrap_err();
     assert!(error.contains("a link Horizon did not make"), "{error}");

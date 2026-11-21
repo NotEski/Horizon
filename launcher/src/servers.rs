@@ -205,6 +205,79 @@ pub fn runtime_root() -> PathBuf {
 /// The servers' programs in the launcher's data.
 const RUNTIME: &str = "server-runtime";
 
+/// The names horizon-server gives its background services: `name` and `launchd_label` in
+/// crates/horizon-server/src/service.rs, which the launcher doesn't depend on.
+#[cfg(not(target_os = "macos"))]
+const SERVICE_PREFIX: &str = "horizon-server-";
+#[cfg(target_os = "macos")]
+const LAUNCHD_PREFIX: &str = "dev.horizon.server.";
+
+/// Horizon server services registered on this computer, for any server and in any scope, read
+/// from the system's own registrations (no server program is run). An unreadable one is an error.
+pub(crate) fn registered_services() -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        let output = crate::process::command("schtasks")
+            .args(["/Query", "/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|e| format!("schtasks: {e}"))?;
+        if !output.status.success() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("schtasks: {}", error.trim()));
+        }
+        let mut found: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split(',').next())
+            .map(|name| name.trim_matches('"').trim_start_matches('\\'))
+            .filter(|name| name.starts_with(SERVICE_PREFIX))
+            .map(str::to_string)
+            .collect();
+        found.sort();
+        found.dedup();
+        Ok(found)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut folders = Vec::new();
+        #[cfg(target_os = "macos")]
+        folders.push((
+            home.ok_or("HOME is not set")?.join("Library/LaunchAgents"),
+            LAUNCHD_PREFIX,
+            ".plist",
+        ));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let config = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.map(|home| home.join(".config")))
+                .ok_or("HOME is not set")?;
+            folders.push((config.join("systemd/user"), SERVICE_PREFIX, ".service"));
+            folders.push((
+                PathBuf::from("/etc/systemd/system"),
+                SERVICE_PREFIX,
+                ".service",
+            ));
+        }
+        let mut found = Vec::new();
+        for (folder, prefix, suffix) in folders {
+            let entries = match fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", folder.display())),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(prefix) && name.ends_with(suffix) {
+                    found.push(name);
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// The server runtime's links in the launcher's data, which a move leaves out and makes again
 /// in the new folder: `current` to the release it selects, and each release's
 /// `.local/horizon-client` to the servers' game files. Found without following any link.
@@ -221,7 +294,8 @@ impl RuntimeLinks {
         let root = launcher.join(RUNTIME);
         let releases = root.join("releases");
         let mut links = Self::default();
-        if ![launcher, &root, &releases].into_iter().all(plain_dir) {
+        // A linked data or runtime folder is the copy's to refuse.
+        if !(plain_dir(launcher) && plain_dir(&root)) {
             return Ok(links);
         }
         let refused = |link: &Path| {
@@ -230,6 +304,21 @@ impl RuntimeLinks {
                 link.display()
             )
         };
+        let current = root.join("current");
+        if is_link(&current) {
+            let tag = fs::read_link(&current)
+                .ok()
+                .and_then(|target| target.file_name().map(ToOwned::to_owned))
+                .filter(|tag| {
+                    let release = releases.join(tag);
+                    plain_dir(&releases) && plain_dir(&release) && links_to(&current, &release)
+                })
+                .ok_or_else(|| refused(&current))?;
+            links.release = Some(tag);
+        }
+        if !plain_dir(&releases) {
+            return Ok(links);
+        }
         let files = root.join("game-files/horizon-client");
         for entry in fs::read_dir(&releases).map_err(|e| format!("{}: {e}", releases.display()))? {
             let entry = entry.map_err(|e| format!("{}: {e}", releases.display()))?;
@@ -242,18 +331,6 @@ impl RuntimeLinks {
                 return Err(refused(&link));
             }
             links.game_files.push(entry.file_name());
-        }
-        let current = root.join("current");
-        if is_link(&current) {
-            let tag = fs::read_link(&current)
-                .ok()
-                .and_then(|target| target.file_name().map(ToOwned::to_owned))
-                .filter(|tag| {
-                    let release = releases.join(tag);
-                    plain_dir(&release) && links_to(&current, &release)
-                })
-                .ok_or_else(|| refused(&current))?;
-            links.release = Some(tag);
         }
         Ok(links)
     }
@@ -319,13 +396,31 @@ fn links_to(link: &Path, target: &Path) -> bool {
     };
     #[cfg(windows)]
     {
-        // A junction reads back with a `\\?\` prefix, and Windows paths ignore case.
-        let plain = |path: &Path| {
-            let text = path.to_string_lossy().replace('/', "\\");
-            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-            text.trim_end_matches('\\').to_lowercase()
+        use std::ffi::OsString;
+        use std::path::{Component, Prefix};
+        // A junction reads back with a verbatim prefix (`\\?\C:\`, `\\?\UNC\`). Nothing else is
+        // normalised: the launcher wrote these links, so another spelling is not one of them.
+        let parts = |path: &Path| -> Vec<OsString> {
+            path.components()
+                .map(|part| match part {
+                    Component::Prefix(prefix) => match prefix.kind() {
+                        Prefix::VerbatimDisk(disk) | Prefix::Disk(disk) => {
+                            OsString::from(format!("{}:", char::from(disk)))
+                        }
+                        Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                            let mut unc = OsString::from(r"\\");
+                            unc.push(server);
+                            unc.push(r"\");
+                            unc.push(share);
+                            unc
+                        }
+                        _ => part.as_os_str().to_owned(),
+                    },
+                    part => part.as_os_str().to_owned(),
+                })
+                .collect()
         };
-        plain(&written) == plain(target)
+        parts(&written) == parts(target)
     }
     #[cfg(not(windows))]
     {
