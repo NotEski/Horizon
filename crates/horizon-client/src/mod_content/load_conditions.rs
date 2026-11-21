@@ -558,7 +558,8 @@ pub fn resource_root_with_conditions(
         return Ok(base.to_owned());
     }
     let mut stamp = stamp(base, jar_store, mods, inventory)?;
-    if conditions.has_registered() {
+    // Code-only roots never read the conditions, so they keep one root per stamp.
+    if has_content && conditions.has_registered() {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         stamp.hash(&mut hash);

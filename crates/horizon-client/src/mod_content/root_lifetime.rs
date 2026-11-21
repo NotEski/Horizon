@@ -34,7 +34,11 @@ impl Drop for StagingRoot {
     }
 }
 
-/// Remove stale, unretained roots other than the current candidate.
+/// How many unretained roots besides the current one outlive a prune: enough to switch
+/// back to the previous mod sets, few enough that repeated starts don't fill the drive.
+const MAX_RECENT_ROOTS: usize = 2;
+
+/// Remove stale or surplus unretained roots other than the current candidate.
 /// Game tokens protect the active root through preparation failures; resource
 /// source observers protect older generations for as long as readers own them.
 pub(super) fn prune_roots(roots: &Path, current: &Path, keep: std::time::Duration) {
@@ -42,12 +46,17 @@ pub(super) fn prune_roots(roots: &Path, current: &Path, keep: std::time::Duratio
         return;
     };
     let old_layout = roots.join(STAMP).exists();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == current {
-            continue;
-        }
-        let doomed = match retire_root(&path, old_layout, keep) {
+    // Newest first, so the roots the cap keeps are the most recently built or used.
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path != current)
+        .map(|path| (last_use_age(&path), path))
+        .collect();
+    paths.sort_by_key(|(age, _)| age.unwrap_or(std::time::Duration::MAX));
+    let mut recent = MAX_RECENT_ROOTS;
+    for (_, path) in paths {
+        let doomed = match retire_root(&path, old_layout, keep, &mut recent) {
             Ok(Some(doomed)) => doomed,
             Ok(None) => continue,
             Err(e) => {
@@ -82,10 +91,27 @@ fn is_root_name(name: &str) -> bool {
 
 /// Checks retention and age, then removes the loadable name while still holding the pin lock.
 /// The worker can delete the renamed directory without blocking new loads.
+/// How long ago a root was last built or used; failed builds leave unstamped roots.
+fn last_use_age(path: &Path) -> Option<std::time::Duration> {
+    let age = |file: &Path| {
+        fs::metadata(file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
+    [age(&path.join(STAMP)), age(&used_path(path))]
+        .into_iter()
+        .flatten()
+        .min()
+        .or_else(|| age(path))
+}
+
+/// `recent` counts the fresh unretained roots still allowed to stay.
 fn retire_root(
     path: &Path,
     old_layout: bool,
     keep: std::time::Duration,
+    recent: &mut usize,
 ) -> std::io::Result<Option<PathBuf>> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -104,6 +130,17 @@ fn retire_root(
         // Retry a retirement interrupted after the rename.
         return Ok(Some(path.to_owned()));
     }
+    if let Some(root) = name.strip_suffix("-tables")
+        && is_root_name(root)
+    {
+        // A build that ended without dropping its staging (a crash, a kill) leaves it
+        // behind; a day is far longer than any build still writing it.
+        let building = pins
+            .iter()
+            .any(|(pinned, _)| *pinned == path.with_file_name(root));
+        let stale = last_use_age(path).is_none_or(|age| age > keep);
+        return Ok((path.is_dir() && stale && !building).then(|| path.to_owned()));
+    }
     if !is_root_name(&name) {
         // Leave last-use markers to their root's retirement, even during legacy cleanup.
         let used = name.strip_suffix(".used").is_some_and(is_root_name);
@@ -112,22 +149,11 @@ fn retire_root(
     if !path.is_dir() {
         return Ok(None);
     }
-    let age = |file: &Path| {
-        fs::metadata(file)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-    };
-    // Prefer the newest of the generation's creation or last use. Unstamped
-    // generations can be left by failed builds.
+    // Prefer the newest of the generation's creation or last use.
     let used = used_path(path);
-    let stale = [age(&path.join(STAMP)), age(&used)]
-        .into_iter()
-        .flatten()
-        .min()
-        .or_else(|| age(path))
-        .is_none_or(|age| age > keep);
-    if !stale {
+    let stale = last_use_age(path).is_none_or(|age| age > keep);
+    if !stale && *recent > 0 {
+        *recent -= 1;
         return Ok(None);
     }
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -187,7 +213,7 @@ mod tests {
             .unwrap();
         let keep = Duration::from_secs(3600);
         let pin = retain_root(&root);
-        assert!(retire_root(&root, false, keep).unwrap().is_none());
+        assert!(retire_root(&root, false, keep, &mut 0).unwrap().is_none());
         drop(pin);
 
         let (retired_tx, retired_rx) = channel();
@@ -196,7 +222,7 @@ mod tests {
             let reloaded_tx = reloaded_tx;
             let root = &root;
             scope.spawn(move || {
-                let retired = retire_root(root, false, keep).unwrap().unwrap();
+                let retired = retire_root(root, false, keep, &mut 0).unwrap().unwrap();
                 retired_tx.send(()).unwrap();
                 // Wait until a reload uses this same cache name before deleting the old overlay.
                 if reloaded_rx.recv().is_ok() {
@@ -213,6 +239,49 @@ mod tests {
         assert_eq!(fs::read(root.join(STAMP)).unwrap(), b"new");
         assert_eq!(fs::read(root.join("assets/unchanged")).unwrap(), b"base");
         assert_eq!(fs::read(base.join("assets/unchanged")).unwrap(), b"base");
+    }
+
+    #[test]
+    fn only_the_newest_unretained_roots_outlive_a_prune() {
+        use std::time::{Duration, SystemTime};
+        let scratch = tempfile::tempdir().unwrap();
+        let root = |name: &str, age_s: u64| {
+            let dir = scratch.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(STAMP), b"x").unwrap();
+            fs::write(used_path(&dir), b"").unwrap();
+            for file in [dir.join(STAMP), used_path(&dir)] {
+                fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(age_s))
+                    .unwrap();
+            }
+            dir
+        };
+        let current = root("00000000000000aa", 500);
+        let newest = root("00000000000000bb", 10);
+        let newer = root("00000000000000cc", 20);
+        let older = root("00000000000000dd", 30);
+        let oldest = root("00000000000000ee", 40);
+        let held = root("00000000000000ff", 50);
+        let _token = retain_root(&held);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        for kept in [&current, &newest, &newer, &held] {
+            assert!(
+                kept.is_dir() && used_path(kept).exists(),
+                "{}",
+                kept.display()
+            );
+        }
+        for gone in [&older, &oldest] {
+            assert!(
+                !gone.exists() && !used_path(gone).exists(),
+                "{}",
+                gone.display()
+            );
+        }
     }
 
     #[test]
