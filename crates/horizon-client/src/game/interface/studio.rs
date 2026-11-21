@@ -825,9 +825,18 @@ impl Game<'_> {
     }
 }
 
+/// The longest suffix `write_camera_draft` appends (`.camera-draft-99.json`, 21 bytes); keeping
+/// the stem within 234 bytes keeps every candidate within the 255-byte filename limit.
+const MAX_CAMERA_DRAFT_STEM_BYTES: usize = 255 - ".camera-draft-99.json".len();
+
 /// `json` in a new file in `dir`, never over an earlier draft.
 fn write_camera_draft(dir: &std::path::Path, stem: &str, json: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
+    let mut end = MAX_CAMERA_DRAFT_STEM_BYTES.min(stem.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = if end == 0 { "replay" } else { &stem[..end] };
     for n in 1..100 {
         let name = if n == 1 {
             format!("{stem}.camera-draft.json")
@@ -845,6 +854,28 @@ fn write_camera_draft(dir: &std::path::Path, stem: &str, json: &[u8]) -> std::io
         }
     }
     Err(std::io::Error::other("too many camera path drafts"))
+}
+
+#[cfg(test)]
+mod camera_draft_tests {
+    use super::write_camera_draft;
+
+    #[test]
+    fn long_stems_stay_within_255_bytes_and_number_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_ascii = "a".repeat(250);
+        let first = write_camera_draft(dir.path(), &long_ascii, b"{\"v\":1}").unwrap();
+        let second = write_camera_draft(dir.path(), &long_ascii, b"{\"v\":2}").unwrap();
+        assert!(first.file_name().unwrap().len() <= 255);
+        assert!(second.file_name().unwrap().len() <= 255);
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"{\"v\":1}");
+        assert_eq!(std::fs::read(&second).unwrap(), b"{\"v\":2}");
+
+        let long_utf8 = "é".repeat(125); // 250 bytes, 2-byte chars
+        let utf8 = write_camera_draft(dir.path(), &long_utf8, b"{}").unwrap();
+        assert!(utf8.file_name().unwrap().len() <= 255);
+    }
 }
 
 /// A replay a mod opened (`replay_open`) saves into the archive it was opened from only: the file
