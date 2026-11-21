@@ -69,8 +69,10 @@ pub(super) fn parse(buffer: &[u8]) -> std::io::Result<Vec<Listed>> {
             return Err(malformed());
         }
         let name: Vec<u16> = record[NAME..NAME + length]
-            .chunks_exact(2)
-            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
             .collect();
         let dot = u16::from(b'.');
         if name.iter().any(|&unit| {
