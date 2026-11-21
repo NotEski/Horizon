@@ -206,6 +206,8 @@ impl Drop for StagingRoot {
 /// How many unretained roots besides the current one outlive a prune: enough to switch
 /// back to the previous mod sets, few enough that repeated starts don't fill the drive.
 const MAX_RECENT_ROOTS: usize = 2;
+/// How long after its last build or use the cap leaves a root alone.
+const CAP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Remove stale or surplus unretained roots other than the current candidate.
 /// Game tokens protect the active root through preparation failures; resource
@@ -355,7 +357,13 @@ fn retire_root(
     };
     // Read under the lock: a game that renewed the root before it is counted.
     let used = used_path(path);
-    let stale = last_use_age(path).is_none_or(|age| age > keep);
+    let age = last_use_age(path);
+    let stale = age.is_none_or(|age| age > keep);
+    // The cap leaves a root built or used moments ago to a later prune: file times can't
+    // order roots made within one tick of the clock, and a game may be about to hold it.
+    if !stale && age.is_some_and(|age| age < CAP_GRACE) {
+        return Ok(None);
+    }
     if !stale && *recent > 0 {
         *recent -= 1;
         return Ok(None);
@@ -657,6 +665,23 @@ mod tests {
         prune_roots(scratch.path(), &current, KEEP_ROOTS);
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep me");
         assert!(root.is_dir());
+    }
+
+    /// Roots made within one tick of the file clock have no order the cap could go by.
+    #[test]
+    fn the_cap_leaves_roots_built_moments_ago() {
+        let scratch = tempfile::tempdir().unwrap();
+        let current = scratch.path().join("00000000000000aa");
+        let fresh: Vec<_> = ["00000000000000b1", "00000000000000b2", "00000000000000b3"]
+            .into_iter()
+            .map(|name| aged_root(scratch.path(), name, std::time::Duration::ZERO))
+            .collect();
+        let older = aged_root(scratch.path(), "00000000000000c1", 4 * CAP_GRACE);
+        let oldest = aged_root(scratch.path(), "00000000000000c2", 8 * CAP_GRACE);
+        let surplus = aged_root(scratch.path(), "00000000000000c3", 16 * CAP_GRACE);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert!(fresh.iter().all(|root| root.is_dir()));
+        assert!(older.is_dir() && oldest.is_dir() && !surplus.exists());
     }
 
     /// Roots built before locks have no lock file: the prune makes one and retires under it.
