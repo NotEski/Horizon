@@ -1266,6 +1266,9 @@ pub fn carry(
     let mut convention = BTreeSet::new();
     let mut block_loot = BTreeSet::new();
     let mut biome_conventions = BTreeSet::new();
+    // The convention item tags the mod's own item tags include (`#c:dusts/redstone` in its
+    // `c:dusts`): they need the loader's as much as a recipe naming them does.
+    let mut item_tag_conventions = BTreeSet::new();
     let set_tags = crate::worldgen::structure_set_tags(&mut zip);
     let piece_counts = crate::worldgen::piece_counts(&mut zip);
     let mut java_carvers = crate::worldgen::java_carvers(&mut zip);
@@ -1337,6 +1340,13 @@ pub fn carry(
                 && (rel.starts_with("worldgen/") || rel.starts_with("structure/"))
             {
                 report.worldgen += 1;
+            }
+            // Every item tag the mod holds, in its namespaces or added to another's (`c:`).
+            if let Some(("data", _, rest)) = split(&name)
+                && rest.starts_with("tags/item/")
+                && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            {
+                crate::worldgen::convention_tags(&v, &mut item_tag_conventions);
             }
             if name.starts_with("assets/")
                 && (rel.starts_with("models/") || rel.starts_with("blockstates/"))
@@ -1822,16 +1832,17 @@ pub fn carry(
             report.items += 1;
         }
     }
-    // The loader's own convention item tags the recipes name (NeoForge's `c:dusts/redstone`,
-    // whose members are vanilla's): the game has no loader, so they come along with the
-    // convention tags they include, as NeoForge merges them with the mods' own. A tag the mod
-    // holds itself (or the oracle filled in above) gets the loader's members added, unless it
-    // replaces.
+    // The loader's own convention item tags the recipes and the mod's own item tags name
+    // (NeoForge's `c:dusts/redstone`, whose members are vanilla's): the game has no loader, so
+    // they come along with the convention tags they include, as NeoForge merges them with the
+    // mods' own. A tag the mod holds itself (or the oracle filled in above) gets the loader's
+    // members added, unless it replaces.
     let items = conventions.get("item").unwrap_or(&no_tags);
     let named: BTreeSet<String> = convention
         .iter()
         .filter_map(|t| t.strip_prefix("c:"))
         .map(str::to_owned)
+        .chain(item_tag_conventions)
         .collect();
     for tag in crate::worldgen::with_included(&named, items) {
         let mut loader = items[&tag].clone();
@@ -3597,10 +3608,11 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Recipes that name the loader's own convention item tags (`#c:dusts/redstone`, whose
-    /// members are vanilla's) bring them along with the tags they include, since the game has
-    /// no loader to supply them; a tag the mod holds itself gets the loader's members added, as
-    /// NeoForge merges them, unless it replaces. Renamed vanilla ids are 26.3's.
+    /// Recipes, and the mod's own item tags, that name the loader's own convention item tags
+    /// (`#c:dusts/redstone`, whose members are vanilla's) bring them along with the tags they
+    /// include, since the game has no loader to supply them; a tag the mod holds itself gets the
+    /// loader's members added, as NeoForge merges them, unless it replaces. Renamed vanilla ids
+    /// are 26.3's.
     #[test]
     fn recipes_bring_the_loader_convention_item_tags_they_name() {
         let dir = temp_dir("item-conventions");
@@ -3611,8 +3623,12 @@ mod tests {
                 (
                     "data/example/recipe/press.json",
                     br##"{"type": "minecraft:crafting_shapeless", "ingredients": ["#c:dusts",
-                        "#c:ingots/copper", "#c:chains", "#c:gems/diamond", "#c:rods/wooden"],
-                        "result": {"id": "example:press"}}"##,
+                        "#c:ingots/copper", "#c:chains", "#c:gems/diamond", "#c:rods/wooden",
+                        "#c:conductive"], "result": {"id": "example:press"}}"##,
+                ),
+                (
+                    "data/c/tags/item/conductive.json",
+                    br##"{"values": ["example:wire", "#c:nuggets/copper"]}"##,
                 ),
                 (
                     "data/c/tags/item/ingots/copper.json",
@@ -3658,6 +3674,14 @@ mod tests {
                 "storage_blocks/redstone".to_owned(),
                 json!({"values": ["minecraft:redstone_block"]}),
             ),
+            (
+                "nuggets".to_owned(),
+                json!({"values": ["#c:nuggets/copper"]}),
+            ),
+            (
+                "nuggets/copper".to_owned(),
+                json!({"values": ["minecraft:copper_nugget"]}),
+            ),
         ]);
         let conventions = BTreeMap::from([("item".to_owned(), items)]);
         let info = crate::jar::JarInfo {
@@ -3702,11 +3726,20 @@ mod tests {
             json!({"replace": true, "values": ["example:diamond"]}),
             "a replacing tag is the mod's alone"
         );
+        assert_eq!(
+            tag("nuggets/copper"),
+            json!({"values": ["minecraft:copper_nugget"]}),
+            "included by the mod's own c:conductive"
+        );
         assert!(
             !tags.join("storage_blocks/redstone.json").exists(),
             "named by no recipe"
         );
-        assert_eq!(report.convention_item_tags, 5);
+        assert!(
+            !tags.join("nuggets.json").exists(),
+            "named by no recipe or tag"
+        );
+        assert_eq!(report.convention_item_tags, 6);
         fs::remove_dir_all(&dir).unwrap();
     }
 
