@@ -1,0 +1,62 @@
+# Maintainer-dispatched Blacksmith Testbox for running fast Rust builds, clippy, and tests
+# against local changes before pushing (`blacksmith testbox warmup testbox.yml --idle-timeout 5`).
+# Keeps its own sticky disk separate from verify-* CI disks and holds no secrets or write permissions.
+name: testbox
+on:
+  workflow_dispatch:
+    inputs:
+      testbox_id:
+        description: Blacksmith Testbox session ID
+        required: true
+        type: string
+      runner:
+        description: Blacksmith runner size
+        required: false
+        default: blacksmith-16vcpu-ubuntu-2404
+        type: choice
+        options:
+          - blacksmith-16vcpu-ubuntu-2404
+          - blacksmith-8vcpu-ubuntu-2404
+permissions:
+  contents: read
+jobs:
+  testbox:
+    name: Blacksmith Testbox
+    runs-on: ${{ inputs.runner || 'blacksmith-16vcpu-ubuntu-2404' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Begin Testbox
+        uses: useblacksmith/begin-testbox@d5b883fecd6a7581c3f7467543b819abf8b80bbf # v2
+        with:
+          testbox_id: ${{ inputs.testbox_id }}
+      - name: Install Rust toolchain, client/launcher link headers, and mold
+        env:
+          HOSTED: ${{ startsWith(runner.name, 'blacksmith-') }}
+        run: tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libfontconfig1-dev mold
+      - name: Mount Testbox Cargo build folder
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        with:
+          key: ${{ github.repository }}-testbox-target
+          path: ~/horizon-target
+          commit: true
+      - name: Export Cargo environment for Testbox commands
+        run: |
+          mkdir -p "$HOME/horizon-target"
+          cat <<'EOF' >> "$HOME/.bashrc"
+          export CARGO_TARGET_DIR="$HOME/horizon-target"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8"
+          export HORIZON_NO_AUDIO=1
+          export HORIZON_TELEMETRY_URL=off
+          EOF
+          cat <<'EOF' >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR=/home/runner/horizon-target
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8
+          HORIZON_NO_AUDIO=1
+          HORIZON_TELEMETRY_URL=off
+          EOF
+      - name: Run Testbox
+        uses: useblacksmith/run-testbox@9b976c32aa3bcbffb348889673585a5deee1b2f3 # v2
