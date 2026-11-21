@@ -89,15 +89,19 @@ fn is_root_name(name: &str) -> bool {
     name.len() == ROOT_NAME && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Checks retention and age, then removes the loadable name while still holding the pin lock.
-/// The worker can delete the renamed directory without blocking new loads.
+/// A directory itself, never a link to one: only those are roots or staging.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
 /// How long ago a root was last built or used; failed builds leave unstamped roots.
 fn last_use_age(path: &Path) -> Option<std::time::Duration> {
     let age = |file: &Path| {
         fs::metadata(file)
             .and_then(|m| m.modified())
             .ok()
-            .and_then(|t| t.elapsed().ok())
+            // A time ahead of the clock (skew) is fresh, not unknown and so stale.
+            .map(|t| t.elapsed().unwrap_or_default())
     };
     [age(&path.join(STAMP)), age(&used_path(path))]
         .into_iter()
@@ -106,6 +110,8 @@ fn last_use_age(path: &Path) -> Option<std::time::Duration> {
         .or_else(|| age(path))
 }
 
+/// Checks retention and age, then removes the loadable name while still holding the pin lock.
+/// The worker can delete the renamed directory without blocking new loads.
 /// `recent` counts the fresh unretained roots still allowed to stay.
 fn retire_root(
     path: &Path,
@@ -139,14 +145,14 @@ fn retire_root(
             .iter()
             .any(|(pinned, _)| *pinned == path.with_file_name(root));
         let stale = last_use_age(path).is_none_or(|age| age > keep);
-        return Ok((path.is_dir() && stale && !building).then(|| path.to_owned()));
+        return Ok((is_real_dir(path) && stale && !building).then(|| path.to_owned()));
     }
     if !is_root_name(&name) {
         // Leave last-use markers to their root's retirement, even during legacy cleanup.
         let used = name.strip_suffix(".used").is_some_and(is_root_name);
         return Ok((old_layout && !used).then(|| path.to_owned()));
     }
-    if !path.is_dir() {
+    if !is_real_dir(path) {
         return Ok(None);
     }
     // Prefer the newest of the generation's creation or last use.
