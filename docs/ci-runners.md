@@ -120,6 +120,19 @@ git push origin --delete try/<name>                           # when done
 - The run uses the branch's own copy of `ci.yml`: a branch from before 2026-11-19 has no inputs and always starts the
   ARM64 and JFR jobs. Rebase it on main first.
 
+## Testbox
+
+`testbox.yml` gives a maintainer a Blacksmith runner for building, linting and testing local changes before pushing:
+`blacksmith testbox warmup testbox.yml --ref <your-branch> --idle-timeout 5`. The CLI syncs unpushed code to the
+runner and runs commands there over SSH, so the job runs code nobody reviewed; it refuses main and tags (`--ref` must
+name another branch), where it could write Actions cache entries that release builds restore. Cargo's settings (the
+build folder, mold, `HORIZON_NO_AUDIO`, `HORIZON_TELEMETRY_URL=off`) are in the runner's `~/.cargo/config.toml`, so
+they reach only processes Cargo starts. The build folder is a sticky disk of its own (`-testbox-target`), meant to be
+reused by later sessions, other maintainers' included. It is saved only when the idle timeout ends the session:
+`testbox stop` and the 60-minute limit cancel the run and skip the save. Blacksmith also refuses the save of a run on
+any branch but main ([above](#verify-on-blacksmith)), so until that setting allows it, expect each session to build
+from scratch.
+
 ## Hosted parity
 
 `.github/workflows/parity-hosted.yml` runs vanilla harnesses on Blacksmith's 16-vCPU runners, outside the Mac mini.
