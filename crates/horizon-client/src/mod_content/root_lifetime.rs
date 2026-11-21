@@ -1,18 +1,128 @@
 //! Protect prepared roots while the game or resource readers retain them.
+//!
+//! In-process pins guard a root against this process's prunes. Games sharing one cache
+//! (two clients, or a client and a server, started from the same folder) also hold a shared
+//! OS lock on `<root>.lock` beside it; a prune takes it exclusively before retiring a root.
+//! The OS drops a dead process's locks, so a crash protects nothing for longer than it ran.
 use super::*;
 use horizon_assets::resource_source::ResourceSource;
 type Pin = (PathBuf, Box<dyn Fn() -> bool + Send + Sync>);
 static PINS: std::sync::Mutex<Vec<Pin>> = std::sync::Mutex::new(Vec::new());
 
+/// A root held by this process: other games' prunes leave it while any clone lives.
+pub struct RootHold {
+    _lock: Option<fs::File>,
+}
+
 /// Keep a root protected from pruning until the final token clone is dropped.
-pub fn retain_root(path: &Path) -> std::sync::Arc<()> {
-    let token = std::sync::Arc::new(());
+/// The shared lock comes first: whoever then examines the root sees it whole or retired.
+pub fn retain_root(path: &Path) -> std::sync::Arc<RootHold> {
+    let token = std::sync::Arc::new(RootHold {
+        _lock: lock_shared(path),
+    });
     let weak = std::sync::Arc::downgrade(&token);
     register(path, Box::new(move || weak.strong_count() != 0));
     token
 }
 pub(super) fn retain_source(path: &Path, source: &ResourceSource) {
-    register(path, Box::new(source.liveness()));
+    let lock = lock_shared(path);
+    let live = source.liveness();
+    // The lock goes with the pin, at the first sweep after the readers are gone.
+    register(
+        path,
+        Box::new(move || {
+            let _held = &lock;
+            live()
+        }),
+    );
+}
+
+/// The lock file beside a root: outside it, so retiring the root renames no open file.
+fn lock_path(root: &Path) -> PathBuf {
+    root.with_extension("lock")
+}
+
+/// What a retiring prune writes into a lock file before unlinking it. Live lock files stay
+/// empty, so a game that waited on the retired file knows to open the new one.
+const DEAD: &[u8] = b"retired";
+
+/// A shared hold on a root's lock file; `None` leaves only the in-process pin.
+fn lock_shared(root: &Path) -> Option<fs::File> {
+    let name = root.file_name()?.to_str()?;
+    if !is_root_name(name) {
+        // The base resources, not a generated root: nothing prunes them.
+        return None;
+    }
+    let lock = lock_path(root);
+    let failed = |e: std::io::Error| {
+        log::warn!(
+            "Horizon: other games may prune mod content root {}: {e}",
+            root.display()
+        );
+    };
+    for _ in 0..20 {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock);
+        match file {
+            Ok(file) => {
+                // Blocks only while a prune holds it, for one rename.
+                if let Err(e) = file.lock_shared() {
+                    failed(e);
+                    return None;
+                }
+                if file.metadata().is_ok_and(|m| m.len() == 0) {
+                    return Some(file);
+                }
+            }
+            // Windows refuses to open a file whose deletion waits on another handle.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                failed(e);
+                return None;
+            }
+        }
+    }
+    failed(std::io::Error::other("its lock file kept being retired"));
+    None
+}
+
+enum Exclusive {
+    /// Another game holds the root.
+    Held,
+    /// Nobody does; `None` when no lock file exists (no game of this version used it).
+    Free(Option<fs::File>),
+}
+
+fn lock_exclusive(root: &Path) -> std::io::Result<Exclusive> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path(root))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Exclusive::Free(None)),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Exclusive::Free(Some(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(Exclusive::Held),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Marks a held lock file dead and unlinks it; dropping the handle then releases it.
+fn retire_lock(root: &Path, lock: Option<fs::File>) {
+    if let Some(mut file) = lock {
+        use std::io::Write;
+        let _ = file.write_all(DEAD);
+        let _ = fs::remove_file(lock_path(root));
+    }
 }
 
 /// Extend a pinned root's life through the handoff to its readers.
@@ -25,7 +135,9 @@ pub(super) fn renew_root(path: &Path) {
 }
 
 fn register(path: &Path, alive: Box<dyn Fn() -> bool + Send + Sync>) {
-    PINS.lock().unwrap().push((path.to_owned(), alive));
+    let mut pins = PINS.lock().unwrap();
+    pins.retain(|(_, alive)| alive());
+    pins.push((path.to_owned(), alive));
 }
 pub(super) struct StagingRoot(pub(super) PathBuf);
 impl Drop for StagingRoot {
@@ -84,6 +196,7 @@ pub(super) fn prune_roots(roots: &Path, current: &Path, keep: std::time::Duratio
 }
 
 const PRUNING: &str = ".pruning-";
+const STAGING: &str = "-tables";
 
 fn is_root_name(name: &str) -> bool {
     name.len() == ROOT_NAME && name.bytes().all(|b| b.is_ascii_hexdigit())
@@ -119,54 +232,86 @@ fn retire_root(
     keep: std::time::Duration,
     recent: &mut usize,
 ) -> std::io::Result<Option<PathBuf>> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
     let mut pins = PINS.lock().unwrap();
     pins.retain(|(_, alive)| alive());
     if pins.iter().any(|(root, _)| root == path) {
         return Ok(None);
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if let Some((root, id)) = name.split_once(PRUNING)
-        && is_root_name(root)
+    if let Some((stem, id)) = name.split_once(PRUNING)
+        && is_root_name(stem.strip_suffix(STAGING).unwrap_or(stem))
         && id.split_once('-').is_some_and(|(pid, serial)| {
             pid.parse::<u32>().is_ok() && serial.parse::<u64>().is_ok()
         })
     {
         // Retry a retirement interrupted after the rename.
-        return Ok(Some(path.to_owned()));
+        return Ok(is_real_dir(path).then(|| path.to_owned()));
     }
-    if let Some(root) = name.strip_suffix("-tables")
+    if let Some(root) = name.strip_suffix(".lock")
+        && is_root_name(root)
+    {
+        // A lock whose root is gone, unless a game holds it to build that root.
+        let root = path.with_file_name(root);
+        let gone = || fs::symlink_metadata(&root).is_err();
+        if gone()
+            && let Exclusive::Free(lock @ Some(_)) = lock_exclusive(&root)?
+            && gone()
+        {
+            retire_lock(&root, lock);
+        }
+        return Ok(None);
+    }
+    if let Some(root) = name.strip_suffix(STAGING)
         && is_root_name(root)
     {
         // A build that ended without dropping its staging (a crash, a kill) leaves it
         // behind; a day is far longer than any build still writing it.
-        let building = pins
-            .iter()
-            .any(|(pinned, _)| *pinned == path.with_file_name(root));
+        let root = path.with_file_name(root);
+        let building = pins.iter().any(|(pinned, _)| *pinned == root);
         let stale = last_use_age(path).is_none_or(|age| age > keep);
-        return Ok((is_real_dir(path) && stale && !building).then(|| path.to_owned()));
+        if building || !stale || !is_real_dir(path) {
+            return Ok(None);
+        }
+        // A builder in another game holds its root's lock for the whole build.
+        let Exclusive::Free(_lock) = lock_exclusive(&root)? else {
+            return Ok(None);
+        };
+        return aside(path).map(Some);
     }
     if !is_root_name(&name) {
         // Leave last-use markers to their root's retirement, even during legacy cleanup.
+        // Unknown entries of the old single-root layout go, whatever they are.
         let used = name.strip_suffix(".used").is_some_and(is_root_name);
         return Ok((old_layout && !used).then(|| path.to_owned()));
     }
     if !is_real_dir(path) {
         return Ok(None);
     }
-    // Prefer the newest of the generation's creation or last use.
+    let lock = match lock_exclusive(path)? {
+        Exclusive::Held => return Ok(None),
+        Exclusive::Free(lock) => lock,
+    };
+    // Read under the lock: a game that renewed the root before it is counted.
     let used = used_path(path);
     let stale = last_use_age(path).is_none_or(|age| age > keep);
     if !stale && *recent > 0 {
         *recent -= 1;
         return Ok(None);
     }
+    let doomed = aside(path)?;
+    let _ = fs::remove_file(used);
+    retire_lock(path, lock);
+    Ok(Some(doomed))
+}
+
+/// Renames an entry to a name no load looks for, to be deleted outside the pin lock.
+fn aside(path: &Path) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let doomed = path.with_file_name(format!("{name}{PRUNING}{}-{serial}", std::process::id()));
     fs::rename(path, &doomed)?;
-    let _ = fs::remove_file(used);
-    Ok(Some(doomed))
+    Ok(doomed)
 }
 #[cfg(test)]
 mod tests {
@@ -288,6 +433,89 @@ mod tests {
                 gone.display()
             );
         }
+    }
+
+    fn aged_root(dir: &Path, name: &str, age: std::time::Duration) -> PathBuf {
+        let root = dir.join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(STAMP), b"x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(root.join(STAMP))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        root
+    }
+
+    /// Another game's hold is a second open of the lock file. flock (Unix) and LockFileEx
+    /// (Windows) lock per open file description or handle, so this process's own prune
+    /// conflicts with it exactly as with another process's.
+    #[test]
+    fn a_root_another_game_holds_outlives_prunes_by_age_and_count() {
+        use std::time::Duration;
+        let scratch = tempfile::tempdir().unwrap();
+        let current = scratch.path().join("00000000000000aa");
+        let stale = aged_root(scratch.path(), "00000000000000bb", 2 * KEEP_ROOTS);
+        let surplus = aged_root(scratch.path(), "00000000000000cc", Duration::from_secs(300));
+        for name in ["00000000000000dd", "00000000000000ee"] {
+            aged_root(scratch.path(), name, Duration::from_secs(60));
+        }
+        let hold = |root: &Path| {
+            let file = fs::File::create(lock_path(root)).unwrap();
+            file.lock_shared().unwrap();
+            file
+        };
+        let holds = [hold(&stale), hold(&surplus)];
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert!(stale.is_dir() && surplus.is_dir());
+        drop(holds);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        for gone in [&stale, &surplus] {
+            assert!(!gone.exists() && !lock_path(gone).exists());
+        }
+    }
+
+    #[test]
+    fn a_reuse_that_waits_on_a_prune_finds_the_root_gone_and_builds_anew() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = aged_root(scratch.path(), "0123456789abcdef", KEEP_ROOTS);
+        let pruning = fs::File::create(lock_path(&root)).unwrap();
+        pruning.try_lock().unwrap();
+        std::thread::scope(|scope| {
+            let reuse = scope.spawn(|| {
+                let hold = retain_root(&root);
+                // What resource_root_with_conditions checks once it holds the root.
+                if !root.join(STAMP).exists() {
+                    fs::create_dir_all(&root).unwrap();
+                    fs::write(root.join(STAMP), b"new").unwrap();
+                }
+                hold
+            });
+            let doomed = aside(&root).unwrap();
+            retire_lock(&root, Some(pruning));
+            fs::remove_dir_all(doomed).unwrap();
+            let _hold = reuse.join().unwrap();
+            assert_eq!(fs::read(root.join(STAMP)).unwrap(), b"new");
+            assert!(matches!(lock_exclusive(&root).unwrap(), Exclusive::Held));
+        });
+    }
+
+    #[test]
+    fn a_root_stamped_ahead_of_the_clock_counts_as_fresh() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ahead = scratch.path().join("00000000000000bb");
+        fs::create_dir(&ahead).unwrap();
+        fs::write(ahead.join(STAMP), b"x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(ahead.join(STAMP))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let current = scratch.path().join("00000000000000aa");
+        prune_roots(scratch.path(), &current, std::time::Duration::from_secs(60));
+        assert!(ahead.is_dir());
     }
 
     #[test]

@@ -576,6 +576,8 @@ pub fn resource_root_with_conditions(
     let out = roots.join(&stamp[..ROOT_NAME]);
     // Pin before examining the root. If a prune already admitted the old generation, this
     // waits for it to move that generation aside before looking for its stamp.
+    // The lock file goes beside the root, so the folder must exist before the hold.
+    fs::create_dir_all(&roots)?;
     let _preparing = retain_root(&out);
     if fs::read(out.join(STAMP)).is_ok_and(|s| s == stamp.as_bytes())
         && fs::read(out.join(horizon_mod_package::enabled::MARKER)).is_ok_and(|bytes| {
