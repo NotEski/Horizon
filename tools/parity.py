@@ -312,7 +312,7 @@ def artifacts_of(arguments):
 
 TEST_TARGETS = {"--lib", "--bins", "--tests", "--examples", "--benches", "--all-targets"}
 TEST_TARGET_FLAGS = {"--bin", "--test", "--example", "--bench"}  # followed by a value
-TEST_UNKEYED = {"--locked", "--frozen", "--offline", "--no-run", "--no-fail-fast", "-q", "--quiet", "-v", "--verbose"}
+TEST_UNKEYED = {"--locked", "--no-run", "--no-fail-fast", "-q", "--quiet", "-v", "--verbose"}
 TEST_UNKEYED_FLAGS = {"-j", "--jobs", "--message-format", "--color"}  # followed by a value
 
 
@@ -322,14 +322,15 @@ def test_selection(arguments):
     command builds (--no-run only skips running them), so the harness then finds every one fresh: Cargo keys a unit on
     its profile, features, target and mode, which these decide, and on the environment, which the prebuild shares with
     the harnesses (run_environment). What it leaves out keys nothing: --locked, -j, --message-format, test name
-    filters and the test binary's own arguments after `--`.
+    filters and the test binary's own arguments after `--`. --offline (or --frozen) is kept as --offline: it keys no
+    unit, but a harness that forbids the network must not have its prebuild fetch.
 
     None when the build can't be repeated exactly: an unknown flag, --doc (compiled when run), no -p or --workspace
     (the selection would depend on the harness's working folder) or another workspace's --manifest-path."""
     if len(arguments) < 2 or Path(arguments[0]).name.removesuffix(".exe") != "cargo" or arguments[1] != "test":
         return None
     arguments = arguments[2:arguments.index("--")] if "--" in arguments else arguments[2:]
-    profile, selection, targets = [], [], []
+    profile, selection, targets, offline = [], [], [], []
     index = 0
     while index < len(arguments):
         argument = arguments[index]
@@ -342,7 +343,9 @@ def test_selection(arguments):
                 return None
             value = arguments[index + 1]
             index += 1
-        if flag in ("--release", "-r"):
+        if flag in ("--offline", "--frozen"):
+            offline = ["--offline"]
+        elif flag in ("--release", "-r"):
             profile = ["--release"]
         elif flag == "--profile":
             profile = ["--profile", value]
@@ -362,7 +365,7 @@ def test_selection(arguments):
         index += 1  # anything else is a test name filter
     if "-p" not in selection and "--workspace" not in selection:
         return None
-    return [*profile, *selection, *targets]
+    return [*offline, *profile, *selection, *targets]
 
 
 def cargo_tests(commands):
@@ -2438,10 +2441,12 @@ def main():
     # worktree. A harness with no record builds its own: building every probe for it would be ~275 binaries.
     artifacts, built_by, tests = [], {}, []
     for name in selected:
-        record = records.get(name)
-        if not record or "artifacts" not in record:
+        record = records.get(name) or {}
+        if "artifacts" not in record or "tests" not in record:
+            # A record from before `tests` was recorded takes another worktree's test selections meanwhile.
             template = SHARED / "dependencies" / f"{name}.json"
-            record = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
+            shared = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
+            record = {**shared, **record} if "artifacts" in record else shared
         built_by[name] = recorded_artifacts(record)
         for artifact in built_by[name]:
             if artifact not in artifacts:

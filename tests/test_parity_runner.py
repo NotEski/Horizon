@@ -74,12 +74,15 @@ class ParityRunnerTests(unittest.TestCase):
             ["cargo", "test", "--manifest-path", "Cargo.toml", "-p", "horizon-world", "--lib"],  # relative to which folder?
             ["cargo", "test", "-p", "horizon-client", "--doc"],  # compiled when run
             ["cargo", "test", "-p", "horizon-client", "--target-dir", "/t", "--lib"],  # unknown: not repeated
+            # A harness that forbids the network keeps that in its prebuild.
+            ["cargo", "test", "--frozen", "-p", "horizon-world", "--lib"],
         ]
         self.assertEqual(parity.cargo_tests(commands), [
             ["-p", "horizon-client-lib", "--lib"],
             ["--profile", "fast", "-p", "horizon-client", "--lib"],
             ["-p", "horizon-client", "--no-default-features", "--lib", "--test", "wire"],
             ["--release", "-p", "horizon-world", "--lib"],
+            ["--offline", "-p", "horizon-world", "--lib"],
         ])
 
     def test_recorded_cargo_tests_are_prebuilt_with_no_run_before_and_apart_from_the_builds(self):
