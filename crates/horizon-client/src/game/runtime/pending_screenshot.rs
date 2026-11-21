@@ -65,11 +65,15 @@ pub(super) fn expire(
 }
 
 fn error(not_drawn: Option<NotDrawn>) -> String {
-    let why = not_drawn.map_or("unknown", NotDrawn::as_str);
-    format!(
-        "screenshot: no frame was drawn in {} s ({why})",
-        WAIT.as_secs()
-    )
+    let secs = WAIT.as_secs();
+    match not_drawn {
+        Some(why) => format!(
+            "screenshot: no frame was drawn in {secs} s ({})",
+            why.as_str()
+        ),
+        // Frames are drawn, and none took it: a renderer made again dropped the request.
+        None => format!("screenshot: no frame took the request in {secs} s"),
+    }
 }
 
 #[cfg(test)]
