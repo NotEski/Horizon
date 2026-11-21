@@ -46,8 +46,12 @@ fn lock_path(root: &Path) -> PathBuf {
 /// that checked, under the exclusive lock, that it is still the file at the lock's name.
 const DEAD: &[u8] = b"retired";
 
-/// Whether `file` is the file now at `name`: an unlinked or replaced one protects nothing.
+/// Whether `file` is the file now at `name`: an unlinked or replaced one protects nothing,
+/// and neither does a link standing at the name.
 fn is_current(file: &fs::File, name: &Path) -> bool {
+    if !fs::symlink_metadata(name).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let held = file.try_clone().and_then(same_file::Handle::from_file);
     let named = same_file::Handle::from_path(name);
     matches!((held, named), (Ok(held), Ok(named)) if held == named)
@@ -75,12 +79,7 @@ fn lock_shared_from(root: &Path, mut opened: Option<fs::File>) -> Option<fs::Fil
     for _ in 0..50 {
         let file = match opened.take() {
             Some(file) => Ok(file),
-            None => fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock),
+            None => open_lock_file(&lock),
         };
         match file {
             Ok(file) => {
@@ -135,18 +134,45 @@ enum Exclusive {
 /// so a game that starts using it meanwhile finds it gone or marked, never half removed.
 fn lock_exclusive(root: &Path) -> std::io::Result<Exclusive> {
     let lock = lock_path(root);
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock)?;
+    let file = open_lock_file(&lock)?;
     match file.try_lock() {
         // Another prune may have unlinked it first: then the name is not this file's.
         Ok(()) if is_current(&file, &lock) => Ok(Exclusive::Free(file)),
         Ok(()) | Err(fs::TryLockError::WouldBlock) => Ok(Exclusive::Held),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// Opens or creates a lock file, never through a link: a holder may clear it and a prune
+/// writes into it, which must not reach whatever file a link at the name points to.
+fn open_lock_file(lock: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: the link itself, rejected below.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(lock)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    let link = {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let link = false;
+    if !meta.is_file() || link {
+        return Err(std::io::Error::other("the lock file is not a regular file"));
+    }
+    Ok(file)
 }
 
 /// Marks a held lock file dead; dropping the handle then releases it. Written over the start,
@@ -614,6 +640,23 @@ mod tests {
         drop(b);
         prune_roots(scratch.path(), &current, KEEP_ROOTS);
         assert!(!root.exists());
+    }
+
+    /// A link at a lock's name: no hold or prune opens, clears or marks the file it points to.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_name_that_is_a_link_leaves_its_target_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let current = scratch.path().join("00000000000000aa");
+        let root = aged_root(scratch.path(), "00000000000000bb", 2 * KEEP_ROOTS);
+        let sentinel = scratch.path().join("sentinel");
+        fs::write(&sentinel, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&sentinel, lock_path(&root)).unwrap();
+        assert!(lock_shared(&root).is_none());
+        assert!(retire_root(&root, false, KEEP_ROOTS, &mut 0).is_err());
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep me");
+        assert!(root.is_dir());
     }
 
     /// Roots built before locks have no lock file: the prune makes one and retires under it.

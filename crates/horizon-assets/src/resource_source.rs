@@ -56,14 +56,12 @@ fn copy_resource_bytes(
 }
 
 /// Whatever a source must keep alive for as long as any reader holds it (a lock).
-type Guard = Option<Box<dyn std::any::Any + Send + Sync>>;
+/// Shared, so a subdirectory of a guarded folder keeps the same guard.
+type Guard = Option<Arc<dyn std::any::Any + Send + Sync>>;
 
 enum Storage {
     /// A folder, and what its owner keeps alive while it is read.
-    Directory(
-        PathBuf,
-        #[expect(dead_code, reason = "held only to be dropped with the last reader")] Guard,
-    ),
+    Directory(PathBuf, Guard),
     #[cfg(not(target_arch = "wasm32"))]
     Archive(Zip),
     Prefix {
@@ -352,7 +350,7 @@ impl ResourceSource {
     }
     /// A folder that keeps `guard` until its last reader is dropped.
     pub fn directory_holding(root: PathBuf, guard: Box<dyn std::any::Any + Send + Sync>) -> Self {
-        Self(Arc::new(Storage::Directory(root, Some(guard))))
+        Self(Arc::new(Storage::Directory(root, Some(Arc::from(guard)))))
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn archive(path: &Path) -> io::Result<Self> {
@@ -369,8 +367,11 @@ impl ResourceSource {
         if directory.is_empty() {
             return Ok(self.clone());
         }
-        if let Storage::Directory(root, _) = self.0.as_ref() {
-            return Ok(Self::directory(root.join(directory)));
+        if let Storage::Directory(root, guard) = self.0.as_ref() {
+            return Ok(Self(Arc::new(Storage::Directory(
+                root.join(directory),
+                guard.clone(),
+            ))));
         }
         if !stays_inside(directory) {
             return Err(io::Error::new(
@@ -748,6 +749,18 @@ mod tests {
         assert!(first.same_generation(&first.clone()));
         let reload = ResourceSource::directory(PathBuf::from("same-prepared-root"));
         assert!(!first.same_generation(&reload));
+    }
+
+    #[test]
+    fn a_subdirectory_keeps_its_parents_guard() {
+        let guard = Arc::new(());
+        let alive = Arc::downgrade(&guard);
+        let parent = ResourceSource::directory_holding(PathBuf::from("root"), Box::new(guard));
+        let child = parent.subdirectory("assets").unwrap();
+        drop(parent);
+        assert!(alive.upgrade().is_some());
+        drop(child);
+        assert!(alive.upgrade().is_none());
     }
 
     #[cfg(unix)]
