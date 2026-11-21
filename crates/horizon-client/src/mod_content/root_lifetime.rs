@@ -24,17 +24,16 @@ pub fn retain_root(path: &Path) -> std::sync::Arc<RootHold> {
     register(path, Box::new(move || weak.strong_count() != 0));
     token
 }
-pub(super) fn retain_source(path: &Path, source: &ResourceSource) {
-    let lock = lock_shared(path);
-    let live = source.liveness();
-    // The lock goes with the pin, at the first sweep after the readers are gone.
-    register(
-        path,
-        Box::new(move || {
-            let _held = &lock;
-            live()
-        }),
-    );
+/// A reader of a root that protects it for as long as any clone lives. The source owns the
+/// lock, so it is released the moment the last reader goes, not at a later sweep: Windows
+/// can't remove a folder holding an open file (a cleared cache, a deleted `.horizon-cache`).
+pub(super) fn retained_source(path: &Path) -> ResourceSource {
+    let source = match lock_shared(path) {
+        Some(lock) => ResourceSource::directory_holding(path.to_owned(), Box::new(lock)),
+        None => ResourceSource::directory(path.to_owned()),
+    };
+    register(path, Box::new(source.liveness()));
+    source
 }
 
 /// The lock file beside a root: outside it, so retiring the root renames no open file.
@@ -342,8 +341,7 @@ mod tests {
         fs::create_dir(&old).unwrap();
         fs::write(old.join(STAMP), b"old").unwrap();
         let token = retain_root(&old);
-        let source = ResourceSource::directory(old.clone());
-        retain_source(&old, &source);
+        let source = retained_source(&old);
         let current = scratch.path().join("fedcba9876543210");
         prune_roots(scratch.path(), &current, std::time::Duration::ZERO);
         assert!(old.is_dir());
@@ -541,6 +539,23 @@ mod tests {
         drop(other);
         prune_roots(scratch.path(), &current, KEEP_ROOTS);
         assert!(!root.exists() && !lock_path(&root).exists());
+    }
+
+    /// A second handle stands in for another game, as in the test above: it gets the exclusive
+    /// lock only once nothing in this process still holds a shared one.
+    #[test]
+    fn the_last_hold_of_a_root_releases_its_lock_at_once() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = aged_root(scratch.path(), "0123456789abcdef", KEEP_ROOTS);
+        let free = || matches!(lock_exclusive(&root).unwrap(), Exclusive::Free(Some(_)));
+        let token = retain_root(&root);
+        let source = retained_source(&root);
+        let reader = source.clone();
+        drop(token);
+        drop(source);
+        assert!(!free());
+        drop(reader);
+        assert!(free());
     }
 
     #[test]

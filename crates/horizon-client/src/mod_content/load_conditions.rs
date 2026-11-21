@@ -610,8 +610,13 @@ pub fn resource_root_with_conditions(
     }
     fs::write(out.join(STAMP), stamp)?;
     // Old roots go on a thread of their own: removing one linked file by file takes seconds, and
-    // the start would wait for each.
+    // the start would wait for each. Tests prune inline: a detached prune holds lock files open
+    // while a test removes its cache, which Windows refuses.
     let current = out.clone();
+    if cfg!(test) {
+        prune_roots(&roots, &current, KEEP_ROOTS);
+        return Ok(out);
+    }
     let spawned = std::thread::Builder::new()
         .name("mod-content-prune".into())
         .spawn(move || prune_roots(&roots, &current, KEEP_ROOTS));
