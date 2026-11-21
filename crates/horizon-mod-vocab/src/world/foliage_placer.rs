@@ -155,3 +155,107 @@ pub fn foliage_placer_type_declarations() -> Vec<(String, Arc<dyn FoliagePlacerT
         .map(|info| (info.id.to_string(), info.ty.clone()))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A canopy that records each draw and each leaf it is asked for, in order.
+    #[derive(Default)]
+    struct Log {
+        events: Vec<Option<[i32; 3]>>,
+    }
+    impl StructureRandom for Log {
+        fn next_int_bound(&mut self, _: i32) -> i32 {
+            self.events.push(None);
+            0
+        }
+        fn next_long(&mut self) -> i64 {
+            unreachable!()
+        }
+        fn next_float(&mut self) -> f32 {
+            unreachable!()
+        }
+        fn next_double(&mut self) -> f64 {
+            unreachable!()
+        }
+        fn next_boolean(&mut self) -> bool {
+            unreachable!()
+        }
+    }
+    impl FoliageContext for Log {
+        fn metadata(&self) -> &dyn BlockMetadata {
+            unreachable!("the row reads no block")
+        }
+        fn random(&mut self) -> &mut dyn StructureRandom {
+            self
+        }
+        fn block(&mut self, _: [i32; 3]) -> Option<BlockState> {
+            unreachable!("the row reads no block")
+        }
+        fn valid_tree_pos(&mut self, _: [i32; 3]) -> bool {
+            unreachable!("try_place_leaf checks it")
+        }
+        fn try_place_leaf(&mut self, pos: [i32; 3]) -> bool {
+            self.events.push(Some(pos));
+            true
+        }
+        fn set(&mut self, _: [i32; 3], _: BlockState) {
+            unreachable!()
+        }
+        fn is_set(&mut self, _: [i32; 3]) -> bool {
+            unreachable!()
+        }
+    }
+
+    /// Vanilla 26.3's `placeLeavesRow` and `shouldSkipLocationSigned`: `dx` outer and `dz` inner
+    /// from `-radius` to `radius`, one further over a double trunk, where each distance is the
+    /// nearer of the two trunk columns'; the skip draws before the leaf it decides.
+    #[test]
+    fn a_leaves_row_walks_vanillas_signed_distances_in_its_order() {
+        let mut log = Log::default();
+        let mut asked = Vec::new();
+        place_leaves_row(
+            &mut log,
+            [10, 64, 10],
+            1,
+            2,
+            true,
+            |random, dx, y, dz, r, double| {
+                asked.push([dx, y, dz, r, i32::from(double)]);
+                random.next_int_bound(2) == 0 && dx == 1 && dz == 1
+            },
+        );
+        let distance = [1, 0, 0, 1];
+        let want: Vec<[i32; 5]> = distance
+            .iter()
+            .flat_map(|&dx| distance.iter().map(move |&dz| [dx, 2, dz, 1, 1]))
+            .collect();
+        assert_eq!(asked, want);
+        // The corners skipped; a draw before every position, its leaf right after it.
+        assert_eq!(
+            &log.events[..6],
+            [None, None, Some([9, 66, 10]), None, Some([9, 66, 11]), None]
+        );
+        let leaves: Vec<[i32; 3]> = log.events.iter().flatten().copied().collect();
+        assert_eq!(leaves.len(), 12);
+        assert_eq!(leaves.first(), Some(&[9, 66, 10]));
+        assert_eq!(leaves.last(), Some(&[12, 66, 11]));
+        assert!(!leaves.contains(&[12, 66, 12]));
+
+        let mut asked = Vec::new();
+        place_leaves_row(
+            &mut Log::default(),
+            [0; 3],
+            2,
+            -1,
+            false,
+            |_, dx, _, dz, _, _| {
+                asked.push([dx, dz]);
+                false
+            },
+        );
+        assert_eq!(&asked[..5], [[2, 2], [2, 1], [2, 0], [2, 1], [2, 2]]);
+        assert_eq!(asked.len(), 25);
+    }
+}
