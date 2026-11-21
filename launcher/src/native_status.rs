@@ -138,44 +138,6 @@ pub fn horizon_label(version: &str) -> String {
     }
 }
 
-/// Enabled wasm packages that need the patchable engine, never native compilation.
-pub fn wasm_points(home: &Path) -> Vec<horizon_platform::mod_package::index::native::Bundle> {
-    use horizon_platform::mod_package::manifest::{Package, WASM};
-    use std::io::{BufReader, Read};
-    wasm_hmods(home)
-        .into_iter()
-        .filter_map(|path| {
-            let file = fs::File::open(&path).ok()?;
-            let mut zip = zip::ZipArchive::new(BufReader::new(file)).ok()?;
-            // Home also asks for this status. Packages without a wasm module cannot
-            // contribute listeners, so avoid opening and validating every resource entry.
-            zip.index_for_name(WASM)?;
-            let package = Package::read_zip(&mut zip).ok()?;
-            if package.manifest.wasm.is_none()
-                || package.manifest.inject.is_empty()
-                || !java::is_enabled(home, &package.manifest.id)
-            {
-                return None;
-            }
-            let mut files = std::collections::BTreeMap::new();
-            for i in 0..zip.len() {
-                let mut entry = zip.by_index(i).ok()?;
-                if entry.is_dir() {
-                    continue;
-                }
-                let name = entry.name().ok()?.into_owned();
-                let mut bytes = Vec::new();
-                entry.read_to_end(&mut bytes).ok()?;
-                files.insert(name, bytes);
-            }
-            Some(horizon_platform::mod_package::index::native::Bundle {
-                manifest: package.manifest,
-                files,
-            })
-        })
-        .collect()
-}
-
 /// The native mods turned on in game folder `home`, read from their `.hmod`s. One that can't be
 /// read always counts, with its file name and no version, so it needs a build (which says why):
 /// the on/off list is keyed by the manifest id, which an unreadable file can't give. One in the
@@ -195,10 +157,6 @@ pub fn enabled(home: &Path) -> Vec<Mod> {
             Err(_) => out.push((stem(&path), String::new(), None)),
         }
     }
-    out.extend(wasm_points(home).into_iter().map(|b| {
-        let digest = native_mods::digest(b.files.iter().map(|(n, d)| (n.as_str(), d.as_slice())));
-        (b.manifest.id, b.manifest.version, Some(digest))
-    }));
     out
 }
 
@@ -588,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_listeners_select_patchable_build_without_native_compilation() {
+    fn an_enabled_wasm_mod_needs_no_native_build() {
         let home = tempfile::tempdir().unwrap();
         let folder = home
             .path()
@@ -611,32 +569,15 @@ mod tests {
         }
         section(7, &exports);
         section(10, &[1, 2, 0, 0x0b]);
-        for inject in [false, true] {
-            let rows = if inject {
-                "[[inject]]\nid='count'\nat=\"horizon_client::game::Game<'_>::tick\"\nkind='head'\nwith='tick'\n"
-            } else {
-                ""
-            };
-            let manifest = format!("id='wasm_test'\nname='Wasm test'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n{rows}[wasm]\nsha512='{}'\ntoolchain='1.99.1'\nbuilt_with='selection fixture'\n", horizon_platform::mod_package::manifest::sha512_of(&module));
-            let bytes = horizon_platform::mod_package::Package::write_files(
-                &manifest,
-                &[("mod.wasm", &module)],
-            )
-            .unwrap();
-            fs::write(folder.join("test.hmod"), bytes).unwrap();
-            java::set_enabled(home.path(), "wasm_test", true).unwrap();
-            assert_eq!(enabled(home.path()).len(), usize::from(inject));
-            if inject {
-                let staged = native_mods::stage_installed(home.path(), home.path().join("staged"))
-                    .unwrap()
-                    .unwrap();
-                let bundles = native_mods::bundles(&staged).unwrap();
-                assert_eq!(bundles.len(), 1);
-                assert!(bundles[0].manifest.native.is_none());
-            }
-            java::set_enabled(home.path(), "wasm_test", false).unwrap();
-            assert!(enabled(home.path()).is_empty());
-        }
+        let manifest = format!("id='wasm_test'\nname='Wasm test'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n[wasm]\nsha512='{}'\ntoolchain='1.99.1'\nbuilt_with='selection fixture'\n", horizon_platform::mod_package::manifest::sha512_of(&module));
+        let bytes = horizon_platform::mod_package::Package::write_files(
+            &manifest,
+            &[("mod.wasm", &module)],
+        )
+        .unwrap();
+        fs::write(folder.join("test.hmod"), bytes).unwrap();
+        java::set_enabled(home.path(), "wasm_test", true).unwrap();
+        assert!(enabled(home.path()).is_empty());
     }
 
     #[test]
