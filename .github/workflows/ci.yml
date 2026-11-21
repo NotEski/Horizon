@@ -567,7 +567,7 @@ jobs:
       # own wire_layouts example, and then this commit again. A base without the example is compared by source alone,
       # with a warning.
       - name: The mod API keeps what mods built before it use
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.rust.outputs.mod_api != 'false' }}
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           EVENT: ${{ github.event_name }}
         run: |

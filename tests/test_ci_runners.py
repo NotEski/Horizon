@@ -791,7 +791,8 @@ class TryRunTests(unittest.TestCase):
         report = [step for step in steps if "python3 tools/ci/surface_report.py\n" in step + "\n"]
         self.assertEqual(len(report), 1)
         self.assertIn("github.event_name == 'pull_request'", report[0])
-        self.assertIn("steps.rust.outputs.mod_api != 'false'", report[0])
+        # The job runs only where verify-scope's answer let it start: no step asks again.
+        self.assertNotIn("steps.rust", report[0])
         self.assertIn("cargo build --locked --quiet -p horizon-mod-api-gen --bin horizon-stage\n", report[0])
         self.assertIn("HORIZON_STAGE_TOOL=", report[0])
         self.assertIn("EVENT: ${{ github.event_name }}\n", report[0])

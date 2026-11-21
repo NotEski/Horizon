@@ -5,11 +5,13 @@ This tool builds and runs the `hook_snapshot` example of `horizon-mod-api-gen` o
 compares what it wrote: the published loops (loops.json), the game internals a native mod may declare (internals.json),
 the hook catalog (catalog.json, hook-notes.md) and the guest's generated hook dispatch. It fails on:
 - a difference in loops.json;
-- a removed internals.json entry (one becoming `shape_only` too), unless tools/mod_api_removed_internals.txt lists its
-  path (`path  #issue`), and an entry of that file whose path the head still has; with --allow-added, added and changed
-  entries are listed and pass (`cargo horizon-mod update` reports signature-hash changes for declared internals);
+- a removed internals.json entry (one becoming `shape_only` too), unless a line of tools/mod_api_removed_internals.txt
+  lists it (`path  #issue`, or `path  kind=<kind>  cfg=<cfg>  #issue` for some of a path's entries), and a line that
+  lists an entry the head still has; with --allow-added, added and changed entries are listed and pass
+  (`cargo horizon-mod update` reports signature-hash changes for declared internals);
+- a path a native mod could declare without a kind that gains a second kind (E_INTERNAL_AMBIGUOUS), always;
 - any other difference in the generated files, except a catalog hook added with --allow-added, which explains its
-  generated catalog and notes and its own guest dispatch.
+  generated catalog, new hook-notes sections (the others unchanged) and its own guest dispatch.
 The injection points' outputs (points.json, points_generated.rs) are never compared: `[[inject]]` and its points are
 removed (#19576), and a base that still writes them compares without them. The mod API's types and calls are the surface report's
 (tools/ci/surface_report.py), which runs beside this check.
@@ -195,11 +197,40 @@ def guest_wire_without_hooks(guest, hooks, base):
     return WIRE_RECORD.sub(renumber, guest)
 
 
+def note_sections(page):
+    """hook-notes.md as its text before the first `## ` heading, then one string per `## ` section (headings inside a
+    code fence don't start one)."""
+    sections, fenced = [[]], False
+    for line in page.splitlines(keepends=True):
+        if line.startswith("```"):
+            fenced = not fenced
+        if line.startswith("## ") and not fenced:
+            sections.append([])
+        sections[-1].append(line)
+    return ["".join(section) for section in sections]
+
+
+def notes_only_add_sections(base, head):
+    """Whether the head's hook notes are the base's with sections added: the text before the first section and every
+    base section stay, unchanged and in order. Which sections are an added hook's is not in the page (a hook's notes
+    may hold several), so an added section is not tied to its hook."""
+    base, head = note_sections(base), note_sections(head)
+    if base[0] != head[0]:
+        return False
+    remaining = iter(head[1:])
+    return all(any(section == other for other in remaining) for section in base[1:])
+
+
 def explained_hook_additions(base_dir, head_dir, diffs, base_root, head_root):
     changed = {name for name, _ in diffs}
     if HOOK_CATALOG not in changed or changed - HOOK_FILES:
         return set()
     hooks = added_catalog_hooks(base_dir, head_dir)
+    # A hook's notes are their own `## ` sections; an added hook adds sections and changes no other.
+    if hooks and "hook-notes.md" in changed and not notes_only_add_sections(
+            read_text(base_dir / "hook-notes.md", [base_root] if base_root else []),
+            read_text(head_dir / "hook-notes.md", [head_root] if head_root else [])):
+        return set()
     if hooks and GUEST_WIRE in changed:
         base = read_text(base_dir / GUEST_WIRE, [base_root] if base_root else [])
         head = read_text(head_dir / GUEST_WIRE, [head_root] if head_root else [])
@@ -248,14 +279,35 @@ def internals_diff(base_text, head_text):
     return added, removed, changed
 
 
+def made_ambiguous(base_text, head_text):
+    """The paths a native mod could declare without a kind in the base (one kind among its entries that are not
+    `shape_only`, one of them unconditional) that have more than one kind in the head: a kind-less declaration of one
+    stops resolving (E_INTERNAL_AMBIGUOUS), as a removal would."""
+    def kinds(text):
+        out = {}
+        for entry in internal_entries(text):
+            if not entry.get("shape_only"):
+                out.setdefault(entry["path"], {}).setdefault(entry["kind"], set()).add(entry.get("cfg") or "")
+        return out
+
+    base, head = kinds(base_text), kinds(head_text)
+    return sorted(path for path, by_kind in base.items()
+                  if len(by_kind) == 1 and "" in next(iter(by_kind.values())) and len(head.get(path, ())) > 1)
+
+
 def short(value):
     text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
     return text if len(text) <= 80 else text[:77] + "..."
 
 
+LISTING = re.compile(r"(\S+)(?:\s+kind=(\S+))?(?:\s+cfg=(.*?))?\s+(#\d+)")
+
+
 def load_removed(path):
-    """tools/mod_api_removed_internals.txt: internal path -> issue. One `path  #issue` line per internal; blank lines
-    and lines starting with `#` are comments. A missing file lists nothing."""
+    """tools/mod_api_removed_internals.txt: listing -> issue. A `path  #issue` line lists every entry of the path, and
+    is keyed by the path; `path  kind=<kind>  cfg=<cfg>  #issue`, with either part left out, lists only the entries
+    with that kind and cfg (`cfg=` alone: the unconditional ones), keyed by (path, kind, cfg) with None for a part left
+    out. Blank lines and lines starting with `#` are comments. A missing file lists nothing."""
     removed = {}
     path = Path(path)
     if not path.is_file():
@@ -263,27 +315,46 @@ def load_removed(path):
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        parts = line.split()
-        if len(parts) != 2 or not re.fullmatch(r"#\d+", parts[1]):
-            raise ValueError(f"{path}:{number}: write `internal path  #issue`")
-        if parts[0] in removed:
-            raise ValueError(f"{path}:{number}: {parts[0]} is listed twice")
-        removed[parts[0]] = parts[1]
+        match = LISTING.fullmatch(line.strip())
+        # `kind=` after `cfg=` would read as part of the cfg.
+        if not match or match.group(3) and re.search(r"(^|\s)kind=", match.group(3)):
+            raise ValueError(f"{path}:{number}: write `internal path  #issue` or `internal path  kind=<kind>  "
+                             "cfg=<cfg>  #issue`")
+        internal, kind, cfg, issue = match.groups()
+        key = internal if kind is None and cfg is None else (internal, kind, None if cfg is None else cfg.strip())
+        if key in removed:
+            raise ValueError(f"{path}:{number}: {listing_name(key)} is listed twice")
+        removed[key] = issue
     return removed
 
 
-def removed_internals(internals, listed, head_paths):
-    """(accepted, failing, stale) for internals_diff's removed keys: a removal is accepted when its path is listed, and
-    a listed path the head still has is stale, whatever this change removed."""
+def listing_pattern(key):
+    """(path, kind, cfg) of a removal listing, None where any matches."""
+    return (key, None, None) if isinstance(key, str) else key
+
+
+def listing_name(key):
+    path, kind, cfg = listing_pattern(key)
+    return path + (f" kind={kind}" if kind is not None else "") + (f" cfg={cfg}" if cfg is not None else "")
+
+
+def lists(key, internal):
+    """Whether the removal listing `key` covers the internals.json key `internal` (path, kind, cfg)."""
+    return all(want is None or want == have for want, have in zip(listing_pattern(key), internal))
+
+
+def removed_internals(internals, listed, head_keys):
+    """(accepted, failing, stale) for internals_diff's removed keys: a removal is accepted when a listing covers it,
+    and a listing that covers an entry the head still has is stale, whatever this change removed."""
     removed = internals[1] if internals is not None else []
-    accepted = [key for key in removed if key[0] in listed]
-    failing = [key for key in removed if key[0] not in listed]
-    stale = sorted(path for path in listed if path in head_paths)
+    accepted = [key for key in removed if any(lists(listing, key) for listing in listed)]
+    failing = [key for key in removed if key not in accepted]
+    stale = sorted(listing_name(listing) for listing in listed if any(lists(listing, key) for key in head_keys))
     return accepted, failing, stale
 
 
 def summary(files_added, files_removed, diffs, max_lines=MAX_DIFF_LINES, max_listed=MAX_LISTED, internals=None,
-            accepted=(), stale=()):
+            accepted=(), stale=(), ambiguous=()):
     """The report as a list of lines. `internals` is internals_diff's result, or None when internals.json is the
     same; `accepted` its removals the removal file lists, `stale` the listed paths the head still has."""
     out = []
@@ -306,6 +377,7 @@ def summary(files_added, files_removed, diffs, max_lines=MAX_DIFF_LINES, max_lis
         listing(f"Internals removed and listed in {REMOVED} (accepted)", [k for k in removed if k in accepted], key)
         listing("Internals removed and failing", [k for k in removed if k not in accepted], key)
         listing("Internals changed", changed, key)
+        listing("Internals made ambiguous without a kind (failing)", list(ambiguous), str)
         if not any(internals):
             out.append("internals.json differs, with the same entries.")
     listing(f"Listed in {REMOVED} but still present", list(stale), str)
@@ -342,13 +414,14 @@ def verdict(files_added, files_removed, diffs, explained, allow_added=False, int
     return 0
 
 
-def head_internal_paths(head_dir, head_root):
-    """Every path the head's internals.json has an entry for that a native mod can resolve (not `shape_only`)."""
+def head_internal_keys(head_dir, head_root):
+    """The (path, kind, cfg) of every entry of the head's internals.json a native mod can resolve (not
+    `shape_only`)."""
     path = Path(head_dir) / INTERNALS
     if not path.is_file():
         return set()
     entries = internal_entries(read_text(path, [head_root] if head_root else []))
-    return {entry["path"] for entry in entries if not entry.get("shape_only")}
+    return {(entry["path"], entry["kind"], entry.get("cfg") or "") for entry in entries if not entry.get("shape_only")}
 
 
 def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=None, listed=None):
@@ -363,12 +436,15 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
     for name in skipped:
         print(f"note: {name} exists on one side only, not compared.")
     internals = None
+    ambiguous = []
     if any(name == INTERNALS for name, _ in diffs):
         # Listed by entry instead of as a diff: the file is one line of several megabytes. One that does not parse as
         # entries stays a strict file difference, in one line.
         try:
-            internals = internals_diff(read_text(base_dir / INTERNALS, [base_root] if base_root else []),
-                                       read_text(head_dir / INTERNALS, [head_root] if head_root else []))
+            base_text = read_text(base_dir / INTERNALS, [base_root] if base_root else [])
+            head_text = read_text(head_dir / INTERNALS, [head_root] if head_root else [])
+            internals = internals_diff(base_text, head_text)
+            ambiguous = made_ambiguous(base_text, head_text)
             unreadable = None
         except (ValueError, KeyError, TypeError) as error:
             unreadable = [f"internals.json differs and does not parse as entries ({type(error).__name__}: {error})"]
@@ -377,7 +453,7 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
     if listed is None:
         listed = load_removed(ROOT / REMOVED)
     accepted, failing, stale = removed_internals(internals, listed,
-                                                 head_internal_paths(head_dir, head_root) if listed else set())
+                                                 head_internal_keys(head_dir, head_root) if listed else set())
     explained = False
     # A new named hook changes its generated files; nothing else may.
     if allow_added and not files_added and not files_removed:
@@ -385,8 +461,9 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
         if hook_additions:
             print("Catalog hooks added (accepted): " + ", ".join(sorted(hook_additions)))
             explained = True
-    status = verdict(files_added, files_removed, diffs, explained, allow_added, internals, failing, stale)
-    lines = summary(files_added, files_removed, diffs, internals=internals, accepted=accepted, stale=stale)
+    status = verdict(files_added, files_removed, diffs, explained, allow_added, internals, failing + ambiguous, stale)
+    lines = summary(files_added, files_removed, diffs, internals=internals, accepted=accepted, stale=stale,
+                    ambiguous=ambiguous)
     if not lines:
         print("Mod API unchanged: the loops, internals, hook catalog and generated dispatch are the same.")
         return 0
@@ -396,8 +473,11 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
         if failing:
             print(f"An internal a native mod may declare is removed only when {REMOVED} lists its path "
                   "(`path  #issue`).")
+        if ambiguous:
+            print("A path a native mod could declare without a kind now has several kinds (E_INTERNAL_AMBIGUOUS): "
+                  "give the new member another name.")
         if stale:
-            print(f"{REMOVED} lists a path the head still has: remove the line, or the internal.")
+            print(f"{REMOVED} lists an internal the head still has: remove the line, or the internal.")
         if internals is not None and (internals[0] or internals[2]) and not allow_added:
             print("internals.json may add or change entries only with --allow-added.")
         if any(name in STRICT_FILES for name, _ in diffs) or any(name in STRICT_FILES for name in files_removed):

@@ -611,23 +611,28 @@ the base (the merge base with `origin/main`, in a temporary worktree) and on you
 fails when:
 
 - `loops.json` differs at all;
-- `internals.json` loses an entry whose path `tools/mod_api_removed_internals.txt` does not list, or that file lists a
-  path the tree still has. Becoming `shape_only`, or losing a `cfg` variant, counts as a removal. Without
+- `internals.json` loses an entry `tools/mod_api_removed_internals.txt` does not list, or that file lists an entry the
+  tree still has. Becoming `shape_only`, or losing a `cfg` variant, counts as a removal;
+- a path a native mod could declare without a kind gains a second kind (a method beside a field of the same name): its
+  kind-less declarations stop resolving (`E_INTERNAL_AMBIGUOUS`), with or without `--allow-added`. Without
   `--allow-added`, any other difference fails too; with it, added and changed entries are listed and pass:
   `cargo horizon-mod update` already reports signature-hash changes for declared internals;
 - any other generated file differs. With `--allow-added`, a new catalog hook may add its own guest dispatch and update
-  the catalog and hook notes; existing guest dispatch must match after accounting for the new hook and generated
-  helper numbering.
+  the catalog and its own hook-notes sections (the other sections stay as they were); existing guest dispatch must match
+  after accounting for the new hook and generated helper numbering.
 
 The removal list is the only way an internal may go: one line per path, as `internals.json` writes it, then the issue
-(`horizon_mod_package::manifest::inject::Inject  #19576`). Remove the line when the internal comes back. The
+(`horizon_mod_package::manifest::inject::Inject  #19576`). To retire some of a path's entries, name their kind, their
+`cfg` or both: `horizon_x::S::x  kind=field  #1`, `horizon_x::f  cfg=unix  #1` (`cfg=` alone: the unconditional ones).
+Remove the line when the internal comes back. The
 injection points (`[[inject]]`, #19576) are not compared; the mod API's types and calls are the surface report's
 ([SDK surface](modding/src/reference/sdk/02-surface.md)), which runs beside this check.
 
 CI runs it, with `--allow-added`, in `verify (mod API)` on a pull request that can reach the mod API: a change to
-`crates/horizon-client/src/game/` or `game.rs`, to the generator's crates (`crates/horizon-mod-*`), to the check or its
-removal list, to a `Cargo.toml` or `Cargo.lock`, or to a Rust file under `crates/` that mentions `replaceable` before or
-after (`needs_mod_api` in `tools/ci/rust_changes.py`).
+`crates/horizon-client/src/game/`, `game.rs` or `entry.rs`, to the generator's crates (`crates/horizon-mod-*`), to the
+check or its removal list, to a `Cargo.toml`, `Cargo.lock` or the toolchain's config, to a Rust file that may hold a
+lower-crate internal `crates/horizon-mod-api-gen/internals.txt` declares, or to a Rust file under `crates/` that mentions
+`replaceable` before or after (`needs_mod_api` in `tools/ci/rust_changes.py`).
 
 ### Today's exceptions
 

@@ -12,6 +12,8 @@ from unittest import mock
 from tools import check_mod_api_unchanged as gate
 
 
+NOTES = "# Hook notes\n\nGeneral.\n\n## Existing\n\nOld.\n\n```text\n## not a heading\n```\n"
+
 class Snapshots:
     """Two snapshot folders in a temporary folder, filled from file maps."""
 
@@ -156,6 +158,39 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("game::S::x (field)", text)
 
+    def test_a_path_that_gains_a_second_kind_fails(self):
+        field, method = ("game::S::x", "field", "01", {}), ("game::S::x", "method", "02", {})
+        for base, head in ((field, method), (method, field)):
+            with self.subTest(base=base[1]):
+                status, text = self.run_compare({"internals.json": internals(base)},
+                                                {"internals.json": internals(base, head)}, allow_added=True)
+                self.assertEqual(status, 1)
+                self.assertIn("Internals made ambiguous without a kind (failing) (1):\n  game::S::x", text)
+        # A path that already needed a kind, or that only gains a cfg variant, stays as it was.
+        gated = ("game::S::x", "field", "01", {"cfg": "unix"})
+        for base, head in ((internals(field, method), internals(field, method, gated)),
+                           (internals(field), internals(field, gated))):
+            status, text = self.run_compare({"internals.json": base}, {"internals.json": head}, allow_added=True)
+            self.assertEqual(status, 0, text)
+
+    def test_a_listing_with_a_kind_or_cfg_retires_only_those_entries(self):
+        field, method = ("game::S::x", "field", "01", {}), ("game::S::x", "method", "02", {})
+        unix, windows = (("game::f", "fn", "01", {"cfg": cfg}) for cfg in ("unix", "windows"))
+        base = internals(field, method, unix, windows)
+        head = internals(method, unix)
+        listed = {("game::S::x", "field", None): "#9", ("game::f", None, "windows"): "#9"}
+        status, text = self.run_compare({"internals.json": base}, {"internals.json": head}, listed=listed,
+                                        allow_added=True)
+        self.assertEqual(status, 0, text)
+        # The same listing, kept after the entry comes back, is stale; one that names the kept kind accepts nothing.
+        status, text = self.run_compare({"internals.json": base}, {"internals.json": internals(field, method, unix)},
+                                        listed=listed, allow_added=True)
+        self.assertEqual(status, 1)
+        self.assertIn("still present (1):\n  game::S::x kind=field", text)
+        status, _ = self.run_compare({"internals.json": base}, {"internals.json": head},
+                                     listed={("game::S::x", "method", None): "#9", "game::f": "#9"}, allow_added=True)
+        self.assertEqual(status, 1)
+
     def test_a_platform_swap_with_the_same_count_fails(self):
         unix, windows, mac = (("game::f", "fn", "01", {"cfg": cfg}) for cfg in ("unix", "windows", "macos"))
         status, text = self.run_compare({"internals.json": internals(unix, windows)},
@@ -234,9 +269,9 @@ class CompareTests(unittest.TestCase):
         old_name = 'crate::HookId::Existing => "existing",'
         new_name = 'crate::HookId::Added => "added",'
         fallback = '_ => return Err(crate::wire::WireError::Tag(id)) }\n'
-        base = {"catalog.json": json.dumps({"hooks": [old_hook]}), "hook-notes.md": "existing notes",
+        base = {"catalog.json": json.dumps({"hooks": [old_hook]}), "hook-notes.md": NOTES,
                 "wire_guest_generated.rs": old_name + "\n" + old_arm + fallback}
-        head = {"catalog.json": json.dumps({"hooks": [new_hook, old_hook]}), "hook-notes.md": "includes added hook",
+        head = {"catalog.json": json.dumps({"hooks": [new_hook, old_hook]}), "hook-notes.md": NOTES.replace("## Existing", "## Added\n\nNew.\n\n## Existing"),
                 "wire_guest_generated.rs": new_name + old_name + "\n" + new_arm
                 + old_arm.replace("_52", "_53") + fallback}
         for allowed in (True, False):
@@ -247,6 +282,12 @@ class CompareTests(unittest.TestCase):
                     head["wire_guest_generated.rs"].replace("receiver.existing(&p)", "receiver.existing(&other)")}
         status, _ = self.run_compare(base, modified, allow_added=True)
         self.assertEqual(status, 1)
+        # An added hook explains new note sections, not an edit to an existing hook's or the general notes.
+        for notes in (NOTES.replace("Old.", "Edited.") + "\n## Added\n", NOTES.replace("General.", "Edited.")
+                      + "\n## Added\n", "# Hook notes\n\n## Added\n"):
+            with self.subTest(notes=notes):
+                status, _ = self.run_compare(base, {**head, "hook-notes.md": notes}, allow_added=True)
+                self.assertEqual(status, 1)
 
     def guest_dispatch(self, records, added=None, added_name=False):
         """A guest wire around the arms of #18539's log: `records` numbers the preceding arm, effect_particle_modification,
@@ -397,9 +438,16 @@ class RemovedListTests(unittest.TestCase):
         self.assertEqual(self.read("# header\n\nhorizon_x::A  #19576\nhorizon_x::B #2\n"),
                          {"horizon_x::A": "#19576", "horizon_x::B": "#2"})
 
+    def test_a_kind_and_a_cfg_narrow_a_line(self):
+        self.assertEqual(self.read("horizon_x::A  kind=field  #1\nhorizon_x::A  cfg=feature = \"f\"  #2\n"
+                                   "horizon_x::B  kind=fn  cfg=  #3\n"),
+                         {("horizon_x::A", "field", None): "#1", ("horizon_x::A", None, 'feature = "f"'): "#2",
+                          ("horizon_x::B", "fn", ""): "#3"})
+
     def test_a_line_without_an_issue_or_listed_twice_is_refused(self):
         for text in ("horizon_x::A\n", "horizon_x::A  19576\n", "horizon_x::A  #1  moved\n",
-                     "horizon_x::A  #1\nhorizon_x::A  #2\n"):
+                     "horizon_x::A  #1\nhorizon_x::A  #2\n", "horizon_x::A  cfg=unix  kind=fn  #1\n",
+                     "horizon_x::A  kind=fn  #1\nhorizon_x::A  kind=fn  #2\n"):
             with self.subTest(text), self.assertRaises(ValueError):
                 self.read(text)
 
