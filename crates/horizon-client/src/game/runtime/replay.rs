@@ -361,9 +361,11 @@ impl Game<'_> {
         }
     }
 
-    /// Reconstruct replay state at a target timestamp. Standalone replays can
-    /// safely reset their synthetic remote; an in-world replay can only seek
-    /// forward because its pre-replay world must remain intact.
+    /// Bring replay state to a target timestamp. A seek forward plays on: only the packets
+    /// between the clock and the target are applied, paused or playing, since every packet up
+    /// to the clock already was. A standalone replay seeking back resets its synthetic remote
+    /// and replays from the start; an in-world replay can only seek forward because its
+    /// pre-replay world must remain intact.
     pub(super) fn seek_studio_replay(&mut self, target_ms: u32) -> std::io::Result<()> {
         let current_ms = self
             .replay
@@ -371,16 +373,25 @@ impl Game<'_> {
             .as_ref()
             .map_or(0, |driver| driver.position_ms());
         let packets = if self.replay.standalone {
-            let packets = self
+            let driver = self
                 .replay
                 .driver
                 .as_mut()
-                .expect("replay checked by caller")
-                .seek_and_collect(target_ms)?;
-            self.init_remote_for_replay()
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            self.reset_replay_world_extras();
-            packets
+                .expect("replay checked by caller");
+            // A failed forward read may have dropped packets it had taken: rebuilt instead.
+            let forward = (target_ms >= current_ms)
+                .then(|| driver.seek_forward(target_ms).ok())
+                .flatten();
+            match forward {
+                Some(packets) => packets,
+                None => {
+                    let packets = driver.seek_and_collect(target_ms)?;
+                    self.init_remote_for_replay()
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    self.reset_replay_world_extras();
+                    packets
+                }
+            }
         } else {
             if target_ms < current_ms {
                 return Err(std::io::Error::new(
@@ -641,7 +652,7 @@ impl Game<'_> {
                     if self.replay.driver.is_none() {
                         return Ok(Some(json!({ "error": "no active replay" })));
                     }
-                    // As chat, Studio and mods seek: the world rebuilt at the position, which the
+                    // As chat, Studio and mods seek: the world brought to the position, which the
                     // next frame reports exactly.
                     if let Err(error) = self.seek_studio_replay(ms) {
                         return Ok(Some(json!({ "error": error.to_string() })));

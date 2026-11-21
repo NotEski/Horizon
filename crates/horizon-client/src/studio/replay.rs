@@ -259,7 +259,9 @@ impl PacketSource for ReplayDriver {
 
     fn seek_forward(&mut self, target_ms: u32) -> io::Result<Vec<TimestampedPacket>> {
         let target_ms = target_ms.min(self.end_ms);
-        if (target_ms as f64) < self.cursor_ms {
+        // Against the whole millisecond, not the fractional cursor: every packet up to it has
+        // been handed out, so a seek to the position shown is forward too.
+        if target_ms < self.position_ms() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot seek backwards without rebuilding replay state",
@@ -519,6 +521,23 @@ mod tests {
             [4]
         );
         assert_eq!(driver.position_ms(), 500);
+
+        // A clock between two whole milliseconds: a seek to the one shown is forward, and
+        // hands out nothing again.
+        driver.set_speed(0.5);
+        assert!(
+            driver
+                .advance(Duration::from_millis(33))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(driver.position_ms(), 516);
+        assert!(driver.seek_forward(516).unwrap().is_empty());
+        assert_eq!(driver.position_ms(), 516);
+        assert_eq!(
+            driver.seek_forward(515).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
 
         let _ = fs::remove_file(mcpr_path);
         let _ = fs::remove_dir(temp_dir);
