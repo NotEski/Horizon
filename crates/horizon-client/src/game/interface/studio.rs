@@ -557,8 +557,55 @@ impl Game<'_> {
     pub(super) fn studio_replay_closing(&mut self) {
         if let Err(error) = self.save_studio_camera_track() {
             log::warn!("Studio: could not save camera path: {error}");
+            self.save_studio_camera_draft();
         }
         self.studio.camera_track_dirty = false;
+    }
+
+    /// The camera path a failed save on close would lose, written as the archive's
+    /// `camera.json` would hold it to a new `<recording>.camera-draft*.json` beside the
+    /// recording, else in the game folder's `recordings/`; the player is told where.
+    fn save_studio_camera_draft(&mut self) {
+        let Some(recording) = self
+            .replay
+            .driver
+            .as_ref()
+            .and_then(|driver| driver.as_any().downcast_ref::<ReplayDriver>())
+            .map(|driver| driver.path().to_path_buf())
+        else {
+            return;
+        };
+        let stem = recording
+            .file_stem()
+            .map_or("replay".into(), |stem| stem.to_string_lossy());
+        let beside = recording
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let written = serde_json::to_vec_pretty(&self.studio.freecam.track)
+            .map_err(std::io::Error::other)
+            .and_then(|json| {
+                write_camera_draft(beside, &stem, &json).or_else(|_| {
+                    let fallback = horizon_client::studio::recorder::default_recordings_dir();
+                    std::fs::create_dir_all(&fallback)?;
+                    write_camera_draft(&fallback, &stem, &json)
+                })
+            });
+        match written {
+            Ok(path) => {
+                let path = path.display().to_string();
+                log::warn!("Studio: the unsaved camera path was kept in {path}");
+                self.system_message(Text::tr("horizon.studio.replay.camera_draft", &[&path]));
+            }
+            Err(error) => {
+                let error = error.to_string();
+                log::error!("Studio: the unsaved camera path is lost: {error}");
+                self.system_message(Text::tr(
+                    "horizon.studio.replay.camera_draft.error",
+                    &[&error],
+                ));
+            }
+        }
     }
 
     /// The replay closed: the timeline empties and the free camera lands.
@@ -776,6 +823,28 @@ impl Game<'_> {
             _ => {}
         }
     }
+}
+
+/// `json` in a new file in `dir`, never over an earlier draft.
+fn write_camera_draft(dir: &std::path::Path, stem: &str, json: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    for n in 1..100 {
+        let name = if n == 1 {
+            format!("{stem}.camera-draft.json")
+        } else {
+            format!("{stem}.camera-draft-{n}.json")
+        };
+        let path = dir.join(name);
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(json)?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("too many camera path drafts"))
 }
 
 /// A replay a mod opened (`replay_open`) saves into the archive it was opened from only: the file

@@ -1924,3 +1924,57 @@ fn a_failed_read_ends_the_replay_as_a_close_does() {
             .collect::<Vec<_>>()
     );
 }
+
+/// A close whose save of the edited camera path fails keeps the path in a new draft beside the
+/// recording and says where in chat, whether a failed read or the player closed it; a later
+/// draft never replaces an earlier one.
+#[test]
+#[ignore = "daily"]
+fn a_close_that_cannot_save_the_camera_path_keeps_it_in_a_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("trip.mcpr");
+    write_recording(&path, 1_000, &[200, 600]);
+    let draft = |name: &str| {
+        let json = std::fs::read(root.path().join(name)).unwrap();
+        serde_json::from_slice::<CameraTrack>(&json).unwrap()
+    };
+    with_heard(|game| {
+        game.replay.recordings_dir = Some(root.path().to_path_buf());
+        let edited = |game: &mut crate::game::Game<'_>, at| {
+            game.replay_open("trip").unwrap();
+            finish_opening(game);
+            let keyframe = CameraKeyframe::new(at, [1.0, 2.0, 3.0], 10.0, 5.0, 70.0);
+            game.studio.freecam.track.insert(keyframe.clone());
+            game.studio.camera_track_dirty = true;
+            // Another file put at the recording's path: the save into it is refused.
+            std::fs::remove_file(&path).unwrap();
+            write_recording(&path, 1_000, &[200, 600]);
+            keyframe
+        };
+        let said = |game: &crate::game::Game<'_>, name: &str| {
+            let draft = root.path().join(name).display().to_string();
+            game.ui
+                .chat
+                .recent_lines(10)
+                .iter()
+                .any(|line| line.contains(&draft))
+        };
+
+        let first = edited(game, 250);
+        let driver = game.replay.driver.take().unwrap();
+        game.replay.driver = Some(Box::new(FailingReads(driver)));
+        assert!(game.seek_studio_replay(900).is_err());
+        assert_eq!(game.replay_state(), None);
+        assert_eq!(draft("trip.camera-draft.json").keyframes(), [first]);
+        assert!(said(game, "trip.camera-draft.json"));
+
+        let second = edited(game, 750);
+        assert!(game.close_studio_replay());
+        assert_eq!(draft("trip.camera-draft-2.json").keyframes(), [second]);
+        assert!(said(game, "trip.camera-draft-2.json"));
+        assert!(
+            ReplayDriver::open(&path).unwrap().camera_path().is_none(),
+            "the file put in its place is untouched"
+        );
+    });
+}
