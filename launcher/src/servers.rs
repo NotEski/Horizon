@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -207,7 +207,7 @@ const RUNTIME: &str = "server-runtime";
 
 /// The names horizon-server gives its background services: `name` and `launchd_label` in
 /// crates/horizon-server/src/service.rs, which the launcher doesn't depend on.
-#[cfg(not(target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const SERVICE_PREFIX: &str = "horizon-server-";
 #[cfg(target_os = "macos")]
 const LAUNCHD_PREFIX: &str = "dev.horizon.server.";
@@ -217,25 +217,7 @@ const LAUNCHD_PREFIX: &str = "dev.horizon.server.";
 pub(crate) fn registered_services() -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
-        // Root-folder tasks only, where horizon-server registers them; names, not localized text.
-        // (`Get-ScheduledTask -TaskPath` fails when nothing matches, so the path is filtered.)
-        let query = format!(
-            "$ErrorActionPreference='Stop'; Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -like '{SERVICE_PREFIX}*' }} | ForEach-Object TaskName"
-        );
-        let output = crate::process::command("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &query])
-            .output()
-            .map_err(|e| format!("powershell: {e}"))?;
-        if !output.status.success() {
-            let error = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("Get-ScheduledTask: {}", error.trim()));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect())
+        scheduled_tasks().map(horizon_tasks)
     }
     #[cfg(not(windows))]
     {
@@ -280,6 +262,66 @@ pub(crate) fn registered_services() -> Result<Vec<String>, String> {
     }
 }
 
+/// The names among `tasks` that horizon-server registered.
+#[cfg(any(windows, test))]
+fn horizon_tasks(tasks: Vec<String>) -> Vec<String> {
+    tasks
+        .into_iter()
+        .filter(|name| name.starts_with(SERVICE_PREFIX))
+        .collect()
+}
+
+/// The tasks in Task Scheduler's root folder, where horizon-server registers its own, hidden ones
+/// too, read through the scheduler's own interface.
+#[cfg(windows)]
+fn scheduled_tasks() -> Result<Vec<String>, String> {
+    use std::mem::ManuallyDrop;
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler, TASK_ENUM_HIDDEN};
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
+    // SAFETY: plain COM calls on this thread; COM is released only if this call started it, and
+    // a thread already in the other apartment mode can still use it.
+    let started = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if started.is_err() && started != RPC_E_CHANGED_MODE {
+        return Err(windows::core::Error::from(started).to_string());
+    }
+    let names = unsafe {
+        (|| {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let local = VARIANT::default();
+            service.Connect(&local, &local, &local, &local)?;
+            let tasks = service
+                .GetFolder(&BSTR::from("\\"))?
+                .GetTasks(TASK_ENUM_HIDDEN.0)?;
+            let mut names = Vec::new();
+            // The collection counts from 1.
+            for index in 1..=tasks.Count()? {
+                let index = VARIANT {
+                    Anonymous: VARIANT_0 {
+                        Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                            vt: VT_I4,
+                            Anonymous: VARIANT_0_0_0 { lVal: index },
+                            ..Default::default()
+                        }),
+                    },
+                };
+                names.push(tasks.get_Item(&index)?.Name()?.to_string());
+            }
+            Ok::<_, windows::core::Error>(names)
+        })()
+    };
+    if started.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    names.map_err(|e| e.to_string())
+}
+
 /// The server runtime's links in the launcher's data, which a move leaves out and makes again
 /// in the new folder: `current` to the release it selects, and each release's
 /// `.local/horizon-client` to the servers' game files. Found without following any link.
@@ -296,10 +338,11 @@ impl RuntimeLinks {
     /// refused, as any link a move can't make again.
     pub(crate) fn find(launcher: &Path, written: &Path) -> Result<Self, String> {
         let root = launcher.join(RUNTIME);
-        let ours = |link: &Path, inside: &Path| {
+        // Whether link text names `inside` the runtime, under either spelling of the folder.
+        let ours = |text: &Path, inside: &Path| {
             [launcher, written]
                 .into_iter()
-                .any(|spelling| links_to(link, &spelling.join(RUNTIME).join(inside)))
+                .any(|spelling| same_target(text, &spelling.join(RUNTIME).join(inside)))
         };
         let releases = root.join("releases");
         let mut links = Self::default();
@@ -315,15 +358,18 @@ impl RuntimeLinks {
         };
         let current = root.join("current");
         if is_link(&current) {
-            let tag = fs::read_link(&current)
-                .ok()
-                .and_then(|target| target.file_name().map(ToOwned::to_owned))
-                .filter(|tag| {
-                    plain_dir(&releases)
-                        && plain_dir(&releases.join(tag))
-                        && ours(&current, &Path::new("releases").join(tag))
-                })
-                .ok_or_else(|| refused(&current))?;
+            // Read once; its whole text must name `releases/<tag>` before any folder is looked at.
+            let text = fs::read_link(&current).map_err(|_| refused(&current))?;
+            let tag = match text.components().next_back() {
+                Some(Component::Normal(tag)) => tag.to_owned(),
+                _ => return Err(refused(&current)),
+            };
+            if !(ours(&text, &Path::new("releases").join(&tag))
+                && plain_dir(&releases)
+                && plain_dir(&releases.join(&tag)))
+            {
+                return Err(refused(&current));
+            }
             links.release = Some(tag);
         }
         if !plain_dir(&releases) {
@@ -336,7 +382,11 @@ impl RuntimeLinks {
             if !plain_dir(&entry.path()) || !plain_dir(&local) || !is_link(&link) {
                 continue;
             }
-            if !ours(&link, Path::new("game-files/horizon-client")) {
+            let text = fs::read_link(&link).map_err(|_| refused(&link))?;
+            if !(ours(&text, Path::new("game-files/horizon-client"))
+                && plain_dir(&root.join("game-files"))
+                && plain_dir(&root.join("game-files/horizon-client")))
+            {
                 return Err(refused(&link));
             }
             links.game_files.push(entry.file_name());
@@ -378,7 +428,10 @@ impl RuntimeLinks {
                 .map_err(|e| format!("{} → {}: {e}", link.display(), target.display()))?;
             let folder = link.parent().unwrap_or(&root);
             crate::data_location::sync_dir(folder)?;
-            if !(is_link(link) && links_to(link, target) && plain_dir(target)) {
+            // The target and its parent are folders themselves, so the link ends in the runtime.
+            let parent = target.parent().unwrap_or(&root);
+            if !(is_link(link) && links_to(link, target) && plain_dir(parent) && plain_dir(target))
+            {
                 return Err(format!("{} was not made again", link.display()));
             }
         }
@@ -400,36 +453,24 @@ fn is_link(path: &Path) -> bool {
 
 /// Whether the link at `link` is written as pointing at `target` (read, never followed).
 fn links_to(link: &Path, target: &Path) -> bool {
-    let Ok(written) = fs::read_link(link) else {
-        return false;
-    };
+    fs::read_link(link).is_ok_and(|text| same_target(&text, target))
+}
+
+/// Whether link text `written` names `target`.
+fn same_target(written: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
-        use std::path::{Component, Prefix};
         // A junction reads back with a verbatim prefix (`\\?\C:\`, `\\?\UNC\`). Nothing else is
-        // normalised: the launcher wrote these links, so another spelling is not one of them.
-        let parts = |path: &Path| -> Vec<OsString> {
-            path.components()
-                .map(|part| match part {
-                    Component::Prefix(prefix) => match prefix.kind() {
-                        Prefix::VerbatimDisk(disk) | Prefix::Disk(disk) => {
-                            OsString::from(format!("{}:", char::from(disk)))
-                        }
-                        Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
-                            let mut unc = OsString::from(r"\\");
-                            unc.push(server);
-                            unc.push(r"\");
-                            unc.push(share);
-                            unc
-                        }
-                        _ => part.as_os_str().to_owned(),
-                    },
-                    part => part.as_os_str().to_owned(),
-                })
-                .collect()
+        // normalised (no case folding; a name that isn't Unicode never matches): the launcher
+        // wrote these links, so another spelling is not one of them.
+        let plain = |path: &Path| -> Option<PathBuf> {
+            let text = path.to_str()?;
+            Some(match text.strip_prefix(r"\\?\UNC\") {
+                Some(share) => PathBuf::from(format!(r"\\{share}")),
+                None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
+            })
         };
-        parts(&written) == parts(target)
+        plain(written).is_some_and(|written| Some(written) == plain(target))
     }
     #[cfg(not(windows))]
     {

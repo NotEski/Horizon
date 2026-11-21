@@ -507,6 +507,24 @@ fn server_runtime_current_elsewhere_is_refused() {
 
 #[cfg(unix)]
 #[test]
+fn server_game_files_through_a_linked_folder_are_refused() {
+    let f = Fixture::new("build");
+    let root = f.source.launcher.join("server-runtime");
+    fs::create_dir_all(root.join("releases/v1/.local")).unwrap();
+    fs::create_dir_all(f.source.launcher.join("elsewhere/horizon-client")).unwrap();
+    // A relative link the copy would keep, so the game files would end outside the runtime.
+    std::os::unix::fs::symlink("../elsewhere", root.join("game-files")).unwrap();
+    dir_link(
+        &root.join("game-files/horizon-client"),
+        &root.join("releases/v1/.local/horizon-client"),
+    );
+    let error = migrate(&f.source, &f.target(), &f.bootstrap, |_| {}).unwrap_err();
+    assert!(error.contains("a link Horizon did not make"), "{error}");
+    assert_eq!(fs::read(&f.bootstrap).unwrap(), f.pointer);
+}
+
+#[cfg(unix)]
+#[test]
 fn server_links_spelled_through_a_linked_parent_move() {
     let f = Fixture::new("build");
     // The launcher spelled its folder through a link above it, as `~/.local/share` can be.
