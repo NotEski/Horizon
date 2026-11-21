@@ -41,13 +41,25 @@ fn lock_path(root: &Path) -> PathBuf {
     root.with_extension("lock")
 }
 
-/// What a prune writes into a lock file whose root it retired. Live lock files stay empty.
-/// Retiring keeps the file's name (Windows can't reuse the name of an unlinked file another
-/// handle still has open); only the cleanup of a lock whose root is gone unlinks one.
+/// What a prune writes into a lock file whose root it retired, or before it unlinks a lock
+/// whose root is gone. Live lock files are empty. A marked file is cleared only by a holder
+/// that checked, under the exclusive lock, that it is still the file at the lock's name.
 const DEAD: &[u8] = b"retired";
+
+/// Whether `file` is the file now at `name`: an unlinked or replaced one protects nothing.
+fn is_current(file: &fs::File, name: &Path) -> bool {
+    let held = file.try_clone().and_then(same_file::Handle::from_file);
+    let named = same_file::Handle::from_path(name);
+    matches!((held, named), (Ok(held), Ok(named)) if held == named)
+}
 
 /// A shared hold on a root's lock file; `None` leaves only the in-process pin.
 fn lock_shared(root: &Path) -> Option<fs::File> {
+    lock_shared_from(root, None)
+}
+
+/// `opened`: a handle to the lock file opened earlier, possibly since unlinked or replaced.
+fn lock_shared_from(root: &Path, mut opened: Option<fs::File>) -> Option<fs::File> {
     let name = root.file_name()?.to_str()?;
     if !is_root_name(name) {
         // The base resources, not a generated root: nothing prunes them.
@@ -61,36 +73,44 @@ fn lock_shared(root: &Path) -> Option<fs::File> {
         );
     };
     for _ in 0..50 {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock);
+        let file = match opened.take() {
+            Some(file) => Ok(file),
+            None => fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock),
+        };
         match file {
             Ok(file) => {
-                // Blocks only while a prune holds it, for one rename.
+                // Blocks only while a prune holds it exclusively.
                 if let Err(e) = file.lock_shared() {
                     failed(e);
                     return None;
+                }
+                // Unlinked or replaced while this game waited: open the name again. Names
+                // change only under the exclusive lock, so a held current file stays current.
+                if !is_current(&file, &lock) {
+                    continue;
                 }
                 if file.metadata().is_ok_and(|m| m.len() == 0) {
                     return Some(file);
                 }
                 // Marked: its root was retired, so whatever now has the root's name was built
                 // after, and the caller examines it as any other. Clear the mark under the
-                // exclusive lock and hold again. A file the cleanup unlinked is cleared in
-                // vain, and the next open by name makes a new one.
+                // exclusive lock, only if the file is still the one at the name, then hold again.
                 let _ = file.unlock();
                 match file.try_lock() {
-                    Ok(()) => {
+                    Ok(()) if is_current(&file, &lock) => {
                         let _ = file.set_len(0);
                     }
+                    Ok(()) => {}
                     // Another game clearing it, or a prune: wait a moment for either.
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
                 }
             }
-            // Windows refuses to open a file whose deletion waits on another handle.
+            // A name whose deletion is still pending can refuse opens (Windows): retry.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -105,34 +125,35 @@ fn lock_shared(root: &Path) -> Option<fs::File> {
 }
 
 enum Exclusive {
-    /// Another game holds the root.
+    /// Another game holds the root, or its lock file changed under this prune.
     Held,
-    /// Nobody does; `None` when no lock file exists (no game of this version used it).
-    Free(Option<fs::File>),
+    /// Nobody does: the current lock file, held exclusively.
+    Free(fs::File),
 }
 
+/// Created when missing: a root built before roots had locks is retired only under one too,
+/// so a game that starts using it meanwhile finds it gone or marked, never half removed.
 fn lock_exclusive(root: &Path) -> std::io::Result<Exclusive> {
-    let file = match fs::OpenOptions::new()
+    let lock = lock_path(root);
+    let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(lock_path(root))
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Exclusive::Free(None)),
-        Err(e) => return Err(e),
-    };
+        .create(true)
+        .truncate(false)
+        .open(&lock)?;
     match file.try_lock() {
-        Ok(()) => Ok(Exclusive::Free(Some(file))),
-        Err(fs::TryLockError::WouldBlock) => Ok(Exclusive::Held),
+        // Another prune may have unlinked it first: then the name is not this file's.
+        Ok(()) if is_current(&file, &lock) => Ok(Exclusive::Free(file)),
+        Ok(()) | Err(fs::TryLockError::WouldBlock) => Ok(Exclusive::Held),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
-/// Marks a held lock file dead; dropping the handle then releases it.
+/// Marks a held lock file dead; dropping the handle then releases it. Written over the start,
+/// never truncated: a live file is empty and a marked one already holds exactly this.
 fn mark_dead(lock: &mut fs::File) {
-    use std::io::Write;
-    let _ = lock.set_len(0);
-    let _ = lock.write_all(DEAD);
+    use std::io::{Seek, Write};
+    let _ = lock.rewind().and_then(|()| lock.write_all(DEAD));
 }
 
 /// Extend a pinned root's life through the handoff to its readers.
@@ -268,10 +289,10 @@ fn retire_root(
         let root = path.with_file_name(root);
         let gone = || fs::symlink_metadata(&root).is_err();
         if gone()
-            && let Exclusive::Free(Some(mut lock)) = lock_exclusive(&root)?
+            && let Exclusive::Free(mut lock) = lock_exclusive(&root)?
             && gone()
         {
-            // Marked first: a game that opened it before the unlink reopens by name.
+            // Marked first; a game that opened it before the unlink finds it no longer current.
             mark_dead(&mut lock);
             fs::remove_file(path)?;
         }
@@ -303,9 +324,8 @@ fn retire_root(
     if !is_real_dir(path) {
         return Ok(None);
     }
-    let lock = match lock_exclusive(path)? {
-        Exclusive::Held => return Ok(None),
-        Exclusive::Free(lock) => lock,
+    let Exclusive::Free(mut lock) = lock_exclusive(path)? else {
+        return Ok(None);
     };
     // Read under the lock: a game that renewed the root before it is counted.
     let used = used_path(path);
@@ -316,9 +336,7 @@ fn retire_root(
     }
     let doomed = aside(path)?;
     let _ = fs::remove_file(used);
-    if let Some(mut lock) = lock {
-        mark_dead(&mut lock);
-    }
+    mark_dead(&mut lock);
     Ok(Some(doomed))
 }
 
@@ -547,7 +565,7 @@ mod tests {
     fn the_last_hold_of_a_root_releases_its_lock_at_once() {
         let scratch = tempfile::tempdir().unwrap();
         let root = aged_root(scratch.path(), "0123456789abcdef", KEEP_ROOTS);
-        let free = || matches!(lock_exclusive(&root).unwrap(), Exclusive::Free(Some(_)));
+        let free = || matches!(lock_exclusive(&root).unwrap(), Exclusive::Free(_));
         let token = retain_root(&root);
         let source = retained_source(&root);
         let reader = source.clone();
@@ -556,6 +574,61 @@ mod tests {
         assert!(!free());
         drop(reader);
         assert!(free());
+    }
+
+    /// Games A and B opened a lock file whose root is gone; another game's cleanup marked and
+    /// unlinked it before either got the shared lock. A, then B, take it: both must end on the
+    /// file at the lock's name, not B on the unlinked one A cleared.
+    #[test]
+    fn two_games_racing_a_lock_cleanup_hold_the_same_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let current = scratch.path().join("00000000000000aa");
+        let root = scratch.path().join("00000000000000bb");
+        let open = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path(&root))
+                .unwrap()
+        };
+        let (mut cleanup, opened_a, opened_b) = (open(), open(), open());
+        cleanup.try_lock().unwrap();
+        mark_dead(&mut cleanup);
+        fs::remove_file(lock_path(&root)).unwrap();
+        drop(cleanup);
+        let a = lock_shared_from(&root, Some(opened_a)).unwrap();
+        let b = lock_shared_from(&root, Some(opened_b)).unwrap();
+        let named = same_file::Handle::from_path(lock_path(&root)).unwrap();
+        for held in [&a, &b] {
+            assert_eq!(
+                same_file::Handle::from_file(held.try_clone().unwrap()).unwrap(),
+                named
+            );
+        }
+        aged_root(scratch.path(), "00000000000000bb", 2 * KEEP_ROOTS);
+        drop(a);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert!(root.is_dir());
+        drop(b);
+        prune_roots(scratch.path(), &current, KEEP_ROOTS);
+        assert!(!root.exists());
+    }
+
+    /// Roots built before locks have no lock file: the prune makes one and retires under it.
+    #[test]
+    fn a_root_without_a_lock_file_is_retired_under_one() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = aged_root(scratch.path(), "00000000000000bb", 2 * KEEP_ROOTS);
+        let doomed = retire_root(&root, false, KEEP_ROOTS, &mut 0)
+            .unwrap()
+            .unwrap();
+        assert!(doomed.is_dir() && !root.exists());
+        assert_eq!(fs::read(lock_path(&root)).unwrap(), DEAD);
+        // A game that comes to the root now holds the marked file only after clearing it.
+        let hold = lock_shared(&root).unwrap();
+        assert_eq!(hold.metadata().unwrap().len(), 0);
     }
 
     #[test]
