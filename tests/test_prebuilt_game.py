@@ -74,7 +74,8 @@ class StageToolTests(unittest.TestCase):
                                           str(fresh / "points.json"),
                                           str(fresh / "internals.json"), commit])
                 self.assertEqual(kwargs["cwd"], fresh)
-                self.assertIsNone(kwargs["env"])
+                # Never the whole mapping in a failure message: it would print the caller's environment.
+                self.assertTrue(kwargs["env"] is None, "the staged tool runs in the caller's own environment")
                 self.assertEqual((fresh / "tracked.rs").read_bytes(), committed)
                 self.assertFalse((fresh / "untracked.rs").exists())
                 (fresh / "tracked.rs").write_text("staged")
@@ -530,12 +531,13 @@ class AllocatorSelectionTests(unittest.TestCase):
             self.assertEqual(command[command.index("--target") + 1], "fixture-host")
             self.assertEqual(kwargs["env"]["HORIZON_GAME_BUILD_ID"], "fixture-commit")
             self.assertIn("-C prefer-dynamic", kwargs["env"]["RUSTFLAGS"])
-            self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", kwargs["env"])
+            # Single keys only: a failure must never print the caller's whole environment.
+            self.assertFalse("CARGO_ENCODED_RUSTFLAGS" in kwargs["env"], "encoded flags would override RUSTFLAGS")
             commands.append(command)
-            environments.append(kwargs["env"])
+            lto.append(kwargs["env"].get("CARGO_PROFILE_RELEASE_LTO"))
             raise Captured
 
-        commands, environments = [], []
+        commands, lto = [], []
         # The timing report only when the workflow asks for one (dry runs): writing it can fail a build that compiled.
         for timings, server in ((None, False), ("1", False), (None, True)):
             with patch.object(prebuilt_game, "stage", return_value=Path("staged")), \
@@ -543,7 +545,8 @@ class AllocatorSelectionTests(unittest.TestCase):
                  patch.object(prebuilt_game, "rustc_host", return_value="fixture-host"), \
                  patch.object(prebuilt_game, "run", side_effect=capture), \
                  patch.object(prebuilt_game.sys, "platform", "win32"), \
-                 patch.dict(prebuilt_game.os.environ, {"CARGO_ENCODED_RUSTFLAGS": "-Cprefer-dynamic=no"}):
+                 patch.dict(prebuilt_game.os.environ, {"CARGO_ENCODED_RUSTFLAGS": "-Cprefer-dynamic=no",
+                                                       "CARGO_PROFILE_RELEASE_LTO": "fat-sentinel"}):
                 prebuilt_game.os.environ.pop("HORIZON_SDK_TIMINGS", None)
                 if timings:
                     prebuilt_game.os.environ["HORIZON_SDK_TIMINGS"] = timings
@@ -559,8 +562,7 @@ class AllocatorSelectionTests(unittest.TestCase):
         self.assertNotIn(prebuilt_game.OFFICIAL, server)
         # An rlib root would make the parts' own crates bitcode only (`-C linker-plugin-lto`), which rustc refuses with
         # prefer-dynamic on Windows; the server's dylib-only build keeps the profile as it is.
-        self.assertEqual(environments[0].get("CARGO_PROFILE_RELEASE_LTO"), "false")
-        self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", environments[2])
+        self.assertEqual(lto, ["false", "false", "fat-sentinel"])
 
     def test_the_official_link_folder_takes_the_rlib_beside_the_metadata_cargo_names(self):
         with tempfile.TemporaryDirectory() as directory:
