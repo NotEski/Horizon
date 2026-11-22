@@ -2955,27 +2955,28 @@ mod container_drop_tests {
     #[test]
     #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_cart_in_fire_takes_fire_damage_and_breaks() {
-        let mut game = server_game();
-        let fire = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:fire")
-            .unwrap();
-        game.world.set(8, 64, 8, fire).unwrap();
-        game.carts.push(Minecart::new(
-            1,
-            CartKind::Rideable,
-            Vec3::new(8.5, 64.0, 8.5),
-        ));
-        game.cart_fire_tick(1, 0);
-        assert_eq!(game.carts[0].damage, 10.0);
-        for _ in 0..3 {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let fire = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:fire")
+                .unwrap();
+            game.world.set(8, 64, 8, fire).unwrap();
+            game.carts.push(Minecart::new(
+                1,
+                CartKind::Rideable,
+                Vec3::new(8.5, 64.0, 8.5),
+            ));
             game.cart_fire_tick(1, 0);
-        }
-        assert_eq!(game.carts[0].damage, 40.0);
-        game.cart_fire_tick(1, 0);
-        assert!(game.carts.is_empty());
+            assert_eq!(game.carts[0].damage, 10.0);
+            for _ in 0..3 {
+                game.cart_fire_tick(1, 0);
+            }
+            assert_eq!(game.carts[0].damage, 40.0);
+            game.cart_fire_tick(1, 0);
+            assert!(game.carts.is_empty());
+        });
     }
 
     /// `BaseFireBlock.fireIgnite` lights a cart for 8 seconds (160 ticks) and
@@ -2983,28 +2984,29 @@ mod container_drop_tests {
     #[test]
     #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn an_invulnerable_cart_in_fire_is_lit_but_not_hurt() {
-        let mut game = server_game();
-        let fire = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:fire")
-            .unwrap();
-        game.world.set(8, 64, 8, fire).unwrap();
-        game.carts.push(Minecart::new(
-            1,
-            CartKind::Rideable,
-            Vec3::new(8.5, 64.0, 8.5),
-        ));
-        let mut tag = horizon_core::nbt::Compound::new();
-        tag.insert("Invulnerable".into(), horizon_core::nbt::Tag::Byte(1));
-        game.persist
-            .raw
-            .insert(1, horizon_core::nbt::Tag::Compound(tag));
-        game.cart_fire_tick(1, 0);
-        assert_eq!(game.carts[0].damage, 0.0);
-        let fire_ticks = game.persist.raw[&1].get("Fire").and_then(horizon_client::nbt_path::int_value);
-        assert_eq!(fire_ticks, Some(160));
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let fire = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:fire")
+                .unwrap();
+            game.world.set(8, 64, 8, fire).unwrap();
+            game.carts.push(Minecart::new(
+                1,
+                CartKind::Rideable,
+                Vec3::new(8.5, 64.0, 8.5),
+            ));
+            let mut tag = horizon_core::nbt::Compound::new();
+            tag.insert("Invulnerable".into(), horizon_core::nbt::Tag::Byte(1));
+            game.persist
+                .raw
+                .insert(1, horizon_core::nbt::Tag::Compound(tag));
+            game.cart_fire_tick(1, 0);
+            assert_eq!(game.carts[0].damage, 0.0);
+            let fire_ticks = game.persist.raw[&1].get("Fire").and_then(horizon_client::nbt_path::int_value);
+            assert_eq!(fire_ticks, Some(160));
+        });
     }
 
     /// `AbstractMinecart.move` and `OldMinecartBehavior.tick` apply block
@@ -3014,26 +3016,27 @@ mod container_drop_tests {
     #[test]
     #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_cart_is_hurt_by_fire_at_the_positions_the_effects_apply_at() {
-        let mut game = server_game();
-        let fire = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:fire")
-            .unwrap();
-        game.world.set(8, 64, 8, fire).unwrap();
-        // Started overlapping the fire, ended a block away: no hurt.
-        let mut cart = Minecart::new(1, CartKind::Rideable, Vec3::new(10.5, 64.0, 8.5));
-        cart.previous = Vec3::new(8.9, 64.0, 8.5);
-        game.carts.push(cart);
-        game.cart_fire_tick(1, 0);
-        assert_eq!(game.carts[0].damage, 0.0);
-        // In the fire only right after the move: one application hurts.
-        game.carts
-            .update(0, |c| c.fire_move_at = Some(Vec3::new(8.5, 64.0, 8.5)));
-        game.cart_fire_tick(1, 0);
-        assert_eq!(game.carts[0].damage, 10.0);
-        assert!(game.carts[0].fire_move_at.is_none());
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let fire = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:fire")
+                .unwrap();
+            game.world.set(8, 64, 8, fire).unwrap();
+            // Started overlapping the fire, ended a block away: no hurt.
+            let mut cart = Minecart::new(1, CartKind::Rideable, Vec3::new(10.5, 64.0, 8.5));
+            cart.previous = Vec3::new(8.9, 64.0, 8.5);
+            game.carts.push(cart);
+            game.cart_fire_tick(1, 0);
+            assert_eq!(game.carts[0].damage, 0.0);
+            // In the fire only right after the move: one application hurts.
+            game.carts
+                .update(0, |c| c.fire_move_at = Some(Vec3::new(8.5, 64.0, 8.5)));
+            game.cart_fire_tick(1, 0);
+            assert_eq!(game.carts[0].damage, 10.0);
+            assert!(game.carts[0].fire_move_at.is_none());
+        });
     }
 }
 
