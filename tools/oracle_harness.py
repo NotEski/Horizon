@@ -25,13 +25,16 @@ def run_logged(command, build, name, timeout=900, **kwargs):
             runner([str(c) for c in command], cwd=lab.ROOT, check=True, timeout=timeout,
                    stdout=log, stderr=subprocess.STDOUT, **kwargs)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            log.flush()
-            print_log_tail(path)
+            # Cargo's output only: a Java oracle's or the game's log can hold vanilla game data, which never goes
+            # into the public artifact.
+            if Path(command[0]).name in ('cargo', 'cargo.exe'):
+                log.flush()
+                print_log_tail(path)
             raise
 
 
 def print_log_tail(path, lines=40):
-    """The end of a failed command's log, on stderr: only the harness's own output reaches the parity run's
+    """The end of a failed cargo command's log, on stderr: only the harness's own output reaches the parity run's
     artifact, so a failed build otherwise shows just its exit code. Cargo's JSON messages print as the text it
     would have shown (their `rendered` field), other JSON lines not at all."""
     shown = []
