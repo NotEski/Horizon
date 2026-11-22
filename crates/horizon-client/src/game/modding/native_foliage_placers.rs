@@ -292,7 +292,12 @@ mod tests {
                 BlockRegistry::from_facts_json(FACTS.as_bytes()).unwrap(),
             ));
             resolve_block_definitions(registry).unwrap();
-            native_worldgen_parts::publish(None, &block_state::current().unwrap(), registry);
+            native_worldgen_parts::publish(
+                None,
+                &block_state::current().unwrap(),
+                registry,
+                Arc::default(),
+            );
             let types = installed_foliage_placer_types();
             let ring = &types["orchard:ring"];
             assert!(ring.decode(r#"{"type":"orchard:ring"}"#).is_err());
