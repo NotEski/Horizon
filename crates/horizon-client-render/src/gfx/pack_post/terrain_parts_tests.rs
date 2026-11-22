@@ -100,7 +100,10 @@ fn strips_with_origin(
     if let Some(origin) = origin {
         terrain.body.insert_str(
             0,
-            &format!("vec4 hz_origin=vec4(0.0,0.0,0.0,{origin:?});\n"),
+            &format!(
+                "vec4 hz_origin=vec4(0.0,0.0,0.0,{origin:?});\n\
+                 float hz_uv_scale=hz_origin.w>0.0?uintBitsToFloat(floatBitsToUint(hz_origin.w)&0xff800000u):fract(abs(hz_origin.w));\n"
+            ),
         );
     }
     let inputs =
@@ -428,13 +431,25 @@ fn the_vertex_stage_reads_its_parts_alpha_test_ref() {
     assert_eq!(got, [Some(RED), Some([255, 255, 0]), Some(RED)]);
 }
 
-/// Original layer-aware inputs: an explicit near cutout can use a lava sprite while
-/// distant geometry without state metadata keeps the established lava default.
+/// With state layers, lava keeps its sprite default only on distant tiles. A regular section's
+/// layer flag decides alone, so an explicit cutout on lava stays cutout, whole or fading in over
+/// far terrain. Origins as `section_instance` and `lod::instance` build them (UV steps 1/32768
+/// and 1/32).
 #[test]
-fn state_layer_lava_routing_keeps_distant_defaults() {
-    for (origin, expected) in [
-        (0.0, [Some(GREEN), Some(BLUE), Some(BLUE)]),
-        (1.0, [Some(GREEN), Some(BLUE), Some(GREEN)]),
+fn state_layer_lava_routing_keeps_defaults_for_distant_tiles_only() {
+    let section_step = 1.0 / crate::mesher::UV_STEPS;
+    let tile_step = 1.0 / crate::mesher::TILED_UV_STEPS;
+    let cutout = [Some(GREEN), Some(BLUE), Some(BLUE)];
+    let solid = [Some(GREEN), Some(BLUE), Some(GREEN)];
+    for (name, origin, expected) in [
+        ("whole section", section_step, cutout),
+        (
+            "section fading in over far terrain",
+            -(7.0 + section_step),
+            cutout,
+        ),
+        ("whole distant tile", tile_step, solid),
+        ("fading distant tile", -(7.0 + tile_step), solid),
     ] {
         let files = [
             ("gbuffers_terrain", RED, 1.0),
@@ -449,7 +464,6 @@ fn state_layer_lava_routing_keeps_distant_defaults() {
             return;
         };
         assert!(notes.is_none(), "{notes:?}");
-        assert_eq!(pixels, expected, "origin.w={origin}");
+        assert_eq!(pixels, expected, "{name}: origin.w={origin}");
     }
-    eprintln!("LAYER_CLASSIFIER_PIXELS_EXECUTED: near cutout and distant solid");
 }

@@ -709,15 +709,17 @@ const FACE: &str = "    vec3 hz_p0 = uintBitsToFloat(hz_cp0);\n    \
 /// `SectionCompiler.compile`). Default shader-pack lava also carries this flag; an explicit
 /// block-state layer override can replace it without affecting other users of the sprite.
 ///
-/// The layer flag picks regular sections; distant inputs keep the lava sprite default. A
+/// The layer flag picks regular sections; distant tiles keep the lava sprite default. A
 /// quad lands whole in one part. The colour's alpha can't decide it, as with `separateAo` it
 /// holds each vertex's own ambient occlusion.
 fn solid(lava: &[u16], state_layers: bool) -> String {
     let opaque = crate::mesher::OPAQUE_LAYER;
-    // Regular sections encode the default before state overrides. Distant tiles do not
-    // carry state metadata, so they retain the sprite fallback (their origin.w is positive).
+    // Regular sections encode the default before state overrides. Distant tiles do not carry
+    // state metadata, so they keep the sprite fallback. The instance's UV step tells them
+    // apart, whole or fading: a section's is 1/`UV_STEPS`, a tile's 1/`TILED_UV_STEPS`.
+    // The sign of `hz_origin.w` cannot: a whole section and a whole tile are both positive.
     let condition = if state_layers {
-        "hz_origin.w > 0.0"
+        "hz_uv_scale > 0.0009765625"
     } else {
         "true"
     };
@@ -731,7 +733,7 @@ fn solid(lava: &[u16], state_layers: bool) -> String {
 /// The game's `terrain` inputs (`PackAtlas::terrain_inputs`) for a pack: whole; drawing only
 /// solid terrain, then only cutout terrain (`solid`), each leaving the other part's quads outside
 /// the clip volume; and drawing both in one pass, each quad with its part's alpha test.
-/// `state_layers` uses the regular mesher's layer flags and the inputs' `hz_origin` for
+/// `state_layers` uses the regular mesher's layer flags and the inputs' `hz_uv_scale` for
 /// distant defaults; custom inputs without that contract keep the legacy sprite fallback.
 pub fn game_terrain(
     terrain: Option<horizon_shaders::GbuffersInputs>,
