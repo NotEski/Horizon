@@ -67,21 +67,17 @@ pub(crate) fn scan(entry: ChildEntry, root: &Path, surface: &Surface) -> Result<
     )
 }
 
-/// Report the package's Nightly compatibility without changing the command's stdout.
-pub(crate) fn print_package_hint(path: &Path) {
-    let Ok(manifest) = native::read_manifest(path) else {
-        return;
-    };
+/// The Nightly compatibility hint for a native package.
+pub(crate) fn package_hint(path: &Path) -> Option<String> {
+    let manifest = native::read_manifest(path).ok()?;
     // Native packages cap all source files together at 64 MiB.
     let cargo = Package::entry(path, "Cargo.toml", 64 << 20).ok().flatten();
     let uses = Package::entry(path, USES_FILE, MAX_USES);
-    if let Some(hint) = compatibility_hint(
+    compatibility_hint(
         &manifest,
         cargo.as_deref(),
         uses.as_ref().map(|bytes| bytes.as_deref()).map_err(|_| ()),
-    ) {
-        eprintln!("{hint}");
-    }
+    )
 }
 
 pub(crate) fn compatibility_hint(
