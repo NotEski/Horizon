@@ -297,10 +297,18 @@ pub fn untracked(home: &Path) -> Vec<Installed> {
                 return None;
             }
             let package = horizon_platform::mod_package::manifest::Package::read(&path);
+            // A package refused for the removed `[[inject]]` still names its id, so its row can
+            // switch it off, as the build's refusal says to.
+            let retired = package.is_err().then(|| retired_inject(&path)).flatten();
             let (id, version) = package
                 .as_ref()
                 .map(|p| (p.manifest.id.clone(), p.manifest.version.clone()))
-                .unwrap_or_else(|_| (stem(&path), String::new()));
+                .unwrap_or_else(|_| {
+                    (
+                        retired.clone().unwrap_or_else(|| stem(&path)),
+                        String::new(),
+                    )
+                });
             // A GitHub install's Remove deletes `<id>.hmod`: an old `.hnmod` is removed as a file.
             // GitHub installs only go into the native folder.
             let hmod = path.extension().is_some_and(|e| e == "hmod");
@@ -319,7 +327,7 @@ pub fn untracked(home: &Path) -> Vec<Installed> {
                 internals,
                 origin,
                 // A retired `.hnmod` never switches the live mod, even when the archive reads.
-                switch: hmod && package.is_ok(),
+                switch: hmod && (package.is_ok() || retired.is_some()),
                 legacy: github && package.is_err() && legacy_format(&path),
                 icon: package.map(|p| p.icon.map(Arc::new)),
             })
@@ -843,6 +851,33 @@ capabilities = ['registries']
         assert_eq!(files[0].note(), Some(legacy_note()));
         assert!(!asks_for_build(&files));
         assert!(enabled(home.path()).is_empty());
+    }
+
+    #[test]
+    fn a_mod_with_the_removed_inject_keeps_its_id_and_switch() {
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(native_mods::INSTALLED);
+        fs::create_dir_all(&folder).unwrap();
+        let pin = "a".repeat(40);
+        let mut zip = zip::ZipWriter::new(fs::File::create(folder.join("listener.hmod")).unwrap());
+        zip.start_file(
+            horizon_platform::mod_package::manifest::MANIFEST,
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(format!(
+            "id = 'tick_listener'\nname = 'Tick'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n[[inject]]\nid = 'tick'\nat = 'game::tick'\nkind = 'head'\nwith = 'tick'\n"
+        ).as_bytes())
+        .unwrap();
+        zip.finish().unwrap();
+        let files = untracked(home.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].id, "tick_listener",
+            "the manifest's id, not the file name"
+        );
+        assert!(files[0].switch, "the Mods page can turn it off");
     }
 
     #[test]
