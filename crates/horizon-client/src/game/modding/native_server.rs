@@ -1760,19 +1760,19 @@ impl Game<'_> {
         };
         let outer = self.command_source.replace(server);
         let filter = std::mem::replace(&mut self.native_command_filter, true);
-        let outer_exec = std::mem::take(&mut self.exec);
         let outer_capture = capture.then(|| self.chat_capture.replace(Vec::new()));
-        let ok = self.as_console(|g| g.run_command(line));
+        let result = self.as_console(|game| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| game.run_command(line)))
+        });
         let lines = match outer_capture {
             Some(outer_capture) => {
                 std::mem::replace(&mut self.chat_capture, outer_capture).unwrap_or_default()
             }
             None => Vec::new(),
         };
-        self.exec = outer_exec;
         self.native_command_filter = filter;
         self.command_source = outer;
-        (ok, lines)
+        (result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)), lines)
     }
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's
@@ -2060,8 +2060,11 @@ impl Game<'_> {
         let origin = self.native_command_origin(self.ui.registries.permission)?;
         let mut ran = false;
         let outer = std::mem::replace(&mut self.exec.native_command_raw, raw);
-        self.native_run_mod_command(&origin, &command, &mut ran);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.native_run_mod_command(&origin, &command, &mut ran)
+        }));
         self.exec.native_command_raw = outer;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if ran {
             Ok(1)
         } else {
@@ -2199,6 +2202,7 @@ impl Game<'_> {
     /// `ServerHost::mod_command_raw`: the leaf text of the mod command whose
     /// `run_mod_command` listeners are running, None outside them.
     pub(super) fn mod_command_raw(&self) -> Option<String> {
+        mod_api::content::crash::current_native_call().filter(|call| call.hook == "run_mod_command")?;
         self.exec.native_command_raw.clone()
     }
 
@@ -3673,7 +3677,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn direct_player_mod_commands_can_validate_their_own_arguments() {
-        struct Commands(Arc<Mutex<Vec<(u128, String)>>>);
+        #[derive(Default)]
+        struct Observations {
+            raw: Vec<(u128, String)>,
+            cancelled: Vec<String>,
+            typed: Vec<i32>,
+        }
+        struct Commands(Arc<Mutex<Observations>>);
 
         #[mod_api::__subscriptions]
         impl mod_api::Hooks for Commands {
@@ -3696,17 +3706,56 @@ mod tests {
                 self.0
                     .lock()
                     .unwrap()
+                    .raw
                     .push((event.player.uuid(), event.raw.to_owned()));
+                match event.raw {
+                    "raw 3" => mod_api::Flow::Continue,
+                    "raw 2" => {
+                        event.cancelled = true;
+                        mod_api::Flow::Continue
+                    }
+                    _ => mod_api::Flow::Cancel,
+                }
+            }
+
+            fn run_mod_command(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                let Some(mod_api::CommandArgumentValue::Integer(coins)) =
+                    event.command.argument("coins")
+                else {
+                    panic!("expected typed coins");
+                };
+                self.0.lock().unwrap().typed.push(*coins);
                 mod_api::Flow::Cancel
             }
         }
 
-        let heard = Arc::new(Mutex::new(Vec::new()));
+        struct ClearCancellation(Arc<Mutex<Observations>>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for ClearCancellation {
+            #[listener(receive_cancelled)]
+            fn registered_player_command(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisteredPlayerCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.cancelled {
+                    self.0.lock().unwrap().cancelled.push(event.raw.to_owned());
+                    event.cancelled = false;
+                }
+                mod_api::Flow::Continue
+            }
+        }
+
+        let heard = Arc::new(Mutex::new(Observations::default()));
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new(
-                "raw_commands",
-                Box::new(Commands(heard.clone())),
-            )]
+            vec![
+                mod_api::ModEntry::new("raw_commands", Box::new(Commands(heard.clone()))),
+                mod_api::ModEntry::new("clear_cancel", Box::new(ClearCancellation(heard.clone()))),
+            ]
             .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
@@ -3716,13 +3765,177 @@ mod tests {
                         let line = "raw 2147483648";
                         assert!(!game.perform_native_command(12, 0, line));
                         assert!(game.perform_native_command(12, 3, line));
+                        assert!(game.perform_native_command(12, 3, "raw 1"));
+                        assert!(game.perform_native_command(12, 3, "raw 2"));
+                        assert!(game.perform_native_command(12, 3, "raw 3"));
                     })
                     .unwrap();
-                    assert!(game.perform_native_console_command("raw 1"));
+                    assert!(game.perform_native_console_command("raw 4"));
                 })
             },
         );
-        assert_eq!(*heard.lock().unwrap(), [(12, "raw 2147483648".into())]);
+        let heard = heard.lock().unwrap();
+        assert_eq!(
+            heard.raw,
+            [
+                (12, "raw 2147483648".into()),
+                (12, "raw 1".into()),
+                (12, "raw 2".into()),
+                (12, "raw 3".into()),
+            ]
+        );
+        assert_eq!(heard.cancelled, ["raw 2147483648", "raw 1", "raw 2"]);
+        assert_eq!(
+            heard.typed,
+            [3, 4],
+            "only the unhandled player command and the console command reach typed dispatch"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn native_mod_command_raw_is_hidden_from_reentrant_hooks() {
+        struct Menus(Arc<AtomicBool>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Menus {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.push(mod_api::Command::new("open_menu"));
+            }
+
+            fn run_mod_command(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                let mod_api::CommandSource::Player { player, .. } = event.source else {
+                    panic!("expected a player command");
+                };
+                assert_eq!(host.mod_command_raw().as_deref(), Some("open_menu"));
+                assert!(
+                    host.open_menu(
+                        player.uuid(),
+                        1,
+                        mod_api::Text::literal("Test"),
+                        Vec::new(),
+                        mod_api::MenuReplace::InPlace,
+                    )
+                    .unwrap()
+                    .is_some()
+                );
+                assert!(self.0.load(Ordering::Relaxed));
+                assert_eq!(host.mod_command_raw().as_deref(), Some("open_menu"));
+                mod_api::Flow::Cancel
+            }
+
+            fn player_container_open(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::PlayerContainerOpenEvent<'_>,
+            ) {
+                assert_eq!(host.mod_command_raw(), None);
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let opened = Arc::new(AtomicBool::new(false));
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("menus", Box::new(Menus(opened.clone())))].into(),
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+                    game.as_guest(12, |game| assert!(game.run_command("open_menu")))
+                        .unwrap();
+                });
+            },
+        );
+        assert!(opened.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn nested_native_command_unwind_restores_the_outer_frame() {
+        use crate::game::functions::Outcome;
+        use horizon_client::datapack::{Function, FunctionLine};
+        use mod_api::{CommandSource, PermissionLevel};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Commands;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Commands {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.push(mod_api::Command::new("scoped <message:text>"));
+            }
+
+            fn run_mod_command(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                let raw = host.mod_command_raw();
+                if raw.as_deref() == Some("scoped inner") {
+                    assert!(matches!(event.source, CommandSource::Console { .. }));
+                    panic!("nested listener panic");
+                }
+                assert!(matches!(
+                    event.source,
+                    CommandSource::Function { id, permission }
+                        if id.to_string() == "test:outer" && *permission == PermissionLevel::Gamemasters
+                ));
+                match raw.as_deref() {
+                    Some("scoped outer") => {
+                        let panic = catch_unwind(AssertUnwindSafe(|| {
+                            host.run_command("execute positioned 1 2 3 run scoped inner")
+                        }))
+                        .unwrap_err();
+                        assert_eq!(panic.downcast_ref::<&str>(), Some(&"nested listener panic"));
+                        assert_eq!(host.mod_command_raw().as_deref(), Some("scoped outer"));
+                    }
+                    Some("scoped return  value") => {}
+                    _ => panic!("unexpected raw command: {raw:?}"),
+                }
+                mod_api::Flow::Cancel
+            }
+        }
+
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("scoped_commands", Box::new(Commands))].into(),
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+                    let function = Function {
+                        id: "test:outer".into(),
+                        lines: vec![
+                            FunctionLine::Command("scoped outer".into()),
+                            FunctionLine::Command("return run scoped return  value".into()),
+                        ],
+                        parameters: Vec::new(),
+                    };
+                    assert_eq!(
+                        game.run_function(&function, None, game.server_source()).unwrap(),
+                        Outcome::Value(1)
+                    );
+                    assert!(game.exec.functions.is_empty());
+                    let panic = catch_unwind(AssertUnwindSafe(|| {
+                        game.execute_line("scoped inner", game.server_source())
+                    }))
+                    .unwrap_err();
+                    assert_eq!(panic.downcast_ref::<&str>(), Some(&"nested listener panic"));
+                    assert!(game.exec.native_command_input.is_none());
+                    assert!(game.exec.native_command_raw.is_none());
+                    assert!(game.command_source.is_none());
+                });
+            },
+        );
     }
 
     #[test]
