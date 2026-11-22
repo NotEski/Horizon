@@ -1440,7 +1440,9 @@ mod tests {
                             for coordinate in planes {
                                 assert!(
                                     model
-                                        .chunks_exact(4)
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
                                         .any(|face| face.iter().all(|v| v.pos[axis] == coordinate)),
                                     "{contents} is missing its face at axis {axis}, {coordinate}"
                                 );
