@@ -92,7 +92,7 @@ pub(super) fn classify(folder: &Path, base: Option<&str>) -> Result<Routes, Fail
                     _ => Route::Unfit {
                         headline: fit::headline(&id, &verdict),
                         line: fit::line(&id, &verdict, &shown),
-                        actions: fit::actions(&id),
+                        actions: fit::actions(&id, &verdict),
                     },
                 };
                 said(id.as_str(), route);

@@ -18,6 +18,14 @@ use std::path::Path;
 /// At most this many changed items are named in a message; the build log has them all.
 pub const SHOWN_ITEMS: usize = 5;
 
+/// How the mod's build compares to the instance's build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Age {
+    Newer,
+    Older,
+    Unknown,
+}
+
 /// How a mod stands against the build an instance plays.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
@@ -27,14 +35,19 @@ pub enum Verdict {
     Fits { made_for: String },
     /// It changes game code or names the game's internals (`why`: the table that does, or
     /// `internals`): it works on the build it was made for only.
-    Exact { made_for: String, why: &'static str },
+    Exact {
+        made_for: String,
+        why: &'static str,
+        age: Age,
+    },
     /// Its package doesn't say what it uses (made by an older tool, or its list is for another
     /// build than its pin): it works on the build it was made for only.
-    NoList { made_for: String },
+    NoList { made_for: String, age: Age },
     /// Items it uses changed in this build.
     DoesNotFit {
         made_for: String,
         misfits: Vec<Misfit>,
+        age: Age,
     },
 }
 
@@ -42,6 +55,27 @@ impl Verdict {
     /// Whether the mod can be built against this build.
     pub fn usable(&self) -> bool {
         matches!(self, Self::MadeFor | Self::Fits { .. })
+    }
+
+    /// The pinned build when it is known to be newer and the mod cannot run here.
+    pub(super) fn newer_build(&self) -> Option<&str> {
+        match self {
+            Self::Exact {
+                made_for,
+                age: Age::Newer,
+                ..
+            }
+            | Self::NoList {
+                made_for,
+                age: Age::Newer,
+            }
+            | Self::DoesNotFit {
+                made_for,
+                age: Age::Newer,
+                ..
+            } => Some(made_for),
+            _ => None,
+        }
     }
 }
 
@@ -68,14 +102,21 @@ pub(super) fn judge(
         return Ok(Verdict::MadeFor);
     }
     if let Some(why) = prebuilt::changes_game(project) {
-        return Ok(Verdict::Exact { made_for, why });
+        let age = sdk_cache::age(&made_for, build);
+        return Ok(Verdict::Exact { made_for, why, age });
     }
     let Some(table) = table(&project.bundle.dir).filter(|table| table.made_for == made_for) else {
-        return Ok(Verdict::NoList { made_for });
+        let age = sdk_cache::age(&made_for, build);
+        return Ok(Verdict::NoList { made_for, age });
     };
     let target = surface()?;
     if let Fit::DoesNotFit(misfits) = uses::fits(&table.entries, target.as_ref()) {
-        return Ok(Verdict::DoesNotFit { made_for, misfits });
+        let age = sdk_cache::age(&made_for, build);
+        return Ok(Verdict::DoesNotFit {
+            made_for,
+            misfits,
+            age,
+        });
     }
     Ok(Verdict::Fits { made_for })
 }
@@ -189,7 +230,7 @@ pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
             "Made for {made_for}. Fits this game too.",
             &[("made_for", &made(made_for))],
         ),
-        Verdict::Exact { made_for, why } if *why == "internals" => trf(
+        Verdict::Exact { made_for, why, .. } if *why == "internals" => trf(
             "Made for {made_for} only: it uses the game's internals, so it works on exactly that build.",
             &[("made_for", &made(made_for))],
         ),
@@ -197,33 +238,42 @@ pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
             "Made for {made_for} only: it changes the game's own code, so it works on exactly that build.",
             &[("made_for", &made(made_for))],
         ),
-        Verdict::NoList { made_for } => trf(
+        Verdict::NoList { made_for, age: Age::Newer } => trf(
+            "{mod}'s package doesn't say what it uses, so it works on {made_for} only.",
+            &[("mod", name), ("made_for", &made(made_for))],
+        ),
+        Verdict::NoList { made_for, .. } => trf(
             "{mod}'s package was made by an older tool and doesn't say what it uses, so it works on {made_for} only. Its author can rebuild it with the current mod tools.",
             &[("mod", name), ("made_for", &made(made_for))],
         ),
-        Verdict::DoesNotFit { made_for, misfits } => {
+        Verdict::DoesNotFit { made_for, misfits, age } => {
+            let made_for = made(made_for);
+            let items = changes(misfits);
             let count = misfits.len().to_string();
-            if misfits.len() == 1 {
-                trf(
+            let args = [
+                ("made_for", made_for.as_str()),
+                ("build", build),
+                ("count", count.as_str()),
+                ("mod", name),
+                ("items", items.as_str()),
+            ];
+            match (age, misfits.len()) {
+                (Age::Newer, 1) => trf(
+                    "It was made for {made_for}, which is newer than {build}, the version this instance runs. One thing {mod} uses is different there: {items}.",
+                    &args,
+                ),
+                (Age::Newer, _) => trf(
+                    "It was made for {made_for}, which is newer than {build}, the version this instance runs. {count} things {mod} uses are different there: {items}.",
+                    &args,
+                ),
+                (_, 1) => trf(
                     "It was made for {made_for} and this instance runs {build}. Since then the game changed one thing that {mod} uses: {items}.",
-                    &[
-                        ("made_for", &made(made_for)),
-                        ("build", build),
-                        ("mod", name),
-                        ("items", &changes(misfits)),
-                    ],
-                )
-            } else {
-                trf(
+                    &args,
+                ),
+                (_, _) => trf(
                     "It was made for {made_for} and this instance runs {build}. Since then the game changed {count} things that {mod} uses: {items}.",
-                    &[
-                        ("made_for", &made(made_for)),
-                        ("build", build),
-                        ("count", &count),
-                        ("mod", name),
-                        ("items", &changes(misfits)),
-                    ],
-                )
+                    &args,
+                ),
             }
         }
     }
@@ -240,9 +290,14 @@ pub fn headline(name: &str, verdict: &Verdict) -> String {
     }
 }
 
-/// What the player can do about a mod the build can't use: only what a button does today (the
-/// mod's menu on the Mods page has Turn off).
-pub fn actions(name: &str) -> String {
+/// What the player can do about a mod the build can't use.
+pub fn actions(name: &str, verdict: &Verdict) -> String {
+    if let Some(made_for) = verdict.newer_build() {
+        return trf(
+            "The game will be built without {mod}, which stays installed. Update this instance to {made_for} or newer to use it: instance settings, Installation, Game version.",
+            &[("mod", name), ("made_for", &sdk_cache::known_name(made_for))],
+        );
+    }
     trf(
         "The game will be built without {mod}, which stays installed. Ask its author for an update made for this game.",
         &[("mod", name)],
@@ -326,7 +381,7 @@ pub fn refusal(name: &str, verdict: &Verdict, build: &str) -> String {
         "{}\n{}\n{}",
         headline(name, verdict),
         line(name, verdict, build),
-        actions(name)
+        actions(name, verdict)
     )
 }
 

@@ -167,7 +167,10 @@ fn a_changed_or_removed_item_it_uses_is_named() {
         None,
     );
     let target = surface(&[("fn:give", "h1-changed")]);
-    let Verdict::DoesNotFit { made_for, misfits } = judged(&dir, OTHER_BUILD, &target) else {
+    let Verdict::DoesNotFit {
+        made_for, misfits, ..
+    } = judged(&dir, OTHER_BUILD, &target)
+    else {
         panic!("a changed item fits");
     };
     assert_eq!(made_for, pin(&dir));
@@ -189,7 +192,8 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     assert_eq!(
         judged(&none, OTHER_BUILD, &target),
         Verdict::NoList {
-            made_for: pin(&none)
+            made_for: pin(&none),
+            age: Age::Unknown,
         }
     );
     // A list made for another build than the mod's pin says nothing about this one.
@@ -201,7 +205,8 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     assert_eq!(
         judged(&stale, OTHER_BUILD, &target),
         Verdict::NoList {
-            made_for: pin(&stale)
+            made_for: pin(&stale),
+            age: Age::Unknown,
         }
     );
     // A list that does not read is no list: never a panic, never "fits".
@@ -213,7 +218,8 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     assert_eq!(
         judged(&none, OTHER_BUILD, &target),
         Verdict::NoList {
-            made_for: pin(&none)
+            made_for: pin(&none),
+            age: Age::Unknown,
         }
     );
     std::fs::remove_dir_all(none).unwrap();
@@ -233,6 +239,7 @@ fn a_mod_that_changes_game_code_is_exact_whatever_its_list_says() {
         judged(&dir, OTHER_BUILD, &target),
         Verdict::Exact {
             made_for: pin(&dir),
+            age: Age::Unknown,
             why: "[[native.module]]"
         }
     );
@@ -260,8 +267,9 @@ fn at_most_five_changes_are_named_then_how_many_more() {
 #[test]
 fn every_message_names_the_mod_the_builds_and_the_worlds() {
     let made_for = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
-    let misfit = Verdict::DoesNotFit {
+    let misfit = |age| Verdict::DoesNotFit {
         made_for: made_for.clone(),
+        age,
         misfits: vec![
             Misfit {
                 id: "hook:player_logged_in".into(),
@@ -274,13 +282,13 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
         ],
     };
     let build = "nightly-2026-11-13 (afe471c)";
-    assert_eq!(
-        refusal("Greeter", &misfit, build),
-        "Greeter doesn't fit this game.\nIt was made for another Horizon version and this instance runs \
+    let expected = "Greeter doesn't fit this game.\nIt was made for another Horizon version and this instance runs \
          nightly-2026-11-13 (afe471c). Since then the game changed 2 things that Greeter uses: the hook \
          player_logged_in (changed); the method ServerHost::give_item (removed).\nThe game will be \
-         built without Greeter, which stays installed. Ask its author for an update made for this game."
-    );
+         built without Greeter, which stays installed. Ask its author for an update made for this game.";
+    for age in [Age::Older, Age::Unknown] {
+        assert_eq!(refusal("Greeter", &misfit(age), build), expected);
+    }
     let fits = Verdict::Fits {
         made_for: made_for.clone(),
     };
@@ -288,7 +296,7 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
         line("Greeter", &fits, build),
         "Made for another Horizon version. Fits this game too."
     );
-    assert!(fits.usable() && Verdict::MadeFor.usable() && !misfit.usable());
+    assert!(fits.usable() && Verdict::MadeFor.usable() && !misfit(Age::Unknown).usable());
     assert_eq!(
         worlds_at_stake(
             "Greeter",
@@ -300,6 +308,45 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
          for good."
     );
     assert!(worlds_at_stake("Greeter", build, &["Home".into()]).contains("One of your worlds"));
+}
+
+#[test]
+fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
+    let build = "the Nov 13 update";
+    let made_for = OTHER_BUILD.to_owned();
+    let age = Age::Newer;
+    let misfit = Misfit {
+        id: "hook:player_logged_in".into(),
+        change: Change::Changed,
+    };
+    for (count, expected) in [(1, "One thing Greeter uses"), (2, "2 things Greeter uses")] {
+        let verdict = Verdict::DoesNotFit {
+            made_for: made_for.clone(),
+            misfits: vec![misfit.clone(); count],
+            age,
+        };
+        let message = refusal("Greeter", &verdict, build);
+        assert!(
+            message.contains("newer than the Nov 13 update"),
+            "{message}"
+        );
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains("Update this instance"), "{message}");
+        assert!(!message.contains("Since then"), "{message}");
+        assert!(!message.contains("Ask its author"), "{message}");
+    }
+    for verdict in [
+        Verdict::Exact {
+            made_for: made_for.clone(),
+            why: "internals",
+            age,
+        },
+        Verdict::NoList { made_for, age },
+    ] {
+        let message = refusal("Greeter", &verdict, build);
+        assert!(message.contains("Update this instance"), "{message}");
+        assert!(!message.contains("author"), "{message}");
+    }
 }
 
 #[test]
@@ -315,6 +362,7 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
     );
     let misfit = Verdict::DoesNotFit {
         made_for: OTHER_BUILD.into(),
+        age: Age::Unknown,
         misfits: vec![Misfit {
             id: "hook:player_logged_in".into(),
             change: Change::Changed,
@@ -328,6 +376,7 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
     );
     let exact = Verdict::Exact {
         made_for: OTHER_BUILD.into(),
+        age: Age::Unknown,
         why: "[[native.mixin]]",
     };
     assert_eq!(short(&exact), "it changes the game's own code");

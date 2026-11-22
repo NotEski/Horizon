@@ -6,7 +6,7 @@ use super::*;
 use build_mode::ModKind;
 use horizon_launcher::native_mods::{
     self as nm,
-    fit::{self, Verdict},
+    fit::{self, Age, Verdict},
     sdk_cache::Refusal as Sdk,
     Route, Step,
 };
@@ -58,7 +58,7 @@ fn unfit(name: &str, verdict: Verdict) -> Route {
     Route::Unfit {
         headline: fit::headline(name, &verdict),
         line: fit::line(name, &verdict, BUILD),
-        actions: fit::actions(name),
+        actions: fit::actions(name, &verdict),
     }
 }
 
@@ -326,6 +326,7 @@ impl Launcher {
                         "hitbox-plus",
                         Verdict::Exact {
                             made_for: MADE_FOR.into(),
+                            age: Age::Older,
                             why: "native",
                         },
                     ),
@@ -333,6 +334,7 @@ impl Launcher {
                         "deep-tools",
                         Verdict::Exact {
                             made_for: MADE_FOR.into(),
+                            age: Age::Older,
                             why: "internals",
                         },
                     ),
@@ -340,12 +342,14 @@ impl Launcher {
                         "old-greeter",
                         Verdict::NoList {
                             made_for: MADE_FOR.into(),
+                            age: Age::Older,
                         },
                     ),
                     (
                         "night-vision",
                         Verdict::DoesNotFit {
                             made_for: MADE_FOR.into(),
+                            age: Age::Older,
                             misfits: misfits(1),
                         },
                     ),
@@ -353,6 +357,7 @@ impl Launcher {
                         "big-update",
                         Verdict::DoesNotFit {
                             made_for: MADE_FOR.into(),
+                            age: Age::Older,
                             misfits: misfits(7),
                         },
                     ),
