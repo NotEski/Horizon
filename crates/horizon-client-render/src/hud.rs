@@ -18,11 +18,11 @@ use model_reducing::{full_size_sprites, mod_namespaces, reducible_model_sprites}
 mod animate;
 #[cfg(test)]
 mod atlas_32x_tests;
-#[cfg(test)]
-mod material_name_tests;
 pub mod cit_glint;
 mod clip_corner;
 mod gui_sprite;
+#[cfg(test)]
+mod material_name_tests;
 mod menu_pictures;
 mod model_reducing;
 mod pack_text;
