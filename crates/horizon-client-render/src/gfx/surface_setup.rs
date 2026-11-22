@@ -90,14 +90,16 @@ pub(super) fn log_configured(config: &wgpu::SurfaceConfiguration, start: Option<
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .replace(key)
         != Some(key);
+    if start.is_none() && !changed {
+        return;
+    }
     let line = format!(
         "configuring the surface ({}x{} {:?}, {:?})",
         config.width, config.height, config.format, config.present_mode
     );
     match start {
         Some(lead) => startup_step(format_args!("{lead}{line}")),
-        None if changed => log::info!("Horizon renderer: {line}"),
-        None => {}
+        None => log::info!("Horizon renderer: {line}"),
     }
 }
 /// What `pick_adapter` knows of one of a backend's adapters.

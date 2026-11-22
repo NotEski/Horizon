@@ -10,8 +10,7 @@
 //! the waits for the GPU and the display that neither side counts (a submit thread's, say). A
 //! trial that didn't help is undone and not repeated for minutes of play, then for longer, then
 //! not until the next start, so a machine or a scene it doesn't suit loses a few frames' time a
-//! few times, not every half minute. A kept trial whose whole frame later stays clearly slower
-//! than before it is undone the same way.
+//! few times, not every half minute.
 //!
 //! A verdict is the medians of a window of frames (`WINDOW`), which a few slow frames (a chunk
 //! load, say) don't move. Nothing here reads the GPU or draws anything: the caller feeds it the
@@ -29,9 +28,6 @@ const KEEP_BELOW: f32 = 0.97;
 /// side that dropped while the waits grew is no faster frame. 2% is above a 240-frame median's
 /// noise.
 const FRAME_HOLDS: f32 = 1.02;
-/// A kept trial whose whole frame is over this share of the frame before it, for `STREAK`
-/// windows in a row, is undone.
-const FRAME_WORSE: f32 = 1.05;
 /// Windows of CPU-bound frames in a row before a trial.
 const STREAK: u8 = 2;
 /// Windows left out after a switch, while its effects settle.
@@ -46,7 +42,7 @@ enum State {
     Watching,
     /// On for a trial: left out `SETTLE` windows, then measured against the frame before.
     Trial,
-    /// The trial made the frame faster: on, until its frame stays clearly slower than before.
+    /// The trial made the frame faster: on from here.
     Kept,
 }
 
@@ -64,8 +60,6 @@ pub struct GpuCullingAuto {
     before: f32,
     /// The whole frame before the trial, in milliseconds.
     before_frame: f32,
-    /// Kept windows in a row whose whole frame was over `FRAME_WORSE` of `before_frame`.
-    worse: u8,
     /// Windows still left out after a switch.
     settling: u8,
     /// The frames watched so far, in milliseconds of their own time.
@@ -93,7 +87,6 @@ impl GpuCullingAuto {
             streak: 0,
             before: 0.0,
             before_frame: 0.0,
-            worse: 0,
             settling: 0,
             clock_ms: 0.0,
             retry_at_ms: 0.0,
@@ -148,18 +141,7 @@ impl GpuCullingAuto {
             return None;
         }
         match self.state {
-            State::Kept => {
-                if frame <= self.before_frame * FRAME_WORSE {
-                    self.worse = 0;
-                    return None;
-                }
-                self.worse += 1;
-                if self.worse < STREAK {
-                    return None;
-                }
-                self.worse = 0;
-                self.back_off()
-            }
+            State::Kept => None,
             State::Watching => {
                 if self.clock_ms < self.retry_at_ms {
                     return None;
@@ -182,24 +164,17 @@ impl GpuCullingAuto {
                     && frame <= self.before_frame * FRAME_HOLDS
                 {
                     self.state = State::Kept;
-                    self.worse = 0;
                     return None;
                 }
-                self.back_off()
+                self.state = State::Watching;
+                self.retry_at_ms = RETRY_AFTER_MS
+                    .get(self.rejected)
+                    .map_or(f64::INFINITY, |wait| self.clock_ms + wait);
+                self.rejected += 1;
+                self.on = false;
+                Some(false)
             }
         }
-    }
-
-    /// Off again after a trial that didn't help, or a kept one that stopped helping: the next
-    /// trial waits `RETRY_AFTER_MS`, and after a third none comes.
-    fn back_off(&mut self) -> Option<bool> {
-        self.state = State::Watching;
-        self.retry_at_ms = RETRY_AFTER_MS
-            .get(self.rejected)
-            .map_or(f64::INFINITY, |wait| self.clock_ms + wait);
-        self.rejected += 1;
-        self.on = false;
-        Some(false)
     }
 }
 
@@ -241,14 +216,9 @@ mod tests {
         assert_eq!(window(&mut auto, 3.0, 2.6), None);
         assert_eq!(auto.state(), "kept");
         assert!(auto.on());
-        // Kept stays kept through a later GPU-bound scene, and through single windows whose
-        // frame is slower than before the trial.
-        assert_eq!(window(&mut auto, 1.0, 4.0), None);
-        assert_eq!(window(&mut auto, 1.0, 8.0), None);
-        assert_eq!(window(&mut auto, 1.0, 4.0), None);
+        // Kept stays kept, even if a later scene is GPU-bound.
         assert_eq!(window(&mut auto, 1.0, 8.0), None);
         assert!(auto.on());
-        assert_eq!(auto.state(), "kept");
     }
 
     /// A trial that lowers the CPU's time but lengthens the frame (its waits grew, which
@@ -270,62 +240,6 @@ mod tests {
         timed(&mut auto, 1.8, 1.0, 2.0);
         assert_eq!(timed(&mut auto, 0.9, 1.0, 2.03), None);
         assert_eq!(auto.state(), "kept");
-    }
-
-    /// A kept trial whose frame stays clearly slower than before it, two windows running, is
-    /// undone and waits as a rejected one does; one slow window alone undoes nothing.
-    #[test]
-    fn a_kept_trial_whose_frame_regresses_is_undone_and_waits() {
-        let mut auto = GpuCullingAuto::new();
-        timed(&mut auto, 5.0, 2.0, 5.0);
-        assert_eq!(timed(&mut auto, 5.0, 2.0, 5.0), Some(true));
-        timed(&mut auto, 5.0, 2.0, 5.0);
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 3.0), None);
-        assert_eq!(auto.state(), "kept");
-        // 5.2 ms is within 5% of 5.0: not clearly slower.
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 5.2), None);
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 5.2), None);
-        // A slow window, a good one, a slow one: not two in a row.
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 6.0), None);
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 3.0), None);
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 6.0), None);
-        assert!(auto.on());
-        assert_eq!(timed(&mut auto, 3.0, 2.0, 6.0), Some(false));
-        assert!(!auto.on());
-        assert_eq!(auto.state(), "watching");
-        // CPU-bound again at once, and left alone for 5 minutes of frames: windows of 240
-        // frames of 6 ms are 1.44 s, 5 minutes some 208 of them.
-        let mut waited = 0;
-        while timed(&mut auto, 6.0, 2.0, 6.0).is_none() {
-            waited += 1;
-            assert!(!auto.on());
-        }
-        assert!((207..=211).contains(&waited), "{waited}");
-    }
-
-    /// Undone and rejected trials share one budget: after three in all Auto doesn't try again
-    /// until the next start, however CPU-bound the frames.
-    #[test]
-    fn undone_and_rejected_trials_do_not_flap() {
-        let mut auto = GpuCullingAuto::new();
-        let keep_then_undo = |auto: &mut GpuCullingAuto| {
-            while timed(auto, 5.0, 2.0, 5.0).is_none() {}
-            assert!(auto.on());
-            timed(auto, 5.0, 2.0, 5.0);
-            assert_eq!(timed(auto, 3.0, 2.0, 3.0), None);
-            assert_eq!(auto.state(), "kept");
-            assert_eq!(timed(auto, 3.0, 2.0, 6.0), None);
-            assert_eq!(timed(auto, 3.0, 2.0, 6.0), Some(false));
-        };
-        keep_then_undo(&mut auto);
-        keep_then_undo(&mut auto);
-        while timed(&mut auto, 5.0, 2.0, 5.0).is_none() {}
-        timed(&mut auto, 5.0, 2.0, 5.0);
-        assert_eq!(timed(&mut auto, 2.5, 5.4, 5.4), Some(false));
-        for _ in 0..5000 {
-            assert_eq!(timed(&mut auto, 5.0, 2.0, 5.0), None);
-        }
-        assert!(!auto.on());
     }
 
     /// Where it didn't help, it is undone, and not tried again for 5 minutes, then 20, then
