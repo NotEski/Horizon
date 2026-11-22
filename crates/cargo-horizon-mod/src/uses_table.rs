@@ -109,6 +109,11 @@ pub(crate) fn compatibility_hint(
     if !native::has_mod_api_dependency(&cargo) {
         return Some("Nightly compatibility: unavailable (Cargo.toml is missing a [dependencies] entry for horizon-mod-api).".into());
     }
+    if native::all_dependencies(&cargo)
+        .any(|(key, value)| native::check_sdk_dependency(key, value).is_err())
+    {
+        return Some("Nightly compatibility: unavailable (Cargo.toml must use pinned SDK paths under .horizon/sdk/api/crates).".into());
+    }
     Some("Nightly compatibility: portable. Carries forward automatically across Nightlies while the API items it uses stay unchanged. No daily rebuild needed.".into())
 }
 
@@ -240,6 +245,29 @@ mod tests {
                 .unwrap()
                 .starts_with("Nightly compatibility: portable.")
         );
+    }
+
+    #[test]
+    fn native_mod_with_uses_requires_pinned_sdk_sources() {
+        let manifest = native_manifest("", "");
+        let uses = Uses { items: vec![] }.table(PIN).to_json();
+        let points = [
+            API_CARGO,
+            b"\n[target.'cfg(unix)'.build-dependencies]\npoints = { package = 'horizon-mod-points', version = '1' }",
+        ]
+        .concat();
+        for cargo in [
+            b"[dependencies]\nhorizon-mod-api = '1'".as_slice(),
+            b"[dependencies]\nhorizon-mod-api = { path = '../horizon-mod-api' }",
+            points.as_slice(),
+        ] {
+            assert_eq!(
+                compatibility_hint(&manifest, Some(cargo), Ok(Some(uses.as_bytes()))).as_deref(),
+                Some(
+                    "Nightly compatibility: unavailable (Cargo.toml must use pinned SDK paths under .horizon/sdk/api/crates)."
+                )
+            );
+        }
     }
 
     #[test]
