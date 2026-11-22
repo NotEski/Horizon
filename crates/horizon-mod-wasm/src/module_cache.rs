@@ -1,11 +1,19 @@
 //! Persistent, account-trusted Wasmtime artifacts. Only the game supplies this root.
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wasmtime::{Engine, Module};
+
+#[cfg(windows)]
+#[path = "module_cache_windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::{create_temporary, prepare_folder, trusted_entry};
 
 /// The budget for current-engine entries: 1 GiB holds 30 copies of the largest measured
 /// `.cwasm` (34,039,320 bytes, from a 12.5 MB wasm module) plus headroom. 30 modules is
@@ -59,37 +67,26 @@ impl std::error::Error for CompileUnavailable {}
 
 impl ModuleCache {
     /// Hits are mapped by `Module::deserialize_open_file`, as in `deserialize_file`.
-    /// Unix checks folder ownership and write permissions without following a symlink.
-    /// Each opened entry must be regular, owned by this user, not group/other writable,
-    /// and have exactly one link. Windows caching is disabled until owner, DACL and
-    /// inheritance trust can be established for folders and opened entries (arismoko/horizon#2901).
+    /// Unix checks ownership and mode bits. Windows checks owners, DACLs and local
+    /// ACL-enforcing volumes. Both check each opened entry and refuse linked files.
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self::new_for_platform(root, cfg!(windows))
+        Self::new_with_limit(root, LIMIT)
     }
 
-    fn new_for_platform(root: PathBuf, windows: bool) -> Self {
-        Self::new_with_limit(root, windows, LIMIT)
-    }
-
-    pub(crate) fn new_with_limit(root: PathBuf, windows: bool, limit: u64) -> Self {
-        Self::prepare(root, windows, Some(limit))
+    fn new_with_limit(root: PathBuf, limit: u64) -> Self {
+        Self::prepare(root, Some(limit))
     }
 
     /// Child preparation must preserve live parent inputs and cache entries.
+    #[cfg(unix)]
     pub(super) fn for_child(root: PathBuf) -> Self {
-        Self::prepare(root, cfg!(windows), None)
+        Self::prepare(root, None)
     }
 
-    fn prepare(root: PathBuf, windows: bool, limit: Option<u64>) -> Self {
-        let disabled = if windows {
-            Err(io::Error::other(
-                "Windows owner/DACL/inheritance trust is not verified; compiling wasm",
-            ))
-        } else {
-            prepare_folder(&root)
-        }
-        .err()
-        .map(|why| format!("folder {}: {why}", root.display()));
+    fn prepare(root: PathBuf, limit: Option<u64>) -> Self {
+        let disabled = prepare_folder(&root)
+            .err()
+            .map(|why| format!("folder {}: {why}", root.display()));
         if let Some(limit) = limit.filter(|_| disabled.is_none()) {
             remove_stale_temporaries(&root);
             match crate::runtime::engine() {
@@ -191,7 +188,6 @@ impl ModuleCache {
                 }
                 .into());
             }
-            // Only a bounded child compile reports why caching is off; Windows has none (arismoko/horizon#2901).
             #[cfg(not(unix))]
             let _ = why;
             return Module::new(engine, bytes).map(|module| (module, Source::Compiled));
@@ -200,7 +196,6 @@ impl ModuleCache {
         if let Some(module) = self.load_cached(engine, &path) {
             return Ok((module, Source::Cached));
         }
-        // Windows caching is disabled before this point (arismoko/horizon#2901).
         #[cfg(not(unix))]
         let _ = child;
         #[cfg(unix)]
@@ -252,15 +247,12 @@ impl ModuleCache {
     fn load_cached(&self, engine: &Engine, path: &Path) -> Option<Module> {
         match trusted_entry(path) {
             Ok(file) => {
-                // SAFETY: the account is the trust boundary. Unix folder and entry are owned
-                // by this user and not group/other writable. We verify the opened handle,
-                // not the path: a directory swap can only present another user's file
-                // (refused), or this account's trusted file. Artifacts are produced by
-                // Module::serialize for this engine; Wasmtime checks header/compatibility.
-                // A mapped entry must remain unchanged for the Module lifetime. Writers
-                // only temp-and-rename (including corrupt-entry recovery), giving a new
-                // inode and preserving every live mapping; they never rewrite in place.
-                // Unix also rejects hard links; Windows never reaches this path.
+                // SAFETY: the opened regular file has one link and can only be written
+                // by the account's trust boundary (also SYSTEM and Administrators on
+                // Windows). Checking the same handle makes path replacement immaterial.
+                // Windows also excludes concurrent write opens. Cache writers serialize
+                // for this engine into private temporaries and replace entries by rename,
+                // leaving live mappings intact. Wasmtime checks format and compatibility.
                 match unsafe { Module::deserialize_open_file(engine, file) } {
                     Ok(module) => return Some(module),
                     Err(why) => self.warn_once(path, &why),
@@ -290,14 +282,7 @@ impl ModuleCache {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&temporary) {
+            match create_temporary(&temporary) {
                 Ok(file) => break (temporary, file),
                 Err(why) if why.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(why) => return Err(why.into()),
@@ -310,7 +295,7 @@ impl ModuleCache {
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             file.write_all(&bytes)?;
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             if std::env::var("HORIZON_COMPILER_MODE").as_deref() == Ok("midwrite") {
                 assert!(!path.exists());
                 // Let the parent kill a writer with an uncommitted artifact on disk.
@@ -444,6 +429,19 @@ fn enforce_size_limit(root: &Path, current_engine: &str, limit: u64) {
     }
 }
 
+#[cfg(not(windows))]
+fn create_temporary(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(not(windows))]
 fn prepare_folder(root: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -485,21 +483,10 @@ fn prepare_folder(root: &Path) -> io::Result<()> {
         return Err(io::Error::other("not a directory"));
     }
     check_permissions(&metadata)?;
-    #[cfg(windows)]
-    {
-        let canonical = root.canonicalize()?;
-        let under_profile = ["LOCALAPPDATA", "USERPROFILE"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .filter_map(|path| PathBuf::from(path).canonicalize().ok())
-            .any(|profile| canonical.starts_with(profile));
-        if !under_profile {
-            return Err(io::Error::other("outside the user's profile"));
-        }
-    }
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn trusted_entry(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -509,14 +496,6 @@ fn trusted_entry(path: &Path) -> io::Result<File> {
         options.custom_flags(
             (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
         );
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT; FILE_GENERIC_READ | FILE_GENERIC_EXECUTE.
-        options
-            .custom_flags(0x00200000)
-            .access_mode(0x00120089 | 0x001200a0);
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -534,6 +513,7 @@ fn trusted_entry(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(not(windows))]
 fn check_permissions(metadata: &fs::Metadata) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -544,14 +524,7 @@ fn check_permissions(metadata: &fs::Metadata) -> io::Result<()> {
             ));
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other("reparse point"));
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = metadata;
         return Err(io::Error::other(
@@ -562,13 +535,9 @@ fn check_permissions(metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 #[path = "module_cache_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "module_cache_gate_tests.rs"]
-mod gate_tests;
 
 #[cfg(unix)]
 pub(crate) fn production_command(input: &Path, key: &str) -> std::process::Command {

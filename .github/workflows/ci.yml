@@ -760,6 +760,8 @@ jobs:
           path: dist/horizon-windows-x64
           if-no-files-found: error
           retention-days: 3
+      - name: Test the Windows Wasm module cache
+        run: cargo test --locked -p horizon-mod-wasm --lib module_cache
       - name: Test the launcher in a scratch home
         working-directory: launcher
         env:
