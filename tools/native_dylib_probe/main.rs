@@ -57,6 +57,6 @@ fn main() {
     }
     assert_eq!(probe_shared::STATE.load(Ordering::SeqCst), 2);
     println!(
-        "PASS: two independently loaded mods share game API, points, TLS and dependency state; cross-image allocation/drop completed"
+        "PASS: two independently loaded mods share game API, TLS and dependency state; cross-image allocation/drop completed"
     );
 }
