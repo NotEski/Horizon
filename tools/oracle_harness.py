@@ -25,23 +25,39 @@ def run_logged(command, build, name, timeout=900, **kwargs):
             runner([str(c) for c in command], cwd=lab.ROOT, check=True, timeout=timeout,
                    stdout=log, stderr=subprocess.STDOUT, **kwargs)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            # Cargo's output only: a Java oracle's or the game's log can hold vanilla game data, which never goes
-            # into the public artifact.
-            if Path(command[0]).name in ('cargo', 'cargo.exe'):
-                log.flush()
-                print_log_tail(path)
+            if compile_only(command):
+                try:
+                    log.flush()
+                    print_log_tail(path)
+                except Exception:  # the report is best effort: the caller gets the command's own error
+                    pass
             raise
 
 
+def compile_only(command):
+    """A cargo command that only compiles (`cargo build`, `cargo test --no-run`): its log holds Cargo's and the
+    compiler's messages about Horizon's own code. Anything that runs a program (a test run, a Java oracle, the game)
+    can print vanilla game data, which never goes into the public artifact, so its log is never shown."""
+    words = [str(word) for word in command]
+    if not words or Path(words[0]).name not in ('cargo', 'cargo.exe') or len(words) < 2:
+        return False
+    words = words[:words.index('--')] if '--' in words else words
+    return words[1] == 'build' or (words[1] == 'test' and '--no-run' in words)
+
+
+LOG_TAIL_BYTES = 256 << 10  # of the log read
+LOG_LINE_CHARS = 400  # per line shown
+
+
 def print_log_tail(path, lines=40):
-    """The end of a failed cargo command's log, on stderr: only the harness's own output reaches the parity run's
+    """The end of a failed compile's log, on stderr: only the harness's own output reaches the parity run's
     artifact, so a failed build otherwise shows just its exit code. Cargo's JSON messages print as the text it
-    would have shown (their `rendered` field), other JSON lines not at all."""
+    would have shown (an error's `rendered` field), other JSON lines not at all. The checkout and home folder
+    show as <checkout> and ~."""
+    with path.open('rb') as file:
+        file.seek(max(0, file.seek(0, os.SEEK_END) - LOG_TAIL_BYTES))
+        text = file.read().decode('utf-8', errors='replace')
     shown = []
-    try:
-        text = path.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return
     for line in text.splitlines():
         if line.startswith('{'):
             try:
@@ -49,15 +65,23 @@ def print_log_tail(path, lines=40):
             except ValueError:
                 shown.append(line)
                 continue
-            rendered = (message.get('message') or {}).get('rendered') if isinstance(message, dict) else None
-            if rendered and message.get('message', {}).get('level') in ('error', 'error: internal compiler error'):
-                shown.extend(rendered.rstrip().splitlines())
+            inner = message.get('message') if isinstance(message, dict) else None
+            if isinstance(inner, dict) and inner.get('level') in ('error', 'error: internal compiler error') \
+                    and isinstance(inner.get('rendered'), str):
+                shown.extend(inner['rendered'].rstrip().splitlines())
             continue
         shown.append(line)
-    tail = shown[-lines:]
+    tail = [redact(line)[:LOG_LINE_CHARS] for line in shown[-lines:]]
     if tail:
         print(f'--- last {len(tail)} lines of {path.name} ---', file=sys.stderr)
         print('\n'.join(tail), file=sys.stderr, flush=True)
+
+
+def redact(line):
+    for folder, name in ((str(lab.ROOT), '<checkout>'), (str(Path.home()), '~')):
+        if len(folder) > 1:
+            line = line.replace(folder, name)
+    return line
 
 
 def compile_oracle(build, oracle_name, jars, libraries, java_major):
