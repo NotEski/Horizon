@@ -518,18 +518,30 @@ fn unwrapped_game_holds_its_resources() {
 #[test]
 fn command_without_snapshot_reads_resources_from_its_own_words() {
     let root = tempfile::tempdir().unwrap();
+    let resources = root.path().join("resources");
+    fs::create_dir_all(&resources).unwrap();
     let mut native = Command::new(root.path().join("client"));
     native
         .arg("--resources")
-        .arg(root.path().join("resources"))
+        .arg(&resources)
         .current_dir(root.path());
-    assert_eq!(
-        argument_paths(&native).unwrap(),
-        [root.path().join("resources")]
-    );
+    assert_eq!(argument_paths(&native).unwrap(), [resources]);
     let mut tool = Command::new(root.path().join("tool"));
     tool.args(["--odd"]).current_dir(root.path());
     assert!(argument_paths(&tool).unwrap().is_empty());
+}
+
+/// A `--resources` word that names no folder never blocks the command: the scan is only a hint,
+/// and `shared` would otherwise fail to canonicalize it.
+#[test]
+fn a_resources_word_that_names_no_folder_does_not_block_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut tool = Command::new("some-tool");
+    tool.args(["--resources", "not-created"]).current_dir(&home);
+    assert!(argument_paths(&tool).unwrap().is_empty());
+    shared(&tool).unwrap();
 }
 
 /// A Java instance's command with an odd number of words, as `backend::java_game` builds it:

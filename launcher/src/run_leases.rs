@@ -208,6 +208,7 @@ fn argument_paths(command: &Command) -> std::io::Result<Vec<std::path::PathBuf>>
             .windows(2)
             .filter(|pair| pair[0] == "--resources")
             .map(|pair| cwd.join(pair[1]))
+            .filter(|path| path.is_dir())
             .collect()
     };
     // Only Horizon's own game ([`mark`]ed) has the engine's argument grammar. A Java instance's
@@ -223,7 +224,7 @@ fn argument_paths(command: &Command) -> std::io::Result<Vec<std::path::PathBuf>>
     let mut paths = vec![selection.context.game_dir, selection.context.home];
     // A wrapper can read another version's data (`wrapper --resources <B> -- game…`): hold
     // every folder its words name too.
-    paths.extend(resources().into_iter().filter(|path| path.is_dir()));
+    paths.extend(resources());
     paths.extend(
         selection
             .rest
