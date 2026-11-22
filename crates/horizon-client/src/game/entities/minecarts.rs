@@ -3029,7 +3029,8 @@ mod container_drop_tests {
         game.cart_fire_tick(1, 0);
         assert_eq!(game.carts[0].damage, 0.0);
         // In the fire only right after the move: one application hurts.
-        game.carts[0].fire_move_at = Some(Vec3::new(8.5, 64.0, 8.5));
+        game.carts
+            .update(0, |c| c.fire_move_at = Some(Vec3::new(8.5, 64.0, 8.5)));
         game.cart_fire_tick(1, 0);
         assert_eq!(game.carts[0].damage, 10.0);
         assert!(game.carts[0].fire_move_at.is_none());

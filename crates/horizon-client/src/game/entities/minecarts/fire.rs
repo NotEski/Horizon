@@ -17,7 +17,11 @@ impl Game<'_> {
         };
         let e = f64::from(1.0e-5_f32);
         let end = self.carts[i].position;
-        let mut spots: Vec<Vec3> = self.carts[i].fire_move_at.take().into_iter().collect();
+        let mut spots: Vec<Vec3> = self
+            .carts
+            .update(i, |c| c.fire_move_at.take())
+            .into_iter()
+            .collect();
         spots.push(end);
         let mut damages = Vec::new();
         for spot in spots {
