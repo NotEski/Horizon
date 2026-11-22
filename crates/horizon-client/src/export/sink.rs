@@ -5,6 +5,8 @@ use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub trait FrameSink: Send {
     /// Write one packed RGB8 frame. Returns bytes written to the file or pipe.
     fn write(&mut self, index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64>;
@@ -64,6 +66,7 @@ impl EncoderPipe {
         fps: (u32, u32),
         timeout: Duration,
     ) -> io::Result<Self> {
+        config.verify_fd_output(ENCODER_PROBE_TIMEOUT)?;
         let output = folder.create_new(&format!("video.{}", config.container))?;
         let log = folder.create_new("encoder.log")?;
         let muxer = match config.container {
@@ -181,19 +184,34 @@ mod tests {
     use crate::export::Writer;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::thread;
+    use std::time::Instant;
+
+    const SUPPORTS_FD: &str = "printf 'Input:\n  file\nOutput:\n  fd\n'";
+
+    fn encoder_fixture(game: &Path, probe: &str, encode: &str, options: &str) -> EncoderConfig {
+        let script = game.join("test-encoder");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nif [ \"$1\" = -protocols ]; then\n{probe}\nexit 0\nfi\n{encode}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            game.join("horizon-export.txt"),
+            format!("encoder=test-encoder\n{options}"),
+        )
+        .unwrap();
+        EncoderConfig::load(game, false).unwrap()
+    }
 
     #[test]
     #[ignore = "daily"]
     fn encoder_early_exit_reports_status_from_write_and_finish() {
         let game = tempfile::tempdir().unwrap();
-        fs::write(
-            game.path().join("horizon-export.txt"),
-            "encoder=/bin/false\n",
-        )
-        .unwrap();
-        let config = EncoderConfig::load(game.path(), false).unwrap();
+        let config = encoder_fixture(game.path(), SUPPORTS_FD, "exit 1", "");
         let folder = ExportFolder::create(game.path(), "write").unwrap();
         let size = [1024, 1024];
         let mut pipe = EncoderPipe::spawn(&folder, &config, size, (60, 1)).unwrap();
@@ -211,24 +229,15 @@ mod tests {
     #[ignore = "daily"]
     fn slow_encoder_applies_backpressure_and_receives_frames_in_order() {
         let game = tempfile::tempdir().unwrap();
-        let script = game.path().join("test-encoder");
         // The gate keeps the pipe full until the submitter has filled two queue slots.
-        fs::write(
-            &script,
-            r#"#!/bin/sh
-printf '%s\n' "$@" >&2
+        let config = encoder_fixture(
+            game.path(),
+            SUPPORTS_FD,
+            r#"printf '%s\n' "$@" >&2
 while [ ! -f "${0%/*}/read-now" ]; do sleep .01; done
-exec cat
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(
-            game.path().join("horizon-export.txt"),
-            "encoder=test-encoder\nencoder_args=-metadata 'title=one take'\ncontainer=mkv\n",
-        )
-        .unwrap();
-        let config = EncoderConfig::load(game.path(), false).unwrap();
+exec cat"#,
+            "encoder_args=-metadata 'title=one take'\ncontainer=mkv\n",
+        );
         let folder = ExportFolder::create(game.path(), "take").unwrap();
         let size = [1024, 1024];
         let frame_bytes = 1024 * 1024 * 3;
@@ -275,15 +284,7 @@ exec cat
     #[ignore = "daily"]
     fn a_stalled_encoder_releases_submission_and_shutdown_with_a_timeout() {
         let game = tempfile::tempdir().unwrap();
-        let script = game.path().join("test-encoder");
-        fs::write(&script, "#!/bin/sh\nsleep 10\nexit 0\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(
-            game.path().join("horizon-export.txt"),
-            "encoder=test-encoder\n",
-        )
-        .unwrap();
-        let config = EncoderConfig::load(game.path(), false).unwrap();
+        let config = encoder_fixture(game.path(), SUPPORTS_FD, "sleep 10\nexit 0", "");
         let folder = ExportFolder::create(game.path(), "take").unwrap();
         let size = [1024, 1024];
         let pipe = EncoderPipe::spawn_with_timeout(
@@ -306,5 +307,38 @@ exec cat
         worker.join().unwrap();
         assert_eq!(write_error.unwrap().kind(), io::ErrorKind::TimedOut);
         assert_eq!(finish.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn missing_fd_output_leaves_the_export_directory_empty() {
+        let game = tempfile::tempdir().unwrap();
+        let config = encoder_fixture(
+            game.path(),
+            "printf 'Input:\n  fd\nOutput:\n  pipe\n'",
+            "exit 1",
+            "",
+        );
+        let folder = ExportFolder::create(game.path(), "unsupported").unwrap();
+        let error = EncoderPipe::spawn(&folder, &config, [16, 16], (60, 1))
+            .err()
+            .expect("input-only fd support is insufficient");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("fd: output protocol"));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn protocol_probe_times_out_when_a_helper_keeps_stdout_open() {
+        let game = tempfile::tempdir().unwrap();
+        let config = encoder_fixture(game.path(), "sleep 10 &", "exit 1", "");
+        let started = Instant::now();
+        let error = config
+            .verify_fd_output(Duration::from_millis(500))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("fd: output protocol"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

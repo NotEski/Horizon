@@ -1,8 +1,11 @@
-use std::io;
-use std::process::{Child, ChildStdin, Command, ExitStatus};
+use std::io::{self, Read as _};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
 enum Phase {
@@ -46,16 +49,8 @@ pub(super) struct EncoderChild {
 }
 
 impl EncoderChild {
-    pub(super) fn spawn(mut command: Command, timeout: Duration) -> io::Result<(Self, ChildStdin)> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
-        let mut child = ReapChild {
-            child: command.spawn()?,
-            reaped: false,
-        };
+    pub(super) fn spawn(command: Command, timeout: Duration) -> io::Result<(Self, ChildStdin)> {
+        let mut child = ReapChild::spawn(command)?;
         let stdin = child.child.stdin.take().expect("encoder stdin is piped");
         let watch = Arc::new(Watch {
             phase: Mutex::new(Phase::Idle),
@@ -108,13 +103,102 @@ impl Drop for EncoderChild {
     }
 }
 
+/// Read a short protocol listing under a single deadline for both output and exit.
+pub(super) fn probe_output(mut command: Command, timeout: Duration) -> io::Result<Vec<u8>> {
+    const MAX_OUTPUT: u64 = 64 * 1024;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let deadline = Instant::now() + timeout;
+    let mut child = ReapChild::spawn(command)?;
+    let stdout = child.child.stdout.take().expect("probe stdout is piped");
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("export-encoder-probe".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stdout
+                .take(MAX_OUTPUT + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            let _ = sender.send(result);
+        })?;
+
+    // Read before reaping the leader so a helper holding stdout open is still
+    // covered by the process-tree cleanup on timeout.
+    let bytes = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|err| match err {
+            RecvTimeoutError::Timeout => probe_timeout(),
+            RecvTimeoutError::Disconnected => io::Error::other("encoder protocol reader stopped"),
+        })??;
+    if bytes.len() as u64 > MAX_OUTPUT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoder protocol listing is too large",
+        ));
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(bytes)
+            } else {
+                Err(io::Error::other(format!(
+                    "encoder protocol probe failed ({status})"
+                )))
+            };
+        }
+        let wait = time_left(deadline).ok_or_else(probe_timeout)?;
+        thread::sleep(wait.min(EXIT_POLL_INTERVAL));
+    }
+}
+
+fn probe_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "encoder protocol probe timed out")
+}
+
 struct ReapChild {
     child: Child,
     reaped: bool,
+    #[cfg(windows)]
+    job: Option<horizon_threads::process_job::ProcessJob>,
+}
+
+impl ReapChild {
+    fn spawn(command: Command) -> io::Result<Self> {
+        #[cfg(windows)]
+        let (child, job) = horizon_threads::process_job::ProcessJob::spawn(command)?;
+        #[cfg(not(windows))]
+        let child = {
+            let mut command = command;
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                command.process_group(0);
+            }
+            command.spawn()?
+        };
+        Ok(Self {
+            child,
+            reaped: false,
+            #[cfg(windows)]
+            job: Some(job),
+        })
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.reaped = status.is_some();
+        Ok(status)
+    }
 }
 
 impl Drop for ReapChild {
     fn drop(&mut self) {
+        // Close the job before waiting for the leader and even if it already exited.
+        #[cfg(windows)]
+        drop(self.job.take());
         if self.reaped {
             return;
         }
@@ -148,11 +232,8 @@ fn supervise(mut child: ReapChild, watch: &Watch) -> io::Result<ExitStatus> {
                 wait
             }
             Phase::Closing(deadline) => {
-                match child.child.try_wait() {
-                    Ok(Some(status)) => {
-                        child.reaped = true;
-                        break Ok(status);
-                    }
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
                     Err(err) => break Err(err),
                     Ok(None) => {}
                 }
@@ -162,7 +243,7 @@ fn supervise(mut child: ReapChild, watch: &Watch) -> io::Result<ExitStatus> {
                         "encoder did not exit after stdin closed",
                     ));
                 };
-                wait.min(Duration::from_millis(10))
+                wait.min(EXIT_POLL_INTERVAL)
             }
             Phase::Cancelled => break Err(io::ErrorKind::Interrupted.into()),
             Phase::Done => unreachable!(),

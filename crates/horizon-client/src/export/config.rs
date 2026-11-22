@@ -1,9 +1,12 @@
+use super::process::probe_output;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 const CONFIG_FILE: &str = "horizon-export.txt";
 
@@ -49,6 +52,25 @@ impl EncoderConfig {
     pub fn load(game_dir: &Path, allow_path_fallback: bool) -> Result<Self, ConfigError> {
         let path = allow_path_fallback.then(|| env::var_os("PATH")).flatten();
         Self::load_with_path(game_dir, path.as_deref())
+    }
+
+    /// Check the binary at the resolved path before creating export files.
+    pub(super) fn verify_fd_output(&self, timeout: Duration) -> io::Result<()> {
+        let mut command = Command::new(&self.program);
+        command.arg("-protocols");
+        let stdout = probe_output(command, timeout).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("could not verify encoder fd: output protocol: {err}"),
+            )
+        })?;
+        if !supports_fd_output(&String::from_utf8_lossy(&stdout)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "encoder does not support the fd: output protocol",
+            ));
+        }
+        Ok(())
     }
 
     fn load_with_path(game_dir: &Path, search_path: Option<&OsStr>) -> Result<Self, ConfigError> {
@@ -101,6 +123,16 @@ impl EncoderConfig {
     }
 }
 
+fn supports_fd_output(protocols: &str) -> bool {
+    protocols
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "Output:")
+        .skip(1)
+        .take_while(|line| !line.ends_with(':'))
+        .any(|line| line == "fd")
+}
+
 fn find_ffmpeg(path: &OsStr) -> Option<PathBuf> {
     let executable = if cfg!(windows) {
         "ffmpeg.exe"
@@ -133,6 +165,14 @@ fn resolve(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+#[cfg(test)]
+#[test]
+fn requires_fd_in_output_protocols() {
+    assert!(supports_fd_output("Input:\n  file\nOutput:\n  fd\n"));
+    assert!(!supports_fd_output("Input:\n  fd\nOutput:\n  pipe\n"));
+    assert!(!supports_fd_output("Output:\n  fds\nInput:\n  fd\n"));
 }
 
 #[cfg(all(test, unix))]
