@@ -10121,32 +10121,38 @@ impl Game<'_> {
                             return Ok(());
                         }
                     };
-                    let elapsed = step
-                        .as_ref()
-                        .map_or(if exporting { Duration::ZERO } else { wall }, |step| {
-                            step.real
-                        });
-                    self.frame_ticks = elapsed.as_secs_f32() * 20.0;
-                    self.upload_pace.frame(elapsed);
-                    self.studio_fly(elapsed);
-                    // Arrow-key camera controls belong to gameplay; chat and
-                    // other screens use the same keys for their own navigation.
-                    if self.screen == Screen::Playing
-                        && self.title.is_none()
-                        && self.sign_edit.is_none()
-                        && self.book.is_none()
-                        && !self.dialog_open()
-                    {
-                        let turn = |k| f32::from(u8::from(self.keys.raw(&k)));
-                        let secs = elapsed.as_secs_f32().min(0.1);
-                        let yaw = (turn(KeyCode::ArrowRight) - turn(KeyCode::ArrowLeft)) * 90.0;
-                        let pitch = (turn(KeyCode::ArrowDown) - turn(KeyCode::ArrowUp)) * 90.0;
-                        if yaw != 0.0 || pitch != 0.0 {
-                            // 90 degrees a second, as `Entity.turn` degrees.
-                            self.turn_player(
-                                f64::from(yaw * secs / 0.15),
-                                f64::from(pitch * secs / 0.15),
-                            );
+                    let elapsed = step.as_ref().map_or_else(
+                        || {
+                            self.export
+                                .as_ref()
+                                .map_or(wall, export::Session::frame_elapsed)
+                        },
+                        |step| step.real,
+                    );
+                    let advance_frame = !exporting || step.is_some();
+                    if advance_frame {
+                        self.frame_ticks = elapsed.as_secs_f32() * 20.0;
+                        self.upload_pace.frame(elapsed);
+                        self.studio_fly(elapsed);
+                        // Arrow-key camera controls belong to gameplay; chat and
+                        // other screens use the same keys for their own navigation.
+                        if self.screen == Screen::Playing
+                            && self.title.is_none()
+                            && self.sign_edit.is_none()
+                            && self.book.is_none()
+                            && !self.dialog_open()
+                        {
+                            let turn = |k| f32::from(u8::from(self.keys.raw(&k)));
+                            let secs = elapsed.as_secs_f32().min(0.1);
+                            let yaw = (turn(KeyCode::ArrowRight) - turn(KeyCode::ArrowLeft)) * 90.0;
+                            let pitch = (turn(KeyCode::ArrowDown) - turn(KeyCode::ArrowUp)) * 90.0;
+                            if yaw != 0.0 || pitch != 0.0 {
+                                // 90 degrees a second, as `Entity.turn` degrees.
+                                self.turn_player(
+                                    f64::from(yaw * secs / 0.15),
+                                    f64::from(pitch * secs / 0.15),
+                                );
+                            }
                         }
                     }
                     if self.title.is_none() {
@@ -10170,20 +10176,26 @@ impl Game<'_> {
                         self.end_export("failed", Some(error.to_string()));
                         return Ok(());
                     }
-                    self.extras_frame(elapsed);
-                    self.extras_retry()?;
-                    self.apply_mouse_look();
-                    self.input_look(elapsed.as_secs_f32());
-                    self.advance_flight();
-                    self.tick_world_icon();
+                    if !exporting {
+                        self.extras_frame(elapsed);
+                    }
+                    if advance_frame {
+                        self.extras_retry()?;
+                        self.apply_mouse_look();
+                        self.input_look(elapsed.as_secs_f32());
+                        self.advance_flight();
+                        self.tick_world_icon();
+                    }
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
-                    let rendered = if exporting && self.export.is_some() {
-                        self.export_draw(elapsed)
+                    let rendered = if exporting {
+                        self.export.is_some() && self.export_draw()
                     } else {
                         self.render_and_flip(elapsed)?
                     };
-                    self.native_frame_end()?;
+                    if !exporting || rendered {
+                        self.native_frame_end()?;
+                    }
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.
                     let frame_spans = if horizon_client::spans::recording_here() {

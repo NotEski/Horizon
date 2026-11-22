@@ -572,9 +572,6 @@ impl Game<'_> {
             .driver
             .as_ref()
             .is_some_and(|replay| replay.is_paused());
-        if self.player_model.is_none() {
-            self.tick_player_model();
-        }
         if !paused {
             let speed = self
                 .replay
@@ -589,6 +586,10 @@ impl Game<'_> {
             }
         } else if let Some(m) = self.player_model.as_mut() {
             m.previous_limb_speed = m.limb_speed;
+        }
+        // A replay can draw before its first 20 Hz model tick is due.
+        if self.player_model.is_none() {
+            self.tick_player_model();
         }
         self.studio_replay_advanced();
         self.announce_replay_advance();
@@ -613,7 +614,12 @@ impl Game<'_> {
 
     pub(super) fn tick_replay_player_model(&mut self) {
         if self.player_model.is_none() {
+            // Initialization already updates the pose, walk animation and age.
             self.tick_player_model();
+            if let Some(player) = &self.player {
+                self.previous_position = player.position;
+            }
+            return;
         }
         if let Some(player) = &self.player {
             let current_pos = player.position;

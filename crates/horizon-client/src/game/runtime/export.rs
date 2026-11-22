@@ -122,6 +122,13 @@ impl Requests {
     fn captured(&mut self) {
         self.remaining = self.remaining.saturating_sub(1);
     }
+
+    fn check_command(&self, words: &[&str]) -> Result<()> {
+        if words.first() == Some(&"pause") || (!self.hold && !allowed_while_running(words)) {
+            return Err("an export is running; wait for it or use export stop".into());
+        }
+        Ok(())
+    }
 }
 
 fn allowed_while_running(words: &[&str]) -> bool {
@@ -142,6 +149,9 @@ fn allowed_while_running(words: &[&str]) -> bool {
                 | "input-log"
                 | "memory"
                 | "worlds"
+                | "servers"
+                | "options-get"
+                | "effects"
                 | "ui"
                 | "block"
                 | "getblock"
@@ -165,6 +175,10 @@ fn allowed_while_running(words: &[&str]) -> bool {
         ] | ["container", _, _, _]
             | ["studio", "replay" | "record", "status"]
             | ["profile", "status"]
+            | ["profile", "client" | "server", "status"]
+            | ["lan" | "friends" | "pad", "status"]
+            | ["profile", "status", "--side", "client" | "server"]
+            | ["book" | "emote" | "gpu-passes" | "trace"]
             | ["stats"]
             | ["stats", "raw"]
     )
@@ -186,6 +200,7 @@ pub(super) struct Session {
     previous_hide_gui: bool,
     server_clock: bool,
     writer: Option<JoinHandle<std::io::Result<u64>>>,
+    cancel_encoder: Option<Box<dyn FnOnce() + Send>>,
     progress: Arc<Progress>,
 }
 
@@ -275,10 +290,9 @@ impl Game<'_> {
         if words.first() == Some(&"quit") {
             self.end_export("stopped", None);
         }
-        if self.export.as_ref().is_some_and(|s| !s.requests.hold) && !allowed_while_running(words) {
-            return Err("an export is running; wait for it or use export stop".into());
-        }
-        Ok(())
+        self.export
+            .as_ref()
+            .map_or(Ok(()), |s| s.requests.check_command(words))
     }
 
     pub(super) fn frame_export_command(&mut self, words: &[&str]) -> Result<Value> {
@@ -367,6 +381,7 @@ impl Game<'_> {
             previous_hide_gui: self.ui.hide_gui,
             server_clock,
             writer: None,
+            cancel_encoder: None,
             progress: Arc::default(),
         };
         let setup = (|| -> Result<()> {
@@ -377,12 +392,14 @@ impl Game<'_> {
                 .frame_export_recycler()
                 .ok_or("no export recycle queue")?;
             let writer = if let Some(config) = encoder {
-                Writer::encoder(EncoderPipe::spawn(
+                let pipe = EncoderPipe::spawn(
                     &session.folder,
                     &config,
                     session.spec.size,
                     session.spec.fps,
-                )?)?
+                )?;
+                session.cancel_encoder = pipe.cancel_handle();
+                Writer::encoder(pipe)?
             } else {
                 Writer::png(Arc::clone(&session.folder), 2)?
             };
@@ -432,6 +449,12 @@ impl Game<'_> {
         if let Some(renderer) = &mut self.renderer
             && let Err(e) = renderer.end_frame_export()
         {
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+                && let Some(cancel) = session.cancel_encoder.take()
+            {
+                cancel();
+            }
             error.get_or_insert_with(|| e.to_string());
         }
         let value = session.finish(state, error);
@@ -468,7 +491,13 @@ impl Game<'_> {
         let Some(session) = self.export.as_ref() else {
             return Ok(false);
         };
-        let ready = !session.settle || !self.scene_loading();
+        if !session.settle {
+            return Ok(true);
+        }
+        // Respawn can arrive in the replay remainder after its last client
+        // tick. Poll only loading completion while the next tick is held.
+        self.tick_client_load();
+        let ready = !self.scene_loading();
         let session = self.export.as_mut().unwrap();
         if !ready
             && session
@@ -489,9 +518,6 @@ impl Game<'_> {
     }
 
     pub(super) fn export_begin_frame(&mut self) -> Result<Option<FrameStep>> {
-        if let Some(session) = &mut self.export {
-            session.frame_elapsed = Duration::ZERO;
-        }
         if self
             .export
             .as_ref()
@@ -531,6 +557,14 @@ impl Game<'_> {
             None if self.replay.playing() => return Err("a replay opened during export".into()),
             None => 1.0,
         };
+        if !self
+            .renderer
+            .as_mut()
+            .ok_or("no renderer")?
+            .try_arm_export_frame(session.submitted)?
+        {
+            return Ok(None);
+        }
         let step = session
             .clock
             .step((speed * 1_000_000.0).round() as u32, tick_ns)?;
@@ -616,29 +650,32 @@ impl Game<'_> {
         Ok(())
     }
 
-    pub(super) fn export_draw(&mut self, elapsed: Duration) -> bool {
+    pub(super) fn export_draw(&mut self) -> bool {
         let draw = (|| -> Result<bool> {
             let pending = self.export.as_ref().and_then(|s| s.pending);
-            let capture = if let Some(index) = pending
-                && self.export_ready()?
-            {
-                self.renderer
-                    .as_mut()
-                    .ok_or("no renderer")?
-                    .arm_export_frame(index)?;
-                true
-            } else {
-                false
+            let renderer = self.renderer.as_mut().ok_or("no renderer")?;
+            renderer.flush_frame_export_uploads();
+            let Some(index) = pending else {
+                return Ok(false);
             };
-            if self.export.as_ref().is_some_and(|s| !s.spec.hud) {
+            if !self.export_ready()? {
+                return Ok(false);
+            }
+            let renderer = self.renderer.as_mut().ok_or("no renderer")?;
+            if !renderer.try_arm_export_frame(index)? {
+                return Ok(false);
+            }
+            let session = self.export.as_ref().ok_or("no frame export")?;
+            let elapsed = session.frame_elapsed;
+            if !session.spec.hud {
                 self.ui.hide_gui = true;
             }
+            self.extras_frame(elapsed);
             let drawn = self.render_and_flip(elapsed)?;
-            let copy_submitted = capture
-                && self
-                    .renderer
-                    .as_mut()
-                    .is_some_and(|renderer| !renderer.disarm_export_frame());
+            let copy_submitted = self
+                .renderer
+                .as_mut()
+                .is_some_and(|renderer| !renderer.disarm_export_frame());
             if drawn && copy_submitted {
                 let session = self.export.as_mut().ok_or("export ended before capture")?;
                 session.pending = None;
@@ -651,12 +688,8 @@ impl Game<'_> {
                 if limit || replay_ended {
                     self.end_export("finished", None);
                 }
-            } else if (!drawn || capture)
-                && self.export.as_mut().is_some_and(|s| {
-                    s.stall_since.get_or_insert_with(Instant::now).elapsed() >= STALL
-                })
-            {
-                return Err("export stalled drawing a frame for 30 seconds".into());
+            } else {
+                return Err("renderer refused an armed export frame".into());
             }
             Ok(drawn)
         })();
@@ -775,6 +808,80 @@ mod tests {
             assert!(allowed_while_running(words));
         }
         assert_eq!(idle()["active"], false);
+
+        assert!(requests.check_command(&["look", "30", "0"]).is_ok());
+        assert!(requests.check_command(&["pause"]).is_err());
+    }
+
+    #[test]
+    fn automatic_exports_accept_queries_without_enabling_their_mutating_variants() {
+        let running = Requests::default();
+        for query in [
+            &["options-get", "renderDistance"][..],
+            &["servers"],
+            &["effects"],
+            &["book"],
+            &["emote"],
+            &["lan", "status"],
+            &["friends", "status"],
+            &["pad", "status"],
+            &["profile", "server", "status"],
+            &["profile", "status", "--side", "client"],
+            &["trace"],
+            &["gpu-passes"],
+        ] {
+            assert!(running.check_command(query).is_ok(), "{query:?}");
+        }
+        for mutation in [
+            &["options-set", "renderDistance", "8"][..],
+            &["connect", "server"],
+            &["effect", "clear"],
+            &["book", "next"],
+            &["emote", "stop"],
+            &["lan", "close"],
+            &["friends", "stop"],
+            &["pad", "release"],
+            &["profile", "server", "start"],
+            &["trace", "out.hzperf"],
+            &["gpu-passes", "on"],
+        ] {
+            assert!(running.check_command(mutation).is_err(), "{mutation:?}");
+        }
+    }
+
+    #[test]
+    fn settling_completes_a_level_load_started_in_the_replay_remainder() {
+        use horizon_client::level_loading::{LevelLoadTracker, PlayerCheck, Reason};
+
+        let mut clock = ExportClock::new((30, 1)).unwrap();
+        let step = clock.step(1_000_000, 50_000_000).unwrap();
+        let mut load = LevelLoadTracker::new(100);
+        let mut ticks = 0;
+        let cursor = drive_replay_frame(&step, 0, 1_000_000_000, |time| {
+            match time {
+                ReplayFrameTime::Tick(_) => ticks += 1,
+                ReplayFrameTime::End(_) => {
+                    // The respawn and position packets arrived after the last tick.
+                    load.start_client_load(1_000, Reason::Other);
+                    load.loading_packets_received();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(load.is_active());
+        let player = PlayerCheck {
+            outside_build_height: false,
+            spectator: false,
+            alive: true,
+        };
+        assert!(!load.poll_client_load(1_010, false, player));
+        assert!(!load.poll_client_load(1_020, true, player));
+        assert!(load.poll_client_load(1_120, true, player));
+        assert!(!load.is_active());
+        assert_eq!(cursor, 33_333_333);
+        assert_eq!(ticks, 0);
+        assert_eq!(clock.step(1_000_000, 50_000_000).unwrap().ticks, 1);
     }
 
     #[test]
@@ -803,6 +910,7 @@ mod tests {
             previous_hide_gui: false,
             server_clock: false,
             writer: Some(thread::spawn(move || writer.finish())),
+            cancel_encoder: None,
             progress,
         };
         assert_eq!(session.status("running")["active"], true);

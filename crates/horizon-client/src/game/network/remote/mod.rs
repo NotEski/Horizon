@@ -1253,7 +1253,7 @@ impl Game<'_> {
     }
 
     // tick.rs
-    fn tick_client_load(&mut self) {
+    pub(in crate::game) fn tick_client_load(&mut self) {
         self.tick_client_load_body()
     }
     pub(super) fn tick_remote(&mut self) -> Result<()> {

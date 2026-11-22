@@ -50,6 +50,10 @@ pub struct EncoderPipe {
 }
 
 impl EncoderPipe {
+    pub fn cancel_handle(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.child.as_ref().map(EncoderChild::cancel_handle)
+    }
+
     /// The encoder must support FFmpeg's seekable `fd:` protocol on stdout.
     pub fn spawn(
         folder: &ExportFolder,

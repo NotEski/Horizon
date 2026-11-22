@@ -3,10 +3,11 @@
 
 use super::{GpuChecks, Renderer, Result, copy_frame_into, drawable_size, padded_row};
 use std::{
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -14,9 +15,9 @@ use std::{
 use wgpu::TextureFormat;
 
 const SLOTS: usize = 3;
-// The encoder's own stalled-write limit is 60 s. A receiver abandoned without
-// being dropped must also eventually release a session that is being closed.
-const OUTPUT_TIMEOUT: Duration = Duration::from_secs(65);
+// Give the receiver time to drain each queued frame during shutdown. If it
+// has stopped reading, keep the output already delivered and report the stall.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct ExportFrame {
     pub index: u32,
@@ -41,7 +42,7 @@ pub(super) struct Readbacks {
     copies: Option<SyncSender<Copy>>,
     recycle: SyncSender<Vec<u8>>,
     closing: Arc<AtomicBool>,
-    worker: Option<JoinHandle<std::result::Result<(), String>>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Readbacks {
@@ -89,14 +90,16 @@ impl Readbacks {
                             submission_index: Some(copy.submission),
                             timeout: Some(Duration::from_secs(10)),
                         })
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| io::Error::other(e.to_string()))?;
                     result
                         .recv_timeout(Duration::from_secs(10))
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| io::Error::other(e.to_string()))?
+                        .map_err(|e| io::Error::other(e.to_string()))?;
                     let mut rgb = recycled.try_recv().unwrap_or_default();
                     {
-                        let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
+                        let mapped = slice
+                            .get_mapped_range()
+                            .map_err(|e| io::Error::other(e.to_string()))?;
                         unpack_rgb(&mapped, size, copy.bgra, &mut rgb);
                     }
                     copy.buffer.unmap();
@@ -128,23 +131,38 @@ impl Readbacks {
     }
 
     fn arm(&mut self, index: u32) -> Result<()> {
+        if !self.try_arm(index)? {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+        Ok(())
+    }
+
+    fn try_arm(&mut self, index: u32) -> Result<bool> {
         if let Some((armed, _)) = &self.armed {
             return if *armed == index {
-                Ok(())
+                Ok(true)
             } else {
                 Err("another export frame is already armed".into())
             };
         }
         let buffer = match self.reserved.take() {
             Some(buffer) => buffer,
-            None => self.available.recv()?,
+            None => match self.available.try_recv() {
+                Ok(buffer) => buffer,
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            },
         };
         self.armed = Some((index, buffer));
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn armed(&self) -> bool {
         self.armed.is_some()
+    }
+
+    pub(super) fn draw_allowed(export: Option<&Self>) -> bool {
+        export.is_none_or(Self::armed)
     }
 
     pub(super) fn copy(
@@ -199,18 +217,26 @@ fn send_frame(
     out: &SyncSender<ExportFrame>,
     closing: &AtomicBool,
     mut frame: ExportFrame,
-) -> std::result::Result<(), String> {
+) -> io::Result<()> {
     let mut deadline = None;
     loop {
         match out.try_send(frame) {
             Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(_)) => return Err("export receiver disconnected".into()),
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "export receiver disconnected",
+                ));
+            }
             Err(TrySendError::Full(pending)) => frame = pending,
         }
         if closing.load(Ordering::Acquire)
             && Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + OUTPUT_TIMEOUT)
         {
-            return Err("export receiver stalled while draining readbacks".into());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "export receiver stalled while draining readbacks",
+            ));
         }
         thread::park_timeout(Duration::from_millis(2));
     }
@@ -269,18 +295,35 @@ impl Renderer {
             self.resize(original[0], original[1]);
             return Err("could not allocate the export color and depth targets".into());
         }
-        self.world_post.forget_history();
+        self.world_post.reset_temporal_sequence();
         self.reset_shader_pack_history();
         self.frame_export = Some(readbacks);
         Ok(())
     }
 
-    /// Waits for an available staging buffer before arming the copy.
+    /// Arms the copy or returns WouldBlock if all staging buffers are in flight.
     pub fn arm_export_frame(&mut self, index: u32) -> Result<()> {
         self.frame_export
             .as_mut()
             .ok_or("no frame export")?
             .arm(index)
+    }
+
+    /// Try to reserve one of the three slots without blocking the control loop.
+    pub fn try_arm_export_frame(&mut self, index: u32) -> Result<bool> {
+        self.frame_export
+            .as_mut()
+            .ok_or("no frame export")?
+            .try_arm(index)
+    }
+
+    /// Submit the terrain copies staged while the export waits on scene readiness.
+    pub fn flush_frame_export_uploads(&mut self) {
+        if !self.device_lost()
+            && let Some(copies) = self.take_section_copies()
+        {
+            self.queue.submit([copies]);
+        }
     }
 
     /// Return a slot if the attempted draw left its armed copy unsubmitted.
@@ -321,7 +364,7 @@ impl Renderer {
             return outcome;
         }
         self.resize(width, height);
-        self.world_post.forget_history();
+        self.world_post.reset_temporal_sequence();
         self.reset_shader_pack_history();
         outcome
     }
@@ -330,6 +373,72 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_connected_non_draining_receiver_never_blocks_arming_or_teardown() {
+        let _gpu = super::super::test_gpu::lock();
+        let Some(adapter) = super::super::test_gpu::adapter() else {
+            return;
+        };
+        let (device, queue) = super::super::test_gpu::device(&adapter);
+        let (sender, receiver) = sync_channel(0);
+        let mut readbacks = Readbacks::new(&device, [16, 16], [16, 16], sender).unwrap();
+        for index in 0..SLOTS as u32 {
+            assert!(readbacks.try_arm(index).unwrap());
+            readbacks.submitted(queue.submit([])).unwrap();
+        }
+
+        let now = Instant::now();
+        assert!(!readbacks.try_arm(SLOTS as u32).unwrap());
+        assert!(now.elapsed() < Duration::from_secs(1));
+        let error = readbacks.finish().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(now.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn settling_iterations_preserve_the_taa_sequence() {
+        use glam::{DVec3, Mat4};
+        let _gpu = super::super::test_gpu::lock();
+        let Some(adapter) = super::super::test_gpu::adapter() else {
+            return;
+        };
+        let (device, _) = super::super::test_gpu::device(&adapter);
+        let (out, _frames) = sync_channel(1);
+        let mut readbacks = Readbacks::new(&device, [16, 16], [16, 16], out).unwrap();
+        let mut post = super::super::world_post::Post::new(&device, TextureFormat::Rgba8Unorm);
+        post.taa = true;
+        let window = [16, 16];
+        let mut jitter = |post: &mut super::super::world_post::Post, settling_frames| {
+            post.reset_temporal_sequence();
+            let mut matrices = Vec::new();
+            for index in 0..3 {
+                for _ in 0..settling_frames {
+                    if Readbacks::draw_allowed(Some(&readbacks)) {
+                        post.jitter(window, true, Mat4::IDENTITY, DVec3::ZERO);
+                    }
+                }
+                assert!(readbacks.try_arm(index).unwrap());
+                assert!(Readbacks::draw_allowed(Some(&readbacks)));
+                matrices.push(post.jitter(window, true, Mat4::IDENTITY, DVec3::ZERO));
+                readbacks.reserved = readbacks.armed.take().map(|(_, buffer)| buffer);
+            }
+            matrices
+        };
+        let clean = jitter(&mut post, 0);
+        assert_ne!(clean[0], Mat4::IDENTITY);
+        assert_ne!(clean[0], clean[1]);
+        assert_eq!(jitter(&mut post, 11), clean);
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -382,7 +491,14 @@ mod tests {
             });
             for (index, rgb) in colors.into_iter().enumerate() {
                 let [r, g, b] = rgb.map(|c| f64::from(c) / 255.0);
-                readbacks.arm(index as u32).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !readbacks.try_arm(index as u32).unwrap() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "readback ring did not release a slot"
+                    );
+                    thread::yield_now();
+                }
                 let view = texture.create_view(&Default::default());
                 let mut encoder = device.create_command_encoder(&Default::default());
                 drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

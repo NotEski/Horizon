@@ -1043,6 +1043,14 @@ mod tests {
         name: &str,
         reply: &'static str,
     ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        fake_game_with(name, move |_| reply)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn fake_game_with(
+        name: &str,
+        reply: impl Fn(&str) -> &'static str + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
         let path = std::env::temp_dir().join(format!("hctl-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -1053,9 +1061,10 @@ mod tests {
             let mut out = stream;
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                lines.push(line.trim_end().to_owned());
+                let command = line.trim_end();
+                writeln!(out, "{}", reply(command)).unwrap();
+                lines.push(command.to_owned());
                 line.clear();
-                writeln!(out, "{reply}").unwrap();
             }
             lines
         });

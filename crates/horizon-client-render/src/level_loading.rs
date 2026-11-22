@@ -190,6 +190,20 @@ impl LevelLoadTracker {
             }
         }
     }
+    /// Poll completion independently of the simulation clock. The player's
+    /// compiled section can arrive while the simulation waits for loading.
+    pub fn poll_client_load(&mut self, now: u64, section_ready: bool, player: PlayerCheck) -> bool {
+        if section_ready && self.wants_player_section() {
+            self.player_section_ready();
+        }
+        self.tick_client_load(now, player);
+        if !self.is_level_ready(now) {
+            return false;
+        }
+        self.finish();
+        true
+    }
+
     /// `isLevelReady`.
     pub fn is_level_ready(&self, now: u64) -> bool {
         matches!(self.state, Some(ClientState::Ready { ready_at }) if now >= ready_at + self.close_delay_ms)
