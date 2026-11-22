@@ -962,27 +962,35 @@ mod tests {
             })
             .collect()
     }
-    /// How the game reads `text` as a template, from the formatter's own parser
-    /// (`crate::text::translation_pieces`): the argument indices it fills in, once per use and
+    /// How the game reads `text` as a template, walked by the formatter's own parser
+    /// (`crate::text::walk_template`): the argument indices it fills in, once per use and
     /// sorted, and its literal text; `None` where it shows the template as written whatever the
     /// arguments (`%d`, `%q`, a `%` at the end, `%0$s`). `tools/lang_coverage.py` mirrors it.
     fn template(text: &str) -> Option<(Vec<usize>, String)> {
-        use crate::text::TemplatePiece;
+        use crate::text::{TemplatePiece, TemplateWalk, walk_template};
+        use std::ops::ControlFlow;
         let mut fields = Vec::new();
         let mut literal = String::new();
-        for piece in crate::text::translation_pieces(text)? {
-            match piece {
-                // `%0$s`: no call has an argument at usize::MAX.
-                TemplatePiece::Argument(usize::MAX) => return None,
-                TemplatePiece::Argument(index) => fields.push(index),
-                TemplatePiece::Literal(text) => literal.push_str(&text),
+        let walk = walk_template(text, |piece| match piece {
+            // `%0$s`: no call has an argument at usize::MAX.
+            TemplatePiece::Argument(usize::MAX) => ControlFlow::Break(()),
+            TemplatePiece::Argument(index) => {
+                fields.push(index);
+                ControlFlow::Continue(())
             }
+            TemplatePiece::Literal(text) => {
+                literal.push_str(text);
+                ControlFlow::Continue(())
+            }
+        });
+        if walk != TemplateWalk::Done {
+            return None;
         }
         fields.sort_unstable();
         Some((fields, literal))
     }
     /// The keys whose English text the game cannot format: read as plain text, never formatted.
-    /// The list may only shrink (`tools/lang_coverage.py --allow-list-base` in CI).
+    /// The list may only shrink: `a_listed_unformattable_key_still_cannot_be_formatted` pins it.
     fn unformattable() -> HashMap<String, String> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1084,7 +1092,12 @@ mod tests {
             &std::fs::read_to_string(bundled_dir().join("en_us.json")).unwrap(),
         )
         .unwrap();
-        for key in unformattable().keys() {
+        let listed = unformattable();
+        // Growing the list takes changing this test (and tests/test_lang_coverage.py's twin).
+        let mut keys: Vec<&str> = listed.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["horizon.pvp.hud_armour_percent"]);
+        for key in listed.keys() {
             let english = en
                 .get(key)
                 .unwrap_or_else(|| panic!("{key} is not in en_us.json"));

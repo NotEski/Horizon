@@ -407,11 +407,12 @@ def sync(translations: Path, approved: Path, lang: Path = LANG, review: Path = R
         raise SystemExit(f"{lang / 'en_us.json'}: {english_file.problem}")
     english = english_file.entries
     exported, proofread = inventory(translations, table), inventory(approved, table)
-    exports = [(code, read_export(code, path, set(english)),
-                read_export(code, proofread[code], set(english)) if code in proofread else None)
-               for code, path in sorted(exported.items())]
-    return [sync_language(code, entries, checked, lang, review, english, write)
-            for code, entries, checked in exports]
+    # Every file in both folders, a proofread one without a translations file included.
+    wanted = set(english)
+    exports = {code: read_export(code, path, wanted) for code, path in sorted(exported.items())}
+    checked = {code: read_export(code, path, wanted) for code, path in sorted(proofread.items())}
+    return [sync_language(code, entries, checked.get(code), lang, review, english, write)
+            for code, entries in exports.items()]
 
 
 def stage(lang: Path, folder: Path, write: bool = True) -> tuple[list[dict], list[str]]:

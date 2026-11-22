@@ -209,12 +209,6 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: python3 tools/check_addresses.py ${BASE:+--base "$BASE"}
-      # docs/translations.md: the keys whose English text the game cannot format only shrink.
-      - name: The unformattable lang keys only shrink
-        if: steps.queued.outputs.tested != 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha }}
-        run: python3 tools/lang_coverage.py --allow-list-base "$BASE"
       # A nested workspace's Cargo.lock goes stale when a crate it reaches outside its folder changes its dependencies,
       # and only its own build, after the merge, would notice (tools/ci/nested_locks.py). Index only, no compiling; it
       # runs only when a resolution input changed against the event's base: the main GitHub's merge commit sits on

@@ -50,8 +50,8 @@ What the project does not check, the import does:
   language keeps the text it had. `%s %s` and `%2$s %1$s` fill in the same two, so a translation may reorder them.
   Where English writes a percent sign as `%%`, the translation still has to show one (`%%`, or a `%` that starts no
   field, as in `50 %`). The keys whose English text is read as plain text and never formatted are listed in
-  `tools/lang_unformattable.json`, a list that may only shrink: CI's `lang_coverage.py --allow-list-base` fails a
-  pull request that adds a key.
+  `tools/lang_unformattable.json`, a list that may only shrink: a Python and a Rust test pin its exact keys, so adding
+  one means changing reviewed test code, and the Rust test fails once a listed key's English formats.
 - **Control characters.** A translation that carries a control character is dropped and reported: a line break is
   fine, a tab or a bidi embedding, override or isolate control only where its English text has one.
 - **Broken exports.** An export file that names no language the table knows, or a second file for the same

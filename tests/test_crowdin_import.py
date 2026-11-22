@@ -187,6 +187,19 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual({path.name: path.read_bytes() for path in lang.iterdir()}, before)
                 self.assertFalse(review.exists())
 
+    def test_a_broken_proofread_export_without_translations_fails_before_anything_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            write(export, "de-DE.json", {"horizon.a": "Apfel"})
+            (root / "approved").mkdir()
+            (root / "approved/es-ES.json").write_bytes(b'{"horizon.a": ')
+            code, _, err = run("--translations", export, "--approved", root / "approved",
+                               "--lang", lang, "--review", review)
+            self.assertEqual(code, 1)
+            self.assertIn("es_es (approved/es-ES.json): not JSON", err)
+            self.assertFalse((lang / "de_de.json").exists())
+            self.assertFalse(review.exists())
+
     def test_an_export_nested_too_deep_for_the_parser_fails_naming_its_language(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, lang, review, export = self.fixture(tmp)

@@ -42,7 +42,6 @@ It needs no `.local/`, and writes nothing but the review record, and that only w
 import argparse
 import json
 import re
-import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -155,28 +154,9 @@ UNFORMATTABLE_FILE = ROOT / "tools/lang_unformattable.json"
 def unformattable(body: str | None = None) -> set[str]:
     """The keys whose English text the game cannot format: they are read as plain text, never
     formatted, so their translations only have to fill in no argument. The list may only shrink:
-    `--allow-list-base` fails on a key the base did not list, and `lang.rs` on a listed key whose
-    English formats."""
+    `tests/test_lang_coverage.py` and `lang.rs` pin its keys, and `lang.rs` fails on a listed key
+    whose English formats."""
     return set(json.loads(UNFORMATTABLE_FILE.read_text(encoding="utf-8") if body is None else body))
-
-
-# What the list held when it was made (#19966): a base without the file compares with this, so
-# deleting the file and adding it back cannot grow it either.
-UNFORMATTABLE_SEED = frozenset({"horizon.pvp.hud_armour_percent"})
-
-
-def allow_list_growth(base: str) -> list[str]:
-    """The keys tools/lang_unformattable.json lists that it did not list at `base` (a Git revision);
-    ValueError when `base` names no commit."""
-    def git(*command: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", *command], cwd=ROOT, capture_output=True, text=True,
-                              encoding="utf-8")
-
-    if git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}").returncode != 0:
-        raise ValueError(f"{base} is not a commit")
-    before = git("show", f"{base}:{UNFORMATTABLE_FILE.relative_to(ROOT).as_posix()}")
-    listed = unformattable(before.stdout) if before.returncode == 0 else UNFORMATTABLE_SEED
-    return sorted(unformattable() - listed)
 
 
 def formats_like(key: str, english: str, text: str, plain: set[str] | None = None) -> bool:
@@ -497,23 +477,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="record these keys of the one --lang file as checked by a person")
     parser.add_argument("--keys-file", type=Path,
                         help="with --mark-reviewed: more keys, one per line (launcher keys are sentences)")
-    parser.add_argument("--allow-list-base", metavar="REVISION",
-                        help="only check that tools/lang_unformattable.json lists no key it did not "
-                             "list at REVISION (CI: the main a pull request merges into), then exit")
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if args.allow_list_base:
-        try:
-            added = allow_list_growth(args.allow_list_base)
-        except ValueError as error:
-            print(error, file=sys.stderr)
-            return 2
-        for key in added:
-            print(f"{shown(UNFORMATTABLE_FILE)}: {key} is new; the list may only shrink. Make the "
-                  "English text one the game formats instead", file=sys.stderr)
-        return 1 if added else 0
 
     codes = set(args.lang or ())
     if args.crates_dir is None and args.game_dir == GAME:

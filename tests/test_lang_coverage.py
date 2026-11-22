@@ -1,10 +1,8 @@
 import contextlib
 import io
 import json
-import subprocess
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
 
 from tools import lang_coverage
@@ -106,34 +104,10 @@ class GameCoverageTests(unittest.TestCase):
         self.assertFalse(lang_coverage.formats_like("k", "Durability in %", "En %33$s", plain))
         self.assertFalse(lang_coverage.formats_like("other", "Durability in %", "En %", plain))
 
-    def test_the_plain_text_list_may_only_shrink(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            listed = root / "tools/lang_unformattable.json"
-            listed.parent.mkdir()
-
-            def git(*command):
-                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *command],
-                               cwd=root, check=True, capture_output=True)
-
-            git("init", "-q")
-            (root / "x").write_text("x")
-            git("add", "x")
-            git("commit", "-qm", "no list yet")
-            with mock.patch.multiple(lang_coverage, ROOT=root, UNFORMATTABLE_FILE=listed):
-                # Without the file the base holds only what the list was made with.
-                listed.write_text(json.dumps(dict.fromkeys(lang_coverage.UNFORMATTABLE_SEED, "")))
-                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), [])
-                listed.write_text(json.dumps({"a": "", "b": ""}))
-                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), ["a", "b"])
-                git("add", "tools/lang_unformattable.json")
-                git("commit", "-qm", "list")
-                listed.write_text(json.dumps({"a": ""}))
-                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), [])
-                listed.write_text(json.dumps({"a": "", "c": ""}))
-                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), ["c"])
-                with self.assertRaises(ValueError):
-                    lang_coverage.allow_list_growth("no-such-revision")
+    def test_the_plain_text_list_holds_exactly_the_keys_reviewed_here(self):
+        # Growing the list takes changing this test (and lang.rs's twin); lang.rs also fails once
+        # a listed key's English formats, so the list shrinks when the English is fixed.
+        self.assertEqual(lang_coverage.unformattable(), {"horizon.pvp.hud_armour_percent"})
 
     def test_a_control_character_is_stray_unless_it_is_a_tab_or_bidi_control_english_has(self):
         self.assertEqual(lang_coverage.stray_controls("a", "b\nc"), [])
