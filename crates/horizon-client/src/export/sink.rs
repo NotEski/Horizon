@@ -1,8 +1,11 @@
 use super::budget::{BudgetedWrite, Reservation};
+use super::dir::{ExportDestination, Staging};
 use super::process::EncoderChild;
-use super::{ByteBudget, EncoderConfig, ExportFolder, Progress};
+use super::{ByteBudget, DirError, EncoderConfig, ExportFolder, ExportSpec, Progress};
 use crate::gfx::FRAME_EXPORT_STALL_TIMEOUT;
+use std::borrow::Borrow;
 use std::io::{self, BufWriter, Write as _};
+use std::path::Path;
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,6 +138,7 @@ pub struct EncoderPipe {
 
 #[derive(Debug)]
 pub enum EncoderStartError {
+    Destination(DirError),
     Folder(io::Error),
     Encoder(io::Error),
 }
@@ -173,16 +177,25 @@ impl EncoderPipe {
 
     /// Start an encoder after `check_config` accepted its configuration.
     pub fn spawn_for_mod(
-        folder: &ExportFolder,
+        game: &Path,
+        spec: &ExportSpec,
         config: &EncoderConfig,
-        size: [u32; 2],
-        fps: (u32, u32),
         budget: Arc<ByteBudget>,
-    ) -> Result<Self, EncoderStartError> {
-        let mut pipe =
-            Self::spawn_configured(folder, config, size, fps, FRAME_EXPORT_STALL_TIMEOUT)?;
+    ) -> Result<(ExportFolder, Self), EncoderStartError> {
+        let destination_error = EncoderStartError::Destination;
+        let destination = ExportDestination::open(game, &spec.name).map_err(destination_error)?;
+        destination.check_absent().map_err(destination_error)?;
+        let staging = destination.stage().map_err(EncoderStartError::Folder)?;
+        let (folder, mut pipe) = Self::spawn_staged(
+            &staging,
+            config,
+            spec.size,
+            spec.fps,
+            FRAME_EXPORT_STALL_TIMEOUT,
+            || destination.create().map_err(destination_error),
+        )?;
         pipe.budget = Some(budget);
-        Ok(pipe)
+        Ok((folder, pipe))
     }
 
     fn spawn_verified(
@@ -193,6 +206,7 @@ impl EncoderPipe {
         timeout: Duration,
     ) -> io::Result<Self> {
         Self::spawn_configured(folder, config, size, fps, timeout).map_err(|error| match error {
+            EncoderStartError::Destination(error) => io::Error::other(error),
             EncoderStartError::Folder(error) | EncoderStartError::Encoder(error) => error,
         })
     }
@@ -209,6 +223,20 @@ impl EncoderPipe {
         folder.check_absent("encoder.log").map_err(folder_error)?;
         folder.check_absent(&video_name).map_err(folder_error)?;
         let staging = folder.stage().map_err(folder_error)?;
+        Self::spawn_staged(&staging, config, size, fps, timeout, || Ok(folder))
+            .map(|(_, pipe)| pipe)
+    }
+
+    fn spawn_staged<T: Borrow<ExportFolder>>(
+        staging: &Staging<'_>,
+        config: &EncoderConfig,
+        size: [u32; 2],
+        fps: (u32, u32),
+        timeout: Duration,
+        destination: impl FnOnce() -> Result<T, EncoderStartError>,
+    ) -> Result<(T, Self), EncoderStartError> {
+        let folder_error = EncoderStartError::Folder;
+        let video_name = format!("video.{}", config.container);
         let mut log = staging.create_new("encoder.log").map_err(folder_error)?;
         let mut output = staging.create_new(&video_name).map_err(folder_error)?;
         let muxer = match config.container {
@@ -231,16 +259,18 @@ impl EncoderPipe {
             .stderr(log.file.try_clone().map_err(folder_error)?);
         let (child, stdin) =
             EncoderChild::spawn(command, timeout).map_err(EncoderStartError::Encoder)?;
-        // Keep failures confined to staging. If publication races an existing
-        // destination, leave any log already published in place.
-        log.publish().map_err(folder_error)?;
-        output.publish().map_err(folder_error)?;
-        Ok(Self {
+        let pipe = Self {
             stdin: Some(stdin),
             child: Some(child),
             size,
             budget: None,
-        })
+        };
+        // The take is claimed only after launch. Publish files individually so
+        // Windows can keep the encoder's handles open without moving their directory.
+        let folder = destination()?;
+        log.publish_to(folder.borrow()).map_err(folder_error)?;
+        output.publish_to(folder.borrow()).map_err(folder_error)?;
+        Ok((folder, pipe))
     }
 
     fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
@@ -502,12 +532,19 @@ mod tests {
     fn mod_encoder_feeds_only_frames_that_fit_the_budget() {
         let game = tempfile::tempdir().unwrap();
         let config = encoder_fixture(game.path(), SUPPORTS_FD, "exec cat", "");
-        let folder = ExportFolder::create(game.path(), "limited").unwrap();
+        let spec = ExportSpec {
+            name: "limited".into(),
+            size: [16, 16],
+            fps: (30, 1),
+            frames: 2,
+            format: super::super::Format::Encoder,
+            hud: false,
+        };
         let pixels = vec![19; 16 * 16 * 3];
         let budget = Arc::new(ByteBudget::new(pixels.len() as u64));
         EncoderPipe::check_config(&config).unwrap();
-        let mut output =
-            EncoderPipe::spawn_for_mod(&folder, &config, [16, 16], (30, 1), budget).unwrap();
+        let (folder, mut output) =
+            EncoderPipe::spawn_for_mod(game.path(), &spec, &config, budget).unwrap();
         assert_eq!(
             output.write(0, [16, 16], &pixels).unwrap(),
             pixels.len() as u64
@@ -521,6 +558,43 @@ mod tests {
         );
         Box::new(output).finish().unwrap();
         assert_eq!(fs::read(folder.path().join("video.mp4")).unwrap(), pixels);
+        assert!(folder.path().join("encoder.log").is_file());
+    }
+
+    #[test]
+    fn an_encoder_loses_a_take_name_claimed_after_preflight() {
+        let game = tempfile::tempdir().unwrap();
+        let config = encoder_fixture(game.path(), SUPPORTS_FD, "exec cat", "");
+        let destination = ExportDestination::open(game.path(), "take").unwrap();
+        destination.check_absent().unwrap();
+        let staging = destination.stage().unwrap();
+
+        let result = EncoderPipe::spawn_staged(
+            &staging,
+            &config,
+            [16, 16],
+            (30, 1),
+            Duration::from_secs(5),
+            || {
+                let winner = ExportFolder::create(game.path(), "take").unwrap();
+                fs::write(winner.path().join("video.mp4"), b"existing video").unwrap();
+                destination.create().map_err(EncoderStartError::Destination)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(EncoderStartError::Destination(DirError::Exists))
+        ));
+        drop(staging);
+
+        let exports = game.path().join("exports");
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+        let winner = exports.join("take");
+        assert_eq!(fs::read_dir(&winner).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(winner.join("video.mp4")).unwrap(),
+            b"existing video"
+        );
     }
 
     #[test]

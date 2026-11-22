@@ -229,25 +229,18 @@ fn prepare_output(
     let charge = budget
         .reserve(MOD_EXPORT_START_CHARGE)
         .map_err(|_| ExportError::BudgetExhausted)?;
-    let folder = if encoder.is_some() {
-        ExportFolder::create_for_encoder(game, &spec.name)
+    let (folder, encoder) = if let Some(config) = encoder {
+        let (folder, pipe) = EncoderPipe::spawn_for_mod(game, spec, &config, Arc::clone(budget))
+            .map_err(encoder_error)?;
+        (folder, Some(pipe))
     } else {
-        ExportFolder::create(game, &spec.name)
-    }
-    .map_err(folder_error)?;
-    let encoder = encoder
-        .map(|config| {
-            EncoderPipe::spawn_for_mod(&folder, &config, spec.size, spec.fps, Arc::clone(budget))
-        })
-        .transpose();
-    if matches!(&encoder, Err(EncoderStartError::Encoder(_))) {
-        if let Err(error) = folder.discard_empty() {
-            log::warn!("could not discard empty export take after encoder launch failed: {error}");
-        }
-        return Err(ExportError::EncoderUnavailable);
-    }
+        (
+            ExportFolder::create(game, &spec.name).map_err(folder_error)?,
+            None,
+        )
+    };
     charge.commit();
-    Ok((Arc::new(folder), encoder.map_err(encoder_error)?))
+    Ok((Arc::new(folder), encoder))
 }
 
 fn check_budget(budget: &ByteBudget, spec: &ExportSpec) -> Result<(), ExportError> {
@@ -270,6 +263,7 @@ fn folder_error(error: DirError) -> ExportError {
 
 fn encoder_error(error: EncoderStartError) -> ExportError {
     match error {
+        EncoderStartError::Destination(error) => folder_error(error),
         EncoderStartError::Folder(_) => ExportError::Folder,
         EncoderStartError::Encoder(_) => ExportError::EncoderUnavailable,
     }
@@ -385,18 +379,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn encoder_launch_failure_refunds_the_charge_and_releases_the_take_name() {
-        use std::{fs, os::unix::fs::PermissionsExt};
-
         let game = tempfile::tempdir().unwrap();
-        let encoder = game.path().join("encoder");
-        // The probe succeeds, but the next process cannot launch this file.
-        fs::write(
-            &encoder,
-            "#!/bin/sh\nrm -- \"$0\" || exit 1\nprintf 'Output:\\n  fd\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&encoder, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(game.path().join("horizon-export.txt"), "encoder=encoder\n").unwrap();
+        let encoder = encoder_that_disappears_after_probe(game.path());
         let state = NativeExport::default();
         let mut spec =
             export_spec(&ExportRequest::new("take", [16, 16], (30, 1), 1), 8192).unwrap();
@@ -407,8 +391,12 @@ mod tests {
             Some(ExportError::EncoderUnavailable)
         );
         assert!(!encoder.exists());
-        assert!(game.path().join("exports").is_dir());
-        assert!(!game.path().join("exports/take").exists());
+        assert_eq!(
+            std::fs::read_dir(game.path().join("exports"))
+                .unwrap()
+                .count(),
+            0
+        );
         assert!(state.budget.fits(MOD_EXPORT_BUDGET));
 
         spec.format = Format::PngSequence;
@@ -423,5 +411,48 @@ mod tests {
                 .budget
                 .fits(MOD_EXPORT_BUDGET - MOD_EXPORT_START_CHARGE + 1)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_take_is_refused_before_encoder_launch_and_refunds_the_charge() {
+        let game = tempfile::tempdir().unwrap();
+        encoder_that_disappears_after_probe(game.path());
+        let state = NativeExport::default();
+        let mut spec =
+            export_spec(&ExportRequest::new("take", [16, 16], (30, 1), 1), 8192).unwrap();
+        spec.format = Format::Encoder;
+        let take = ExportFolder::create(game.path(), "take").unwrap();
+        let existing = take.path().join("video.mp4");
+        std::fs::write(&existing, b"existing video").unwrap();
+
+        assert_eq!(
+            prepare_output(game.path(), &state.budget, &spec).err(),
+            Some(ExportError::Exists)
+        );
+        assert!(state.budget.fits(MOD_EXPORT_BUDGET));
+        assert_eq!(std::fs::read(existing).unwrap(), b"existing video");
+        assert_eq!(
+            std::fs::read_dir(game.path().join("exports"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    fn encoder_that_disappears_after_probe(game: &std::path::Path) -> std::path::PathBuf {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let encoder = game.join("encoder");
+        // The probe succeeds, but the next process cannot launch this file.
+        fs::write(
+            &encoder,
+            "#!/bin/sh\nrm -- \"$0\" || exit 1\nprintf 'Output:\\n  fd\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&encoder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(game.join("horizon-export.txt"), "encoder=encoder\n").unwrap();
+        encoder
     }
 }

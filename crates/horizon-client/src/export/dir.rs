@@ -43,8 +43,12 @@ impl std::error::Error for DirError {
 pub struct ExportFolder {
     dir: Dir,
     path: PathBuf,
-    #[cfg(not(windows))]
-    exports: Option<Dir>,
+}
+
+pub(super) struct ExportDestination<'a> {
+    exports: Dir,
+    path: PathBuf,
+    name: &'a str,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,17 +131,8 @@ impl ManifestPublication {
     }
 }
 
-impl ExportFolder {
-    pub fn create(game_dir: &Path, name: &str) -> Result<Self, DirError> {
-        Self::create_inner(game_dir, name, false)
-    }
-
-    /// Create a take that can be discarded if the encoder fails to launch.
-    pub fn create_for_encoder(game_dir: &Path, name: &str) -> Result<Self, DirError> {
-        Self::create_inner(game_dir, name, true)
-    }
-
-    fn create_inner(game_dir: &Path, name: &str, discardable: bool) -> Result<Self, DirError> {
+impl<'a> ExportDestination<'a> {
+    pub(super) fn open(game_dir: &Path, name: &'a str) -> Result<Self, DirError> {
         if !valid_export_name(name) {
             return Err(DirError::InvalidName);
         }
@@ -150,52 +145,41 @@ impl ExportFolder {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(DirError::Folder(err)),
         }
-        let exports = open_directory(&game, EXPORTS).map_err(DirError::Folder)?;
-        exports.create_dir(name).map_err(|err| {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                DirError::Exists
-            } else {
-                DirError::Folder(err)
-            }
-        })?;
-        #[cfg(not(windows))]
-        let opened = open_directory(&exports, name);
-        #[cfg(windows)]
-        let opened = if discardable {
-            open_staging_dir(&exports, name)
-        } else {
-            open_directory(&exports, name)
-        };
         Ok(Self {
-            dir: opened.map_err(DirError::Folder)?,
+            exports: open_directory(&game, EXPORTS).map_err(DirError::Folder)?,
             path: game_path.join(EXPORTS).join(name),
-            #[cfg(not(windows))]
-            exports: discardable.then_some(exports),
+            name,
         })
     }
 
-    /// Remove an empty take through the handles acquired during creation.
-    pub fn discard_empty(self) -> io::Result<()> {
-        #[cfg(windows)]
-        return horizon_threads::file_publish::delete_on_close(&self.dir);
+    pub(super) fn check_absent(&self) -> Result<(), DirError> {
+        check_absent(&self.exports, self.name).map_err(take_error)
+    }
 
-        #[cfg(not(windows))]
-        {
-            use cap_fs_ext::MetadataExt as _;
+    pub(super) fn stage(&self) -> io::Result<Staging<'_>> {
+        Staging::create(&self.exports)
+    }
 
-            let exports = self
-                .exports
-                .as_ref()
-                .ok_or(io::ErrorKind::PermissionDenied)?;
-            let name = self.path.file_name().expect("validated take name");
-            let original = self.dir.dir_metadata()?;
-            let entry = exports.symlink_metadata(name)?;
-            // The name may have been redirected since the take was created.
-            if (original.dev(), original.ino()) != (entry.dev(), entry.ino()) {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            exports.remove_dir(name)
-        }
+    pub(super) fn create(&self) -> Result<ExportFolder, DirError> {
+        self.exports.create_dir(self.name).map_err(take_error)?;
+        Ok(ExportFolder {
+            dir: open_directory(&self.exports, self.name).map_err(DirError::Folder)?,
+            path: self.path.clone(),
+        })
+    }
+}
+
+fn take_error(err: io::Error) -> DirError {
+    if err.kind() == io::ErrorKind::AlreadyExists {
+        DirError::Exists
+    } else {
+        DirError::Folder(err)
+    }
+}
+
+impl ExportFolder {
+    pub fn create(game_dir: &Path, name: &str) -> Result<Self, DirError> {
+        ExportDestination::open(game_dir, name)?.create()
     }
 
     pub fn path(&self) -> &Path {
@@ -207,23 +191,11 @@ impl ExportFolder {
     }
 
     pub(super) fn check_absent(&self, name: &str) -> io::Result<()> {
-        match self.dir.symlink_metadata(name) {
-            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        }
+        check_absent(&self.dir, name)
     }
 
     pub(super) fn stage(&self) -> io::Result<Staging<'_>> {
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
-        let name = format!(".export-{:032x}.tmp", u128::from_ne_bytes(nonce));
-        let mut builder = DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        self.dir.create_dir_with(&name, &builder)?;
-        Staging::open(&self.dir, &name)
+        Staging::create(&self.dir)
     }
 
     /// Record the final result once, including partial output from a stopped or failed export.
@@ -246,12 +218,32 @@ impl ExportFolder {
     }
 }
 
+fn check_absent(dir: &Dir, name: &str) -> io::Result<()> {
+    match dir.symlink_metadata(name) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) struct Staging<'a> {
     dir: Option<Dir>,
     export: &'a Dir,
 }
 
 impl<'a> Staging<'a> {
+    fn create(export: &'a Dir) -> io::Result<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
+        let name = format!(".export-{:032x}.tmp", u128::from_ne_bytes(nonce));
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        export.create_dir_with(&name, &builder)?;
+        Self::open(export, &name)
+    }
+
     fn open(export: &'a Dir, name: &str) -> io::Result<Self> {
         #[cfg(not(windows))]
         let dir = open_directory(export, name)?;
@@ -354,12 +346,20 @@ pub(super) struct StagedFile<'a> {
 
 impl StagedFile<'_> {
     pub(super) fn publish(&mut self) -> io::Result<()> {
+        self.publish_in(self.export)
+    }
+
+    pub(super) fn publish_to(&mut self, folder: &ExportFolder) -> io::Result<()> {
+        self.publish_in(&folder.dir)
+    }
+
+    fn publish_in(&mut self, destination: &Dir) -> io::Result<()> {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
             horizon_threads::file_publish::rename_new(
                 self.file.as_handle(),
-                self.export.as_handle(),
+                destination.as_handle(),
                 self.name,
             )?;
         }
@@ -370,7 +370,7 @@ impl StagedFile<'_> {
             match renameat_with(
                 self.staging,
                 self.name,
-                self.export,
+                destination,
                 self.name,
                 RenameFlags::NOREPLACE,
             ) {
@@ -528,39 +528,25 @@ mod tests {
     }
 
     #[test]
-    fn discarding_a_take_preserves_existing_output() {
+    fn an_open_staged_file_can_publish_into_a_new_take() {
         let game = tempfile::tempdir().unwrap();
-        let folder = ExportFolder::create_for_encoder(game.path(), "take").unwrap();
-        folder
-            .create_new("keep")
-            .unwrap()
-            .write_all(b"saved")
-            .unwrap();
-        let file = folder.path().join("keep");
+        let destination = ExportDestination::open(game.path(), "take").unwrap();
+        let staging = destination.stage().unwrap();
+        let mut pending = staging.create_new("video.mp4").unwrap();
+        let mut output = pending.file.try_clone().unwrap();
+        let folder = destination.create().unwrap();
 
-        assert!(folder.discard_empty().is_err());
-        assert_eq!(fs::read(file).unwrap(), b"saved");
-    }
+        pending.publish_to(&folder).unwrap();
+        output.write_all(b"saved").unwrap();
+        drop(output);
+        drop(pending);
+        drop(staging);
 
-    #[cfg(unix)]
-    #[test]
-    fn discarding_a_take_is_confined_to_the_original_exports_and_take() {
-        let game = tempfile::tempdir().unwrap();
-        let folder = ExportFolder::create_for_encoder(game.path(), "take").unwrap();
-        let replacement = ExportFolder::create_for_encoder(game.path(), "kept").unwrap();
-        let exports = game.path().join("exports");
-        let moved = game.path().join("moved");
-        fs::rename(&exports, &moved).unwrap();
-        fs::create_dir_all(exports.join("take")).unwrap();
-        fs::rename(moved.join("kept"), moved.join("renamed")).unwrap();
-        fs::create_dir(moved.join("kept")).unwrap();
-
-        folder.discard_empty().unwrap();
-        assert!(exports.join("take").is_dir());
-        assert!(!moved.join("take").exists());
-        assert!(replacement.discard_empty().is_err());
-        assert!(moved.join("kept").is_dir());
-        assert!(moved.join("renamed").is_dir());
+        assert_eq!(fs::read(folder.path().join("video.mp4")).unwrap(), b"saved");
+        assert_eq!(
+            fs::read_dir(game.path().join("exports")).unwrap().count(),
+            1
+        );
     }
 
     #[cfg(unix)]
