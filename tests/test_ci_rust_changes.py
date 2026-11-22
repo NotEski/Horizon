@@ -265,7 +265,7 @@ class ModApiSelectionTests(unittest.TestCase):
 
     def test_the_entry_and_the_toolchain_select_it(self):
         for path in ["crates/horizon-client/src/entry.rs", "rust-toolchain.toml", "rust-toolchain",
-                     ".cargo/config.toml"]:
+                     ".cargo/config.toml", "crates/horizon-game-discovery/src/lib.rs"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_mod_api([path]))
 

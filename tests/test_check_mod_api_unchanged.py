@@ -282,6 +282,10 @@ class CompareTests(unittest.TestCase):
                     head["wire_guest_generated.rs"].replace("receiver.existing(&p)", "receiver.existing(&other)")}
         status, _ = self.run_compare(base, modified, allow_added=True)
         self.assertEqual(status, 1)
+        # A hook appended after the last notes section: the page's separator joins the section before it.
+        status, text = self.run_compare(base, {**head, "hook-notes.md": NOTES + "\n## Added\n\nNew.\n"},
+                                        allow_added=True)
+        self.assertEqual(status, 0, text)
         # An added hook explains new note sections, not an edit to an existing hook's or the general notes.
         for notes in (NOTES.replace("Old.", "Edited.") + "\n## Added\n", NOTES.replace("General.", "Edited.")
                       + "\n## Added\n", "# Hook notes\n\n## Added\n"):

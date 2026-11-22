@@ -100,7 +100,8 @@ def needs_tooling(changes):
 # the generator's crates, the check itself and the surface report beside it, and what decides the set of crates it walks
 # (manifests and the lockfile; the unknown-change stand-in is Cargo.lock). The generator also reads every `#[replaceable]` function in a lower crate, so a
 # changed Rust file under crates/ that mentions the attribute, before or after, counts too (mentions_replaceable).
-MOD_API_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-")
+# horizon-game-discovery finds the native hook files the generator reads (hook_targets.rs).
+MOD_API_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-", "crates/horizon-game-discovery/")
 # The network NBT's tag ids and limits are in the core hash every wasm mod is checked by; the other core inputs live in
 # crates/horizon-mod-*.
 MOD_API_FILES = {"crates/horizon-client/src/game.rs", "crates/horizon-client/src/entry.rs",

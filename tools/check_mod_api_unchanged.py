@@ -199,7 +199,8 @@ def guest_wire_without_hooks(guest, hooks, base):
 
 def note_sections(page):
     """hook-notes.md as its text before the first `## ` heading, then one string per `## ` section (headings inside a
-    code fence don't start one)."""
+    code fence don't start one), each without its trailing blank lines: the page puts one before every hook's notes,
+    so the last section gains one when a hook is appended after it."""
     sections, fenced = [[]], False
     for line in page.splitlines(keepends=True):
         if line.startswith("```"):
@@ -207,7 +208,7 @@ def note_sections(page):
         if line.startswith("## ") and not fenced:
             sections.append([])
         sections[-1].append(line)
-    return ["".join(section) for section in sections]
+    return ["".join(section).rstrip("\n") for section in sections]
 
 
 def notes_only_add_sections(base, head):
