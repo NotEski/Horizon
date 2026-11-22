@@ -17,8 +17,8 @@ mark off again by itself.
 
 Crowdin checks neither the key set nor the placeholders against the English text, so both are done
 here: a translation the game cannot format, or whose `%s`/`%1$s` fields differ, is dropped and
-reported, and so is one that adds a control character or a bidi control, and one that is the English
-sentence itself (Crowdin fills an untranslated string with its source unless the export skips it).
+reported, and so is one with a control character (`lang_coverage.stray_controls`), and one that is
+the English sentence itself (Crowdin fills an untranslated string with its source unless the export skips it).
 Either way the language keeps the text it had. An export that is not a flat map of key to text, is
 larger than MAX_EXPORT_BYTES or holds a string longer than MAX_TEXT_CHARS fails the run, naming the
 language, before anything is written.
@@ -206,7 +206,7 @@ class ExportError(Exception):
     """An export the import cannot trust: the run stops with exit code 1, writing nothing."""
 
     def __init__(self, code: str, path: Path, problem: str):
-        super().__init__(f"{code} ({path.name}): {problem}")
+        super().__init__(f"{code} ({path.parent.name}/{path.name}): {problem}")
 
 
 def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -228,10 +228,14 @@ def read_export(code: str, path: Path) -> dict[str, str]:
         body = path.read_bytes().decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as error:
         raise ExportError(code, path, f"cannot read: {error}") from None
+    if not body.strip():
+        return {}  # nothing exported for this language
     try:
         entries = json.loads(body, object_pairs_hook=unique_keys)
     except ValueError as error:  # JSONDecodeError is one
         raise ExportError(code, path, f"not JSON: {error}") from None
+    if entries == []:
+        return {}  # Crowdin writes an empty object as `[]`, as PHP does
     if not isinstance(entries, dict) or not all(
             isinstance(name, str) and isinstance(text, str) for name, text in entries.items()):
         raise ExportError(code, path, "not a flat map of key to text")
@@ -239,12 +243,16 @@ def read_export(code: str, path: Path) -> dict[str, str]:
         if len(text) > MAX_TEXT_CHARS:
             raise ExportError(code, path, f"{name} is {len(text)} characters, more than the "
                                           f"{MAX_TEXT_CHARS} a string may have")
+        try:
+            (name + text).encode("utf-8")
+        except UnicodeEncodeError:
+            raise ExportError(code, path, f"{name!r} holds a lone surrogate (\\ud800)") from None
     return entries
 
 
 def acceptable(name: str, english: str, text: str, plain: set[str]) -> bool:
-    """A translation the game can format with the English text's arguments, adding no control
-    character the English text lacks (`lang_coverage.formats_like`, `stray_controls`)."""
+    """A translation the game can format with the English text's arguments, and without a control
+    character it must not carry (`lang_coverage.formats_like`, `stray_controls`)."""
     return (lang_coverage.formats_like(name, english, text, plain)
             and not lang_coverage.stray_controls(english, text))
 

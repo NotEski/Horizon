@@ -1004,6 +1004,74 @@ mod tests {
         matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }
 
+    /// What is wrong with one translated `value` of `key`, if anything: the game cannot format
+    /// it (it would show the template as written, `%s` and all), it fills in other arguments
+    /// than English, or it carries a control character. A line break is always allowed, a tab
+    /// and a bidi control only where English has one.
+    fn entry_problem(
+        key: &str,
+        value: &str,
+        english: &str,
+        plain: &HashMap<String, String>,
+    ) -> Option<&'static str> {
+        let fields = template_fields(value);
+        if plain.contains_key(key) {
+            if fields.unwrap_or_default() != template_fields(english).unwrap_or_default() {
+                return Some("is read as plain text and must fill in no argument");
+            }
+        } else if fields.is_none() {
+            return Some("is a template the game cannot format");
+        } else if fields != template_fields(english) {
+            return Some("changes the placeholders of the English text");
+        }
+        let stray = value.chars().any(|c| match c {
+            '\n' => false,
+            '\t' => !english.contains('\t'),
+            c if is_bidi_control(c) => !english.contains(c),
+            c => c.is_control(),
+        });
+        stray.then_some("carries a control character its English text lacks")
+    }
+
+    #[test]
+    fn a_translation_the_game_cannot_format_or_with_a_control_character_is_refused() {
+        let plain = HashMap::from([("plain".to_owned(), String::new())]);
+        let problem = |value: &str, english: &str| entry_problem("k", value, english, &plain);
+        assert_eq!(problem("%2$s, %1$s", "%s and %s"), None);
+        assert_eq!(problem("50% off %s, %%", "%s"), None);
+        assert_eq!(problem("line\nnext", "line"), None);
+        assert_eq!(problem("a\u{2067}b\u{2069}", "\u{2067}x\u{2069}"), None);
+        for (value, english) in [
+            ("%s %q", "%s %s"),
+            ("%s in %", "%s in"),
+            ("%d", "%s"),
+            ("%s", "%s and %s"),
+            ("%s %s", "%s"),
+            ("%1$s %1$s", "%s %s"),
+        ] {
+            assert!(
+                problem(value, english).is_some(),
+                "{value:?} for {english:?}"
+            );
+        }
+        for value in [
+            "a\u{1b}[0m",
+            "a\tb",
+            "a\u{7f}",
+            "a\u{85}",
+            "a\u{202e}b",
+            "a\u{2066}b",
+        ] {
+            assert!(problem(value, "a b").is_some(), "{value:?}");
+        }
+        // A key read as plain text is held to filling in nothing.
+        assert_eq!(
+            entry_problem("plain", "En %", "Durability in %", &plain),
+            None
+        );
+        assert!(entry_problem("plain", "En %s", "Durability in %", &plain).is_some());
+    }
+
     #[test]
     fn a_listed_unformattable_key_still_cannot_be_formatted() {
         let en: HashMap<String, String> = serde_json::from_str(
@@ -1078,33 +1146,9 @@ mod tests {
                 let english = en
                     .get(key)
                     .unwrap_or_else(|| panic!("{code}: {key} is not in en_us.json"));
-                // The game formats the text and fills in the arguments English does; it shows
-                // a template it cannot format as written, `%s` and all.
-                let fields = template_fields(value);
-                if plain.contains_key(key) {
-                    assert_eq!(
-                        fields.unwrap_or_default(),
-                        template_fields(english).unwrap_or_default(),
-                        "{code}: {key} is read as plain text and must fill in no argument"
-                    );
-                } else {
-                    assert!(
-                        fields.is_some(),
-                        "{code}: {key} is a template the game cannot format: {value:?}"
-                    );
-                    assert_eq!(
-                        fields,
-                        template_fields(english),
-                        "{code}: {key} changes the placeholders of the English text"
-                    );
+                if let Some(problem) = entry_problem(key, value, english, &plain) {
+                    panic!("{code}: {key} {problem}: {value:?}");
                 }
-                let stray = value.chars().find(|&c| {
-                    c != '\n' && (c.is_control() || is_bidi_control(c)) && !english.contains(c)
-                });
-                assert_eq!(
-                    stray, None,
-                    "{code}: {key} carries a control character its English text lacks"
-                );
                 assert!(!value.trim().is_empty(), "{code}: {key} is empty");
             }
         }

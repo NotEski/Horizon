@@ -50,10 +50,11 @@ What the project does not check, the import does:
   language keeps the text it had. `%s %s` and `%2$s %1$s` fill in the same two, so a translation may reorder them.
   The keys whose English text is read as plain text and never formatted are listed in
   `tools/lang_unformattable.json`, a list that may only shrink.
-- **Control characters.** A translation that adds a control character (a line break excepted) or a bidi
-  embedding, override or isolate control its English text lacks is dropped and reported.
+- **Control characters.** A translation that carries a control character is dropped and reported: a line break is
+  fine, a tab or a bidi embedding, override or isolate control only where its English text has one.
 - **Broken exports.** An export that is not a flat map of key to text, repeats a key, is larger than 4 MiB or holds
-  a string longer than 4,096 characters fails the run, naming the language, before anything is written.
+  a string longer than 4,096 characters fails the run, naming the language, before anything is written. An empty
+  file or `[]` is a language with nothing exported.
 - **Untranslated strings.** Crowdin writes the English sentence into a string nobody translated unless the export
   skips them; both downloads ask it to skip (`skip_untranslated_strings`), and the import drops a value that is the
   English text unless the lang file already holds exactly that. A language whose word really is the English one

@@ -84,11 +84,12 @@ class GameCoverageTests(unittest.TestCase):
         self.assertFalse(lang_coverage.formats_like("k", "Durability in %", "En %s", plain))
         self.assertFalse(lang_coverage.formats_like("other", "Durability in %", "En %", plain))
 
-    def test_a_control_character_the_english_text_lacks_is_stray(self):
+    def test_a_control_character_is_stray_unless_it_is_a_tab_or_bidi_control_english_has(self):
         self.assertEqual(lang_coverage.stray_controls("a", "b\nc"), [])
         self.assertEqual(lang_coverage.stray_controls("a", "b\tc\x7f\x85"), ["\t", "\x7f", "\x85"])
         self.assertEqual(lang_coverage.stray_controls("a", "b‮c⁦"), ["‮", "⁦"])
-        self.assertEqual(lang_coverage.stray_controls("a⁧b⁩", "c⁧d⁩"), [])
+        self.assertEqual(lang_coverage.stray_controls("a⁧b⁩\t", "c⁧d⁩\t"), [])
+        self.assertEqual(lang_coverage.stray_controls("a\x1b", "b\x1b"), ["\x1b"])
 
     def test_a_repeated_key_or_a_missing_indent_is_a_problem(self):
         with tempfile.TemporaryDirectory() as tmp:

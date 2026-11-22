@@ -154,10 +154,11 @@ BIDI_CONTROLS = frozenset("‪‫‬‭‮⁦⁧⁨⁩")
 
 
 def stray_controls(english: str, text: str) -> list[str]:
-    """The control characters (C0, DEL, C1) and bidi controls in `text` that its English text does
-    not carry; a line break is always allowed."""
-    return sorted({c for c in text if c != "\n" and c not in english
-                   and (unicodedata.category(c) == "Cc" or c in BIDI_CONTROLS)})
+    """The control characters (C0, DEL, C1) and bidi controls `text` must not carry: a line break
+    is always allowed, a tab and a bidi control only where its English text has one, any other
+    control character never. `lang.rs`'s bundled-file test applies the same rule."""
+    return sorted({c for c in text if c != "\n" and (
+        c not in english if c == "\t" or c in BIDI_CONTROLS else unicodedata.category(c) == "Cc")})
 
 
 HOLE = re.compile(r"\{([A-Za-z0-9_]+)\}")

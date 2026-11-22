@@ -160,9 +160,10 @@ class SyncTests(unittest.TestCase):
         bounds = {"MAX_EXPORT_BYTES": 64, "MAX_TEXT_CHARS": 8}
         good = json.dumps({"horizon.a": "Manzana"}).encode()
         cases = {  # (translations export, approved export, what the message says)
-            "not a map": (b'["Manzana"]', None, "not a flat map"),
+            "not a map": (b'["Manzana"]', None, "export/es-ES.json): not a flat map"),
             "a repeated key": (b'{"horizon.a": "Manzana", "horizon.a": "Pera"}', None, "repeats"),
-            "a broken approved export": (good, b'{"horizon.a": ', "not JSON"),
+            "a broken approved export": (good, b'{"horizon.a": ', "approved/es-ES.json): not JSON"),
+            "a lone surrogate": (b'{"horizon.a": "\\ud800"}', None, "lone surrogate"),
             # Not UTF-8 either: the size is refused before the file is read.
             "larger than the bound": (b"\xff" * 65, None, "more than the 64"),
             "a string longer than the bound": (json.dumps({"horizon.a": "M" * 9}).encode(), None,
@@ -181,10 +182,25 @@ class SyncTests(unittest.TestCase):
                     code, _, err = run("--translations", export, "--approved", root / "approved",
                                        "--lang", lang, "--review", review)
                 self.assertEqual(code, 1)
-                self.assertIn("es_es (es-ES.json)", err)
+                self.assertIn("es_es (", err)
                 self.assertIn(message, err)
                 self.assertEqual({path.name: path.read_bytes() for path in lang.iterdir()}, before)
                 self.assertFalse(review.exists())
+
+    def test_an_export_with_nothing_in_it_is_an_empty_language(self):
+        for body in (b"", b"[]\n", b"{}"):
+            with self.subTest(body), tempfile.TemporaryDirectory() as tmp:
+                root, lang, review, export = self.fixture(tmp)
+                export.mkdir()
+                (export / "es-ES.json").write_bytes(body)
+                (root / "approved").mkdir()
+                (root / "approved/es-ES.json").write_bytes(body)
+                before = (lang / "es_es.json").read_text(encoding="utf-8")
+                code, out, err = run("--translations", export, "--approved", root / "approved",
+                                     "--lang", lang, "--review", review)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads((lang / "es_es.json").read_text(encoding="utf-8")),
+                                 json.loads(before))
 
     def test_a_language_the_table_does_not_name_fails_the_run(self):
         with tempfile.TemporaryDirectory() as tmp:
