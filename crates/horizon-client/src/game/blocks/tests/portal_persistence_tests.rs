@@ -84,6 +84,8 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
     assert!(game.entity_ticking_area()(4, 4));
     game.handle_vehicle_portals();
     game.handle_entity_portals();
+    // Projectiles run their portal pass after moving (`portal_after_move`).
+    game.handle_portals(false, true);
     for id in &ids {
         assert_eq!(game.portals.entities.get(id).unwrap().cooldown, 4);
     }
@@ -160,8 +162,13 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
         ("Pos", doubles([4.5, 210.0, 4.5])),
         ("PortalCooldown", Tag::Int(20)),
     ]);
-    game.load_listed("minecraft:armor_stand", Some([11318, 10, 1, 0]), None, stand)
-        .unwrap();
+    game.load_listed(
+        "minecraft:armor_stand",
+        Some([11318, 10, 1, 0]),
+        None,
+        stand,
+    )
+    .unwrap();
     let id = game.next_entity;
     game.restore_portal_cooldown(id, &Tag::compound([("PortalCooldown", Tag::Int(20))]));
     game.portals.entities.get_mut(&id).unwrap().cooldown = 19;

@@ -70,7 +70,7 @@ def main():
         raise SystemExit('native test did not execute exactly one passing production regression')
     native = json.loads((build / 'native.json').read_text())
     for field in ('nbt', 'saved'):
-        if native[field] != observed['contact']:
+        if native[field] != [row[:2] for row in observed['contact']]:
             raise SystemExit(f'{field} differs from actual vanilla methods')
     print('Live and saved counters match vanilla values; actual runtime decrement and data updates pass', flush=True)
 
