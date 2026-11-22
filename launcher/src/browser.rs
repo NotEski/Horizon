@@ -155,9 +155,13 @@ pub struct Project {
 
 impl Project {
     pub fn support(&self) -> Support {
+        self.support_for(&self.game_versions)
+    }
+
+    pub(super) fn support_for(&self, game_versions: &[String]) -> Support {
         match &self.blocked {
             Some(why) => Support::No(why.clone()),
-            None => support(self.kind, &self.game_versions, &self.loaders),
+            None => support(self.kind, game_versions, &self.loaders),
         }
     }
 
@@ -212,6 +216,7 @@ pub struct Version {
     pub files: Vec<FileRef>,
     /// Required dependencies, as project ids on the same source.
     pub required: Vec<String>,
+    pub optional: Vec<modrinth::OptionalDependency>,
     /// Why this version can't be downloaded from here (CurseForge authors can forbid it).
     pub blocked: Option<String>,
 }
@@ -313,19 +318,25 @@ pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Supp
     }
     match kind {
         Kind::ResourcePack => {
+            use crate::i18n::{tr, trf};
+            let mut warnings = Vec::new();
+            if !game_versions.iter().any(|v| v == GAME) {
+                warnings.push(match newest_release(game_versions) {
+                    Some(newest) => trf(
+                        "Made for {newest}: it loads with vanilla's compatibility warning, and \
+                         what changed since may look wrong.",
+                        &[("newest", newest)],
+                    ),
+                    None => tr("Lists no Minecraft version.").into(),
+                });
+            }
             if loaders.iter().any(|l| matches!(l.as_str(), "modded" | "core-shaders")) {
-                Support::Partial(
-                    crate::i18n::tr("Core shaders or modded features in this pack may not work in Horizon.").into(),
-                )
-            } else if game_versions.iter().any(|v| v == GAME) {
+                warnings.push(tr("Core shaders or modded features in this pack may not work in Horizon.").into());
+            }
+            if warnings.is_empty() {
                 Support::Works
-            } else if let Some(newest) = newest_release(game_versions) {
-                Support::Partial(format!(
-                    "Made for {newest}: it loads with vanilla's compatibility warning, and \
-                     what changed since may look wrong."
-                ))
             } else {
-                Support::Partial("Lists no Minecraft version.".into())
+                Support::Partial(warnings.join(" "))
             }
         }
         Kind::Modpack => {

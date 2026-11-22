@@ -43,13 +43,14 @@ pub(super) enum Event {
     Found(u64, usize, Result<Vec<Project>, String>),
     Progress(String, f32),
     Done(Result<String, String>, bool),
-    PackUpdateReview {
+    ConfirmPack {
         title: String,
         reason: String,
+        action: &'static str,
         reply: Sender<bool>,
     },
     UpdateApplied(PathBuf, (SourceId, String)),
-    Updates(HashMap<(SourceId, String), String>),
+    Updates(u64, HashMap<(SourceId, String), UpdateOffer>),
     /// A Java mod's check: its jar read, or why it couldn't be.
     Checked((SourceId, String), Result<Box<Check>, String>),
     /// What a Horizon registry project says before install: signed or not, what it may do.
@@ -62,6 +63,38 @@ pub(super) enum Event {
     Loaded(super::mods_project::Loaded),
     /// The palette's registry mods for its search of that number.
     Palette(u64, Vec<Project>),
+}
+
+pub(super) struct UpdateOffer {
+    installed_version: String,
+    number: String,
+}
+
+fn current_offers(
+    found: HashMap<(SourceId, String), UpdateOffer>,
+    installed: &installed::Installed,
+) -> HashMap<(SourceId, String), String> {
+    found
+        .into_iter()
+        .filter_map(|((source, id), offer)| {
+            installed
+                .find(source, &id)
+                .filter(|entry| entry.version == offer.installed_version)
+                .map(|_| ((source, id), offer.number))
+        })
+        .collect()
+}
+
+fn confirm_pack(tx: &Sender<Event>, title: String, reason: &str, action: &'static str) -> bool {
+    let (reply, answer) = channel();
+    tx.send(Event::ConfirmPack {
+        title,
+        reason: reason.to_owned(),
+        action,
+        reply,
+    })
+    .is_ok()
+        && answer.recv().unwrap_or(false)
 }
 
 /// Where a Java mod's check is.
@@ -127,6 +160,7 @@ pub(super) struct Mods {
     pub(super) busy: Option<(String, String, f32)>,
     pub(super) message: Option<Result<String, String>>,
     pub(super) updates: HashMap<(SourceId, String), String>,
+    update_check: u64,
     confirm_remove: Option<String>,
     /// The project the glass look's detail card shows; the first result when none is.
     pub(super) picked: Option<String>,
@@ -252,6 +286,7 @@ impl Mods {
             native_files: Default::default(),
             tracked_native: Default::default(),
             updates: HashMap::new(),
+            update_check: 0,
             confirm_remove: None,
             picked: None,
             shown: None,
@@ -326,6 +361,7 @@ impl Mods {
         let changed = self.instance_id != instance_id || self.home != home || self.java != java;
         if changed {
             self.reset_browse_context();
+            self.update_check += 1;
             self.instance_id = instance_id;
             self.home = home;
             self.java = java;
@@ -590,9 +626,10 @@ impl Launcher {
                         self.packs_loaded = None;
                     }
                 }
-                Event::PackUpdateReview {
+                Event::ConfirmPack {
                     title,
                     reason,
+                    action,
                     reply,
                 } => {
                     match cx.update_window(window, |_, window, cx| {
@@ -600,7 +637,7 @@ impl Launcher {
                             gpui::PromptLevel::Warning,
                             &title,
                             Some(&reason),
-                            &[tr("Cancel"), tr("Update")],
+                            &[tr("Cancel"), action],
                             cx,
                         )
                     }) {
@@ -619,7 +656,11 @@ impl Launcher {
                         m.updates.remove(&key);
                     }
                 }
-                Event::Updates(found) => m.updates = found,
+                Event::Updates(check, found) if check == m.update_check => {
+                    let current = installed::Installed::load(&m.home());
+                    m.updates = current_offers(found, &current);
+                }
+                Event::Updates(..) => {}
                 Event::Checked(key, result) => {
                     let state = match result {
                         Ok(c) => Checking::Done(c),
@@ -893,6 +934,8 @@ impl Launcher {
     /// Looks for newer versions of what the browser installed.
     fn mods_check_updates(&mut self) {
         let entries = self.mods.installed.clone();
+        self.mods.update_check += 1;
+        let check = self.mods.update_check;
         if entries.is_empty() {
             return;
         }
@@ -915,10 +958,16 @@ impl Launcher {
                     None => installed::update_for(&*source, &e),
                 };
                 if let Ok(Some(v)) = newer {
-                    found.insert((e.source, e.project.clone()), v.number);
+                    found.insert(
+                        (e.source, e.project),
+                        UpdateOffer {
+                            installed_version: e.version,
+                            number: v.number,
+                        },
+                    );
                 }
             }
-            let _ = tx.send(Event::Updates(found));
+            let _ = tx.send(Event::Updates(check, found));
         });
     }
 
@@ -993,7 +1042,6 @@ impl Launcher {
                                 &entry,
                                 &home,
                                 &|version, reason| {
-                                    let (reply, answer) = channel();
                                     let title = trf(
                                         "Update {pack} to {version} in {instance}?",
                                         &[
@@ -1002,13 +1050,7 @@ impl Launcher {
                                             ("instance", &instance),
                                         ],
                                     );
-                                    tx.send(Event::PackUpdateReview {
-                                        title,
-                                        reason: reason.to_owned(),
-                                        reply,
-                                    })
-                                    .is_ok()
-                                        && answer.recv().unwrap_or(false)
+                                    confirm_pack(&tx, title, reason, tr("Update"))
                                 },
                                 &step,
                             );
@@ -1103,7 +1145,7 @@ impl Launcher {
             InstallRequest::Browse(p) if self.mods.needs_pack_review(p) => Some(p.as_ref()),
             _ => None,
         };
-        let mut reviewed_version = None;
+        let mut reviewed_pack = None;
         if let Some(p) = pack {
             let open = self
                 .mods
@@ -1113,7 +1155,7 @@ impl Launcher {
                 .filter(|o| o.project.source == p.source && o.project.id == p.id);
             match open.and_then(|o| o.pack_review.as_ref()) {
                 Some(Ok(review)) if review.support.installable() => {
-                    reviewed_version = Some(review.version.clone());
+                    reviewed_pack = Some(review.clone());
                 }
                 _ => {
                     if open.is_none() {
@@ -1247,10 +1289,25 @@ impl Launcher {
                             tr("Play it from the list above.")
                         ));
                     }
-                    let done = match reviewed_version.as_ref() {
-                        Some(version) => installed::install_reviewed_resource_pack(
-                            &*source, &p, version, everything, &home, &progress,
-                        ),
+                    let done = match reviewed_pack {
+                        Some(review) => {
+                            if !review.confirm_optional_mods(|version, reason| {
+                                let title = trf(
+                                    "Install {pack} {version} in {instance}?",
+                                    &[
+                                        ("pack", &p.title),
+                                        ("version", &version.number),
+                                        ("instance", &instance),
+                                    ],
+                                );
+                                confirm_pack(&tx, title, reason, tr("Install"))
+                            }) {
+                                return Err(tr("Installation canceled.").into());
+                            }
+                            installed::install_reviewed_resource_pack(
+                                &*source, review, &home, &progress,
+                            )
+                        }
                         None => installed::install(&*source, &p, everything, &home, &progress),
                     }?;
                     let names: Vec<String> = done
@@ -1287,11 +1344,7 @@ impl Launcher {
                             ported
                         });
                     }
-                    Ok(trf(
-                        "Installed {mods}, checksums checked. Turn it on in the game: Options \
-                         > Resource Packs.",
-                        &[("mods", &mods)],
-                    ))
+                    Ok(pack_install_notice(p.kind, p.source, &mods))
                 });
             let _ = tx.send(Event::Done(result, modpack));
         });
@@ -2193,6 +2246,20 @@ impl Launcher {
     }
 }
 
+fn pack_install_notice(kind: PackKind, source: SourceId, mods: &str) -> String {
+    if kind == PackKind::Shader && source == SourceId::Modrinth {
+        trf(
+            "Installed {mods}, checksums checked. Turn it on in the game under Options > Video Settings > Shaders > Shader Packs.",
+            &[("mods", mods)],
+        )
+    } else {
+        trf(
+            "Installed {mods}, checksums checked. Turn it on in the game: Options > Resource Packs.",
+            &[("mods", mods)],
+        )
+    }
+}
+
 /// An instance whose registry projects may update.
 pub(super) struct AutoTarget {
     pub(super) instance: instances::Instance,
@@ -2264,6 +2331,41 @@ fn reviews_resource_pack(kind: PackKind, source: SourceId, java: Option<&Target>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_discovery_keeps_only_offers_for_the_still_installed_versions() {
+        let entries = ["updated", "unchanged"].map(|id| serde_json::json!({
+                "source": "modrinth", "kind": "resource-pack", "project": id, "slug": id,
+                "title": id, "version": if id == "updated" { "v2" } else { "v1" },
+                "number": "1", "file": format!("resourcepacks/{id}.zip"), "checksum": "", "page": ""
+        }));
+        let installed: installed::Installed =
+            serde_json::from_value(serde_json::json!({ "entries": entries })).unwrap();
+        let found = ["updated", "unchanged", "removed"]
+            .into_iter()
+            .map(|id| {
+                (
+                    (SourceId::Modrinth, id.into()),
+                    UpdateOffer {
+                        installed_version: "v1".into(),
+                        number: "2".into(),
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            current_offers(found, &installed),
+            HashMap::from([((SourceId::Modrinth, "unchanged".into()), "2".into())])
+        );
+    }
+
+    #[test]
+    fn modrinth_shader_install_names_the_shader_packs_menu() {
+        let shader = pack_install_notice(PackKind::Shader, SourceId::Modrinth, "Example");
+        assert!(shader.contains("Options > Video Settings > Shaders > Shader Packs"));
+        let resource = pack_install_notice(PackKind::ResourcePack, SourceId::Modrinth, "Example");
+        assert!(resource.contains("Options > Resource Packs"));
+    }
 
     fn project(kind: PackKind, source: SourceId) -> Project {
         Project {

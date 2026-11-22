@@ -23,6 +23,7 @@ fn version(id: &str, games: &[&str], loaders: &[&str]) -> Version {
             primary: true,
         }],
         required: Vec::new(),
+        optional: Vec::new(),
         blocked: None,
     }
 }
@@ -62,39 +63,6 @@ fn support_by_kind() {
         support(Kind::Shader, &v(&["1.21.1"]), &v(&["iris", "optifine"])),
         Support::Partial(_)
     ));
-}
-
-#[test]
-fn selected_resource_pack_version_distinguishes_required_and_optional_mods() {
-    let read = |url: &str| match url.rsplit('/').next().unwrap() {
-        "entity-model-features" => Ok(json!({"project_type": "mod", "loaders": ["fabric"]})),
-        "emf-version" => Ok(json!({"project_id": "entity-model-features"})),
-        "another-pack" => Ok(json!({"project_type": "resourcepack", "loaders": ["minecraft"]})),
-        _ => panic!("unexpected metadata request: {url}"),
-    };
-    let verify = |dependencies| {
-        modrinth::pack_support(
-            Support::Works,
-            &json!({ "dependencies": dependencies }),
-            &read,
-        )
-        .unwrap()
-    };
-
-    assert_eq!(verify(json!([])), Support::Works);
-    assert_eq!(
-        verify(json!([{"dependency_type": "required", "project_id": "another-pack"}])),
-        Support::Works
-    );
-    let optional = verify(json!([{"dependency_type": "optional", "version_id": "emf-version"}]));
-    assert!(matches!(optional, Support::Partial(_)));
-    assert!(optional.reason().unwrap().contains("optional Java mods"));
-    let required = verify(json!([
-        {"dependency_type": "optional", "version_id": "emf-version"},
-        {"dependency_type": "required", "project_id": "entity-model-features"}
-    ]));
-    assert!(matches!(required, Support::No(_)));
-    assert!(required.reason().unwrap().contains("requires Java mods"));
 }
 
 #[test]
@@ -372,6 +340,7 @@ fn modrinth_answers() {
         "dependencies": [
             {"project_id": "need", "dependency_type": "required"},
             {"project_id": "maybe", "dependency_type": "optional"},
+            {"version_id": "optional-version", "dependency_type": "optional"},
             {"version_id": "x", "project_id": null, "dependency_type": "required"}
         ],
         "files": [
@@ -383,6 +352,19 @@ fn modrinth_answers() {
     });
     let ver = modrinth::parse_version(&version).unwrap();
     assert_eq!(ver.required, ["need"]);
+    assert!(ver
+        .blocked
+        .as_deref()
+        .unwrap()
+        .contains("required dependency without a project ID"));
+    assert_eq!(
+        ver.optional,
+        [
+            modrinth::OptionalDependency::Project("maybe".into()),
+            modrinth::OptionalDependency::Version("optional-version".into()),
+        ]
+    );
+    assert!(pick(Kind::ResourcePack, std::slice::from_ref(&ver), true).is_none());
     assert_eq!(ver.files[0].sha512.as_deref(), Some("ab12"));
     let file = ver.file().unwrap();
     assert_eq!(file.name, "c.zip");

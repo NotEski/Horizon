@@ -109,16 +109,11 @@ pub(super) struct Opened {
     tab: Tab,
     details: Option<Result<Arc<Details>, String>>,
     versions: Option<Result<Arc<[ProjectVersion]>, String>>,
-    pub(super) pack_review: Option<Result<PackReview, String>>,
+    pub(super) pack_review: Option<Result<browser::installed::PackReview, String>>,
     version_list: cull::Cull,
     checked_versions: HashMap<String, horizon_port_pack::check::Verdict>,
     /// The gallery image shown large.
     shot: usize,
-}
-
-pub(super) struct PackReview {
-    pub(super) version: Version,
-    pub(super) support: Support,
 }
 
 /// Cached verdicts are read with the version request, never while drawing a frame.
@@ -144,11 +139,21 @@ pub(super) struct Browse {
     image_queue: Option<std::sync::mpsc::Sender<(String, u32)>>,
 }
 
+impl Browse {
+    fn load_versions(&mut self, request: u64, versions: Result<Vec<ProjectVersion>, String>) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.request == request) {
+            open.versions = Some(versions.map(Arc::from));
+            open.apply_checks();
+            open.version_list.reset();
+        }
+    }
+}
+
 /// What the background sends this module.
 pub(super) enum Loaded {
     Details((SourceId, String), Result<Arc<Details>, String>),
-    Versions((SourceId, String), Result<Vec<ProjectVersion>, String>),
-    PackReview(u64, Result<PackReview, String>),
+    Versions(u64, Result<Vec<ProjectVersion>, String>),
+    PackReview(u64, Result<browser::installed::PackReview, String>),
     Checked(
         (SourceId, String),
         String,
@@ -175,13 +180,7 @@ impl Launcher {
                     o.details = Some(d);
                 }
             }
-            Loaded::Versions(key, v) => {
-                if let Some(o) = open(b, &key) {
-                    o.versions = Some(v.map(Arc::from));
-                    o.apply_checks();
-                    o.version_list.reset();
-                }
-            }
+            Loaded::Versions(request, v) => b.load_versions(request, v),
             Loaded::PackReview(request, review) => {
                 if let Some(o) = b.open.as_mut().filter(|o| o.request == request) {
                     o.pack_review = Some(review);
@@ -227,16 +226,7 @@ impl Launcher {
                     .as_ref()
                     .map_err(String::clone)
                     .and_then(|versions| {
-                        let version =
-                            browser::pick(p.kind, versions, everything).ok_or_else(|| {
-                                tr("This pack has no version to install for this selection.")
-                                    .to_string()
-                            })?;
-                        let support = browser::modrinth::resource_pack_support(&p, version)?;
-                        Ok(PackReview {
-                            version: version.clone(),
-                            support,
-                        })
+                        browser::installed::review_resource_pack(&*source, &p, versions, everything)
                     });
                 let _ = tx.send(Event::Loaded(Loaded::PackReview(request, review)));
             }
@@ -255,19 +245,9 @@ impl Launcher {
                     })
                     .collect()
             });
-            let _ = tx.send(Event::Loaded(Loaded::Versions(key, v)));
+            let _ = tx.send(Event::Loaded(Loaded::Versions(request, v)));
         });
-        self.mods.browse.open = Some(Opened {
-            project,
-            request,
-            tab: Tab::Description,
-            details: None,
-            versions: None,
-            pack_review: None,
-            version_list: cull::Cull::default(),
-            checked_versions: HashMap::new(),
-            shot: 0,
-        });
+        self.mods.browse.open = Some(Opened::new(project, request));
     }
 
     /// The image of `url` at `size` when it is on disk; else asks for it once. One cached longer
@@ -1157,6 +1137,20 @@ impl Launcher {
 }
 
 impl Opened {
+    fn new(project: Project, request: u64) -> Self {
+        Self {
+            project,
+            request,
+            tab: Tab::Description,
+            details: None,
+            versions: None,
+            pack_review: None,
+            version_list: cull::Cull::default(),
+            checked_versions: HashMap::new(),
+            shot: 0,
+        }
+    }
+
     /// A check can finish before or after the version request; retain either event order.
     fn apply_checks(&mut self) {
         let Some(Ok(versions)) = &mut self.versions else {
@@ -1167,5 +1161,38 @@ impl Opened {
                 row.verdict = Some(*verdict);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopening_the_same_project_rejects_the_old_versions_response() {
+        let project = Project {
+            source: SourceId::Modrinth,
+            id: "pack".into(),
+            slug: "pack".into(),
+            title: "Pack".into(),
+            summary: String::new(),
+            author: String::new(),
+            downloads: 0,
+            page: String::new(),
+            icon: None,
+            license: String::new(),
+            kind: PackKind::ResourcePack,
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            blocked: None,
+        };
+        let mut browse = Browse {
+            open: Some(Opened::new(project.clone(), 1)),
+            ..Browse::default()
+        };
+        browse.open = Some(Opened::new(project, 2));
+        browse.load_versions(2, Ok(Vec::new()));
+        browse.load_versions(1, Err("stale response".into()));
+        assert!(matches!(browse.open.unwrap().versions, Some(Ok(_))));
     }
 }

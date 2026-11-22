@@ -172,12 +172,32 @@ pub(super) fn parse_version(v: &Value) -> Option<Version> {
             })
         })
         .collect();
-    let required = v["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["dependency_type"] == "required")
+    let dependencies = v["dependencies"].as_array().into_iter().flatten();
+    let required = dependencies
+        .clone()
+        .filter(|d| d["dependency_type"] == "required");
+    let blocked = required.clone().any(|d| d["project_id"].as_str().is_none()).then(|| {
+        crate::i18n::tr("This version has a required dependency without a project ID. It cannot be installed.").into()
+    });
+    let required = required
         .filter_map(|d| d["project_id"].as_str().map(str::to_owned))
+        .collect();
+    let optional = dependencies
+        .filter(|d| d["dependency_type"] == "optional")
+        .filter_map(|d| {
+            if let Some(id) = d["project_id"].as_str() {
+                Some(OptionalDependency::Project(id.to_owned()))
+            } else if let Some(id) = d["version_id"].as_str() {
+                Some(OptionalDependency::Version(id.to_owned()))
+            } else if d["file_name"].as_str().is_some_and(|name| {
+                name.rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jar"))
+            }) {
+                Some(OptionalDependency::JavaFile)
+            } else {
+                None
+            }
+        })
         .collect();
     Some(Version {
         id: v["id"].as_str()?.to_owned(),
@@ -187,7 +207,8 @@ pub(super) fn parse_version(v: &Value) -> Option<Version> {
         loaders: strings(&v["loaders"]),
         files,
         required,
-        blocked: None,
+        optional,
+        blocked,
     })
 }
 
@@ -199,73 +220,36 @@ pub fn version_files(version: &str) -> Result<Vec<FileRef>, String> {
         .ok_or_else(|| format!("Modrinth: no version {version}."))
 }
 
-/// Compatibility of the exact file offered by the resource-pack browser.
-pub fn resource_pack_support(
-    project: &Project,
-    version: &Version,
-) -> Result<super::Support, String> {
-    version_pack_support(project.support(), version)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionalDependency {
+    Project(String),
+    Version(String),
+    JavaFile,
 }
 
-pub(super) fn resource_pack_dependencies(version: &Version) -> Result<super::Support, String> {
-    version_pack_support(super::Support::Works, version)
-}
-
-fn version_pack_support(base: super::Support, version: &Version) -> Result<super::Support, String> {
-    let metadata = get(&format!("{API}/version/{}", encode(&version.id)))?;
-    pack_support(base, &metadata, &get)
-}
-
-pub(super) fn pack_support(
-    base: super::Support,
-    version: &Value,
-    read: &dyn Fn(&str) -> Result<Value, String>,
-) -> Result<super::Support, String> {
-    use super::Support;
-    use crate::i18n::tr;
-
-    let mut optional_mod = false;
-    for dependency in version["dependencies"].as_array().into_iter().flatten() {
-        let required = match dependency["dependency_type"].as_str() {
-            Some("required") => true,
-            Some("optional") if !optional_mod => false,
-            _ => continue,
-        };
-        let resolved;
-        let id = if let Some(project_id) = dependency["project_id"].as_str() {
-            Some(project_id)
-        } else if let Some(version_id) = dependency["version_id"].as_str() {
-            resolved = read(&format!("{API}/version/{}", encode(version_id)))?;
-            resolved["project_id"].as_str()
-        } else {
-            None
-        };
-        let is_mod = match id {
-            Some(id) => {
-                let project = read(&format!("{API}/project/{}", encode(id)))?;
-                project["project_type"] == "mod"
-                    && strings(&project["loaders"])
-                        .iter()
-                        .any(|l| super::java::LOADERS.contains(&l.as_str()))
+impl OptionalDependency {
+    pub(super) fn is_java_mod(&self, source: &dyn Source) -> Result<bool, String> {
+        let metadata;
+        let id = match self {
+            Self::JavaFile => return Ok(true),
+            Self::Project(id) => id,
+            Self::Version(id) => {
+                metadata = get(&format!("{API}/version/{}", encode(id)))?;
+                metadata["project_id"].as_str().ok_or_else(|| {
+                    crate::i18n::tr(
+                        "Modrinth did not identify the project for an optional dependency.",
+                    )
+                    .to_string()
+                })?
             }
-            None => dependency["file_name"].as_str().is_some_and(|file| {
-                file.rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jar"))
-            }),
         };
-        if is_mod && required {
-            return Ok(Support::No(tr("This version requires Java mods that the resource-pack installer cannot install.").into()));
-        }
-        optional_mod |= is_mod;
+        let project = source.project(id)?;
+        Ok(project.kind == Kind::Mod
+            && project
+                .loaders
+                .iter()
+                .any(|loader| super::java::LOADERS.contains(&loader.as_str())))
     }
-    if optional_mod && base.installable() {
-        let why = tr("Features that use optional Java mods may be missing in Horizon.");
-        return Ok(Support::Partial(match base.reason() {
-            Some(other) => [other, why].join(" "),
-            None => why.into(),
-        }));
-    }
-    Ok(base)
 }
 
 /// Projects' icons in one request (`GET /projects?ids=[…]`, at most 100 ids): id → icon URL, for
