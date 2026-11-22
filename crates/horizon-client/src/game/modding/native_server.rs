@@ -3893,7 +3893,8 @@ mod tests {
                 match raw.as_deref() {
                     Some("scoped outer") => {
                         let panic = catch_unwind(AssertUnwindSafe(|| {
-                            host.run_command("execute positioned 1 2 3 run scoped inner")
+                            host.commands()
+                                .run_command("execute positioned 1 2 3 run scoped inner")
                         }))
                         .unwrap_err();
                         assert_eq!(panic.downcast_ref::<&str>(), Some(&"nested listener panic"));
