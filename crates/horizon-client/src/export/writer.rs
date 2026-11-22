@@ -17,6 +17,7 @@ pub struct Progress {
     failure: Mutex<Option<io::Error>>,
     frames: AtomicU32,
     bytes: AtomicU64,
+    publication: Mutex<()>,
 }
 
 impl Progress {
@@ -28,6 +29,39 @@ impl Progress {
         self.bytes.load(Ordering::Acquire)
     }
 
+    /// Read both counters after any publication already inside the gate.
+    pub fn snapshot(&self) -> (u32, u64) {
+        let _publication = self.publication.lock().unwrap();
+        (self.frames(), self.bytes())
+    }
+
+    /// Serialize only the final rename and its counters. Encoding and staging
+    /// run outside the gate. A rename admitted before cancellation is accounted
+    /// for by the terminal snapshot; one arriving later is refused.
+    pub(super) fn publish_frame(
+        &self,
+        bytes: u64,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let _publication = self.publication.lock().unwrap();
+        if let Some(error) = self.error() {
+            return Err(error);
+        }
+        publish()?;
+        self.add_frame(bytes);
+        Ok(bytes)
+    }
+
+    pub(super) fn record_frame(&self, bytes: u64) {
+        let _publication = self.publication.lock().unwrap();
+        self.add_frame(bytes);
+    }
+
+    fn add_frame(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Release);
+        self.frames.fetch_add(1, Ordering::Release);
+    }
+
     pub fn error(&self) -> Option<io::Error> {
         self.failure
             .lock()
@@ -36,7 +70,7 @@ impl Progress {
             .map(|err| io::Error::new(err.kind(), err.to_string()))
     }
 
-    /// Stop starting queued frames on an aborted export.
+    /// Refuse new frames and staged publications on an aborted export.
     pub fn cancel(&self) {
         self.fail(io::ErrorKind::Interrupted.into());
     }
@@ -192,12 +226,8 @@ fn write_frames(
             }
             break;
         };
-        match sink.write(frame.index, frame.size, &frame.rgb) {
-            Ok(written) => {
-                bytes += written;
-                progress.bytes.fetch_add(written, Ordering::Release);
-                progress.frames.fetch_add(1, Ordering::Release);
-            }
+        match sink.write_tracked(frame.index, frame.size, &frame.rgb, progress) {
+            Ok(written) => bytes += written,
             Err(err) => {
                 progress.fail(err);
                 break;
@@ -246,6 +276,71 @@ mod tests {
             bytes
         );
         assert!(bytes > 12);
+    }
+
+    #[test]
+    fn a_staged_png_cannot_publish_after_the_terminal_snapshot() {
+        use std::io::Write as _;
+
+        let game = tempfile::tempdir().unwrap();
+        let folder = Arc::new(ExportFolder::create(game.path(), "take").unwrap());
+        let budget = Arc::new(ByteBudget::new(1024));
+        let progress = Arc::new(Progress::default());
+        let mut sink = PngSequence::with_budget(Arc::clone(&folder), Arc::clone(&budget));
+        let rgb = [0; 12];
+        let first = sink.write_tracked(0, [2, 2], &rgb, &progress).unwrap();
+        let (ready, staged) = sync_channel(0);
+        let (release, hold) = sync_channel(0);
+        let worker = thread::scope(|scope| {
+            let (folder, progress) = (&folder, &progress);
+            let worker = scope.spawn(move || {
+                let staging = folder.stage().unwrap();
+                let mut pending = staging.create_new("frame_000001.png").unwrap();
+                let file = std::fs::read(folder.path().join("frame_000000.png")).unwrap();
+                pending.file.write_all(&file).unwrap();
+                ready.send(()).unwrap();
+                hold.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                progress.publish_frame(file.len() as u64, || pending.publish())
+            });
+            staged
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+
+            // Another worker reports a budget error while frame one is staged.
+            progress.fail(io::Error::other("budget exhausted"));
+            progress.cancel();
+            let snapshot = progress.snapshot();
+            release.send(()).unwrap();
+            (snapshot, worker.join().unwrap())
+        });
+        assert_eq!(worker.0, (1, first));
+        assert_eq!(worker.1.unwrap_err().to_string(), "budget exhausted");
+        assert_eq!(progress.snapshot(), worker.0);
+        assert!(!folder.path().join("frame_000001.png").exists());
+    }
+
+    #[test]
+    fn a_png_that_cannot_publish_refunds_its_reservation() {
+        let game = tempfile::tempdir().unwrap();
+        let folder = Arc::new(ExportFolder::create(game.path(), "take").unwrap());
+        let original = folder.create_new("frame_000000.png").unwrap();
+        let budget = Arc::new(ByteBudget::new(1024));
+        let mut sink = PngSequence::with_budget(Arc::clone(&folder), Arc::clone(&budget));
+        let progress = Progress::default();
+
+        let error = sink
+            .write_tracked(0, [2, 2], &[0; 12], &progress)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(original.metadata().unwrap().len(), 0);
+        assert_eq!(progress.snapshot(), (0, 0));
+        assert!(budget.fits(1024));
+
+        let bytes = sink.write_tracked(1, [2, 2], &[0; 12], &progress).unwrap();
+        assert!(bytes > 12);
+        assert!(budget.fits(1024 - bytes));
+        assert!(!budget.fits(1025 - bytes));
     }
 
     #[test]

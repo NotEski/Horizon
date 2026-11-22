@@ -22,19 +22,57 @@ impl ByteBudget {
             .map(|_| ())
             .map_err(|_| io::Error::other("mod exports have used this session's budget"))
     }
+    pub(super) fn reserve(&self, bytes: u64) -> io::Result<Reservation<'_>> {
+        self.charge(bytes)?;
+        Ok(Reservation {
+            budget: self,
+            held: bytes,
+        })
+    }
+}
+
+/// Holds a charge until the output commits. Dropping it returns only unused bytes.
+pub(super) struct Reservation<'a> {
+    budget: &'a ByteBudget,
+    held: u64,
+}
+
+impl Reservation<'_> {
+    fn extend(&mut self, bytes: u64) -> io::Result<()> {
+        self.budget.charge(bytes)?;
+        self.held += bytes;
+        Ok(())
+    }
+
+    pub(super) fn spend(&mut self, bytes: u64) {
+        self.held -= bytes;
+    }
+
+    pub(super) fn commit(mut self) {
+        self.held = 0;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.budget.0.fetch_add(self.held, Ordering::Relaxed);
+    }
 }
 
 /// A PNG spends its RGB charge first and pays for any excess before touching disk.
-pub(super) struct BudgetedWrite<'a, W> {
+pub(super) struct BudgetedWrite<'a, 'budget, W> {
     pub file: W,
     pub prepaid: u64,
-    pub budget: &'a ByteBudget,
+    pub budget: &'a mut Reservation<'budget>,
 }
 
-impl<W: Write> Write for BudgetedWrite<'_, W> {
+impl<W: Write> Write for BudgetedWrite<'_, '_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let len = bytes.len() as u64;
-        self.budget.charge(len.saturating_sub(self.prepaid))?;
+        let extra = len.saturating_sub(self.prepaid);
+        if extra > 0 {
+            self.budget.extend(extra)?;
+        }
         self.prepaid = self.prepaid.saturating_sub(len);
         self.file.write_all(bytes)?;
         Ok(bytes.len())

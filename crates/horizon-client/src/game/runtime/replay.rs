@@ -1031,7 +1031,7 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|s| s.replay_alpha().is_some())
         {
-            self.begin_export_drain("stopped");
+            self.interrupt_export_for_world_exit("export interrupted because the replay closed");
         }
         self.studio_replay_closing();
         if self.replay.driver.take().is_none() {

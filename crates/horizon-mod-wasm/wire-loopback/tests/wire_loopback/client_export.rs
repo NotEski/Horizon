@@ -46,13 +46,15 @@ fn status(state: ExportState, frame: u32) -> ExportStatus {
 
 impl ExportClientHost for Client {
     fn start_export(&mut self, request: &ExportRequest) -> Result<u32, ExportError> {
+        let mut expected = ExportRequest::new("test-take", [1080, 1920], (30_000, 1001), 76);
+        if self.refused.is_none() {
+            expected.format = ExportFormat::Encoder;
+            expected.hud = true;
+        }
+        assert_eq!(request, &expected);
         if let Some(error) = self.refused {
             return Err(error);
         }
-        let mut expected = ExportRequest::new("test-take", [1080, 1920], (30_000, 1001), 76);
-        expected.format = ExportFormat::Encoder;
-        expected.hud = true;
-        assert_eq!(request, &expected);
         self.status = Some(status(ExportState::Running, 0));
         Ok(19)
     }
@@ -107,6 +109,7 @@ fn wasm_video_export_requests_status_errors_and_endings_cross_the_wire() {
     });
 
     req.format = ExportFormat::PngSequence;
+    req.hud = false;
     for error in [
         ExportError::InvalidName,
         ExportError::InvalidSize,

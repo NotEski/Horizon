@@ -215,6 +215,7 @@ pub(super) struct Session {
 
 struct Drain {
     state: &'static str,
+    interruption: Option<&'static str>,
     writer_progress: Option<(u32, Instant)>,
     manifest: Option<ManifestJob>,
 }
@@ -223,6 +224,7 @@ impl Drain {
     fn new(state: &'static str) -> Self {
         Self {
             state,
+            interruption: None,
             writer_progress: None,
             manifest: None,
         }
@@ -288,15 +290,29 @@ impl ManifestJob {
         event
     }
 
-    fn detach(mut self, error: &str) -> Value {
-        if self.event["ok"] == true {
+    fn detach(self, error: &str) -> Value {
+        self.detach_at_deadline(error, false)
+    }
+
+    fn detach_at_deadline(mut self, error: &str, cancel_failed: bool) -> Value {
+        // An aborted control export can publish its failure manifest after the
+        // control reply. A mod's deadline settles its completion hook.
+        let ok = self.event["ok"] == true;
+        if ok || cancel_failed {
             match self.publication.cancel() {
                 ManifestState::Published => {}
-                ManifestState::Publishing => Self::mark_failed(
-                    &mut self.event,
-                    &format!("{error} (export.json rename started, publication unconfirmed)"),
-                ),
-                _ => Self::mark_failed(&mut self.event, error),
+                ManifestState::Publishing => {
+                    let message =
+                        format!("{error} (export.json rename started, publication unconfirmed)");
+                    let message = if let Some(cause) = self.event["error"].as_str() {
+                        format!("{cause}. {message}")
+                    } else {
+                        message
+                    };
+                    Self::mark_failed(&mut self.event, &message);
+                }
+                _ if ok => Self::mark_failed(&mut self.event, error),
+                _ => {}
             }
         }
         self.event
@@ -363,15 +379,21 @@ impl Session {
         } else {
             ExportState::Failed
         };
-        // The manifest and event use the same snapshot, even after a worker stall.
+        // Both counters are frozen together when the manifest job starts.
         let frames = event["frames_written"].as_u64().unwrap_or_default() as u32;
+        let bytes = event["bytes_written"].as_u64().unwrap_or_default();
         Some(native_export::status(
-            request,
-            &self.spec,
-            state,
-            frames,
-            self.progress.bytes(),
+            request, &self.spec, state, frames, bytes,
         ))
+    }
+
+    fn note_world_exit(&mut self, reason: &'static str) {
+        if self.is_mod_export()
+            && let Some(drain) = &mut self.draining
+            && drain.manifest.is_none()
+        {
+            drain.interruption.get_or_insert(reason);
+        }
     }
 
     pub(super) fn request_stop(&mut self) {
@@ -462,9 +484,16 @@ impl Session {
         if error.is_some() {
             state = "failed";
         }
-        // On abort this is a snapshot. A PNG already being written may still finish.
-        let frames_written = self.progress.frames();
         let mut event = self.status(state);
+        let frames_written = if self.is_mod_export() {
+            // On abort the publication gate is already closed by cancel_output.
+            let (frames, bytes) = self.progress.snapshot();
+            event["bytes_written"] = json!(bytes);
+            frames
+        } else {
+            // A control export can still finish an in-flight write after an abort.
+            self.progress.frames()
+        };
         event["frames_written"] = json!(frames_written);
         if let Some(error) = error {
             event["ok"] = json!(false);
@@ -506,8 +535,8 @@ impl Session {
                 .into());
             }
         } else {
-            let state = drain.state;
-            let manifest = self.begin_manifest(state, None);
+            let (state, interruption) = (drain.state, drain.interruption);
+            let manifest = self.begin_manifest(state, interruption.map(str::to_owned));
             self.draining.as_mut().unwrap().manifest = Some(manifest);
         }
         Ok(())
@@ -519,12 +548,11 @@ impl Session {
         if manifest.is_finished() {
             Some(self.take_manifest()?.finish(stalled))
         } else if now.saturating_duration_since(manifest.started) >= budget {
-            // A mod can react to the terminal hook by reading the manifest. Once
-            // rename has started, only the publisher can settle its outcome.
-            if self.is_mod_export() && manifest.publication.cancel() == ManifestState::Publishing {
-                return None;
-            }
-            Some(self.take_manifest()?.detach(stalled))
+            let cancel_failed = self.is_mod_export();
+            Some(
+                self.take_manifest()?
+                    .detach_at_deadline(stalled, cancel_failed),
+            )
         } else {
             None
         }
@@ -780,6 +808,15 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn interrupt_export_for_world_exit(&mut self, reason: &'static str) {
+        // The control socket has always drained to "stopped" on world exit.
+        // Mods hear whether the world interrupted their take, after the same drain.
+        self.begin_export_drain("stopped");
+        if let Some(session) = &mut self.export {
+            session.note_world_exit(reason);
+        }
+    }
+
     pub(super) fn cancel_export_on_quit(&mut self) {
         self.native_export.pending.take();
         if self.export.is_some() {
@@ -797,6 +834,12 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|d| d.manifest.is_some())
         {
+            if !thread::panicking()
+                && let Some(event) =
+                    session.poll_manifest_finish(Instant::now(), FRAME_EXPORT_STALL_TIMEOUT)
+            {
+                self.finish_export(event);
+            }
             return;
         }
         if let Some(manifest) = session.take_manifest() {
@@ -1614,6 +1657,64 @@ mod tests {
     }
 
     #[test]
+    fn world_exit_and_disconnection_report_failed_mod_completions() {
+        for (request, reason) in [
+            (Some(10), "export interrupted because the world closed"),
+            (
+                Some(11),
+                "export interrupted because the client disconnected",
+            ),
+            (None, "export interrupted because the world closed"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut session = test_session(root.path());
+            session.mod_request = request;
+            let writer = Writer::png(Arc::clone(&session.folder), 1).unwrap();
+            session.progress = writer.progress();
+            writer
+                .write(0, session.spec.size, vec![0; 16 * 16 * 3])
+                .unwrap();
+            writer.finish().unwrap();
+
+            session.draining = Some(Drain::new("stopped"));
+            session.note_world_exit(reason);
+            session.note_world_exit("another close path reached the same session");
+            session.poll_writer_finish(Instant::now(), STALL).unwrap();
+            let mut job = session.take_manifest().unwrap();
+            let worker = std::mem::replace(
+                &mut job.worker,
+                Err(std::io::Error::other("joined by test")),
+            );
+            worker.unwrap().join().unwrap().unwrap();
+            session.draining.as_mut().unwrap().manifest = Some(job);
+            let event = session.poll_manifest_finish(Instant::now(), STALL).unwrap();
+            let manifest: Value = serde_json::from_slice(
+                &std::fs::read(session.folder.path().join("export.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(event["frames_written"], 1);
+            assert_eq!(event["state"], manifest["state"]);
+            if let Some(id) = request {
+                assert_eq!(event["error"], reason);
+                let status = session.mod_completion(&event).unwrap();
+                assert_eq!(
+                    (status.request, status.state, status.frame),
+                    (id, ExportState::Failed, 1)
+                );
+                assert_eq!(status.bytes, event["bytes_written"].as_u64().unwrap());
+            } else {
+                assert_eq!(event["state"], "stopped");
+                assert!(session.mod_completion(&event).is_none());
+            }
+            assert!(
+                session
+                    .poll_manifest_finish(Instant::now(), STALL)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn flight_across_a_chunk_boundary_waits_to_capture_the_same_frame() {
         let root = tempfile::tempdir().unwrap();
         let mut session = test_session(root.path());
@@ -1731,6 +1832,90 @@ mod tests {
         );
         assert_eq!(publication.state(), ManifestState::Cancelled);
         assert!(session.take_manifest().is_none());
+    }
+
+    #[test]
+    fn a_mod_finishes_failed_at_the_deadline_even_inside_manifest_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        session.mod_request = Some(13);
+        let (entered, publishing) = sync_channel(0);
+        let (release, stalled) = sync_channel(0);
+        let manifest = ManifestJob::spawn(session.status("finished"), move |publication| {
+            publication.publish(|| {
+                entered.send(()).unwrap();
+                stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        publishing.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = manifest.started;
+        let publication = Arc::clone(&manifest.publication);
+        session.draining = Some(Drain {
+            manifest: Some(manifest),
+            ..Drain::new("finished")
+        });
+        let budget = Duration::from_millis(50);
+        assert!(
+            session
+                .poll_manifest_finish(start + budget / 2, budget)
+                .is_none()
+        );
+        let event = session.poll_manifest_finish(start + budget, budget);
+        assert_eq!(publication.state(), ManifestState::Publishing);
+        release.send(()).unwrap();
+
+        let event = event.expect("do not hold the export open for a stalled rename");
+        assert_eq!(event["active"], false);
+        assert!(
+            event["error"]
+                .as_str()
+                .unwrap()
+                .contains("publication unconfirmed")
+        );
+        let status = session.mod_completion(&event).unwrap();
+        assert_eq!(
+            (status.request, status.state, status.frame),
+            (13, ExportState::Failed, 0)
+        );
+        assert!(
+            session
+                .poll_manifest_finish(start + budget, budget)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_aborted_control_export_can_publish_its_failure_after_the_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let session = test_session(root.path());
+        let (release, hold) = sync_channel(0);
+        let folder = Arc::clone(&session.folder);
+        let spec = session.spec.clone();
+        let (published, done) = sync_channel(0);
+        let mut event = session.status("failed");
+        ManifestJob::mark_failed(&mut event, "readback failed");
+        let job = ManifestJob::spawn(event, move |publication| {
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            let result = folder.write_manifest_tracked(
+                &ExportManifest {
+                    spec: &spec,
+                    state: "failed",
+                    frames_written: 0,
+                    build: "test",
+                    gpu: "fixture",
+                },
+                publication,
+            );
+            published.send(result).unwrap();
+            Ok(())
+        });
+
+        let event = job.finish("export aborted");
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(event["error"], "readback failed");
+        assert!(session.folder.path().join("export.json").is_file());
     }
 
     #[test]

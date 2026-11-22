@@ -1,6 +1,6 @@
-use super::budget::BudgetedWrite;
+use super::budget::{BudgetedWrite, Reservation};
 use super::process::EncoderChild;
-use super::{ByteBudget, EncoderConfig, ExportFolder};
+use super::{ByteBudget, EncoderConfig, ExportFolder, Progress};
 use crate::gfx::FRAME_EXPORT_STALL_TIMEOUT;
 use std::io::{self, BufWriter, Write as _};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
@@ -12,6 +12,21 @@ const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub trait FrameSink: Send {
     /// Write one packed RGB8 frame. Returns bytes written to the file or pipe.
     fn write(&mut self, index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64>;
+
+    /// Write a frame and record its completion for the export session.
+    #[doc(hidden)]
+    fn write_tracked(
+        &mut self,
+        index: u32,
+        size: [u32; 2],
+        rgb: &[u8],
+        progress: &Progress,
+    ) -> io::Result<u64> {
+        let bytes = self.write(index, size, rgb)?;
+        progress.record_frame(bytes);
+        Ok(bytes)
+    }
+
     fn finish(self: Box<Self>) -> io::Result<()>;
 }
 
@@ -34,34 +49,63 @@ impl PngSequence {
             budget: Some(budget),
         }
     }
-}
 
-impl FrameSink for PngSequence {
-    fn write(&mut self, index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64> {
+    fn write_png(
+        &self,
+        index: u32,
+        size: [u32; 2],
+        rgb: &[u8],
+        progress: Option<&Progress>,
+    ) -> io::Result<u64> {
         check_frame(size, rgb)?;
         let name = format!("frame_{index:06}.png");
         if let Some(budget) = &self.budget {
             let raw = rgb.len() as u64;
-            budget.charge(raw)?;
+            let mut reservation = budget.reserve(raw)?;
             let staging = self.folder.stage()?;
             let mut pending = staging.create_new(&name)?;
             encode_png(
                 BudgetedWrite {
                     file: &mut pending.file,
                     prepaid: raw,
-                    budget,
+                    budget: &mut reservation,
                 },
                 size,
                 rgb,
             )?;
             let len = pending.file.metadata()?.len();
-            pending.publish()?;
+            if let Some(progress) = progress {
+                progress.publish_frame(len, || pending.publish())?;
+            } else {
+                pending.publish()?;
+            }
+            reservation.commit();
             Ok(len)
         } else {
             let mut file = self.folder.create_new(&name)?;
             encode_png(&mut file, size, rgb)?;
-            Ok(file.metadata()?.len())
+            let bytes = file.metadata()?.len();
+            if let Some(progress) = progress {
+                progress.record_frame(bytes);
+            }
+            Ok(bytes)
         }
+    }
+}
+
+impl FrameSink for PngSequence {
+    fn write(&mut self, index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64> {
+        self.write_png(index, size, rgb, None)
+    }
+
+    fn write_tracked(
+        &mut self,
+        index: u32,
+        size: [u32; 2],
+        rgb: &[u8],
+        progress: &Progress,
+    ) -> io::Result<u64> {
+        self.write_png(index, size, rgb, Some(progress))
     }
 
     fn finish(self: Box<Self>) -> io::Result<()> {
@@ -213,15 +257,18 @@ impl FrameSink for EncoderPipe {
             ));
         }
         check_frame(size, rgb)?;
-        if let Some(budget) = &self.budget {
-            budget.charge(rgb.len() as u64)?;
-        }
         let (stdin, child) = self
             .stdin
             .as_mut()
             .zip(self.child.as_ref())
             .ok_or_else(closed_stdin)?;
-        let result = write_rgb(stdin, child, rgb);
+        let result = match &self.budget {
+            Some(budget) => {
+                let reservation = budget.reserve(rgb.len() as u64)?;
+                write_reserved_rgb(stdin, reservation, rgb, || child.writing())
+            }
+            None => write_rgb(stdin, child, rgb),
+        };
         if child.idle() {
             match result {
                 Ok(()) => return Ok(rgb.len() as u64),
@@ -236,6 +283,22 @@ impl FrameSink for EncoderPipe {
         ))
     }
 
+    fn write_tracked(
+        &mut self,
+        index: u32,
+        size: [u32; 2],
+        rgb: &[u8],
+        progress: &Progress,
+    ) -> io::Result<u64> {
+        let bytes = self.write(index, size, rgb)?;
+        if self.budget.is_some() {
+            progress.publish_frame(bytes, || Ok(()))
+        } else {
+            progress.record_frame(bytes);
+            Ok(bytes)
+        }
+    }
+
     fn finish(mut self: Box<Self>) -> io::Result<()> {
         let status = self.wait_for_exit()?;
         if !status.success() {
@@ -246,7 +309,27 @@ impl FrameSink for EncoderPipe {
 }
 
 fn write_rgb(stdin: &mut ChildStdin, child: &EncoderChild, mut rgb: &[u8]) -> io::Result<()> {
-    if !child.writing() {
+    write_rgb_remaining(stdin, &mut rgb, || child.writing())
+}
+
+fn write_reserved_rgb(
+    stdin: &mut impl io::Write,
+    mut reservation: Reservation<'_>,
+    mut rgb: &[u8],
+    writing: impl FnMut() -> bool,
+) -> io::Result<()> {
+    let size = rgb.len();
+    let result = write_rgb_remaining(stdin, &mut rgb, writing);
+    reservation.spend((size - rgb.len()) as u64);
+    result
+}
+
+fn write_rgb_remaining(
+    stdin: &mut impl io::Write,
+    rgb: &mut &[u8],
+    mut writing: impl FnMut() -> bool,
+) -> io::Result<()> {
+    if !writing() {
         return Err(closed_stdin());
     }
     while !rgb.is_empty() {
@@ -255,8 +338,8 @@ fn write_rgb(stdin: &mut ChildStdin, child: &EncoderChild, mut rgb: &[u8]) -> io
         match stdin.write(chunk) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
-                rgb = &rgb[n..];
-                if !child.writing() {
+                *rgb = &rgb[n..];
+                if !writing() {
                     return Err(closed_stdin());
                 }
             }
@@ -282,6 +365,42 @@ fn check_frame([width, height]: [u32; 2], rgb: &[u8]) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_partial_encoder_write_charges_only_the_bytes_the_pipe_accepted() {
+    struct BrokenPipe(Vec<u8>);
+    impl io::Write for BrokenPipe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.0.is_empty() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.extend_from_slice(&bytes[..3]);
+            Ok(3)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let budget = ByteBudget::new(12);
+    let rgb = [1; 12];
+    let mut pipe = BrokenPipe(Vec::new());
+    let reservation = budget.reserve(12).unwrap();
+    assert_eq!(
+        write_reserved_rgb(&mut pipe, reservation, &rgb, || true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(pipe.0, [1; 3]);
+    let mut another_pipe = Vec::new();
+    let reservation = budget.reserve(9).unwrap();
+    write_reserved_rgb(&mut another_pipe, reservation, &rgb[..9], || true).unwrap();
+    assert_eq!(another_pipe, [1; 9]);
+    assert!(!budget.fits(1));
 }
 
 #[cfg(test)]

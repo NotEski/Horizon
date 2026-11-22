@@ -100,6 +100,12 @@ impl ManifestPublication {
     }
 
     fn rename(&self, pending: &mut StagedFile<'_>) -> io::Result<()> {
+        self.publish(|| pending.publish())
+    }
+
+    /// Track the outcome of an atomic manifest rename independently of staging and cleanup.
+    #[doc(hidden)]
+    pub fn publish(&self, rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         self.0
             .compare_exchange(
                 ManifestState::Pending as u8,
@@ -108,7 +114,7 @@ impl ManifestPublication {
                 Ordering::Acquire,
             )
             .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-        let result = pending.publish();
+        let result = rename();
         let state = if result.is_ok() {
             ManifestState::Published
         } else {
