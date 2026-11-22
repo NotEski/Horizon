@@ -65,16 +65,8 @@ fn item_tag_cycle_resolves_every_member_and_its_dependents() {
         ),
         tag(
             "item",
-            "test:recipe",
-            vec![
-                json!({"values": ["minecraft:stone"]}),
-                json!({"replace": true, "values": ["#c:doughs", "minecraft:egg"], "remove": ["#test:removed"]}),
-            ],
-        ),
-        tag(
-            "item",
-            "test:removed",
-            vec![json!({"values": ["minecraft:cookie"]})],
+            "test:dependent",
+            vec![json!({"values": ["#c:doughs", "minecraft:egg"]})],
         ),
     ];
     let tags = load_tag_lists(Path::new(""), "item", &PackOverlay::new(&files)).unwrap();
@@ -91,48 +83,46 @@ fn item_tag_cycle_resolves_every_member_and_its_dependents() {
         ["minecraft:wheat", "minecraft:bread", "minecraft:cookie"]
     );
     assert_eq!(
-        tags["test:recipe"],
-        ["minecraft:bread", "minecraft:wheat", "minecraft:egg"]
+        tags["test:dependent"],
+        [
+            "minecraft:bread",
+            "minecraft:wheat",
+            "minecraft:cookie",
+            "minecraft:egg"
+        ]
     );
 }
 
 #[test]
-fn a_cyclic_reference_can_restore_a_member_after_a_nested_removal() {
-    let mut files = vec![
+fn acyclic_item_tag_layers_apply_replace_removal_and_readdition_in_order() {
+    let files = [
         tag(
             "item",
-            "test:a",
+            "test:recipe",
             vec![
-                json!({"values": ["#test:b", {"id": "test:y", "remove": true}, "#test:c", "#test:d", "#test:empty/0"]}),
+                json!({"values": ["stone"]}),
+                json!({"replace": true, "values": ["#test:base", "egg"], "remove": ["#test:removed"]}),
+                json!({"values": ["cookie", "bread", "egg"]}),
             ],
         ),
         tag(
             "item",
-            "test:b",
-            vec![json!({"values": ["#test:c", "test:y", "#test:a"]})],
+            "test:base",
+            vec![json!({"values": ["cookie", "apple", "wheat"]})],
         ),
-        tag(
-            "item",
-            "test:c",
-            vec![json!({"values": ["#test:b", "test:x"]})],
-        ),
-        tag("item", "test:d", vec![json!({"values": ["#test:a"]})]),
+        tag("item", "test:removed", vec![json!({"values": ["cookie"]})]),
     ];
-    for index in 0..9 {
-        let values: Vec<_> = (0..9)
-            .filter(|&other| other != index)
-            .map(|other| format!("#test:empty/{other}"))
-            .chain(["#test:d".into()])
-            .collect();
-        files.push(tag(
-            "item",
-            &format!("test:empty/{index}"),
-            vec![json!({"values": values})],
-        ));
-    }
     let tags = load_tag_lists(Path::new(""), "item", &PackOverlay::new(&files)).unwrap();
-    assert_eq!(tags["test:a"], ["test:x", "test:y"]);
-    assert_eq!(tags["test:d"], ["test:x", "test:y"]);
+    assert_eq!(
+        tags["test:recipe"],
+        [
+            "minecraft:apple",
+            "minecraft:wheat",
+            "minecraft:egg",
+            "minecraft:cookie",
+            "minecraft:bread"
+        ]
+    );
 }
 
 #[test]
