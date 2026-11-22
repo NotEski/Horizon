@@ -409,8 +409,8 @@ A PNG sequence is the default. To pipe RGB frames to the configured encoder in `
 `draining` while accepted frames are written and the output is finalized. `quit` cancels an active export,
 including one that is draining. After the last readback, a stalled writer or manifest publication
 fails the export after 60 seconds. The final `export` event reports `finished` or `stopped` once
-`export.json` is published. Failure and cancellation can leave background filesystem work pending.
-Pass the last event sequence from before the start to
+`export.json` is published. If cancellation reaches a rename in progress, the failure event reports
+that publication could not be confirmed. Pass the last event sequence from before the start to
 `wait-for event export --since SEQ` if the export may finish before the wait starts.
 
 Use `--hold` to wait for `export step N`. You can issue control commands such as `tp` and `look` between

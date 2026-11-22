@@ -5,18 +5,14 @@ use horizon_client::{
     Result,
     export::{
         EncoderConfig, EncoderPipe, ExportClock, ExportFolder, ExportManifest, ExportSpec, Format,
-        FrameStep, Progress, Writer,
+        FrameStep, ManifestPublication, ManifestState, Progress, Writer,
     },
     gfx::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT, pack_uniforms::FrameTiming},
     packet_source::PacketSource as _,
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::sync_channel,
-    },
+    sync::{Arc, mpsc::sync_channel},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -230,38 +226,41 @@ impl Drain {
 struct ManifestJob {
     event: Value,
     started: Instant,
-    cancelled: Arc<AtomicBool>,
+    publication: Arc<ManifestPublication>,
     worker: std::io::Result<JoinHandle<std::io::Result<()>>>,
 }
 
 impl ManifestJob {
     fn spawn(
         event: Value,
-        publish: impl FnOnce(&AtomicBool) -> std::io::Result<()> + Send + 'static,
+        publish: impl FnOnce(&ManifestPublication) -> std::io::Result<()> + Send + 'static,
     ) -> Self {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
+        let publication = Arc::new(ManifestPublication::default());
+        let worker_publication = Arc::clone(&publication);
         Self {
             event,
             started: Instant::now(),
-            cancelled,
+            publication,
             worker: thread::Builder::new()
                 .name("export-manifest".into())
-                .spawn(move || publish(&worker_cancelled)),
+                .spawn(move || publish(&worker_publication)),
         }
     }
 
-    fn is_finished(&self) -> bool {
+    fn worker_finished(&self) -> bool {
         match &self.worker {
             Ok(worker) => worker.is_finished(),
             Err(_) => true,
         }
     }
 
-    /// A pending publication can be detached, but only a successful write
-    /// can confirm the original terminal state.
+    fn is_finished(&self) -> bool {
+        self.publication.state() == ManifestState::Published || self.worker_finished()
+    }
+
+    /// Once the rename succeeds, staging cleanup can finish independently.
     fn finish(self, pending_error: &str) -> Value {
-        if !self.is_finished() {
+        if !self.worker_finished() {
             return self.detach(pending_error);
         }
         let outcome = self.worker.and_then(|writer| {
@@ -270,7 +269,10 @@ impl ManifestJob {
                 .map_err(|_| std::io::Error::other("export manifest thread panicked"))?
         });
         let mut event = self.event;
-        if let Err(error) = outcome {
+        if self.publication.state() != ManifestState::Published {
+            let error = outcome.err().unwrap_or_else(|| {
+                std::io::Error::other("manifest worker exited without publishing export.json")
+            });
             if event["ok"] == true {
                 Self::mark_failed(&mut event, &error.to_string());
             } else {
@@ -282,8 +284,14 @@ impl ManifestJob {
 
     fn detach(mut self, error: &str) -> Value {
         if self.event["ok"] == true {
-            self.cancelled.store(true, Ordering::Release);
-            Self::mark_failed(&mut self.event, error);
+            match self.publication.cancel() {
+                ManifestState::Published => {}
+                ManifestState::Publishing => Self::mark_failed(
+                    &mut self.event,
+                    &format!("{error} (export.json rename started, publication unconfirmed)"),
+                ),
+                _ => Self::mark_failed(&mut self.event, error),
+            }
         }
         self.event
     }
@@ -381,8 +389,8 @@ impl Session {
         let folder = Arc::clone(&self.folder);
         let spec = self.spec.clone();
         let gpu = self.gpu.clone();
-        ManifestJob::spawn(event, move |cancelled| {
-            folder.write_manifest_if(
+        ManifestJob::spawn(event, move |publication| {
+            folder.write_manifest_tracked(
                 &ExportManifest {
                     spec: &spec,
                     state,
@@ -390,7 +398,7 @@ impl Session {
                     build: horizon_core::release::VERSION,
                     gpu: &gpu,
                 },
-                || !cancelled.load(Ordering::Acquire),
+                publication,
             )
         })
     }
@@ -1363,7 +1371,7 @@ mod tests {
             Ok(())
         });
         let started = manifest.started;
-        let cancelled = Arc::clone(&manifest.cancelled);
+        let publication = Arc::clone(&manifest.publication);
         session.draining = Some(Drain {
             manifest: Some(manifest),
             ..Drain::new("finished")
@@ -1386,7 +1394,7 @@ mod tests {
             failed["error"],
             "export manifest stalled while publishing export.json"
         );
-        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(publication.state(), ManifestState::Cancelled);
         assert!(session.take_manifest().is_none());
     }
 
@@ -1401,7 +1409,7 @@ mod tests {
             hold.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(())
         });
-        let cancelled = Arc::clone(&manifest.cancelled);
+        let publication = Arc::clone(&manifest.publication);
         publishing.recv_timeout(Duration::from_secs(2)).unwrap();
         session.draining = Some(Drain {
             manifest: Some(manifest),
@@ -1425,7 +1433,52 @@ mod tests {
             quit["error"],
             "export cancelled because the game is closing"
         );
-        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(publication.state(), ManifestState::Cancelled);
+    }
+
+    #[test]
+    fn quitting_after_manifest_rename_keeps_the_published_state() {
+        let root = tempfile::tempdir().unwrap();
+        let session = test_session(root.path());
+        let folder = Arc::clone(&session.folder);
+        let (renamed, published) = sync_channel(1);
+        let (release, cleanup) = sync_channel(1);
+        let spec = session.spec.clone();
+        let manifest = ManifestJob::spawn(session.status("stopped"), move |publication| {
+            folder.write_manifest_tracked(
+                &ExportManifest {
+                    spec: &spec,
+                    state: "stopped",
+                    frames_written: 0,
+                    build: "test",
+                    gpu: "fixture",
+                },
+                publication,
+            )?;
+            renamed.send(()).unwrap();
+            // Keep the worker busy after a real rename, as during slow staging cleanup.
+            cleanup.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        published.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!manifest.worker_finished());
+
+        let (reply, result) = sync_channel(1);
+        let control = thread::spawn(move || {
+            reply
+                .send(manifest.finish("export cancelled because the game is closing"))
+                .unwrap();
+        });
+        let event = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        control.join().unwrap();
+
+        let event = event.unwrap();
+        let file = std::fs::File::open(session.folder.path().join("export.json")).unwrap();
+        let manifest: Value = serde_json::from_reader(file).unwrap();
+        assert_eq!(event["ok"], true);
+        assert_eq!(event["state"], "stopped");
+        assert_eq!(event["state"], manifest["state"]);
     }
 
     #[test]

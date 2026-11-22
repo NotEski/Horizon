@@ -3025,10 +3025,10 @@ impl ViewArrival {
     }
 
     /// Whether the tracked view still lacks a perimeter column, even after
-    /// the UI stopped waiting. A late view can still finish arriving.
+    /// the UI stopped waiting or a level change cleared the columns.
     pub fn arrival_incomplete(&self, has: impl Fn((i32, i32)) -> bool) -> bool {
         let ((x, z), r) = self.view;
-        if self.since.is_none() || self.arrived || r < 0 {
+        if self.since.is_none() || r < 0 {
             return false;
         }
         !(-r..=r).all(|d| {

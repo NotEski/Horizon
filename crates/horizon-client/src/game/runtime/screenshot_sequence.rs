@@ -359,6 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn capture_checks_the_replacement_columns_for_the_same_view() {
+        use horizon_client::streaming::ViewArrival;
+        let mut arrival = ViewArrival::default();
+        let now = std::time::Instant::now();
+        let view = ((0, 0), 2);
+        let mut columns: std::collections::HashSet<_> = (-2..=2)
+            .flat_map(|x| (-2..=2).map(move |z| (x, z)))
+            .collect();
+        assert!(!arrival.arriving(view, now, |column| columns.contains(&column)));
+        assert!(!capture_terrain_loading(false, false, &arrival, |column| {
+            columns.contains(&column)
+        }));
+
+        columns.clear();
+        columns.insert((0, 0));
+        assert!(!arrival.arriving(view, now, |column| columns.contains(&column)));
+        assert!(capture_terrain_loading(false, false, &arrival, |column| {
+            columns.contains(&column)
+        }));
+    }
+
+    #[test]
     fn the_path_is_the_rest_of_the_line_and_the_counts_are_bounded() {
         assert_eq!(
             parse(" 64  50 /tmp/a b.png ").unwrap(),
