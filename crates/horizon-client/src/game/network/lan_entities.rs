@@ -705,6 +705,10 @@ impl Game<'_> {
             _ => return None,
         };
         e.meta = display_data(tag, false);
+        // Entity.setGlowingTag: a nonliving display sends its NBT glow on shared flag 6.
+        if horizon_client::entity_nbt::flag(tag, "Glowing") {
+            e.meta.insert(0, (0, serializer::BYTE, Value::Byte(0x40)));
+        }
         e.meta.extend(meta);
         e.defaults = display_data(&empty, true);
         e.defaults.extend(defaults);
@@ -1331,6 +1335,121 @@ mod tests {
                 assert_eq!(game.next_entity, base + 11);
                 game.lan_assign_ids();
                 assert_eq!(game.next_entity, base + 11);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn glowing_display_metadata_reaches_the_model_silhouettes() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_protocol::{
+            item::Stack,
+            packets::play::{self, Clientbound as C},
+        };
+
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "display-glow-test").unwrap();
+            let builtin = game.remote.as_ref().unwrap().builtin.clone();
+            let types = builtin.get("minecraft:entity_type").unwrap();
+            let planks = builtin
+                .get("minecraft:item")
+                .unwrap()
+                .id("minecraft:oak_planks")
+                .unwrap();
+            let uuid = 1;
+            let id = 42;
+            let member = "00000000-0000-0000-0000-000000000001";
+            let camera = glam::DVec3::new(0.0, 70.0, 0.0);
+            let team = "red_team";
+            let override_color = 0xff12_3456_u32 as i32;
+            game.score.board.add_team(team).color = Some("red".into());
+
+            for (kind, contents) in [
+                (
+                    "minecraft:item_display",
+                    r#"item:{id:"minecraft:oak_planks",count:1}"#,
+                ),
+                (
+                    "minecraft:block_display",
+                    r#"block_state:{id:"minecraft:oak_planks"}"#,
+                ),
+                ("minecraft:text_display", r#"text:{text:"Glow"}"#),
+            ] {
+                game.handle_packet(C::AddEntity(play::AddEntity {
+                    id,
+                    uuid,
+                    kind: types.id(kind).unwrap(),
+                    position: [0.0, 70.0, -4.0],
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                }))
+                .unwrap();
+                let mut tracked = EntityState {
+                    id,
+                    kind: kind.into(),
+                    ..Default::default()
+                };
+                let tag = horizon_client::command::snbt::parse_fully(&format!(
+                    "{{Glowing:1b,glow_color_override:{override_color},{contents}}}"
+                ))
+                .unwrap();
+                let stack = game.lan_display_data_kept(id as u32, &tag, &mut tracked);
+                if let Some(stack) = stack {
+                    let (_, _, value) =
+                        tracked.meta.iter_mut().find(|entry| entry.0 == 23).unwrap();
+                    *value = Value::Item(Some(Stack::new(planks, stack.count as i32)));
+                }
+                let send = |game: &mut Game<'_>, values| {
+                    game.handle_packet(C::SetEntityData(play::SetEntityData { id, values }))
+                        .unwrap();
+                };
+                let draw = |game: &mut Game<'_>, color: Option<u32>| {
+                    game.glowing_vertices.borrow_mut().clear();
+                    let mut model = Vec::new();
+                    game.block_item_display_geometry(camera, 0.0, &mut model);
+                    game.text_display_geometry(camera, 0.0, &mut model, &mut Vec::new());
+                    assert!(!model.is_empty(), "{kind} should draw");
+                    let outline = game.glowing_vertices.borrow();
+                    if let Some(color) = color.filter(|_| kind != "minecraft:text_display") {
+                        assert_eq!(outline.len(), model.len(), "{kind}");
+                        for (outline, model) in outline.iter().zip(&model) {
+                            assert_eq!(outline.color, color, "{kind}");
+                            assert_eq!(
+                                (outline.pos, outline.uv, outline.layer),
+                                (model.pos, model.uv, model.layer)
+                            );
+                        }
+                    } else {
+                        assert!(outline.is_empty(), "{kind} should draw no silhouette");
+                    }
+                };
+
+                game.score.board.add_to_team(member, team);
+                send(game, tracked.meta);
+                game.tick_text_displays();
+                assert!(game.tracked_entity_glowing(id as u32), "{kind}");
+                draw(game, Some(0xff56_3412_u32));
+                // Resetting metadata takes effect before another display tick.
+                send(game, vec![(22, serializer::INT, Value::Int(-1))]);
+                draw(game, Some(0xff55_55ff));
+                game.score.board.remove_from_team(member);
+                draw(game, Some(0xffff_ffff));
+                send(
+                    game,
+                    vec![
+                        (22, serializer::INT, Value::Int(override_color)),
+                        (0, serializer::BYTE, Value::Byte(0)),
+                    ],
+                );
+                assert!(!game.tracked_entity_glowing(id as u32), "{kind}");
+                draw(game, None);
+                game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![id] }))
+                    .unwrap();
             }
         });
     }

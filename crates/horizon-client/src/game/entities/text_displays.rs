@@ -329,8 +329,8 @@ impl Game<'_> {
                     continue;
                 }
                 let light = Self::display_light(&self.world, &d, position);
+                let start = out.len();
                 if let Some(state) = display.block {
-                    let start = out.len();
                     // BlockModelResolver.update: model seed 42.
                     self.block_model_vertices(state, 42, matrix, light, true, out);
                     // CompositeBlockModel.update: the special model of a chest,
@@ -370,11 +370,20 @@ impl Game<'_> {
                     let pose = matrix * glam::Mat4::from_rotation_y(std::f32::consts::PI);
                     self.submit_item_world(&state, pose, light, out);
                 }
+                // The outline color comes from the latest metadata, outside the interpolated pose.
+                if seen.camera
+                    && start != out.len()
+                    && let Some(rgb) =
+                        self.display_outline(*id as u32, kind, display.data.glow_color)
+                {
+                    self.mark_outline(&out[start..], rgb);
+                }
             }
         }
         self.mark_entity(out.len(), "");
         self.text_displays = displays;
     }
+    /// `TextDisplayRenderer.submitInner` uses zero for the text outline color.
     pub(super) fn text_display_geometry(
         &mut self,
         camera: glam::DVec3,
