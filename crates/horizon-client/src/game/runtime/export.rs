@@ -12,7 +12,11 @@ use horizon_client::{
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, mpsc::sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::sync_channel,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -225,16 +229,25 @@ impl Drain {
 
 struct ManifestJob {
     event: Value,
+    started: Instant,
+    cancelled: Arc<AtomicBool>,
     worker: std::io::Result<JoinHandle<std::io::Result<()>>>,
 }
 
 impl ManifestJob {
-    fn spawn(event: Value, publish: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> Self {
+    fn spawn(
+        event: Value,
+        publish: impl FnOnce(&AtomicBool) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         Self {
             event,
+            started: Instant::now(),
+            cancelled,
             worker: thread::Builder::new()
                 .name("export-manifest".into())
-                .spawn(publish),
+                .spawn(move || publish(&worker_cancelled)),
         }
     }
 
@@ -245,28 +258,40 @@ impl ManifestJob {
         }
     }
 
-    /// Collect a completed publication, or let it finish independently when quitting.
-    fn finish(self) -> Value {
+    /// A pending publication can be detached, but only a successful write
+    /// can confirm the original terminal state.
+    fn finish(self, pending_error: &str) -> Value {
+        if !self.is_finished() {
+            return self.detach(pending_error);
+        }
         let outcome = self.worker.and_then(|writer| {
-            if writer.is_finished() {
-                writer
-                    .join()
-                    .map_err(|_| std::io::Error::other("export manifest thread panicked"))?
-            } else {
-                Ok(())
-            }
+            writer
+                .join()
+                .map_err(|_| std::io::Error::other("export manifest thread panicked"))?
         });
         let mut event = self.event;
         if let Err(error) = outcome {
             if event["ok"] == true {
-                event["state"] = json!("failed");
-                event["ok"] = json!(false);
-                event["error"] = json!(error.to_string());
+                Self::mark_failed(&mut event, &error.to_string());
             } else {
                 log::warn!("could not publish export.json: {error}");
             }
         }
         event
+    }
+
+    fn detach(mut self, error: &str) -> Value {
+        if self.event["ok"] == true {
+            self.cancelled.store(true, Ordering::Release);
+            Self::mark_failed(&mut self.event, error);
+        }
+        self.event
+    }
+
+    fn mark_failed(event: &mut Value, error: &str) {
+        event["state"] = json!("failed");
+        event["ok"] = json!(false);
+        event["error"] = json!(error);
     }
 }
 
@@ -356,14 +381,17 @@ impl Session {
         let folder = Arc::clone(&self.folder);
         let spec = self.spec.clone();
         let gpu = self.gpu.clone();
-        ManifestJob::spawn(event, move || {
-            folder.write_manifest(&ExportManifest {
-                spec: &spec,
-                state,
-                frames_written,
-                build: horizon_core::release::VERSION,
-                gpu: &gpu,
-            })
+        ManifestJob::spawn(event, move |cancelled| {
+            folder.write_manifest_if(
+                &ExportManifest {
+                    spec: &spec,
+                    state,
+                    frames_written,
+                    build: horizon_core::release::VERSION,
+                    gpu: &gpu,
+                },
+                || !cancelled.load(Ordering::Acquire),
+            )
         })
     }
 
@@ -391,6 +419,18 @@ impl Session {
             self.draining.as_mut().unwrap().manifest = Some(manifest);
         }
         Ok(())
+    }
+
+    fn poll_manifest_finish(&mut self, now: Instant, budget: Duration) -> Option<Value> {
+        let manifest = self.draining.as_ref()?.manifest.as_ref()?;
+        let stalled = "export manifest stalled while publishing export.json";
+        if manifest.is_finished() {
+            Some(self.take_manifest()?.finish(stalled))
+        } else if now.saturating_duration_since(manifest.started) >= budget {
+            Some(self.take_manifest()?.detach(stalled))
+        } else {
+            None
+        }
     }
 
     fn take_manifest(&mut self) -> Option<ManifestJob> {
@@ -597,8 +637,12 @@ impl Game<'_> {
             return;
         };
         if let Some(manifest) = session.take_manifest() {
-            // Output has already finished and only its manifest is being published.
-            self.finish_export(manifest.finish());
+            let event = manifest.finish(
+                error
+                    .as_deref()
+                    .unwrap_or("export cancelled while publishing export.json"),
+            );
+            self.finish_export(event);
             return;
         }
         session.cancel_output();
@@ -611,7 +655,7 @@ impl Game<'_> {
             "failed",
             Some(error.unwrap_or_else(|| "export readback stopped".into())),
         );
-        self.finish_export(manifest.finish());
+        self.finish_export(manifest.finish("export aborted"));
     }
 
     fn finish_export(&mut self, mut event: Value) {
@@ -642,9 +686,14 @@ impl Game<'_> {
         let Some(session) = &mut self.export else {
             return;
         };
-        if let Some(manifest) = session.draining.as_ref().and_then(|d| d.manifest.as_ref()) {
-            if manifest.is_finished() {
-                let event = session.take_manifest().unwrap().finish();
+        if session
+            .draining
+            .as_ref()
+            .is_some_and(|d| d.manifest.is_some())
+        {
+            if let Some(event) =
+                session.poll_manifest_finish(Instant::now(), FRAME_EXPORT_STALL_TIMEOUT)
+            {
                 self.finish_export(event);
             }
             return;
@@ -1263,7 +1312,7 @@ mod tests {
             assert!(!session.writer_finished());
             session.cancel_output();
             let manifest = session.begin_manifest("failed", Some("export cancelled".into()));
-            reply.send(manifest.finish()).unwrap();
+            reply.send(manifest.finish("export aborted")).unwrap();
         });
         let value = result.recv_timeout(Duration::from_secs(2));
         release.send(()).unwrap();
@@ -1300,21 +1349,59 @@ mod tests {
         );
         session.cancel_output();
         let manifest = session.begin_manifest("failed", Some(err.to_string()));
-        assert_eq!(manifest.finish()["state"], "failed");
+        assert_eq!(manifest.finish("export aborted")["state"], "failed");
         release.send(()).unwrap();
     }
 
     #[test]
-    fn quitting_detaches_a_blocked_manifest_publication() {
+    fn a_stalled_manifest_fails_at_the_publication_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        let (release, hold) = sync_channel(1);
+        let manifest = ManifestJob::spawn(session.status("finished"), move |_| {
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        let started = manifest.started;
+        let cancelled = Arc::clone(&manifest.cancelled);
+        session.draining = Some(Drain {
+            manifest: Some(manifest),
+            ..Drain::new("finished")
+        });
+
+        let budget = Duration::from_millis(50);
+        assert!(session.poll_manifest_finish(started, budget).is_none());
+        assert!(
+            session
+                .poll_manifest_finish(started + budget - Duration::from_millis(1), budget)
+                .is_none()
+        );
+        let failed = session
+            .poll_manifest_finish(started + budget, budget)
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["ok"], false);
+        assert_eq!(
+            failed["error"],
+            "export manifest stalled while publishing export.json"
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(session.take_manifest().is_none());
+    }
+
+    #[test]
+    fn quitting_during_manifest_publication_reports_failure() {
         let root = tempfile::tempdir().unwrap();
         let mut session = test_session(root.path());
         let (release, hold) = sync_channel(1);
         let (started, publishing) = sync_channel(1);
-        let manifest = ManifestJob::spawn(session.status("stopped"), move || {
+        let manifest = ManifestJob::spawn(session.status("stopped"), move |_| {
             started.send(()).unwrap();
             hold.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(())
         });
+        let cancelled = Arc::clone(&manifest.cancelled);
         publishing.recv_timeout(Duration::from_secs(2)).unwrap();
         session.draining = Some(Drain {
             manifest: Some(manifest),
@@ -1324,12 +1411,21 @@ mod tests {
         let control = thread::spawn(move || {
             let job = session.take_manifest().unwrap();
             assert!(!job.is_finished());
-            reply.send(job.finish()).unwrap();
+            reply
+                .send(job.finish("export cancelled because the game is closing"))
+                .unwrap();
         });
         let quit = result.recv_timeout(Duration::from_secs(2));
         release.send(()).unwrap();
         control.join().unwrap();
-        assert_eq!(quit.unwrap()["state"], "stopped");
+        let quit = quit.unwrap();
+        assert_eq!(quit["state"], "failed");
+        assert_eq!(quit["ok"], false);
+        assert_eq!(
+            quit["error"],
+            "export cancelled because the game is closing"
+        );
+        assert!(cancelled.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1358,7 +1454,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
-        let stopped = manifest.finish();
+        let stopped = manifest.finish("export manifest is pending");
         assert_eq!(stopped["active"], false);
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["frames_written"], 1);

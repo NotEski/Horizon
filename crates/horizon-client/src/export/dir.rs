@@ -112,11 +112,23 @@ impl ExportFolder {
 
     /// Record the final result once, including partial output from a stopped or failed export.
     pub fn write_manifest(&self, manifest: &ExportManifest<'_>) -> io::Result<()> {
+        self.write_manifest_if(manifest, || true)
+    }
+
+    /// Check permission to publish after the possibly blocking staging sync.
+    pub fn write_manifest_if(
+        &self,
+        manifest: &ExportManifest<'_>,
+        publish: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
         let staging = self.stage()?;
         let mut pending = staging.create_new("export.json")?;
         serde_json::to_writer_pretty(&mut pending.file, manifest)?;
         pending.file.write_all(b"\n")?;
         pending.file.sync_all()?;
+        if !publish() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         pending.publish()
     }
 }
@@ -478,15 +490,18 @@ mod tests {
             format: Format::PngSequence,
             hud: true,
         };
-        folder
-            .write_manifest(&ExportManifest {
-                spec: &spec,
-                state: "stopped",
-                frames_written: 9,
-                build: "build-id",
-                gpu: "test adapter",
-            })
-            .unwrap();
+        let stopped = ExportManifest {
+            spec: &spec,
+            state: "stopped",
+            frames_written: 9,
+            build: "build-id",
+            gpu: "test adapter",
+        };
+        let cancelled = folder.write_manifest_if(&stopped, || false).unwrap_err();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+
+        folder.write_manifest(&stopped).unwrap();
         let error = folder
             .write_manifest(&ExportManifest {
                 spec: &spec,

@@ -52,9 +52,14 @@ fn parse(args: &str) -> Result<(u32, f64, PathBuf)> {
     Ok((frames, step_ms, path.trim().into()))
 }
 
-fn capture_terrain_loading(streaming_busy: bool, view_arriving: bool, replaying: bool) -> bool {
+fn capture_terrain_loading(
+    streaming_busy: bool,
+    replaying: bool,
+    view: &horizon_client::streaming::ViewArrival,
+    has_column: impl Fn((i32, i32)) -> bool,
+) -> bool {
     // Replay columns can only arrive as the recording advances.
-    streaming_busy || (view_arriving && !replaying)
+    streaming_busy || (!replaying && view.arrival_incomplete(has_column))
 }
 
 impl Game<'_> {
@@ -74,8 +79,9 @@ impl Game<'_> {
             || self.world.chunks.is_empty()
             || capture_terrain_loading(
                 self.streaming.busy(),
-                self.view_arriving,
                 self.replay.playing(),
+                &self.view_arrival,
+                |column| self.world.chunks.contains_key(&column),
             )
             || !self.pending_uploads.is_empty()
             || self.remote_backlog() != 0
@@ -338,14 +344,18 @@ mod tests {
         let now = std::time::Instant::now();
         let view = ((0, 0), 2);
 
-        let arriving = arrival.arriving(view, now, |_| false);
-        assert!(capture_terrain_loading(false, arriving, false));
-        assert!(!capture_terrain_loading(false, arriving, true));
+        let missing = |_| false;
+        let all = |_| true;
+        assert!(arrival.arriving(view, now, missing));
+        assert!(capture_terrain_loading(false, false, &arrival, missing));
+        assert!(!capture_terrain_loading(false, true, &arrival, missing));
 
-        let arriving = arrival.arriving(view, now, |_| true);
-        assert!(capture_terrain_loading(true, arriving, false));
-        assert!(capture_terrain_loading(true, arriving, true));
-        assert!(!capture_terrain_loading(false, arriving, false));
+        let expired = now + std::time::Duration::from_secs(31);
+        assert!(!arrival.arriving(view, expired, missing));
+        assert!(capture_terrain_loading(false, false, &arrival, missing));
+        assert!(capture_terrain_loading(true, false, &arrival, all));
+        assert!(capture_terrain_loading(true, true, &arrival, all));
+        assert!(!capture_terrain_loading(false, false, &arrival, all));
     }
 
     #[test]
