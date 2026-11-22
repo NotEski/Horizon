@@ -2,7 +2,7 @@
 //! what an operator's `/invsee` or `/endersee` needs. A player online is read
 //! and changed live; a player who isn't on the server is read from, and
 //! written to, their file (`players/data/<uuid>.dat`, as the server saves
-//! it), never while they are logging in, dead or swapped in. One stack moves
+//! it), never while they are logging in or out, dead or swapped in. One stack moves
 //! at a time, checked against what the mod last showed, so a menu built on
 //! these never copies or loses an item. Server menus are in `native_menus.rs`;
 //! maps a mod draws in `player_send_map` below.
@@ -10,7 +10,7 @@ use super::{Game, api_values::TryIntoApi, commands::Target};
 use horizon_client::{
     items::ItemStack,
     lan::{guest::Guest, playerdata},
-    save::{Level, read_dat, write_dat},
+    save::{BODY_SLOT, Level, SADDLE_SLOT, read_dat, write_dat_checked},
 };
 use horizon_core::nbt::{JavaString, Tag};
 use mod_api::{
@@ -54,12 +54,14 @@ pub(crate) struct NativeInventory {
     pub online: bool,
 }
 
-/// `Level.inventory`'s slot numbers (the file's) for our 41.
+/// `Level.inventory`'s slot numbers, including the two extra equipment slots kept in the file.
 fn file_slot(i: usize) -> Option<u8> {
     match i {
         0..36 => Some(i as u8),
         36..40 => Some(100 + (i - 36) as u8),
         40 => Some(150),
+        41 => Some(BODY_SLOT),
+        42 => Some(SADDLE_SLOT),
         _ => None,
     }
 }
@@ -96,22 +98,24 @@ fn set_guest_slots(g: &mut Guest, kind: NativeInventoryKind, mut s: Vec<Option<I
     }
 }
 
+fn level_inventory(level: &Level, size: usize) -> Vec<Option<ItemStack>> {
+    let mut slots = vec![None; size];
+    for (slot, item, count, damage) in &level.inventory {
+        if let Some(i) = (0..size).find(|&i| file_slot(i) == Some(*slot)) {
+            slots[i] = Some(ItemStack {
+                item: item.as_str().into(),
+                count: *count,
+                damage: *damage,
+                extra: level.inventory_components.get(slot).cloned(),
+            });
+        }
+    }
+    slots
+}
+
 fn level_slots(level: &Level, kind: NativeInventoryKind) -> Vec<Option<ItemStack>> {
     match kind {
-        NativeInventoryKind::Player => {
-            let mut s = vec![None; kind.size()];
-            for (slot, item, count, damage) in &level.inventory {
-                if let Some(i) = (0..41).find(|&i| file_slot(i) == Some(*slot)) {
-                    s[i] = Some(ItemStack {
-                        item: item.as_str().into(),
-                        count: (*count).max(1),
-                        damage: *damage,
-                        extra: level.inventory_components.get(slot).cloned(),
-                    });
-                }
-            }
-            s
-        }
+        NativeInventoryKind::Player => level_inventory(level, kind.size()),
         NativeInventoryKind::Ender => {
             let mut s = level.ender_items.clone();
             s.resize(kind.size(), None);
@@ -141,50 +145,30 @@ fn set_level_slots(level: &mut Level, kind: NativeInventoryKind, s: Vec<Option<I
     }
 }
 
-/// A saved player's file read as `playerdata::load` reads it, kept whole
-/// (`player_extra`) so writing it back changes only what was edited.
-fn read_level(world: &Path, uuid: u128) -> Option<Level> {
+struct SavedPlayer {
+    level: Box<Level>,
+    backup_only: bool,
+}
+
+/// Keep the whole player compound and remember which file supplied it.
+fn read_level(world: &Path, uuid: u128) -> Option<SavedPlayer> {
     let file = playerdata::path(world, uuid);
-    let tag = read_dat(&file).or_else(|| read_dat(&file.with_extension("dat_old")))?;
-    let mut level = Level {
-        health: 20.0,
-        food: 20,
-        saturation: 5.0,
-        ..Level::default()
+    let read = |path: &Path| read_dat(path).filter(|tag| matches!(tag, Tag::Compound(_)));
+    let (tag, backup_only) = match read(&file) {
+        Some(tag) => (tag, false),
+        None => (read(&file.with_extension("dat_old"))?, true),
     };
+    let mut level = Box::new(Level::default());
     level.read_player(&tag);
     level.player_extra = Some(tag);
-    Some(level)
+    Some(SavedPlayer { level, backup_only })
 }
 
-/// Whether only the `.dat_old` backup of a player's file can be read: a
-/// move would rotate the unreadable primary over that backup.
-fn only_backup_readable(world: &Path, uuid: u128) -> bool {
-    read_dat(&playerdata::path(world, uuid)).is_none()
-}
-
-/// Overlay only the edited inventories onto the loaded player file. Refused
-/// when the file would leave out a stack the edit placed (`Level::player_tag`
-/// drops one nested past the save depth), so a move never clears a live slot
-/// for a stack the file does not keep.
-fn saved_inventory_tag(level: &Level, edit_player: bool, edit_ender: bool) -> Result<Tag, Error> {
+/// Overlay only the edited inventories onto the loaded player file.
+fn saved_inventory_tag(level: &Level, edit_player: bool, edit_ender: bool) -> Tag {
     let written = level.player_tag();
-    let mut kept = Level::default();
-    kept.read_player(&written);
-    for (kind, edited) in [
-        (NativeInventoryKind::Player, edit_player),
-        (NativeInventoryKind::Ender, edit_ender),
-    ] {
-        let lost = level_slots(level, kind)
-            .iter()
-            .zip(level_slots(&kept, kind))
-            .any(|(planned, kept)| planned.is_some() && kept.is_none());
-        if edited && lost {
-            return Err(Error::Unsaveable);
-        }
-    }
     let Some(Tag::Compound(mut original)) = level.player_extra.clone() else {
-        return Ok(written);
+        return written;
     };
     let keys = [
         ("Inventory", edit_player),
@@ -201,7 +185,47 @@ fn saved_inventory_tag(level: &Level, edit_player: bool, edit_ender: bool) -> Re
             }
         }
     }
-    Ok(Tag::Compound(original))
+    Tag::Compound(original)
+}
+
+fn write_inventories(
+    file: &Path,
+    level: &Level,
+    edit_player: bool,
+    edit_ender: bool,
+) -> Result<(), Error> {
+    let tag = saved_inventory_tag(level, edit_player, edit_ender);
+    let written = write_dat_checked(file, tag, |planned, saved| {
+        // The disk codec can change nested data without failing. Check the
+        // serialized inventories, including whichever inventory we left alone.
+        if ["Inventory", "equipment", "EnderItems"]
+            .into_iter()
+            .any(|key| planned.get(key) != saved.get(key))
+        {
+            return false;
+        }
+        let mut kept = Level::default();
+        kept.read_player(saved);
+        (!edit_player || slots_saved(level_inventory(level, 43), level_inventory(&kept, 43)))
+            && (!edit_ender
+                || slots_saved(
+                    level_slots(level, NativeInventoryKind::Ender),
+                    level_slots(&kept, NativeInventoryKind::Ender),
+                ))
+    })
+    .map_err(|e| Error::File(e.to_string()))?;
+    written.then_some(()).ok_or(Error::Unsaveable)
+}
+
+fn slots_saved(planned: Vec<Option<ItemStack>>, kept: Vec<Option<ItemStack>>) -> bool {
+    planned
+        .iter()
+        .zip(&kept)
+        .all(|(planned, kept)| match (planned, kept) {
+            (Some(planned), Some(kept)) => planned.matches_saved(kept),
+            (None, None) => true,
+            _ => false,
+        })
 }
 
 /// Where one side of a move lives while it is made.
@@ -209,7 +233,7 @@ enum Side {
     /// A guest's index in the hub.
     Live(usize),
     /// A player's file, read.
-    File(Box<Level>),
+    File(SavedPlayer),
 }
 
 /// Another player's inventories, for server mods.
@@ -236,7 +260,7 @@ impl Game<'_> {
                 let host = self.lan.as_ref().expect("live");
                 (guest_slots(&host.hub.guests[i], kind), true)
             }
-            Side::File(level) => (level_slots(&level, kind), false),
+            Side::File(saved) => (level_slots(&saved.level, kind), false),
         };
         NativeInventory { slots, online }
     }
@@ -246,24 +270,38 @@ impl Game<'_> {
         uuid: u128,
         kind: PlayerInventoryKind,
     ) -> Result<PlayerInventorySnapshot, Error> {
-        if self
-            .lan
-            .as_ref()
-            .is_some_and(|host| !host.hub.guests.iter().any(|g| g.uuid == uuid))
-        {
-            self.finish_player_autosaves(true)
-                .map_err(|e| Error::File(e.to_string()))?;
-        }
+        self.finish_inventory_autosaves(&[uuid])?;
         let side = self.inventory_side(uuid)?;
         let NativeInventory { slots, online } = self.inventory_snapshot(side, kind.into());
         let slots = slots.try_into_api().map_err(|_| Error::InvalidStack)?;
         Ok(PlayerInventorySnapshot::new(slots, online))
     }
 
+    fn finish_inventory_autosaves(&mut self, players: &[u128]) -> Result<(), Error> {
+        let host = self.lan.as_ref().ok_or(Error::NoServer)?;
+        if players
+            .iter()
+            .any(|&uuid| host.hub.player_logout_pending(uuid))
+        {
+            return Err(Error::LoggingIn);
+        }
+        if players
+            .iter()
+            .any(|&uuid| !host.hub.guests.iter().any(|g| g.uuid == uuid))
+        {
+            self.finish_player_autosaves(true)
+                .map_err(|e| Error::File(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn inventory_side(&self, uuid: u128) -> Result<Side, Error> {
         let Some(host) = self.lan.as_ref() else {
             return Err(Error::NoServer);
         };
+        if host.hub.player_logout_pending(uuid) {
+            return Err(Error::LoggingIn);
+        }
         if let Some(i) = host.hub.guests.iter().position(|g| g.uuid == uuid) {
             let g = &host.hub.guests[i];
             return if !g.placed {
@@ -280,11 +318,14 @@ impl Game<'_> {
                 Ok(Side::Live(i))
             };
         }
+        if host.hub.player_logout_save_failed(uuid) {
+            return Err(Error::File("the player's last logout save failed".into()));
+        }
         if self.world_root.as_os_str().is_empty() {
             return Err(Error::NoWorld);
         }
         read_level(&self.world_root, uuid)
-            .map(|l| Side::File(Box::new(l)))
+            .map(Side::File)
             .ok_or(Error::NoSavedPlayer)
     }
 
@@ -340,16 +381,7 @@ impl Game<'_> {
         if from_uuid == to_uuid && from_kind == to_kind {
             return Err(Error::SameInventory);
         }
-        // A just-disconnected player can already be absent from the hub.
-        // Drain before reading or replacing their offline file.
-        if self.lan.as_ref().is_some_and(|host| {
-            [from_uuid, to_uuid]
-                .into_iter()
-                .any(|uuid| !host.hub.guests.iter().any(|g| g.uuid == uuid))
-        }) {
-            self.finish_player_autosaves(true)
-                .map_err(|e| Error::File(e.to_string()))?;
-        }
+        self.finish_inventory_autosaves(&[from_uuid, to_uuid])?;
         let a = self.inventory_side(from_uuid)?;
         let b = if from_uuid == to_uuid {
             None
@@ -359,19 +391,17 @@ impl Game<'_> {
         if matches!(a, Side::File(_)) && matches!(b, Some(Side::File(_))) {
             return Err(Error::BothAway);
         }
-        let file_uuid = match (&a, &b) {
-            (Side::File(_), _) => Some(from_uuid),
-            (_, Some(Side::File(_))) => Some(to_uuid),
-            _ => None,
-        };
-        if file_uuid.is_some_and(|uuid| only_backup_readable(&self.world_root, uuid)) {
+        if [&a]
+            .into_iter()
+            .chain(b.as_ref())
+            .any(|side| matches!(side, Side::File(saved) if saved.backup_only))
+        {
             return Err(Error::BackupOnly);
         }
-        let items = self.res.items();
-        let max = |s: &ItemStack| items.get(&s.item).map_or(64, |i| i.max_stack);
+        let max = |s: &ItemStack| s.max_stack_size(self.items());
         let read = |side: &Side, kind| match side {
             Side::Live(i) => guest_slots(&self.lan.as_ref().expect("live").hub.guests[*i], kind),
-            Side::File(level) => level_slots(level, kind),
+            Side::File(saved) => level_slots(&saved.level, kind),
         };
         let mut src = read(&a, from_kind);
         let mut dst = read(b.as_ref().unwrap_or(&a), to_kind);
@@ -391,18 +421,17 @@ impl Game<'_> {
         let world = self.world_root.clone();
         let write =
             |side: Side, kind, slots: Vec<Option<ItemStack>>, uuid, other| -> Result<Side, Error> {
-                if let Side::File(mut level) = side {
-                    set_level_slots(&mut level, kind, slots);
-                    let tag = saved_inventory_tag(
-                        &level,
+                if let Side::File(mut saved) = side {
+                    set_level_slots(&mut saved.level, kind, slots);
+                    write_inventories(
+                        &playerdata::path(&world, uuid),
+                        &saved.level,
                         kind == NativeInventoryKind::Player
                             || other == Some(NativeInventoryKind::Player),
                         kind == NativeInventoryKind::Ender
                             || other == Some(NativeInventoryKind::Ender),
                     )?;
-                    write_dat(&playerdata::path(&world, uuid), tag)
-                        .map_err(|e| Error::File(e.to_string()))?;
-                    return Ok(Side::File(level));
+                    return Ok(Side::File(saved));
                 }
                 Ok(side)
             };
@@ -410,8 +439,8 @@ impl Game<'_> {
             None => {
                 // Two inventories of one player: their file or live.
                 let mut both = a;
-                if let Side::File(level) = &mut both {
-                    set_level_slots(level, from_kind, src.clone());
+                if let Side::File(saved) = &mut both {
+                    set_level_slots(&mut saved.level, from_kind, src.clone());
                 }
                 let both = write(both, to_kind, dst.clone(), from_uuid, Some(from_kind))?;
                 (both, None)
@@ -484,7 +513,9 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::native_guest_turn_tests::with_guests, *};
+    use horizon_client::save::write_dat;
+    use std::{fs, sync::Arc};
 
     fn stack(item: &str, count: u32) -> ItemStack {
         ItemStack {
@@ -515,7 +546,7 @@ mod tests {
     fn an_offline_inventory_move_is_visible_on_login() {
         use mod_api::prelude::PlayersServerHost;
 
-        super::super::native_guest_turn_tests::with_guests(|game| {
+        with_guests(|game| {
             let dir = tempfile::tempdir().unwrap();
             game.world_root = dir.path().to_owned();
             let file = playerdata::path(dir.path(), 42);
@@ -566,11 +597,199 @@ mod tests {
             assert_eq!(saved.get("XpLevel"), Some(&Tag::Int(7)));
             assert!(
                 level_slots(
-                    &read_level(dir.path(), 42).unwrap(),
+                    &read_level(dir.path(), 42).unwrap().level,
                     NativeInventoryKind::Ender
                 )[5]
                 .is_none()
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_inventory_move_preserves_the_only_readable_backup() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            game.world_root = dir.path().to_owned();
+            let file = playerdata::path(dir.path(), 42);
+            let backup = file.with_extension("dat_old");
+            let apple = stack("minecraft:apple", 3);
+            let mut saved = Level::default();
+            saved.ender_items = vec![Some(apple.clone())];
+            write_dat(&backup, saved.player_tag()).unwrap();
+            let backup_before = fs::read(&backup).unwrap();
+            game.lan.as_mut().unwrap().hub.update_guest(12, |g| {
+                g.inventory[0] = Some(apple.clone());
+            });
+            for corrupt_primary in [false, true] {
+                if corrupt_primary {
+                    write_dat(&file, Tag::Int(5)).unwrap();
+                }
+                let primary_before = fs::read(&file).ok();
+                let snapshot = game
+                    .server_player_inventory(42, PlayerInventoryKind::Ender)
+                    .unwrap();
+                assert!(!snapshot.online);
+                assert_eq!(
+                    snapshot.slots[0],
+                    Some(apple.clone().try_into_api().unwrap())
+                );
+                assert_eq!(
+                    game.move_inventory_stack(
+                        (12, NativeInventoryKind::Player, 0),
+                        (42, NativeInventoryKind::Ender),
+                        |stack| Ok(stack == &apple),
+                    ),
+                    Err(Error::BackupOnly)
+                );
+                assert_eq!(fs::read(&backup).unwrap(), backup_before);
+                assert_eq!(fs::read(&file).ok(), primary_before);
+                assert_eq!(
+                    game.lan.as_ref().unwrap().hub.guests[0].inventory[0],
+                    Some(apple.clone())
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_live_stack_moves_to_offline_storage_with_canonical_components() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            game.world_root = dir.path().to_owned();
+            let file = playerdata::path(dir.path(), 42);
+            write_dat(&file, Level::default().player_tag()).unwrap();
+
+            let mut pick = stack("minecraft:iron_pickaxe", 1);
+            let mut expected = pick.clone();
+            for (key, live, saved) in [
+                (
+                    "minecraft:attribute_modifiers",
+                    r#"[{type:"attack_damage",id:"base_attack_damage",amount:20.0d,operation:"add_value",slot:"mainhand"}]"#,
+                    r#"[{type:"minecraft:attack_damage",id:"minecraft:base_attack_damage",amount:20.0d,operation:"add_value",slot:"mainhand"}]"#,
+                ),
+                (
+                    "minecraft:can_break",
+                    r#"{blocks:["minecraft:stone"]}"#,
+                    r#"{blocks:"minecraft:stone"}"#,
+                ),
+                (
+                    "minecraft:can_place_on",
+                    r#"{predicates:{"minecraft:custom_data":{mark:7}}}"#,
+                    r#"{predicates:{"minecraft:custom_data":"{mark:7}"}}"#,
+                ),
+            ] {
+                let parse = |s| Some(horizon_core::nbt::parse_snbt(s).unwrap().0);
+                pick.data_mut().set_other(key, parse(live));
+                expected.data_mut().set_other(key, parse(saved));
+            }
+            game.lan.as_mut().unwrap().hub.update_guest(12, |g| {
+                g.inventory[0] = Some(pick.clone());
+            });
+            let source = game
+                .server_player_inventory(12, PlayerInventoryKind::Player)
+                .unwrap();
+            let request = PlayerInventoryMove::new(
+                (12, PlayerInventoryKind::Player, 0),
+                source.slots[0].clone().unwrap(),
+                (42, PlayerInventoryKind::Ender),
+            );
+            game.server_move_inventory_stack(&request).unwrap();
+            assert!(game.lan.as_ref().unwrap().hub.guests[0].inventory[0].is_none());
+            let saved = read_level(dir.path(), 42).unwrap().level;
+            assert_eq!(saved.ender_items[0], Some(expected));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn lossy_live_to_offline_moves_leave_the_inventory_and_both_files_intact() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            game.world_root = dir.path().to_owned();
+            let file = playerdata::path(dir.path(), 42);
+            let backup = file.with_extension("dat_old");
+            write_dat(&file, Tag::compound([("XpLevel", Tag::Int(6))])).unwrap();
+            write_dat(&file, Tag::compound([("XpLevel", Tag::Int(7))])).unwrap();
+            let primary_before = fs::read(&file).unwrap();
+            let backup_before = fs::read(&backup).unwrap();
+
+            let mut large_string = stack("minecraft:stone", 1);
+            large_string.data_mut().other.push((
+                "minecraft:custom_data".into(),
+                Tag::compound([(
+                    "nested",
+                    Tag::compound([("text", Tag::String("a".repeat(65_536).as_str().into()))]),
+                )]),
+            ));
+            // The active item's limit allows a count the saved-item codec cannot read.
+            let mut items = game.items().clone();
+            items.items.get_mut("minecraft:stone").unwrap().max_stack = 128;
+            game.server_items = Some(Arc::new(items));
+            let mut firework = stack("minecraft:firework_rocket", 1);
+            firework.data_mut().fireworks = Some((200, Vec::new()));
+            let mut predicate = stack("minecraft:stone", 1);
+            predicate.data_mut().set_other(
+                "minecraft:can_break",
+                Some(Tag::compound([(
+                    "predicates",
+                    Tag::compound([(
+                        "minecraft:custom_data",
+                        Tag::compound([("mark", Tag::String(JavaString(vec![0xd800])))]),
+                    )]),
+                )])),
+            );
+            for item in [
+                large_string,
+                stack("minecraft:stone", 100),
+                firework,
+                predicate,
+            ] {
+                let expected_live = {
+                    let hub = &mut game.lan.as_mut().unwrap().hub;
+                    hub.update_guest(12, |g| g.inventory[0] = Some(item.clone()));
+                    hub.guests[0].inventory.clone()
+                };
+                assert_eq!(
+                    game.move_inventory_stack(
+                        (12, NativeInventoryKind::Player, 0),
+                        (42, NativeInventoryKind::Ender),
+                        |stack| Ok(stack == &item),
+                    ),
+                    Err(Error::Unsaveable)
+                );
+                assert_eq!(
+                    game.lan.as_ref().unwrap().hub.guests[0].inventory,
+                    expected_live
+                );
+                assert_eq!(fs::read(&file).unwrap(), primary_before);
+                assert_eq!(fs::read(&backup).unwrap(), backup_before);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_move_respects_the_stacks_own_limit() {
+        with_guests(|game| {
+            let mut item = stack("minecraft:stone", 1);
+            item.data_mut()
+                .other
+                .push(("minecraft:max_stack_size".into(), Tag::Int(1)));
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            for conn in [12, 13] {
+                hub.update_guest(conn, |g| g.inventory[0] = Some(item.clone()));
+            }
+            game.move_inventory_stack(
+                (12, NativeInventoryKind::Player, 0),
+                (13, NativeInventoryKind::Player),
+                |stack| Ok(stack == &item),
+            )
+            .unwrap();
+            let guests = &game.lan.as_ref().unwrap().hub.guests;
+            assert!(guests[0].inventory[0].is_none());
+            assert_eq!(guests[1].inventory[..2], [Some(item.clone()), Some(item)]);
         });
     }
 
@@ -590,11 +809,13 @@ mod tests {
         let mut ender = vec![None; 27];
         ender[0] = Some(stack("minecraft:diamond", 2));
         set_level_slots(&mut level, NativeInventoryKind::Ender, ender.clone());
-        assert!(saved_inventory_tag(&level, false, true).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let file = playerdata::path(dir.path(), 42);
+        write_inventories(&file, &level, false, true).unwrap();
         ender[3] = Some(lost);
         set_level_slots(&mut level, NativeInventoryKind::Ender, ender);
         assert_eq!(
-            saved_inventory_tag(&level, false, true),
+            write_inventories(&file, &level, false, true),
             Err(Error::Unsaveable)
         );
     }
@@ -617,7 +838,7 @@ mod tests {
         s[4] = Some(stack("minecraft:bread", 12));
         set_level_slots(&mut level, NativeInventoryKind::Player, s);
         write_dat(&file, level.player_tag()).unwrap();
-        let mut back = read_level(&dir, uuid).unwrap();
+        let mut back = read_level(&dir, uuid).unwrap().level;
         assert_eq!(back.health, 13.0);
         assert_eq!(back.xp_level, 7);
         assert_eq!(
@@ -627,14 +848,20 @@ mod tests {
         let mut inv = level_slots(&back, NativeInventoryKind::Player);
         assert_eq!(inv[4], Some(stack("minecraft:bread", 12)));
         inv[4] = None;
+        let mut named = stack("minecraft:stone", 2);
+        named.data_mut().custom_name = Some(Tag::compound([("text", Tag::String("kept".into()))]));
+        inv[5] = Some(named);
         set_level_slots(&mut back, NativeInventoryKind::Player, inv);
-        write_dat(&file, back.player_tag()).unwrap();
-        let again = read_level(&dir, uuid).unwrap();
-        assert!(
-            level_slots(&again, NativeInventoryKind::Player)
-                .iter()
-                .all(Option::is_none)
+        write_inventories(&file, &back, true, false).unwrap();
+        let again = read_level(&dir, uuid).unwrap().level;
+        let mut slots = level_slots(&again, NativeInventoryKind::Player);
+        let named = slots[5].take().unwrap();
+        assert_eq!(named.count, 2);
+        assert_eq!(
+            named.data().unwrap().custom_name,
+            Some(Tag::String("kept".into()))
         );
+        assert!(slots.iter().all(Option::is_none));
         assert_eq!(again.xp_level, 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
