@@ -762,22 +762,20 @@ impl NativePack {
     }
 }
 
-/// The turn a native pack's `[sky] sun_path_rotation` gives the stars, sun and moon the renderer
-/// draws (none under the End sky), as `PackSky::prepare` gives them for `shaders/` packs.
-pub(super) fn sky_turn(pack: Option<&NativePack>, end_sky: bool) -> Mat4 {
-    let tilt = pack
-        .filter(|_| !end_sky)
-        .map_or(0.0, |p| p.sun_path_rotation);
-    super::pack_uniforms::tilt_matrix(tilt)
+/// The turn a native pack's `[sky] sun_path_rotation` (`tilt`, degrees) gives the stars, sun and
+/// moon the renderer draws (none under the End sky), as `PackSky::prepare` gives them for
+/// `shaders/` packs.
+pub(super) fn sky_turn(tilt: f32, end_sky: bool) -> Mat4 {
+    super::pack_uniforms::tilt_matrix(if end_sky { 0.0 } else { tilt })
 }
 
 /// The bytes of the frame's first `count` sun and moon vertices, turned by [`sky_turn`].
 pub(super) fn celestial_bytes<'a>(
-    pack: Option<&NativePack>,
+    tilt: f32,
     frame: &super::Frame<'a>,
     count: usize,
 ) -> Cow<'a, [u8]> {
-    turned(sky_turn(pack, frame.end_sky), &frame.celestial[..count])
+    turned(sky_turn(tilt, frame.end_sky), &frame.celestial[..count])
 }
 
 fn turned(turn: Mat4, bodies: &[Vertex]) -> Cow<'_, [u8]> {
@@ -855,7 +853,7 @@ file = \"material.wgsl\"
     fn the_sun_and_moon_turn_only_with_a_tilt() {
         use crate::mesher::Vertex;
         use std::borrow::Cow;
-        assert_eq!(sky_turn(None, false), glam::Mat4::IDENTITY);
+        assert_eq!(sky_turn(0.0, false), glam::Mat4::IDENTITY);
         let mut sun = <Vertex as bytemuck::Zeroable>::zeroed();
         sun.pos = [0.0, 1.0, 0.0];
         sun.color = 7;
