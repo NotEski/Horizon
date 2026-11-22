@@ -1,5 +1,6 @@
+use super::budget::BudgetedWrite;
 use super::process::EncoderChild;
-use super::{EncoderConfig, ExportFolder};
+use super::{ByteBudget, EncoderConfig, ExportFolder};
 use crate::gfx::FRAME_EXPORT_STALL_TIMEOUT;
 use std::io::{self, BufWriter, Write as _};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
@@ -16,27 +17,51 @@ pub trait FrameSink: Send {
 
 pub struct PngSequence {
     folder: Arc<ExportFolder>,
+    budget: Option<Arc<ByteBudget>>,
 }
 
 impl PngSequence {
     pub fn new(folder: Arc<ExportFolder>) -> Self {
-        Self { folder }
+        Self {
+            folder,
+            budget: None,
+        }
+    }
+
+    pub(super) fn with_budget(folder: Arc<ExportFolder>, budget: Arc<ByteBudget>) -> Self {
+        Self {
+            folder,
+            budget: Some(budget),
+        }
     }
 }
 
 impl FrameSink for PngSequence {
     fn write(&mut self, index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64> {
         check_frame(size, rgb)?;
-        let mut file = self.folder.create_new(&format!("frame_{index:06}.png"))?;
-        let mut encoder = png::Encoder::new(BufWriter::new(&mut file), size[0], size[1]);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgb)?;
-        writer.finish()?;
-        Ok(file.metadata()?.len())
+        let name = format!("frame_{index:06}.png");
+        if let Some(budget) = &self.budget {
+            let raw = rgb.len() as u64;
+            budget.charge(raw)?;
+            let staging = self.folder.stage()?;
+            let mut pending = staging.create_new(&name)?;
+            encode_png(
+                BudgetedWrite {
+                    file: &mut pending.file,
+                    prepaid: raw,
+                    budget,
+                },
+                size,
+                rgb,
+            )?;
+            let len = pending.file.metadata()?.len();
+            pending.publish()?;
+            Ok(len)
+        } else {
+            let mut file = self.folder.create_new(&name)?;
+            encode_png(&mut file, size, rgb)?;
+            Ok(file.metadata()?.len())
+        }
     }
 
     fn finish(self: Box<Self>) -> io::Result<()> {
@@ -44,10 +69,30 @@ impl FrameSink for PngSequence {
     }
 }
 
+fn encode_png(file: impl io::Write, size: [u32; 2], rgb: &[u8]) -> io::Result<()> {
+    let mut buffered = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(&mut buffered, size[0], size[1]);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgb)?;
+    writer.finish()?;
+    buffered.flush()
+}
+
 pub struct EncoderPipe {
     stdin: Option<ChildStdin>,
     child: Option<EncoderChild>,
     size: [u32; 2],
+    budget: Option<Arc<ByteBudget>>,
+}
+
+#[derive(Debug)]
+pub enum EncoderStartError {
+    Folder(io::Error),
+    Encoder(io::Error),
 }
 
 impl EncoderPipe {
@@ -72,9 +117,27 @@ impl EncoderPipe {
         fps: (u32, u32),
         timeout: Duration,
     ) -> io::Result<Self> {
-        config.validate_output_args()?;
-        config.verify_fd_output(ENCODER_PROBE_TIMEOUT)?;
+        Self::check_config(config)?;
         Self::spawn_verified(folder, config, size, fps, timeout)
+    }
+
+    fn check_config(config: &EncoderConfig) -> io::Result<()> {
+        config.validate_output_args()?;
+        config.verify_fd_output(ENCODER_PROBE_TIMEOUT)
+    }
+
+    pub fn spawn_for_mod(
+        folder: &ExportFolder,
+        config: &EncoderConfig,
+        size: [u32; 2],
+        fps: (u32, u32),
+        budget: Arc<ByteBudget>,
+    ) -> Result<Self, EncoderStartError> {
+        Self::check_config(config).map_err(EncoderStartError::Encoder)?;
+        let mut pipe =
+            Self::spawn_configured(folder, config, size, fps, FRAME_EXPORT_STALL_TIMEOUT)?;
+        pipe.budget = Some(budget);
+        Ok(pipe)
     }
 
     fn spawn_verified(
@@ -84,12 +147,25 @@ impl EncoderPipe {
         fps: (u32, u32),
         timeout: Duration,
     ) -> io::Result<Self> {
+        Self::spawn_configured(folder, config, size, fps, timeout).map_err(|error| match error {
+            EncoderStartError::Folder(error) | EncoderStartError::Encoder(error) => error,
+        })
+    }
+
+    fn spawn_configured(
+        folder: &ExportFolder,
+        config: &EncoderConfig,
+        size: [u32; 2],
+        fps: (u32, u32),
+        timeout: Duration,
+    ) -> Result<Self, EncoderStartError> {
+        let folder_error = EncoderStartError::Folder;
         let video_name = format!("video.{}", config.container);
-        folder.check_absent("encoder.log")?;
-        folder.check_absent(&video_name)?;
-        let staging = folder.stage()?;
-        let mut log = staging.create_new("encoder.log")?;
-        let mut output = staging.create_new(&video_name)?;
+        folder.check_absent("encoder.log").map_err(folder_error)?;
+        folder.check_absent(&video_name).map_err(folder_error)?;
+        let staging = folder.stage().map_err(folder_error)?;
+        let mut log = staging.create_new("encoder.log").map_err(folder_error)?;
+        let mut output = staging.create_new(&video_name).map_err(folder_error)?;
         let muxer = match config.container {
             "mkv" => "matroska",
             other => other,
@@ -106,17 +182,19 @@ impl EncoderPipe {
             .args(&config.args)
             .args(["-f", muxer, "fd:"])
             .stdin(Stdio::piped())
-            .stdout(output.file.try_clone()?)
-            .stderr(log.file.try_clone()?);
-        let (child, stdin) = EncoderChild::spawn(command, timeout)?;
+            .stdout(output.file.try_clone().map_err(folder_error)?)
+            .stderr(log.file.try_clone().map_err(folder_error)?);
+        let (child, stdin) =
+            EncoderChild::spawn(command, timeout).map_err(EncoderStartError::Encoder)?;
         // Keep failures confined to staging. If publication races an existing
         // destination, leave any log already published in place.
-        log.publish()?;
-        output.publish()?;
+        log.publish().map_err(folder_error)?;
+        output.publish().map_err(folder_error)?;
         Ok(Self {
             stdin: Some(stdin),
             child: Some(child),
             size,
+            budget: None,
         })
     }
 
@@ -135,6 +213,9 @@ impl FrameSink for EncoderPipe {
             ));
         }
         check_frame(size, rgb)?;
+        if let Some(budget) = &self.budget {
+            budget.charge(rgb.len() as u64)?;
+        }
         let (stdin, child) = self
             .stdin
             .as_mut()
@@ -258,6 +339,30 @@ mod tests {
         )
         .unwrap();
         EncoderConfig::load(game, false).unwrap()
+    }
+
+    #[test]
+    fn mod_encoder_feeds_only_frames_that_fit_the_budget() {
+        let game = tempfile::tempdir().unwrap();
+        let config = encoder_fixture(game.path(), SUPPORTS_FD, "exec cat", "");
+        let folder = ExportFolder::create(game.path(), "limited").unwrap();
+        let pixels = vec![19; 16 * 16 * 3];
+        let budget = Arc::new(ByteBudget::new(pixels.len() as u64));
+        let mut output =
+            EncoderPipe::spawn_for_mod(&folder, &config, [16, 16], (30, 1), budget).unwrap();
+        assert_eq!(
+            output.write(0, [16, 16], &pixels).unwrap(),
+            pixels.len() as u64
+        );
+        assert!(
+            output
+                .write(1, [16, 16], &pixels)
+                .unwrap_err()
+                .to_string()
+                .contains("budget")
+        );
+        Box::new(output).finish().unwrap();
+        assert_eq!(fs::read(folder.path().join("video.mp4")).unwrap(), pixels);
     }
 
     #[test]

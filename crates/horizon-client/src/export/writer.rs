@@ -1,6 +1,6 @@
-use super::{EncoderPipe, ExportFolder, FrameSink, PngSequence};
+use super::{ByteBudget, EncoderPipe, ExportFolder, FrameSink, PngSequence};
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -16,11 +16,16 @@ struct Frame {
 pub struct Progress {
     failure: Mutex<Option<io::Error>>,
     frames: AtomicU32,
+    bytes: AtomicU64,
 }
 
 impl Progress {
     pub fn frames(&self) -> u32 {
         self.frames.load(Ordering::Acquire)
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
     }
 
     pub fn error(&self) -> Option<io::Error> {
@@ -55,6 +60,19 @@ impl Writer {
             (0..workers.clamp(1, 4))
                 .map(|_| Box::new(PngSequence::new(Arc::clone(&folder))) as Box<dyn FrameSink>),
         )
+    }
+
+    pub fn png_with_budget(
+        folder: Arc<ExportFolder>,
+        workers: usize,
+        budget: &Arc<ByteBudget>,
+    ) -> io::Result<Self> {
+        Self::start((0..workers.clamp(1, 4)).map(|_| {
+            Box::new(PngSequence::with_budget(
+                Arc::clone(&folder),
+                Arc::clone(budget),
+            )) as Box<dyn FrameSink>
+        }))
     }
 
     pub fn encoder(pipe: EncoderPipe) -> io::Result<Self> {
@@ -177,6 +195,7 @@ fn write_frames(
         match sink.write(frame.index, frame.size, &frame.rgb) {
             Ok(written) => {
                 bytes += written;
+                progress.bytes.fetch_add(written, Ordering::Release);
                 progress.frames.fetch_add(1, Ordering::Release);
             }
             Err(err) => {
@@ -196,6 +215,38 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::BufReader;
+
+    #[test]
+    fn an_oversized_png_is_not_published_and_control_output_ignores_the_mod_budget() {
+        let game = tempfile::tempdir().unwrap();
+        let mod_folder = Arc::new(ExportFolder::create(game.path(), "limited").unwrap());
+        let ctl_folder = Arc::new(ExportFolder::create(game.path(), "control").unwrap());
+        // A 2x2 RGB frame fits by its raw size but the PNG header alone exceeds it.
+        let budget = Arc::new(ByteBudget::new(12));
+        let mod_writer = Writer::png_with_budget(Arc::clone(&mod_folder), 2, &budget).unwrap();
+        let progress = mod_writer.progress();
+        let _ = mod_writer.write(0, [2, 2], vec![0; 12]);
+        assert!(
+            mod_writer
+                .finish()
+                .unwrap_err()
+                .to_string()
+                .contains("budget")
+        );
+        assert_eq!((progress.frames(), progress.bytes()), (0, 0));
+        assert_eq!(std::fs::read_dir(mod_folder.path()).unwrap().count(), 0);
+
+        let ctl_writer = Writer::png(Arc::clone(&ctl_folder), 1).unwrap();
+        ctl_writer.write(0, [2, 2], vec![0; 12]).unwrap();
+        let bytes = ctl_writer.finish().unwrap();
+        assert_eq!(
+            std::fs::metadata(ctl_folder.path().join("frame_000000.png"))
+                .unwrap()
+                .len(),
+            bytes
+        );
+        assert!(bytes > 12);
+    }
 
     #[test]
     fn parallel_pngs_round_trip_and_report_file_bytes() {
