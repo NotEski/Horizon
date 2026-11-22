@@ -43,10 +43,17 @@ record of what the sync wrote last time lives in `tools/lang_review/crowdin/<cod
 own entries and leaves every entry a person put there by hand alone. The tool's own `--mark-reviewed` stays for
 wording that arrives through [#translations](https://discord.gg/playhorizon) instead.
 
-Two things the project does not check, so the import does:
+What the project does not check, the import does:
 
-- **Placeholders.** A translation whose `%s`/`%1$s` fields differ from the English text is dropped and reported; the
-  language keeps the text it had.
+- **Placeholders.** A translation the game cannot format (`%d`, `%q`, a `%` at the end: the game would show the
+  template as written), or that fills in other arguments than the English text, is dropped and reported; the
+  language keeps the text it had. `%s %s` and `%2$s %1$s` fill in the same two, so a translation may reorder them.
+  The keys whose English text is read as plain text and never formatted are listed in
+  `tools/lang_unformattable.json`, a list that may only shrink.
+- **Control characters.** A translation that adds a control character (a line break excepted) or a bidi
+  embedding, override or isolate control its English text lacks is dropped and reported.
+- **Broken exports.** An export that is not a flat map of key to text, repeats a key, is larger than 4 MiB or holds
+  a string longer than 4,096 characters fails the run, naming the language, before anything is written.
 - **Untranslated strings.** Crowdin writes the English sentence into a string nobody translated unless the export
   skips them; both downloads ask it to skip (`skip_untranslated_strings`), and the import drops a value that is the
   English text unless the lang file already holds exactly that. A language whose word really is the English one
@@ -106,7 +113,8 @@ get in and where a single wrong string is still reported.
   and a new game string falls back to English where a language lacks it. A machine translation is fine for both: it
   starts unreviewed by itself.
 - Keep placeholders as they are (`%s`, `%1$s` in the game, `{name}` in the launcher): `lang_coverage.py` reports a
-  changed one, and the Crowdin import refuses to write it.
+  changed one, the Crowdin import refuses to write it, and `lang.rs`'s test fails on a bundled one. Both read
+  templates the way the game's formatter does (`tests/fixtures/translation_templates.json` holds the cases they share).
 
 ## How the first record was made
 

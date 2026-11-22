@@ -1,0 +1,28 @@
+{
+  "about": "What the game's translation formatter (format_translation in crates/horizon-client-core/src/text.rs) makes of a template with these arguments. Its own test and the Python mirror in tools/lang_coverage.py both read this file, so the lang checks cannot drift from the game. A template the formatter refuses comes back exactly as written.",
+  "cases": [
+    {"template": "%s and %s", "args": ["a", "b"], "out": "a and b"},
+    {"template": "%2$s before %1$s", "args": ["a", "b"], "out": "b before a"},
+    {"template": "%1$s%1$s", "args": ["a"], "out": "aa"},
+    {"template": "%01$s", "args": ["a"], "out": "a"},
+    {"template": "%99999999999999999999$s", "args": ["a"], "out": "a"},
+    {"template": "50%% off", "args": [], "out": "50% off"},
+    {"template": "%%%s", "args": ["a"], "out": "%a"},
+    {"template": "100% sure", "args": [], "out": "100% sure"},
+    {"template": "%.2f", "args": ["a"], "out": "%.2f"},
+    {"template": "%1 apple", "args": ["a"], "out": "%1 apple"},
+    {"template": "%$s", "args": ["a"], "out": "%$s"},
+    {"template": "%1$ x", "args": ["a"], "out": "%1$ x"},
+    {"template": "%é", "args": [], "out": "%é"},
+    {"template": "line %s\nnext", "args": ["a"], "out": "line a\nnext"},
+    {"template": "%", "args": [], "out": "%"},
+    {"template": "Durability in %", "args": [], "out": "Durability in %"},
+    {"template": "%s %1$", "args": ["a"], "out": "%s %1$"},
+    {"template": "%1$%", "args": ["a"], "out": "%1$%"},
+    {"template": "%S", "args": ["a"], "out": "%S"},
+    {"template": "%d", "args": ["a"], "out": "%d"},
+    {"template": "%q here %s", "args": ["a"], "out": "%q here %s"},
+    {"template": "%s %s", "args": ["a"], "out": "%s %s"},
+    {"template": "%0$s", "args": ["a"], "out": "%0$s"}
+  ]
+}

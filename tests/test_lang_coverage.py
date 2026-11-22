@@ -49,17 +49,46 @@ class GameCoverageTests(unittest.TestCase):
         self.assertEqual(by_code(rows, "xx")["same"], ["a"])
         self.assertEqual(by_code(rows, "en_us")["same"], [])
 
-    def test_a_changed_placeholder_is_reported_and_plain_percent_text_is_not(self):
-        self.assertEqual(lang_coverage.placeholders("%s chunks of %1$s, 100% sure, %.2f, %%"),
-                         ["%%", "%.2f", "%1$s", "%s"])
-        self.assertEqual(lang_coverage.placeholders("100% is plain text"), [])
+    def test_templates_format_as_the_game_formats_them(self):
+        # The same cases the game's own formatter is tested on (text.rs), so the two cannot drift.
+        fixture = Path(__file__).parent / "fixtures/translation_templates.json"
+        for case in json.loads(fixture.read_text(encoding="utf-8"))["cases"]:
+            with self.subTest(template=case["template"]):
+                self.assertEqual(lang_coverage.format_translation(case["template"], case["args"]),
+                                 case["out"])
+
+    def test_the_fields_a_template_fills_in_and_one_the_game_cannot_format(self):
+        self.assertEqual(lang_coverage.template_fields("%s of %1$s, 100% sure, %.2f, %%"), [0, 0])
+        self.assertEqual(lang_coverage.template_fields("%2$s before %1$s"), [0, 1])
+        self.assertEqual(lang_coverage.template_fields("100% is plain text"), [])
+        self.assertIsNone(lang_coverage.template_fields("%s %q"))
+        self.assertIsNone(lang_coverage.template_fields("in %"))
+
+    def test_a_changed_or_unformattable_placeholder_is_reported_and_a_reordered_one_is_not(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            write(folder, "en_us.json", '{\n  "z": "%s and %d"\n}\n')
-            write(folder, "xx.json", '{\n  "z": "%s"\n}\n')
+            write(folder, "en_us.json", '{\n  "z": "%s and %s"\n}\n')
+            write(folder, "xx.json", '{\n  "z": "%2$s, %1$s"\n}\n')
+            write(folder, "yy.json", '{\n  "z": "%s and %q"\n}\n')
+            write(folder, "zz.json", '{\n  "z": "%s"\n}\n')
             _, rows = lang_coverage.game_rows(folder, set())
-        changed = by_code(rows, "xx")["placeholders"]
-        self.assertEqual([entry["key"] for entry in changed], ["z"])
+        self.assertEqual(by_code(rows, "xx")["placeholders"], [])
+        for code in ("yy", "zz"):
+            self.assertEqual([entry["key"] for entry in by_code(rows, code)["placeholders"]],
+                             ["z"], code)
+
+    def test_a_key_read_as_plain_text_only_has_to_fill_in_nothing(self):
+        plain = {"k"}
+        self.assertTrue(lang_coverage.formats_like("k", "Durability in %", "En %", plain))
+        self.assertTrue(lang_coverage.formats_like("k", "Durability in %", "En 100%%", plain))
+        self.assertFalse(lang_coverage.formats_like("k", "Durability in %", "En %s", plain))
+        self.assertFalse(lang_coverage.formats_like("other", "Durability in %", "En %", plain))
+
+    def test_a_control_character_the_english_text_lacks_is_stray(self):
+        self.assertEqual(lang_coverage.stray_controls("a", "b\nc"), [])
+        self.assertEqual(lang_coverage.stray_controls("a", "b\tc\x7f\x85"), ["\t", "\x7f", "\x85"])
+        self.assertEqual(lang_coverage.stray_controls("a", "b‮c⁦"), ["‮", "⁦"])
+        self.assertEqual(lang_coverage.stray_controls("a⁧b⁩", "c⁧d⁩"), [])
 
     def test_a_repeated_key_or_a_missing_indent_is_a_problem(self):
         with tempfile.TemporaryDirectory() as tmp:

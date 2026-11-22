@@ -43,6 +43,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,20 +63,101 @@ def shown(path: Path) -> str:
         return str(path)
 
 
-def placeholders(text: str) -> list[str]:
-    """The fields the code fills in, sorted, as `lang.rs` counts them: `%s`, `%d`, `%f`,
-    `%1$s`, `%.2f`, `%%`. A percent sign that starts none of them ("100% is") is plain text."""
-    found: list[str] = []
-    rest = text
-    while (at := rest.find("%")) != -1:
-        rest = rest[at + 1:]
-        spec = next((i for i, c in enumerate(rest) if c not in "0123456789$."), len(rest))
-        after = rest[spec:spec + 1]
-        if after in ("s", "d", "f", "%"):
-            end = spec + 1
-            found.append("%" + rest[:end])
-            rest = rest[end:]
-    return sorted(found)
+USIZE_MAX = 2**64 - 1
+
+
+def format_translation(template: str, args: list[str]) -> str:
+    """The game's `format_translation` (`crates/horizon-client-core/src/text.rs`), on plain text:
+    `%s` takes the next argument, `%n$s` the n-th and `%%` is a percent sign; a percent sign that
+    starts no conversion ("100% sure", "%.2f") is plain text. A template the game refuses (another
+    letter such as `%d` or `%q`, a `%` at the end, an argument it lacks) comes back as written.
+    `tests/fixtures/translation_templates.json` pins this against the game's own test."""
+    out: list[str] = []
+    following = 0
+    i = 0
+    while i < len(template):
+        if template[i] != "%":
+            out.append(template[i])
+            i += 1
+            continue
+        j = digits = i + 1
+        while j < len(template) and template[j] in "0123456789":
+            j += 1
+        number = None
+        if j > digits and j < len(template) and template[j] == "$":
+            value = int(template[digits:j])
+            number = value if value <= USIZE_MAX else None  # Rust's `parse::<usize>().ok()`
+            j += 1
+        else:
+            j = digits
+        conversion = template[j] if j < len(template) else None
+        if conversion == "%" and number is None:
+            out.append("%")
+            i = j + 1
+        elif conversion is not None and conversion != "%" and not (
+                conversion.isascii() and conversion.isalpha()):
+            out.append("%")
+            i += 1
+        elif conversion == "s":
+            if number is None:
+                index = following
+                following += 1
+            else:
+                index = number - 1  # `%0$s` wraps past every argument in the game
+            if not 0 <= index < len(args):
+                return template
+            out.append(args[index])
+            i = j + 1
+        else:
+            return template
+    return "".join(out)
+
+
+MOST_ARGUMENTS = 32
+
+
+def template_fields(text: str) -> list[int] | None:
+    """The arguments the game fills into `text`, by index, once per use and sorted; None when the
+    game cannot format it and shows the template as written. `lang.rs`'s bundled-file test
+    computes the same from the game's formatter, the same way."""
+    # A template that formats fills the leading `%s` with the first argument; one the formatter
+    # refuses comes back exactly as given.
+    probe = "%s" + text
+    if format_translation(probe, [""] * (MOST_ARGUMENTS + 1)) == probe:
+        return None
+    markers = [f"{index}" for index in range(MOST_ARGUMENTS)]
+    out = format_translation(text, markers)
+    return [index for index, marker in enumerate(markers) for _ in range(out.count(marker))]
+
+
+UNFORMATTABLE_FILE = ROOT / "tools/lang_unformattable.json"
+
+
+def unformattable() -> set[str]:
+    """The keys whose English text the game cannot format: they are read as plain text, never
+    formatted, so their translations only have to fill in no argument. The list may only shrink
+    (`lang.rs` fails on a listed key whose English formats)."""
+    return set(json.loads(UNFORMATTABLE_FILE.read_text(encoding="utf-8")))
+
+
+def formats_like(key: str, english: str, text: str, plain: set[str] | None = None) -> bool:
+    """A translation the game can format, filling in the same arguments as the English text."""
+    want, got = template_fields(english), template_fields(text)
+    if key in (unformattable() if plain is None else plain):
+        return (want or []) == (got or [])
+    return got is not None and got == want
+
+
+# Unicode's bidirectional embedding, override and isolate controls: one a translation adds can
+# turn the rest of a line around.
+BIDI_CONTROLS = frozenset("‪‫‬‭‮⁦⁧⁨⁩")
+
+
+def stray_controls(english: str, text: str) -> list[str]:
+    """The control characters (C0, DEL, C1) and bidi controls in `text` that its English text does
+    not carry; a line break is always allowed."""
+    return sorted({c for c in text if c != "\n" and c not in english
+                   and (unicodedata.category(c) == "Cc" or c in BIDI_CONTROLS)})
 
 
 HOLE = re.compile(r"\{([A-Za-z0-9_]+)\}")
@@ -174,9 +256,9 @@ def game_rows(directory: Path, codes: set[str],
         missing = sorted(set(english) - set(entries))
         extra = sorted(set(entries) - set(english))
         changed = []
+        plain = unformattable()
         for key in sorted(set(entries) & set(english)):
-            want, got = placeholders(english[key]), placeholders(entries[key])
-            if want != got:
+            if not formats_like(key, english[key], entries[key], plain):
                 changed.append({"key": key, "english": english[key], "value": entries[key]})
         same = [] if lang.code == "en_us" else sorted(
             key for key in set(entries) & set(english) if entries[key] == english[key])
@@ -277,7 +359,8 @@ def print_game_keys(rows: list[dict]) -> None:
         print_groups(row, [("missing", "missing"), ("extra", "not in the reference"),
                            ("empty", "empty"), ("same", "identical to English")])
         for bad in row["placeholders"]:
-            print(f"\n{row['code']}: {bad['key']} changes the placeholders of the English text")
+            print(f"\n{row['code']}: {bad['key']} changes the placeholders of the English text, "
+                  "or the game cannot format it")
             print(f"  english: {bad['english']}")
             print(f"  {row['code']}: {bad['value']}")
 

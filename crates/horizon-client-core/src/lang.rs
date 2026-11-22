@@ -962,25 +962,64 @@ mod tests {
             })
             .collect()
     }
-    /// The fields the code fills in (`%s`, `%d`, `%1$s`, `%.2f`, `%%`), sorted. A
-    /// percent sign that starts none of them ("100% is") is plain text.
-    fn placeholders(text: &str) -> Vec<String> {
-        let mut found = Vec::new();
-        let mut rest = text;
-        while let Some(at) = rest.find('%') {
-            rest = &rest[at + 1..];
-            let spec = rest
-                .find(|c: char| !(c.is_ascii_digit() || c == '$' || c == '.'))
-                .unwrap_or(rest.len());
-            let after = rest[spec..].chars().next();
-            if after.is_some_and(|c| matches!(c, 's' | 'd' | 'f' | '%')) {
-                let end = spec + 1;
-                found.push(format!("%{}", &rest[..end]));
-                rest = &rest[end..];
-            }
+    /// The arguments the game's own formatter fills into `text`, by index, once per use and
+    /// sorted; `None` when it cannot format `text` and shows the template as written (`%d`,
+    /// `%q`, a `%` at the end). `tools/lang_coverage.py` computes the same on its mirror.
+    fn template_fields(text: &str) -> Option<Vec<usize>> {
+        const MOST_ARGUMENTS: usize = 32;
+        // A template that formats fills the leading `%s` with the first argument; one the
+        // formatter refuses comes back exactly as given.
+        let probe = format!("%s{text}");
+        let fillers = vec![crate::text::Text::literal("\u{e002}"); MOST_ARGUMENTS + 1];
+        if crate::text::format_translation(&probe, &fillers).plain() == probe {
+            return None;
         }
-        found.sort();
-        found
+        let markers: Vec<String> = (0..MOST_ARGUMENTS)
+            .map(|index| format!("\u{e000}{index}\u{e001}"))
+            .collect();
+        let args: Vec<_> = markers
+            .iter()
+            .map(|marker| crate::text::Text::literal(marker.as_str()))
+            .collect();
+        let out = crate::text::format_translation(text, &args).plain();
+        Some(
+            markers
+                .iter()
+                .enumerate()
+                .flat_map(|(index, marker)| std::iter::repeat_n(index, out.matches(marker).count()))
+                .collect(),
+        )
+    }
+    /// The keys whose English text the game cannot format: read as plain text, never formatted.
+    /// The list may only shrink.
+    fn unformattable() -> HashMap<String, String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/lang_unformattable.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+    /// Unicode's bidirectional embedding, override and isolate controls.
+    fn is_bidi_control(c: char) -> bool {
+        matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+
+    #[test]
+    fn a_listed_unformattable_key_still_cannot_be_formatted() {
+        let en: HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(bundled_dir().join("en_us.json")).unwrap(),
+        )
+        .unwrap();
+        for key in unformattable().keys() {
+            let english = en
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} is not in en_us.json"));
+            assert_eq!(
+                template_fields(english),
+                None,
+                "{key} formats now: take it off tools/lang_unformattable.json"
+            );
+        }
     }
 
     #[test]
@@ -1005,11 +1044,13 @@ mod tests {
         }
     }
 
-    /// The checks every lang folder passes: flat maps, no repeated key, no key en_us lacks, the
-    /// same placeholders as English, no empty text. Its en_us and how many files it has.
+    /// The checks every lang folder passes: flat maps, no repeated key, no key en_us lacks, text
+    /// the game can format with the same arguments as English, no control character English
+    /// lacks, no empty text. Its en_us and how many files it has.
     fn check_lang_dir(dir: &std::path::Path, bundled: bool) -> (HashMap<String, String>, usize) {
         let en_body = std::fs::read_to_string(dir.join("en_us.json")).unwrap();
         let en: HashMap<String, String> = serde_json::from_str(&en_body).unwrap();
+        let plain = unformattable();
         let mut seen = 0;
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let name = entry.file_name().into_string().unwrap();
@@ -1037,11 +1078,32 @@ mod tests {
                 let english = en
                     .get(key)
                     .unwrap_or_else(|| panic!("{code}: {key} is not in en_us.json"));
-                // A translation keeps the fields the code fills in.
+                // The game formats the text and fills in the arguments English does; it shows
+                // a template it cannot format as written, `%s` and all.
+                let fields = template_fields(value);
+                if plain.contains_key(key) {
+                    assert_eq!(
+                        fields.unwrap_or_default(),
+                        template_fields(english).unwrap_or_default(),
+                        "{code}: {key} is read as plain text and must fill in no argument"
+                    );
+                } else {
+                    assert!(
+                        fields.is_some(),
+                        "{code}: {key} is a template the game cannot format: {value:?}"
+                    );
+                    assert_eq!(
+                        fields,
+                        template_fields(english),
+                        "{code}: {key} changes the placeholders of the English text"
+                    );
+                }
+                let stray = value.chars().find(|&c| {
+                    c != '\n' && (c.is_control() || is_bidi_control(c)) && !english.contains(c)
+                });
                 assert_eq!(
-                    placeholders(value),
-                    placeholders(english),
-                    "{code}: {key} changes the placeholders of the English text"
+                    stray, None,
+                    "{code}: {key} carries a control character its English text lacks"
                 );
                 assert!(!value.trim().is_empty(), "{code}: {key} is empty");
             }

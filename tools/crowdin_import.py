@@ -16,9 +16,12 @@ docs/translations.md states, and it is why an edit a translator makes without a 
 mark off again by itself.
 
 Crowdin checks neither the key set nor the placeholders against the English text, so both are done
-here: a translation whose `%s`/`%1$s` fields differ is dropped and reported, and so is one that is
-the English sentence itself (Crowdin fills an untranslated string with its source unless the export
-skips it). Either way the language keeps the text it had.
+here: a translation the game cannot format, or whose `%s`/`%1$s` fields differ, is dropped and
+reported, and so is one that adds a control character or a bidi control, and one that is the English
+sentence itself (Crowdin fills an untranslated string with its source unless the export skips it).
+Either way the language keeps the text it had. An export that is not a flat map of key to text, is
+larger than MAX_EXPORT_BYTES or holds a string longer than MAX_TEXT_CHARS fails the run, naming the
+language, before anything is written.
 
 `--stage` is the other direction, once: it copies the lang files into the staging folder under the
 names Crowdin's export uses, so the first `upload translations` seeds the project with the strings the
@@ -192,9 +195,58 @@ def render(entries: dict[str, str], newline: str) -> str:
     return "{" + newline + body.replace("\n", newline) + newline + "}" + newline
 
 
-def placeholders_kept(english: str, text: str) -> bool:
-    """A translation keeps every field the code fills in (`%s`, `%1$s`) and adds none."""
-    return lang_coverage.placeholders(english) == lang_coverage.placeholders(text)
+# The largest export file and the longest string the import takes. Today's largest lang file is
+# about 145 KB and its longest string 369 characters; anything near these bounds is a broken or
+# hostile export, not a translation, and the run fails before it writes anything.
+MAX_EXPORT_BYTES = 4 * 1024 * 1024
+MAX_TEXT_CHARS = 4096
+
+
+class ExportError(Exception):
+    """An export the import cannot trust: the run stops with exit code 1, writing nothing."""
+
+    def __init__(self, code: str, path: Path, problem: str):
+        super().__init__(f"{code} ({path.name}): {problem}")
+
+
+def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object whose keys do not repeat: of two equal keys, which text wins is a guess."""
+    entries = dict(pairs)
+    if len(entries) != len(pairs):
+        raise ValueError("a key repeats")
+    return entries
+
+
+def read_export(code: str, path: Path) -> dict[str, str]:
+    """One exported language, or ExportError: too large (checked before reading), not a flat map
+    of key to text, a key that repeats, or a string too long. Its layout is Crowdin's to choose."""
+    try:
+        size = path.stat().st_size
+        if size > MAX_EXPORT_BYTES:
+            raise ExportError(code, path,
+                              f"{size} bytes, more than the {MAX_EXPORT_BYTES} an export may have")
+        body = path.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        raise ExportError(code, path, f"cannot read: {error}") from None
+    try:
+        entries = json.loads(body, object_pairs_hook=unique_keys)
+    except ValueError as error:  # JSONDecodeError is one
+        raise ExportError(code, path, f"not JSON: {error}") from None
+    if not isinstance(entries, dict) or not all(
+            isinstance(name, str) and isinstance(text, str) for name, text in entries.items()):
+        raise ExportError(code, path, "not a flat map of key to text")
+    for name, text in entries.items():
+        if len(text) > MAX_TEXT_CHARS:
+            raise ExportError(code, path, f"{name} is {len(text)} characters, more than the "
+                                          f"{MAX_TEXT_CHARS} a string may have")
+    return entries
+
+
+def acceptable(name: str, english: str, text: str, plain: set[str]) -> bool:
+    """A translation the game can format with the English text's arguments, adding no control
+    character the English text lacks (`lang_coverage.formats_like`, `stray_controls`)."""
+    return (lang_coverage.formats_like(name, english, text, plain)
+            and not lang_coverage.stray_controls(english, text))
 
 
 def merge(existing: dict[str, str], incoming: dict[str, str],
@@ -246,17 +298,19 @@ def write_record(path: Path, entries: dict[str, str], order: list[str]) -> None:
         path.unlink()
 
 
-def sync_language(code: str, exported: Path, approved: Path, lang: Path, review: Path,
-                  english: dict[str, str], write: bool) -> dict:
-    """One language: its exported text into `lang/<code>.json`, its proofread keys into the record."""
+def sync_language(code: str, exported: dict[str, str], proofread: dict[str, str] | None,
+                  lang: Path, review: Path, english: dict[str, str], write: bool) -> dict:
+    """One language: its exported text into `lang/<code>.json`, its proofread keys into the record.
+    `proofread` is None when Crowdin exported no approved file for it."""
     target = lang / f"{code}.json"
     existing = lang_coverage.LangFile(target).entries
     incoming: dict[str, str] = {}
     dropped: list[str] = []
-    for name, text in lang_coverage.LangFile(exported).entries.items():
+    plain = lang_coverage.unformattable()
+    for name, text in exported.items():
         if not text.strip() or name not in english:
             continue  # a blank value is a gap, and a key English lost is not this file's to write
-        if not placeholders_kept(english[name], text):
+        if not acceptable(name, english[name], text, plain):
             dropped.append(name)
         elif text == english[name] and existing.get(name) != text:
             # Crowdin fills an untranslated string with its English source unless the export skips
@@ -269,8 +323,7 @@ def sync_language(code: str, exported: Path, approved: Path, lang: Path, review:
     merged, added, changed = merge(existing, incoming, list(english))
 
     checked: list[str] = []
-    if approved.exists():
-        proofread = lang_coverage.LangFile(approved).entries
+    if proofread is not None:
         checked = [name for name in merged if proofread.get(name) == merged[name]]
 
     record = review / f"{code}.json"
@@ -306,14 +359,19 @@ def sync(translations: Path, approved: Path, lang: Path = LANG, review: Path = R
     english_file = lang_coverage.LangFile(lang / "en_us.json")
     if english_file.problem:
         raise SystemExit(f"{lang / 'en_us.json'}: {english_file.problem}")
-    rows, unmapped = [], []
+    exports, unmapped = [], []
+    # Every export is read and checked before the first language is written, so a broken one stops
+    # the run with the repository as it was.
     for exported in sorted(translations.glob("*.json")):
         code = language(exported.stem, table)
         if code is None:
             unmapped.append(exported.stem)
             continue
-        rows.append(sync_language(code, exported, approved / exported.name, lang, review,
-                                  english_file.entries, write))
+        proofread = approved / exported.name
+        exports.append((code, read_export(code, exported),
+                        read_export(code, proofread) if proofread.exists() else None))
+    rows = [sync_language(code, entries, proofread, lang, review, english_file.entries, write)
+            for code, entries, proofread in exports]
     return rows, unmapped
 
 
@@ -397,8 +455,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{arguments.translations} does not exist: nothing to import", file=sys.stderr)
         return 1
 
-    rows, unmapped = sync(arguments.translations, arguments.approved, arguments.lang,
-                          arguments.review, write=not arguments.dry_run)
+    try:
+        rows, unmapped = sync(arguments.translations, arguments.approved, arguments.lang,
+                              arguments.review, write=not arguments.dry_run)
+    except ExportError as error:
+        print(f"{error}; nothing was written", file=sys.stderr)
+        return 1
     if not rows:
         print(f"{arguments.translations}: no exported language the table names", file=sys.stderr)
         return 1
@@ -413,7 +475,8 @@ def main(argv: list[str] | None = None) -> int:
     for row in rows:
         if row["dropped"]:
             print(f"\n{row['code']}: {len(row['dropped'])} translations change the placeholders of "
-                  f"the English text and were not written: {', '.join(row['dropped'][:5])}",
+                  f"the English text, cannot be formatted, add a control character or are the "
+                  f"English text, and were not written: {', '.join(row['dropped'][:5])}",
                   file=sys.stderr)
     if unmapped:
         print(f"\nnot a Crowdin language this table knows: {', '.join(unmapped)} — add it to "

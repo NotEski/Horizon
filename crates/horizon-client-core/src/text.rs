@@ -1868,6 +1868,31 @@ mod tests {
         let t = format_translation("%s was slain by %s", &a);
         assert_eq!(t.rendered.spans.last().unwrap().style.color, Some(RED));
     }
+    /// The cases `tools/lang_coverage.py` mirrors this formatter on, so the lang checks there
+    /// cannot drift from the game.
+    #[test]
+    fn formats_the_shared_template_cases() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/translation_templates.json"
+        );
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let template = case["template"].as_str().unwrap();
+            let args: Vec<Text> = case["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| Text::literal(arg.as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                format_translation(template, &args).plain(),
+                case["out"].as_str().unwrap(),
+                "{template:?}"
+            );
+        }
+    }
     #[test]
     fn legacy_codes_and_inheritance() {
         let t = Text::legacy("§aGreen §lbold§r plain");
