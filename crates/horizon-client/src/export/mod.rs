@@ -8,7 +8,7 @@ mod process;
 mod sink;
 mod writer;
 
-pub use budget::ByteBudget;
+pub use budget::{ByteBudget, Reservation};
 pub use clock::{ClockError, ExportClock, FrameStep};
 pub use config::{ConfigError, EncoderConfig};
 pub use dir::{DirError, ExportFolder, ExportManifest, ManifestPublication, ManifestState};

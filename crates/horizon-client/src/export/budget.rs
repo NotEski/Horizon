@@ -22,7 +22,7 @@ impl ByteBudget {
             .map(|_| ())
             .map_err(|_| io::Error::other("mod exports have used this session's budget"))
     }
-    pub(super) fn reserve(&self, bytes: u64) -> io::Result<Reservation<'_>> {
+    pub fn reserve(&self, bytes: u64) -> io::Result<Reservation<'_>> {
         self.charge(bytes)?;
         Ok(Reservation {
             budget: self,
@@ -32,7 +32,7 @@ impl ByteBudget {
 }
 
 /// Holds a charge until the output commits. Dropping it returns only unused bytes.
-pub(super) struct Reservation<'a> {
+pub struct Reservation<'a> {
     budget: &'a ByteBudget,
     held: u64,
 }
@@ -48,7 +48,7 @@ impl Reservation<'_> {
         self.held -= bytes;
     }
 
-    pub(super) fn commit(mut self) {
+    pub fn commit(mut self) {
         self.held = 0;
     }
 }

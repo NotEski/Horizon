@@ -43,6 +43,8 @@ impl std::error::Error for DirError {
 pub struct ExportFolder {
     dir: Dir,
     path: PathBuf,
+    #[cfg(not(windows))]
+    exports: Option<Dir>,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +129,15 @@ impl ManifestPublication {
 
 impl ExportFolder {
     pub fn create(game_dir: &Path, name: &str) -> Result<Self, DirError> {
+        Self::create_inner(game_dir, name, false)
+    }
+
+    /// Create a take that can be discarded if the encoder fails to launch.
+    pub fn create_for_encoder(game_dir: &Path, name: &str) -> Result<Self, DirError> {
+        Self::create_inner(game_dir, name, true)
+    }
+
+    fn create_inner(game_dir: &Path, name: &str, discardable: bool) -> Result<Self, DirError> {
         if !valid_export_name(name) {
             return Err(DirError::InvalidName);
         }
@@ -147,11 +158,44 @@ impl ExportFolder {
                 DirError::Folder(err)
             }
         })?;
-        let dir = open_directory(&exports, name).map_err(DirError::Folder)?;
+        #[cfg(not(windows))]
+        let opened = open_directory(&exports, name);
+        #[cfg(windows)]
+        let opened = if discardable {
+            open_staging_dir(&exports, name)
+        } else {
+            open_directory(&exports, name)
+        };
         Ok(Self {
-            dir,
+            dir: opened.map_err(DirError::Folder)?,
             path: game_path.join(EXPORTS).join(name),
+            #[cfg(not(windows))]
+            exports: discardable.then_some(exports),
         })
+    }
+
+    /// Remove an empty take through the handles acquired during creation.
+    pub fn discard_empty(self) -> io::Result<()> {
+        #[cfg(windows)]
+        return horizon_threads::file_publish::delete_on_close(&self.dir);
+
+        #[cfg(not(windows))]
+        {
+            use cap_fs_ext::MetadataExt as _;
+
+            let exports = self
+                .exports
+                .as_ref()
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let name = self.path.file_name().expect("validated take name");
+            let original = self.dir.dir_metadata()?;
+            let entry = exports.symlink_metadata(name)?;
+            // The name may have been redirected since the take was created.
+            if (original.dev(), original.ino()) != (entry.dev(), entry.ino()) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            exports.remove_dir(name)
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -481,6 +525,42 @@ mod tests {
             folder.create_new("../escape").unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn discarding_a_take_preserves_existing_output() {
+        let game = tempfile::tempdir().unwrap();
+        let folder = ExportFolder::create_for_encoder(game.path(), "take").unwrap();
+        folder
+            .create_new("keep")
+            .unwrap()
+            .write_all(b"saved")
+            .unwrap();
+        let file = folder.path().join("keep");
+
+        assert!(folder.discard_empty().is_err());
+        assert_eq!(fs::read(file).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_take_is_confined_to_the_original_exports_and_take() {
+        let game = tempfile::tempdir().unwrap();
+        let folder = ExportFolder::create_for_encoder(game.path(), "take").unwrap();
+        let replacement = ExportFolder::create_for_encoder(game.path(), "kept").unwrap();
+        let exports = game.path().join("exports");
+        let moved = game.path().join("moved");
+        fs::rename(&exports, &moved).unwrap();
+        fs::create_dir_all(exports.join("take")).unwrap();
+        fs::rename(moved.join("kept"), moved.join("renamed")).unwrap();
+        fs::create_dir(moved.join("kept")).unwrap();
+
+        folder.discard_empty().unwrap();
+        assert!(exports.join("take").is_dir());
+        assert!(!moved.join("take").exists());
+        assert!(replacement.discard_empty().is_err());
+        assert!(moved.join("kept").is_dir());
+        assert!(moved.join("renamed").is_dir());
     }
 
     #[cfg(unix)]
