@@ -1,5 +1,7 @@
 //! The launcher's generated executable for trait mods.
 use super::{internals, Bundle};
+use horizon_platform::mod_package::index::native::dependency_tables;
+pub(super) use horizon_platform::mod_package::index::native::INTERNALS_PACKAGE;
 use std::fs;
 use std::path::Path;
 
@@ -88,8 +90,6 @@ pub(super) struct Project<'a> {
 pub(super) const POINTS_PACKAGE: &str = "horizon-mod-points";
 pub(super) const API_PACKAGE: &str = "horizon-mod-api";
 
-/// The per-mod facade's package, rewritten to its generated crate.
-pub(super) const INTERNALS_PACKAGE: &str = "horizon-internals";
 /// Each game package a mod may depend on, with its library's name.
 pub(super) const PACKAGES: [(&str, &str); 3] = [
     (API_PACKAGE, "mod_api"),
@@ -356,18 +356,6 @@ impl<'a> Project<'a> {
             })
             .collect()
     }
-}
-
-fn dependency_tables(cargo: &toml::Table) -> impl Iterator<Item = (Option<&str>, &toml::Table)> {
-    let targets = cargo
-        .get("target")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flatten()
-        .map(|(target, config)| (Some(target.as_str()), config.get("dependencies")));
-    std::iter::once((None, cargo.get("dependencies")))
-        .chain(targets)
-        .filter_map(|(target, table)| Some((target, table?.as_table()?)))
 }
 
 // Add API packages and the generated executable to the fresh staged workspace.

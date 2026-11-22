@@ -13,6 +13,70 @@ pub fn prebuilt_prefix() -> String {
     format!("horizon-prebuilt-v{}-", crate::sdk::PACKAGE_FORMAT)
 }
 
+/// The per-mod facade's package, rewritten to its generated crate by the launcher.
+pub const INTERNALS_PACKAGE: &str = "horizon-internals";
+
+/// The manifest's regular dependency tables, including target-specific ones.
+pub fn dependency_tables(
+    cargo: &toml::Table,
+) -> impl Iterator<Item = (Option<&str>, &toml::Table)> {
+    let targets = cargo
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .map(|(target, config)| (Some(target.as_str()), config.get("dependencies")));
+    std::iter::once((None, cargo.get("dependencies")))
+        .chain(targets)
+        .filter_map(|(target, table)| Some((target, table?.as_table()?)))
+}
+
+/// The game-code dependency that ties a native mod to its pinned build, when declared.
+pub fn changes_game(
+    manifest: &crate::Manifest,
+    cargo: Option<&toml::Table>,
+) -> Option<&'static str> {
+    // Every row kind by name: a new one does not compile until it is routed here.
+    if let Some(native) = &manifest.native {
+        let crate::manifest::Native {
+            game: _,
+            horizon: _,
+            mixins: _,
+            mixin,
+            module,
+            bridge,
+            state,
+            r#loop,
+            world_control: _,
+            level_reset: _,
+        } = native;
+        for (empty, table) in [
+            (mixin.is_empty(), "[[native.mixin]]"),
+            (module.is_empty(), "[[native.module]]"),
+            (bridge.is_empty(), "[[native.bridge]]"),
+            (state.is_empty(), "[[native.state]]"),
+            (r#loop.is_empty(), "[[native.loop]]"),
+        ] {
+            if !empty {
+                return Some(table);
+            }
+        }
+    }
+    let facade = cargo
+        .into_iter()
+        .flat_map(dependency_tables)
+        .any(|(_, deps)| {
+            deps.iter().any(|(key, value)| {
+                value
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(key)
+                    == INTERNALS_PACKAGE
+            })
+        });
+    (!manifest.internals.is_empty() || facade).then_some("internals")
+}
+
 /// Whether a valid package is native, irrespective of its install folder.
 pub fn holds(path: &Path) -> bool {
     crate::Package::read(path).is_ok_and(|package| package.is_native())

@@ -84,8 +84,7 @@ fn main() -> ExitCode {
         }),
         Some("build") if args.get(1).is_some_and(|a| a == "--wasm") => fetched(Path::new("."))
             .and_then(|()| wasm::build(Path::new("."), &args[2..].windows(2).filter(|a| a[0] == "--with").map(|a| PathBuf::from(&a[1])).collect::<Vec<_>>()))
-            .and_then(|()| build(entry))
-            .map(|p| println!("Built {}", p.display())),
+            .and_then(|()| build(entry)),
         Some("wasm-std") => wasm::wasm_std(&args[1..]),
         Some("build") => {
             let sdk = if code_project(Path::new(".")) {
@@ -94,7 +93,6 @@ fn main() -> ExitCode {
                 Ok(())
             };
             sdk.and_then(|()| build(entry))
-                .map(|p| println!("Built {}", p.display()))
         }
         Some("run") => run(&args[1..]).map_err(|e| e.to_string()),
         Some("check") if args.get(1).is_none_or(|a| a.starts_with("--")) => {
@@ -366,7 +364,7 @@ fn new_code(
 /// the files in `assets/` and `data/`, and for a code mod its source and its uses table, scanned
 /// against the pinned build (none for a mod made for exactly one build, or built against the game
 /// checkout it lies in, which has no published surface to scan against).
-fn build(entry: mod_surface::child::ChildEntry) -> Result<PathBuf, String> {
+fn build(entry: mod_surface::child::ChildEntry) -> Result<(), String> {
     let root = Path::new(".");
     let package = Package::read(root)?;
     let code = package.manifest.native.is_some() || package.manifest.wasm.is_some();
@@ -386,7 +384,12 @@ fn build(entry: mod_surface::child::ChildEntry) -> Result<PathBuf, String> {
     } else {
         None
     };
-    pack_into(root, &root.join("target/horizon-mod"), uses.as_deref())
+    let path = pack_into(root, &root.join("target/horizon-mod"), uses.as_deref())?;
+    println!("Built {}", path.display());
+    if package.manifest.native.is_some() {
+        uses_table::print_package_hint(&path);
+    }
+    Ok(())
 }
 
 fn build_in(root: &Path) -> Result<PathBuf, String> {
@@ -435,6 +438,9 @@ fn check(args: &[String]) -> Result<(), String> {
     let report = report?;
     if !args.iter().any(|a| a == "--json") {
         print!("{}", report.text());
+        if report.kind == horizon_mod_package::index::Kind::NativeMod {
+            uses_table::print_package_hint(path);
+        }
     }
     Ok(())
 }
