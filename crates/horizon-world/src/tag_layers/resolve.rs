@@ -1,15 +1,18 @@
 use super::TagLayers;
-use std::{borrow::Cow, collections::HashMap, rc::Rc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, hash_map::Entry},
+};
 
 impl TagLayers {
     /// Resolve all tags after the pack stack has been folded. Dependencies
-    /// between strongly connected components are built once. Within a cycle,
-    /// each tag gets its own depth-first traversal in entry order, skipping
-    /// references to active ancestors. For cycles with removals, a subtag's
-    /// cached members are specific to the active ancestor set at every depth.
-    /// Many distinct ancestor sets are possible, so after bounded work per
-    /// root, use a fixed dependency order that prunes cyclic edges. Acyclic
-    /// tags are built once and shared by all traversals.
+    /// between strongly connected components are built once. Within a
+    /// cycle, each root gets a depth-first traversal in entry order. Tags
+    /// with removals are folded in that traversal's postorder. They skip
+    /// references to their ancestors and to removal tags still to be built.
+    /// Each reference from a removal tag gets a fresh additive traversal,
+    /// so a later reference can restore a member even if an earlier branch
+    /// reached the same tag through a cycle.
     pub fn resolve_all(raw: HashMap<String, Self>) -> HashMap<String, Vec<String>> {
         let (names, layers): (Vec<_>, Vec<_>) = raw.into_iter().unzip();
         let index: HashMap<_, _> = names
@@ -27,8 +30,11 @@ impl TagLayers {
             })
             .collect();
         let (components, component_of) = components(&dependencies);
+        let removes: Vec<_> = layers
+            .iter()
+            .map(|layer| layer.0.iter().any(|(_, remove)| *remove))
+            .collect();
         let mut resolved = vec![Vec::<String>::new(); names.len()];
-        let mut seen = vec![false; names.len()];
 
         // Components come out of Kosaraju's second pass in dependents-first order.
         for (component, tags) in components.into_iter().enumerate().rev() {
@@ -41,16 +47,7 @@ impl TagLayers {
                 });
                 continue;
             }
-            let has_removals = tags
-                .iter()
-                .any(|&tag| layers[tag].0.iter().any(|(_, remove)| *remove));
-            // Allow several passes' worth of work per root, regardless of
-            // how many different paths lead to a subtag in this component.
-            let context_budget = tags
-                .iter()
-                .map(|&tag| layers[tag].0.len() + 1)
-                .sum::<usize>()
-                .saturating_mul(4);
+            let has_removals = tags.iter().any(|&tag| removes[tag]);
             for root in tags {
                 let cycle = CyclicTags {
                     id: component,
@@ -59,11 +56,13 @@ impl TagLayers {
                     component_of: &component_of,
                     index: &index,
                     resolved: &resolved,
+                    removes: &removes,
                 };
-                resolved[root] = has_removals
-                    .then(|| cycle.build_with_ancestors(root, context_budget))
-                    .flatten()
-                    .unwrap_or_else(|| cycle.build_pruned(root, &mut seen));
+                resolved[root] = if has_removals {
+                    cycle.build_with_removals(root)
+                } else {
+                    cycle.additions(root, &HashMap::new(), &HashSet::new())
+                };
             }
         }
 
@@ -78,87 +77,106 @@ struct CyclicTags<'a> {
     component_of: &'a [usize],
     index: &'a HashMap<&'a str, usize>,
     resolved: &'a [Vec<String>],
+    removes: &'a [bool],
 }
 
 impl CyclicTags<'_> {
-    fn build<'a>(&'a self, tag: usize, local: impl Fn(usize) -> &'a [String]) -> Vec<String> {
-        self.layers[tag].build_ordered(|name| {
-            let members = match self.index.get(name) {
-                Some(&id) if self.component_of[id] == self.id => local(id),
-                Some(&id) => &self.resolved[id],
-                None => &[],
-            };
-            members.iter().map(|id| Cow::Borrowed(id.as_str()))
-        })
-    }
-
-    fn build_with_ancestors(&self, root: usize, mut work_left: usize) -> Option<Vec<String>> {
-        type Context = (usize, Rc<[usize]>);
-        enum Step {
-            Enter(Context),
-            Build(Context, Rc<[usize]>),
-        }
-
-        let root = (root, Rc::from([]));
-        let mut pending = vec![Step::Enter(root.clone())];
-        let mut built = HashMap::<Context, Vec<String>>::new();
-        while let Some(step) = pending.pop() {
-            work_left = work_left.checked_sub(1)?;
-            #[cfg(test)]
-            super::work_budget::check_step();
-            match step {
-                Step::Enter(context) => {
-                    let (tag, ancestors) = &context;
-                    let Err(position) = ancestors.binary_search(tag) else {
-                        continue;
-                    };
-                    if built.contains_key(&context) {
-                        continue;
-                    }
-                    let tag = *tag;
-                    work_left = work_left.checked_sub(self.dependencies[tag].len())?;
-                    // Ancestor order has no effect on which references are skipped.
-                    let mut for_children = ancestors.to_vec();
-                    for_children.insert(position, tag);
-                    let for_children: Rc<[usize]> = for_children.into();
-                    pending.push(Step::Build(context, for_children.clone()));
-                    pending.extend(
-                        self.dependencies[tag]
-                            .iter()
-                            .rev()
-                            .filter(|&&child| self.component_of[child] == self.id)
-                            .map(|&child| Step::Enter((child, for_children.clone()))),
-                    );
-                }
-                Step::Build(context, for_children) => {
-                    work_left = work_left.checked_sub(self.layers[context.0].0.len())?;
-                    let members = self.build(context.0, |child| {
-                        built
-                            .get(&(child, for_children.clone()))
-                            .map_or(&[][..], Vec::as_slice)
-                    });
-                    built.insert(context, members);
-                }
+    fn build_with_removals(&self, root: usize) -> Vec<String> {
+        let mut parents = HashMap::new();
+        let order = postorder([root], self.dependencies, |tag, parent| {
+            if self.component_of[tag] == self.id
+                && let Entry::Vacant(entry) = parents.entry(tag)
+            {
+                entry.insert(parent);
+                return true;
             }
-        }
-        built.remove(&root)
-    }
-
-    fn build_pruned(&self, root: usize, seen: &mut [bool]) -> Vec<String> {
-        let order = postorder([root], self.dependencies, |tag| {
-            self.component_of[tag] == self.id && !std::mem::replace(&mut seen[tag], true)
+            false
         });
-        // The order fixes which edges survive before any removals are applied.
-        // Only edges to earlier tags are used within this component.
-        let mut built = HashMap::<usize, Vec<String>>::with_capacity(order.len());
-        for tag in order {
-            seen[tag] = false;
-            let members = self.build(tag, |child| {
-                built.get(&child).map_or(&[][..], Vec::as_slice)
+        let mut built = HashMap::new();
+        for tag in order.into_iter().filter(|&tag| self.removes[tag]) {
+            let mut ancestors = HashSet::new();
+            let mut parent = parents[&tag];
+            while let Some(ancestor) = parent {
+                ancestors.insert(ancestor);
+                parent = parents[&ancestor];
+            }
+
+            // A removal can expose a repeated member. Cache only whole
+            // branches against this tag's fixed ancestors and built removals.
+            let mut branches = HashMap::new();
+            for &child in &self.dependencies[tag] {
+                branches
+                    .entry(child)
+                    .or_insert_with(|| self.additions(child, &built, &ancestors));
+            }
+            let members = self.layers[tag].build_ordered(|name| {
+                self.index
+                    .get(name)
+                    .and_then(|child| branches.get(child))
+                    .into_iter()
+                    .flatten()
+                    .map(|id| Cow::Borrowed(id.as_str()))
             });
             built.insert(tag, members);
         }
-        built.remove(&root).expect("traversal builds its root")
+        if self.removes[root] {
+            built.remove(&root).expect("traversal builds its root")
+        } else {
+            self.additions(root, &built, &HashSet::new())
+        }
+    }
+
+    /// A branch has only additions. A completed tag with removals supplies
+    /// its ordered list as a leaf. An unfinished one cuts the cyclic edge.
+    /// A tag can contribute only on its first visit to the branch.
+    fn additions(
+        &self,
+        start: usize,
+        built: &HashMap<usize, Vec<String>>,
+        ancestors: &HashSet<usize>,
+    ) -> Vec<String> {
+        enum Step<'a> {
+            Tag(usize),
+            Member(&'a str),
+        }
+
+        let mut pending = vec![Step::Tag(start)];
+        let mut visited = HashSet::new();
+        let mut seen_members = HashSet::new();
+        let mut members = Vec::new();
+        let mut add = |member| {
+            if seen_members.insert(member) {
+                members.push(member);
+            }
+        };
+        while let Some(step) = pending.pop() {
+            #[cfg(test)]
+            super::work_budget::check_step();
+            match step {
+                Step::Member(member) => add(member),
+                Step::Tag(tag) if !ancestors.contains(&tag) && visited.insert(tag) => {
+                    if self.component_of[tag] != self.id {
+                        self.resolved[tag]
+                            .iter()
+                            .map(String::as_str)
+                            .for_each(&mut add);
+                    } else if self.removes[tag] {
+                        if let Some(members) = built.get(&tag) {
+                            members.iter().map(String::as_str).for_each(&mut add);
+                        }
+                    } else {
+                        pending.extend(self.layers[tag].0.iter().rev().filter_map(|(entry, _)| {
+                            match entry.strip_prefix('#') {
+                                Some(name) => self.index.get(name).copied().map(Step::Tag),
+                                None => Some(Step::Member(entry)),
+                            }
+                        }));
+                    }
+                }
+                Step::Tag(_) => {}
+            }
+        }
+        members.into_iter().map(str::to_owned).collect()
     }
 }
 
@@ -171,7 +189,7 @@ fn components(dependencies: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<usize>) {
     }
 
     let mut seen = vec![false; dependencies.len()];
-    let order = postorder(0..dependencies.len(), dependencies, |tag| {
+    let order = postorder(0..dependencies.len(), dependencies, |tag, _| {
         !std::mem::replace(&mut seen[tag], true)
     });
     let mut component_of = vec![usize::MAX; dependencies.len()];
@@ -180,7 +198,7 @@ fn components(dependencies: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<usize>) {
         if component_of[root] != usize::MAX {
             continue;
         }
-        let component = postorder([root], &dependents, |tag| {
+        let component = postorder([root], &dependents, |tag, _| {
             if component_of[tag] == usize::MAX {
                 component_of[tag] = components.len();
                 true
@@ -196,27 +214,32 @@ fn components(dependencies: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<usize>) {
 fn postorder(
     roots: impl IntoIterator<Item = usize>,
     edges: &[Vec<usize>],
-    mut enter: impl FnMut(usize) -> bool,
+    mut enter: impl FnMut(usize, Option<usize>) -> bool,
 ) -> Vec<usize> {
     enum Step {
-        Enter(usize),
+        Enter(usize, Option<usize>),
         Exit(usize),
     }
 
     let mut order = Vec::new();
     let mut pending = Vec::new();
     for root in roots {
-        pending.push(Step::Enter(root));
+        pending.push(Step::Enter(root, None));
         while let Some(step) = pending.pop() {
             #[cfg(test)]
             super::work_budget::check_step();
             match step {
-                Step::Enter(tag) if enter(tag) => {
+                Step::Enter(tag, parent) if enter(tag, parent) => {
                     pending.push(Step::Exit(tag));
-                    pending.extend(edges[tag].iter().rev().copied().map(Step::Enter));
+                    pending.extend(
+                        edges[tag]
+                            .iter()
+                            .rev()
+                            .map(|&child| Step::Enter(child, Some(tag))),
+                    );
                 }
                 Step::Exit(tag) => order.push(tag),
-                Step::Enter(_) => {}
+                Step::Enter(..) => {}
             }
         }
     }
@@ -230,7 +253,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn dense_cycle_with_removals_and_a_shared_diamond_has_bounded_work() {
+    fn dense_cycles_with_a_shared_diamond_have_bounded_work() {
         let mut tags = HashMap::new();
         for tag in 0..9 {
             let values: Vec<_> = (0..9)
@@ -240,7 +263,7 @@ mod tests {
                 .collect();
             tags.insert(
                 format!("test:cycle/{tag}"),
-                TagLayers::from_file(&json!({"values": values, "remove": ["dirt"]})),
+                TagLayers::from_file(&json!({"values": values})),
             );
         }
         for depth in 0..40 {
@@ -259,6 +282,15 @@ mod tests {
             "test:join/40".into(),
             TagLayers::from_file(&json!({"values": ["stick", "dirt"]})),
         );
+
+        let resolved = work_budget::with_limit(10_000, || TagLayers::resolve_all(tags.clone()));
+        for tag in 0..9 {
+            let name = format!("test:cycle/{tag}");
+            assert_eq!(resolved[&name], ["minecraft:stick", "minecraft:dirt"]);
+            tags.get_mut(&name)
+                .unwrap()
+                .push(&json!({"remove": ["dirt"]}));
+        }
 
         let resolved = work_budget::with_limit(10_000, || TagLayers::resolve_all(tags));
         for tag in 0..9 {
