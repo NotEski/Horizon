@@ -73,6 +73,14 @@ class RunLoggedTest(unittest.TestCase):
         self.assertIn('x' * harness.LOG_LINE_CHARS, printed)
         self.assertNotIn('x' * (harness.LOG_LINE_CHARS + 1), printed)
 
+    def test_a_record_cut_by_the_read_window_is_not_shown(self):
+        record = json.dumps({'reason': 'compiler-artifact', 'filenames': ['secret-looking-path' * 20]})
+        script = f"import sys\nprint({record!r})\nprint('error: could not compile')\nsys.exit(101)"
+        with mock.patch.object(harness, 'LOG_TAIL_BYTES', 100):
+            printed, _, _ = self.run_fake(script, error=subprocess.CalledProcessError)
+        self.assertIn('error: could not compile', printed)
+        self.assertNotIn('secret-looking-path', printed)
+
     def test_a_timed_out_compile_is_reported_and_keeps_its_error(self):
         printed, _, _ = self.run_fake("import time\nprint('compiling', flush=True)\ntime.sleep(30)",
                                       error=subprocess.TimeoutExpired, timeout=2)

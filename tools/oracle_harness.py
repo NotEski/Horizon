@@ -55,10 +55,13 @@ def print_log_tail(path, lines=40):
     would have shown (an error's `rendered` field), other JSON lines not at all. The checkout and home folder
     show as <checkout> and ~."""
     with path.open('rb') as file:
-        file.seek(max(0, file.seek(0, os.SEEK_END) - LOG_TAIL_BYTES))
-        text = file.read().decode('utf-8', errors='replace')
+        start = max(0, file.seek(0, os.SEEK_END) - LOG_TAIL_BYTES)
+        file.seek(start)
+        data = file.read(LOG_TAIL_BYTES)  # a timed-out build's children may still be writing
+    if start:
+        data = data.partition(b'\n')[2]  # the cut line: half a JSON record would print as plain text
     shown = []
-    for line in text.splitlines():
+    for line in data.decode('utf-8', errors='replace').splitlines():
         if line.startswith('{'):
             try:
                 message = json.loads(line)
