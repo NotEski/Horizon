@@ -107,11 +107,7 @@ impl ExportFolder {
         #[cfg(unix)]
         cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
         self.dir.create_dir_with(&name, &builder)?;
-        let dir = open_staging_dir(&self.dir, &name)?;
-        Ok(Staging {
-            dir: Some(dir),
-            export: &self.dir,
-        })
+        Staging::open(&self.dir, &name)
     }
 
     /// Record the final result once, including partial output from a stopped or failed export.
@@ -130,8 +126,47 @@ pub(super) struct Staging<'a> {
     export: &'a Dir,
 }
 
-impl Staging<'_> {
-    pub(super) fn create_new<'a>(&'a self, name: &'a str) -> io::Result<StagedFile<'a>> {
+impl<'a> Staging<'a> {
+    fn open(export: &'a Dir, name: &str) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let dir = open_directory(export, name)?;
+        #[cfg(windows)]
+        let dir = open_staging_dir(export, name)?;
+        let staging = Self {
+            dir: Some(dir),
+            export,
+        };
+        #[cfg(unix)]
+        staging.check_private()?;
+        Ok(staging)
+    }
+
+    #[cfg(unix)]
+    fn check_private(&self) -> io::Result<()> {
+        use cap_std::fs::MetadataExt as _;
+
+        let dir = self.dir.as_ref().expect("staging owns its directory");
+        let metadata = dir.dir_metadata()?;
+        // Some filesystems synthesize modes. Require ownership and exclusive
+        // write access before relying on staged names for publication.
+        check_private_writes(metadata.uid(), metadata.mode())?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsFd as _;
+            if horizon_threads::file_acl::has_extended_acl_entries(dir.as_fd())? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "export staging directory has an extended ACL",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_new<'file>(
+        &'file self,
+        name: &'file str,
+    ) -> io::Result<StagedFile<'file>> {
         let dir = self.dir.as_ref().expect("staging owns its directory");
         let options = new_file_options();
         #[cfg(unix)]
@@ -274,18 +309,6 @@ fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
 }
 
 #[cfg(unix)]
-fn open_staging_dir(parent: &Dir, name: &str) -> io::Result<Dir> {
-    use cap_std::fs::MetadataExt as _;
-
-    let dir = open_directory(parent, name)?;
-    let metadata = dir.dir_metadata()?;
-    // A filesystem may synthesize modes. Require ownership and exclusive write
-    // access so other users cannot swap a staged name before publication.
-    check_private_writes(metadata.uid(), metadata.mode())?;
-    Ok(dir)
-}
-
-#[cfg(unix)]
 fn check_private_writes(uid: u32, mode: u32) -> io::Result<()> {
     if uid != rustix::process::geteuid().as_raw() || mode & 0o022 != 0 {
         return Err(io::Error::new(
@@ -398,6 +421,25 @@ mod tests {
         folder.create_new("frame_000000.png").unwrap();
         assert!(exports.join("moved/frame_000000.png").is_file());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_staging_directory_is_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let game = tempfile::tempdir().unwrap();
+        let folder = ExportFolder::create(game.path(), "take").unwrap();
+        let name = ".export-rejected.tmp";
+        let path = folder.path().join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o770)).unwrap();
+
+        assert!(matches!(
+            Staging::open(&folder.dir, name),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]

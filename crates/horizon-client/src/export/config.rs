@@ -9,6 +9,10 @@ use std::process::Command;
 use std::time::Duration;
 
 const CONFIG_FILE: &str = "horizon-export.txt";
+// FFmpeg's libavformat/movenc.h flags that can reopen fd: for reading.
+const FASTSTART: u32 = 1 << 7;
+const GLOBAL_SIDX: u32 = 1 << 14;
+const REOPENS_OUTPUT: u32 = FASTSTART | GLOBAL_SIDX;
 
 #[derive(Debug)]
 pub struct EncoderConfig {
@@ -73,19 +77,19 @@ impl EncoderConfig {
             .iter()
             .rposition(|value| !value.starts_with(['+', '-']))
             .unwrap_or(0);
-        let faststart = flags[start..].iter().try_fold(false, |enabled, flags| {
+        let reopen_flags = flags[start..].iter().try_fold(0, |enabled, flags| {
             apply_movflags(enabled, flags).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "use named MOV flags or literal masks without +faststart when exporting MP4 or MOV",
+                    "use named MOV flags or literal masks without +faststart or +global_sidx when exporting MP4 or MOV",
                 )
             })
         })?;
-        if faststart {
-            // Faststart reopens the output for reading, and bare fd: reads stdin.
+        if reopen_flags != 0 {
+            // Both flags reopen the output for reading, and bare fd: reads stdin.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "remove +faststart from -movflags when exporting MP4 or MOV",
+                "disable +faststart and +global_sidx in -movflags when exporting MP4 or MOV",
             ));
         }
         Ok(())
@@ -160,30 +164,31 @@ impl EncoderConfig {
     }
 }
 
-fn apply_movflags(mut faststart: bool, mut value: &str) -> Option<bool> {
+fn apply_movflags(mut enabled: u32, mut value: &str) -> Option<u32> {
     loop {
         let operation = value.as_bytes().first().copied()?;
         if matches!(operation, b'+' | b'-') {
             value = &value[1..];
         }
         let end = value.find(['+', '-']).unwrap_or(value.len());
-        let bit = movflag_faststart(value[..end].trim())?;
-        faststart = match operation {
-            b'+' => faststart || bit,
-            b'-' => faststart && !bit,
-            _ => bit,
+        let mask = output_reopen_mask(value[..end].trim())?;
+        enabled = match operation {
+            b'+' => enabled | mask,
+            b'-' => enabled & !mask,
+            _ => mask,
         };
         if end == value.len() {
-            return Some(faststart);
+            return Some(enabled);
         }
         value = &value[end..];
     }
 }
 
-fn movflag_faststart(value: &str) -> Option<bool> {
-    const FASTSTART: u32 = 1 << 7;
+fn output_reopen_mask(value: &str) -> Option<u32> {
     match value {
-        "faststart" | "all" | "max" => Some(true),
+        "faststart" => Some(FASTSTART),
+        "global_sidx" => Some(GLOBAL_SIDX),
+        "all" | "max" => Some(REOPENS_OUTPUT),
         "default"
         | "none"
         | "min"
@@ -197,7 +202,6 @@ fn movflag_faststart(value: &str) -> Option<bool> {
         | "frag_discont"
         | "frag_every_frame"
         | "frag_keyframe"
-        | "global_sidx"
         | "hybrid_fragmented"
         | "isml"
         | "negative_cts_offsets"
@@ -209,7 +213,7 @@ fn movflag_faststart(value: &str) -> Option<bool> {
         | "skip_trailer"
         | "use_metadata_tags"
         | "write_colr"
-        | "write_gama" => Some(false),
+        | "write_gama" => Some(0),
         literal => {
             let mask = match literal
                 .strip_prefix("0x")
@@ -219,7 +223,7 @@ fn movflag_faststart(value: &str) -> Option<bool> {
                 None => literal.parse::<u32>(),
             }
             .ok()?;
-            Some(mask & FASTSTART != 0)
+            Some(mask & REOPENS_OUTPUT)
         }
     }
 }
@@ -278,7 +282,7 @@ fn requires_fd_in_output_protocols() {
 
 #[cfg(test)]
 #[test]
-fn rejects_faststart_for_mp4_and_mov_outputs() {
+fn rejects_movflags_that_reopen_mp4_and_mov_outputs() {
     let mut config = EncoderConfig {
         program: PathBuf::new(),
         args: Vec::new(),
@@ -293,6 +297,35 @@ fn rejects_faststart_for_mp4_and_mov_outputs() {
             (&["-movflags", "frag_keyframe+faststart"][..], false),
             (&["-movflags", "128"][..], false),
             (&["-movflags", "0x80"][..], false),
+            (&["-movflags", "+frag_keyframe+global_sidx"][..], false),
+            (&["-movflags", "-global_sidx"][..], true),
+            (&["-movflags", "0x4000"][..], false),
+            (&["-movflags", "16384"][..], false),
+            // FFmpeg assigns bit 21 to skip_sidx, which does not reopen output.
+            (&["-movflags", "0x200000"][..], true),
+            (&["-movflags", "2097152"][..], true),
+            (
+                &["-movflags", "+faststart+global_sidx-faststart"][..],
+                false,
+            ),
+            (
+                &[
+                    "-movflags",
+                    "+faststart+global_sidx",
+                    "-movflags",
+                    "-global_sidx",
+                ][..],
+                false,
+            ),
+            (
+                &[
+                    "-movflags",
+                    "+faststart+global_sidx",
+                    "-movflags",
+                    "-faststart-global_sidx",
+                ][..],
+                true,
+            ),
             (&["-movflags", "all"][..], false),
             (&["-movflags", "64*2"][..], false),
             (&["-movflags", "(faststart)"][..], false),
@@ -318,11 +351,12 @@ fn rejects_faststart_for_mp4_and_mov_outputs() {
             if let Err(error) = result {
                 assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
                 assert!(error.to_string().contains("+faststart"));
+                assert!(error.to_string().contains("+global_sidx"));
             }
         }
     }
     config.container = "mkv";
-    config.args = vec!["-movflags".into(), "+faststart".into()];
+    config.args = vec!["-movflags".into(), "+faststart+global_sidx".into()];
     assert!(config.validate_output_args().is_ok());
 }
 
