@@ -1,4 +1,4 @@
-//! Shader API 0.2's compute passes (#16011 item 4): every manifest rule of
+//! Shader API 0.2's compute passes (#16011 item 4): every manifest rule of `[[before_world]]`,
 //! `[[post]] compute = true` and declared access, the WGSL composed around a compute file and
 //! the resources each pass lists, and what the check refuses. The resources' own rules:
 //! `tests/kept.rs`.
@@ -61,9 +61,8 @@ format = "rgba16float"
 scale = 1
 keep = "view"
 
-[[post]]
+[[before_world]]
 file = "cache_update.wgsl"
-compute = true
 dispatch = [1048576, 1, 1]
 workgroup = [64, 1, 1]
 writes = ["cache"]
@@ -240,11 +239,14 @@ fn the_design_s_example_reads_as_declared() {
             ),
         ]
     );
-    assert_eq!(m.post[0].dispatch, Some(Dispatch::Cells([1 << 20, 1, 1])));
-    assert_eq!(m.post[1].dispatch, Some(Dispatch::Pixels));
+    assert_eq!(
+        k.before_world[0].dispatch,
+        Some(Dispatch::Cells([1 << 20, 1, 1]))
+    );
+    assert_eq!(m.post[0].dispatch, Some(Dispatch::Pixels));
     assert_eq!(k.resets, [("bounces".to_owned(), Keep::World)]);
     assert!(m.computes());
-    // The kept output is no post target of its own: the two R-relative textures take all four.
+    // The kept output is no post target of its own.
     assert!(m.post_targets().is_empty());
     assert!(m.files().contains(&"cache_update.wgsl"));
     assert!(!parse("").unwrap().computes());
@@ -261,7 +263,7 @@ fn the_design_s_example_passes_the_check() {
     assert_eq!(
         kinds,
         [
-            (StageKind::Compute, "cache_update.wgsl"),
+            (StageKind::BeforeWorld, "cache_update.wgsl"),
             (StageKind::Compute, "ray_length.wgsl"),
             (StageKind::Compute, "exposure.wgsl"),
             (StageKind::Post, "denoise.wgsl"),
@@ -282,11 +284,11 @@ fn each_pass_declares_what_it_lists() {
         let c = compose(&p, kind, file);
         c.text[c.parts[0].1.clone()].to_owned()
     };
-    let before = prelude(StageKind::Compute, "cache_update.wgsl");
+    let before = prelude(StageKind::BeforeWorld, "cache_update.wgsl");
     assert!(
         before.contains("@group(3) @binding(64) var<storage, read_write> cache: array<vec4<u32>>;")
     );
-    assert!(!before.contains("ray_length"));
+    assert!(!before.contains("ray_length") && !before.contains("scene_color"));
     let ray = prelude(StageKind::Compute, "ray_length.wgsl");
     assert!(
         ray.contains("@group(3) @binding(68) var ray_length: texture_storage_2d<r32float, write>;")
@@ -306,6 +308,45 @@ fn each_pass_declares_what_it_lists() {
     assert!(!denoise.contains("var radiance:"));
     let light = prelude(StageKind::Post, "light.wgsl");
     assert!(light.contains("@group(3) @binding(70) var radiance: texture_2d<f32>;"));
+}
+
+/// What a runtime builds its layouts from, `kept_bindings`, is what each pass's module declares:
+/// the binding, the name, and whether it is written.
+#[test]
+fn kept_bindings_are_what_each_pass_declares() {
+    use horizon_shader_api::stages::{KEPT_BINDING, KeptAccess, entry, kept_bindings};
+    let p = pack(EXAMPLE, &example_files());
+    let m = &p.manifest;
+    for stage in check(&p).unwrap().stages {
+        let listed = entry(m, stage.kind, &stage.file, None).unwrap();
+        let want: Vec<_> = (kept_bindings(m, listed).iter())
+            .map(|b| {
+                let name = &m.kept.resources[b.resource].name;
+                match b.access {
+                    KeptAccess::Previous => (b.binding, format!("{name}_previous"), false),
+                    a => (b.binding, name.clone(), a == KeptAccess::Write),
+                }
+            })
+            .collect();
+        let module = &stage.module;
+        let have: Vec<_> = (module.global_variables.iter())
+            .filter_map(|(_, g)| {
+                let b = g.binding.as_ref().filter(|b| b.binding >= KEPT_BINDING)?;
+                let written = match (g.space, &module.types[g.ty].inner) {
+                    (naga::AddressSpace::Storage { access }, _) => {
+                        access.contains(naga::StorageAccess::STORE)
+                    }
+                    (_, naga::TypeInner::Image { class, .. }) => {
+                        matches!(class, naga::ImageClass::Storage { .. })
+                    }
+                    _ => false,
+                };
+                Some((b.binding, g.name.clone()?, written))
+            })
+            .collect();
+        assert!(!have.is_empty(), "{}", stage.file);
+        assert_eq!(have, want, "{}", stage.file);
+    }
 }
 
 #[test]
@@ -340,7 +381,7 @@ fn the_entry_runs_every_invocation_with_in_bounds() {
 #[test]
 fn an_atomic_buffer_is_atomic_only_where_written() {
     let manifest = format!(
-        "{}[[post]]\nfile = \"count.wgsl\"\ncompute = true\ndispatch = [64, 1, 1]\nworkgroup = [64, 1, 1]\n\
+        "{}[[before_world]]\nfile = \"count.wgsl\"\ndispatch = [64, 1, 1]\nworkgroup = [64, 1, 1]\n\
          writes = [\"counts\"]\n[[post]]\nfile = \"show.wgsl\"\nreads = [\"counts\"]\n",
         resource("counts", "buffer = 256\nelement = \"atomic<u32>\"")
     );
@@ -349,7 +390,7 @@ fn an_atomic_buffer_is_atomic_only_where_written() {
     let show = "fn post(input: PostInput) -> vec4<f32> { return input.color * f32(counts[0]); }\n";
     let p = pack(&manifest, &[("count.wgsl", count), ("show.wgsl", show)]);
     check(&p).unwrap();
-    let before = compose(&p, StageKind::Compute, "count.wgsl").text;
+    let before = compose(&p, StageKind::BeforeWorld, "count.wgsl").text;
     assert!(before.contains("var<storage, read_write> counts: array<atomic<u32>>;"));
     let post = compose(&p, StageKind::Post, "show.wgsl").text;
     assert!(post.contains("var<storage, read> counts: array<u32>;"));
@@ -363,6 +404,14 @@ fn a_file_naming_a_resource_it_did_not_list_is_refused() {
     assert!(
         p.iter().any(|p| p.starts_with("light.wgsl:2:")
             && p.contains("`cache` is a kept resource this pass doesn't list in `reads`/`writes`")),
+        "{p:#?}"
+    );
+    let update = "fn compute(input: ComputeInput) {\n    \
+                  if input.in_bounds { cache[0].x = u32(textureLoad(exposure, vec2<i32>(0), 0).x); }\n}\n";
+    let p = problems(&example_with("cache_update.wgsl", update));
+    assert!(
+        p.iter().any(|p| p.starts_with("cache_update.wgsl:2:")
+            && p.contains("`exposure` is a kept resource this pass doesn't list")),
         "{p:#?}"
     );
     // Only what a pass lists is declared: a name of its own, a local or a member by a resource's
@@ -485,8 +534,30 @@ fn a_compute_file_keeps_the_api_s_rules() {
     );
 }
 
+/// `storageBarrier()` is WGSL's, as `workgroupBarrier()` is: the check takes it in a compute
+/// pass, reached by every invocation, between a write to a kept buffer and a read of it.
+#[test]
+fn a_compute_pass_may_order_its_buffer_writes_with_a_storage_barrier() {
+    let ordered = "override bounces: i32 = 1;\nfn compute(input: ComputeInput) {\n    \
+                   if input.in_bounds {\n        cache[input.cell.x] = vec4<u32>(1u);\n    }\n    \
+                   storageBarrier();\n    \
+                   if input.in_bounds && input.local == 0u {\n        \
+                   cache[input.cell.x] = cache[input.cell.x] + vec4<u32>(1u);\n    }\n}\n";
+    check(&example_with("cache_update.wgsl", ordered)).unwrap();
+}
+
 #[test]
 fn pass_counts_are_bounded() {
+    let before = |i: usize| {
+        format!(
+            "[[before_world]]\nfile = \"b{i}.wgsl\"\ndispatch = [1, 1, 1]\nworkgroup = [1, 1, 1]\n"
+        )
+    };
+    parse(&(0..4).map(before).collect::<String>()).unwrap();
+    refused(
+        &(0..5).map(before).collect::<String>(),
+        "5 [[before_world]] entries; a pack may have 4",
+    );
     let computes = |n: usize| (0..n).map(|_| compute("")).collect::<String>();
     parse(&computes(8)).unwrap();
     refused(
@@ -555,14 +626,22 @@ fn a_compute_entry_is_a_dispatch_in_the_chain() {
             "are a compute pass's",
         );
     }
+    refused(
+        "[[before_world]]\nfile = \"b.wgsl\"\ncompute = true\ndispatch = [1, 1, 1]\nworkgroup = [1, 1, 1]\n",
+        "no `compute` key",
+    );
+    refused(
+        "[[before_world]]\nfile = \"b.wgsl\"\noutput = \"x\"\ndispatch = [1, 1, 1]\nworkgroup = [1, 1, 1]\n",
+        "`scale` and `output` are keys of [[post]] only",
+    );
     for key in [
         "compute = true",
-        "reads = [\"tex\"]",
+        "writes = [\"buf\"]",
         "dispatch = \"pixels\"",
     ] {
         refused(
             &format!("{RES}[material]\nfile = \"m.wgsl\"\n{key}\n"),
-            "are keys of [[post]]",
+            "are keys of [[post]] and [[before_world]]",
         );
     }
 }
@@ -624,14 +703,6 @@ fn access_names_declared_resources_with_one_writer() {
     );
 }
 
-#[test]
-fn shader_api_0_1_has_none_of_it() {
-    let old = |extra: &str| {
-        Manifest::parse(&format!("{}{extra}{LAST}", HEAD.replace("0.2", "0.1"))).unwrap_err()
-    };
-    assert!(old(&compute("")).contains("[[post]] compute is shader API 0.2"));
-}
-
 /// #16011 item 4's caps on compute work: 2^25 invocations a dispatch and 2^26 a frame over
 /// every compute pass, counted as whole workgroups, a `"pixels"` dispatch as 3840×2160 rounded
 /// up to them.
@@ -680,15 +751,21 @@ fn compute_work_is_capped_per_dispatch_and_per_frame() {
     );
 }
 
-/// An `rgba32uint` kept texture: written by a compute pass as storage, read as
-/// `texture_2d<u32>` with `textureLoad`, `_previous` too.
+/// An integer kept texture, `rgba32uint` or `r32uint`: written by a compute pass as storage,
+/// read as `texture_2d<u32>` with `textureLoad`, `_previous` too.
 #[test]
-fn an_rgba32uint_texture_is_written_by_compute_and_loaded_as_u32() {
+fn an_integer_texture_is_written_by_compute_and_loaded_as_u32() {
+    for format in ["rgba32uint", "r32uint"] {
+        integer_texture(format);
+    }
+}
+
+fn integer_texture(format: &str) {
     let manifest = format!(
         "{}[[post]]\nfile = \"c.wgsl\"\ncompute = true\ndispatch = [4, 4, 1]\n\
          workgroup = [4, 4, 1]\nwrites = [\"ints\"]\n\
          [[post]]\nfile = \"last.wgsl\"\nreads = [\"ints\", \"ints_previous\"]\n",
-        resource("ints", "format = \"rgba32uint\"\nsize = [4, 4]")
+        resource("ints", &format!("format = \"{format}\"\nsize = [4, 4]"))
     );
     let write = "fn compute(input: ComputeInput) {\n    \
                  if input.in_bounds { textureStore(ints, input.cell.xy, vec4<u32>(input.cell.x)); }\n}\n";
@@ -702,9 +779,146 @@ fn an_rgba32uint_texture_is_written_by_compute_and_loaded_as_u32() {
         let c = compose(&p, kind, file);
         c.text[c.parts[0].1.clone()].to_owned()
     };
-    let written = "@group(3) @binding(64) var ints: texture_storage_2d<rgba32uint, write>;";
-    assert!(prelude(StageKind::Compute, "c.wgsl").contains(written));
+    let written = format!("@group(3) @binding(64) var ints: texture_storage_2d<{format}, write>;");
+    assert!(prelude(StageKind::Compute, "c.wgsl").contains(&written));
     let last = prelude(StageKind::Post, "last.wgsl");
     assert!(last.contains("@group(3) @binding(64) var ints: texture_2d<u32>;"));
     assert!(last.contains("@group(3) @binding(65) var ints_previous: texture_2d<u32>;"));
+}
+
+/// `[[before_world]]` dispatches are capped as compute `[[post]]` ones are, and count toward the
+/// same 2^26 invocations a frame.
+#[test]
+fn before_world_work_shares_the_frame_cap() {
+    let entry = |list: &str, dispatch: &str| {
+        let compute = if list == "post" {
+            "compute = true\n"
+        } else {
+            ""
+        };
+        format!(
+            "[[{list}]]\nfile = \"c.wgsl\"\n{compute}dispatch = {dispatch}\nworkgroup = [8, 8, 1]\n"
+        )
+    };
+    // 2^25 a dispatch holds for them too.
+    refused(
+        &entry("before_world", "[8192, 4104, 1]"),
+        "c.wgsl: 33619968 invocations",
+    );
+    // One 2^25 dispatch in each list: exactly 2^26 a frame fits; a workgroup more in either
+    // list alone fits too, but not with the other list.
+    let full = "[8192, 4096, 1]";
+    let before = entry("before_world", full);
+    let post = format!("{}{}", entry("post", full), entry("post", "[8, 8, 1]"));
+    parse(&before).unwrap();
+    parse(&post).unwrap();
+    parse(&format!("{before}{}", entry("post", full))).unwrap();
+    refused(
+        &format!("{before}{post}"),
+        "the compute passes run 67108928 invocations a frame",
+    );
+}
+
+/// Under `[ray_tracing]`, a `[[before_world]]` pass that traces the sun and a compute `[[post]]`
+/// pass that reads a hit's maps.
+const TRACING: &str = "[ray_tracing]\n[[resource]]\nname = \"hits\"\nbuffer = 64\nelement = \"f32\"\n\
+                       keep = \"view\"\n[[before_world]]\nfile = \"w.wgsl\"\ndispatch = [16, 1, 1]\n\
+                       workgroup = [16, 1, 1]\nwrites = [\"hits\"]\n[[post]]\nfile = \"c.wgsl\"\n\
+                       compute = true\ndispatch = \"pixels\"\nworkgroup = [8, 8, 1]\nreads = [\"hits\"]\n";
+const TRACES_BEFORE_WORLD: &str = "\
+fn compute(input: ComputeInput) {
+    if input.in_bounds {
+        let hit = trace_layers(vec3<f32>(0.0), frame.sun_direction, frame.ray_distance, RAY_SOLID);
+        hits[input.cell.x] = hit.distance + f32(trace_any(vec3<f32>(0.0), vec3<f32>(0.0, -1.0, 0.0), 4.0));
+    }
+}
+";
+const TRACES_POST: &str = "\
+fn compute(input: ComputeInput) {
+    let hit = trace(vec3<f32>(0.0), vec3<f32>(0.0, -1.0, 0.0), hits[0]);
+    let maps = hit_normal_map(hit) * hit_specular_map(hit) * f32(block_pbr_maps());
+    _ = maps + vec4<f32>(f32(trace_any_layers(hit.position, hit.normal, 8.0, RAY_TRANSLUCENT)));
+}
+";
+const PLAIN: &str = "fn compute(input: ComputeInput) {}\n";
+const PICTURE: &str = "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n";
+
+/// A compute or `[[before_world]]` file that calls a trace function gets them under
+/// `[ray_tracing]`, and the check builds it a second time against the scene, which needs ray
+/// queries; one that calls none is built once, as without the scene.
+#[test]
+fn compute_files_that_trace_are_built_against_the_scene() {
+    for (before_world, post, traced) in [
+        (TRACES_BEFORE_WORLD, TRACES_POST, true),
+        (PLAIN, PLAIN, false),
+    ] {
+        let files = [
+            ("w.wgsl", before_world),
+            ("c.wgsl", post),
+            ("last.wgsl", PICTURE),
+        ];
+        let pack = pack(&format!("{TRACING}{LAST}"), &files);
+        let report = check(&pack).unwrap();
+        for kind in [StageKind::BeforeWorld, StageKind::Compute] {
+            let stage = report.stages.iter().find(|s| s.kind == kind).unwrap();
+            assert_eq!(stage.scene.is_some(), traced, "{kind:?}");
+            let file = if kind == StageKind::Compute {
+                "c.wgsl"
+            } else {
+                "w.wgsl"
+            };
+            let (stub, scene) = (
+                compose(&pack, kind, file).text,
+                horizon_shader_api::compose_scene(&pack, kind, file).text,
+            );
+            assert!(!stub.contains("ray_query"), "{kind:?}");
+            assert_eq!(scene.contains("ray_query"), traced, "{kind:?}");
+            assert_eq!(stub.contains("fn trace("), traced, "{kind:?}");
+        }
+    }
+}
+
+/// With `[ray_tracing] lights = true`, a `[[before_world]]` pass and a compute `[[post]]` pass
+/// that name the light functions, and no trace function, are built against the scene with the
+/// light sources (binding 80); the pass of the same pack that names none is built without them.
+#[test]
+fn compute_files_that_name_the_light_sources_get_them() {
+    let counts = "fn compute(input: ComputeInput) {\n    \
+                  if input.in_bounds { hits[input.cell.x] = f32(ray_light_count()); }\n}\n";
+    let near = "fn compute(input: ComputeInput) {\n    \
+                let n = ray_lights_near(vec3<f32>(hits[0]));\n    \
+                let l: RayLight = ray_light(ray_light_at(n.x));\n    \
+                _ = l.position * l.level + l.color * f32(l.material + n.y);\n}\n";
+    let manifest = TRACING.replace("[ray_tracing]\n", "[ray_tracing]\nlights = true\n");
+    let files = [("w.wgsl", counts), ("c.wgsl", near), ("last.wgsl", PICTURE)];
+    let report = check(&pack(&format!("{manifest}{LAST}"), &files)).unwrap();
+    for (kind, lights) in [
+        (StageKind::BeforeWorld, true),
+        (StageKind::Compute, true),
+        (StageKind::Post, false),
+    ] {
+        let stage = report.stages.iter().find(|s| s.kind == kind).unwrap();
+        assert_eq!(stage.traces_lights(), lights, "{kind:?}");
+    }
+}
+
+/// `[ray_tracing]` with only a `[[before_world]]` pass to trace from (and a sky to draw) is a
+/// pack that traces.
+#[test]
+fn a_before_world_pass_is_enough_for_ray_tracing() {
+    let tracing = TRACING.split("[[post]]").next().unwrap();
+    let manifest = format!(
+        "{tracing}[sky]
+file = \"s.wgsl\"
+"
+    );
+    let sky = "fn sky(input: SkyInput) -> vec4<f32> { return input.color; }
+";
+    let files = [("w.wgsl", TRACES_BEFORE_WORLD), ("s.wgsl", sky)];
+    let report = check(&pack(&manifest, &files)).unwrap();
+    let stage = report
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::BeforeWorld);
+    assert!(stage.unwrap().scene.is_some());
 }
