@@ -1,5 +1,5 @@
 use super::*;
-use std::fs::File;
+use std::fs::{self, File};
 use wasmtime::{Instance, Store};
 
 pub(super) fn wasm(answer: i32) -> Vec<u8> {
@@ -39,20 +39,20 @@ fn entries(cache: &ModuleCache) -> Vec<PathBuf> {
         .collect()
 }
 #[cfg(not(windows))]
-fn replace_artifact(path: &Path, bytes: &[u8]) {
+fn replace_artifact(_: &ModuleCache, path: &Path, bytes: &[u8]) {
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
     temporary.write_all(bytes).unwrap();
     temporary.as_file().sync_all().unwrap();
     temporary.persist(path).unwrap();
 }
 #[cfg(windows)]
-pub(super) fn replace_artifact(path: &Path, bytes: &[u8]) {
-    let temporary = path.with_extension("tmp");
-    let mut file = create_temporary(&temporary).unwrap();
-    file.write_all(bytes).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    fs::rename(temporary, path).unwrap();
+pub(super) fn replace_artifact(cache: &ModuleCache, path: &Path, bytes: &[u8]) {
+    cache
+        .folder
+        .as_ref()
+        .unwrap()
+        .write(path.file_name().unwrap(), bytes)
+        .unwrap();
 }
 pub(super) fn assert_compiled(cache: &ModuleCache, engine: &Engine, bytes: &[u8]) {
     let (module, source) = cache.load_or_compile(engine, bytes).unwrap();
@@ -152,7 +152,7 @@ fn truncated_entry_is_replaced() {
         assert_eq!(answer(&engine, &mapped), 42);
         drop(mapped);
     }
-    replace_artifact(&path, &artifact[..10]);
+    replace_artifact(&cache, &path, &artifact[..10]);
     #[cfg(not(windows))]
     assert_eq!(answer(&engine, &mapped), 42);
     assert_compiled(&cache, &engine, &bytes);
@@ -169,7 +169,7 @@ fn damaged_header_is_replaced() {
     let path = entry(&cache, &engine, &bytes);
     let mut artifact = fs::read(&path).unwrap();
     artifact[0] ^= 0xff;
-    replace_artifact(&path, &artifact);
+    replace_artifact(&cache, &path, &artifact);
     assert_compiled(&cache, &engine, &bytes);
     assert_cached(&cache, &engine, &bytes);
 }

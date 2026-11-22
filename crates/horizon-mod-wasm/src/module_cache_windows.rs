@@ -1,22 +1,38 @@
 use std::{
     ffi::{OsStr, OsString, c_void},
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     mem::{offset_of, size_of},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
-use windows_sys::Win32::{
-    Foundation::*,
-    Security::{Authorization::*, *},
-    Storage::FileSystem::*,
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_CREATE, FILE_NAMES_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
+            FileNamesInformation, FileRenameInformation, NTCREATEFILE_CREATE_DISPOSITION,
+            NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
+        },
+    },
+    Win32::{
+        Foundation::*,
+        Security::{Authorization::*, *},
+        Storage::FileSystem::*,
+        System::{
+            IO::IO_STATUS_BLOCK,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    },
 };
+
+use super::{STALE_TEMPORARY, current_entry, temporary_name};
 
 const FILE_PERSISTENT_ACLS: u32 = 0x8;
 const DRIVE_REMOVABLE: u32 = 2;
@@ -236,38 +252,70 @@ unsafe fn check_descriptor(owner: PSID, dacl: *const ACL, user: PSID) -> io::Res
     if unsafe { IsValidAcl(dacl) } == 0 {
         return Err(invalid_acl());
     }
-    // SAFETY: IsValidAcl validated this complete ACL and its header.
+    let mut information = ACL_SIZE_INFORMATION::default();
+    // SAFETY: Win32 validated this live ACL and the output has the required layout.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: IsValidAcl validated the ACL header.
     let acl = unsafe { &*dacl };
-    let size = usize::from(acl.AclSize);
-    // SAFETY: AclSize is the total size of the validated allocation, including its header.
-    let data = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size) };
-    let mut remaining = data.get(size_of::<ACL>()..).ok_or_else(invalid_acl)?;
+    let used = information.AclBytesInUse as usize;
+    let mut offset = size_of::<ACL>();
+    if !(offset..=usize::from(acl.AclSize)).contains(&used)
+        || information.AceCount != u32::from(acl.AceCount)
+    {
+        return Err(invalid_acl());
+    }
+    // The free space up to AclSize can contain uninitialized bytes. Read only the
+    // header and the fields of ACE types the trust check understands.
     for _ in 0..acl.AceCount {
-        let header = remaining
-            .get(..size_of::<ACE_HEADER>())
-            .ok_or_else(invalid_acl)?;
-        let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        if size < header.len() || !size.is_multiple_of(size_of::<u32>()) {
+        let remaining = used - offset;
+        if remaining < size_of::<ACE_HEADER>() {
             return Err(invalid_acl());
         }
-        let (ace, rest) = remaining.split_at_checked(size).ok_or_else(invalid_acl)?;
-        remaining = rest;
-        match header[0] {
+        // SAFETY: the header lies in the populated ACL and each ACE is DWORD-aligned.
+        let ace = unsafe { dacl.cast::<u8>().add(offset) };
+        let header = unsafe { ace.cast::<ACE_HEADER>().read() };
+        let size = usize::from(header.AceSize);
+        if !(size_of::<ACE_HEADER>()..=remaining).contains(&size)
+            || !size.is_multiple_of(size_of::<u32>())
+        {
+            return Err(invalid_acl());
+        }
+        offset += size;
+        match header.AceType {
             // Examine inherit-only allows as well. A deny never offsets an unsafe allow.
             ACCESS_ALLOWED_ACE_TYPE => {
-                let sid = ace
-                    .get(offset_of!(ACCESS_ALLOWED_ACE, SidStart)..)
-                    .ok_or_else(invalid_acl)?;
-                // The SID has an 8-byte header followed by SubAuthorityCount DWORDs.
-                if sid.len() < 8 || sid.len() != 8 + usize::from(sid[1]) * size_of::<u32>() {
+                const SID_OFFSET: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                const SID_HEADER: usize = offset_of!(SID, SubAuthority);
+                if size < SID_OFFSET + SID_HEADER {
                     return Err(invalid_acl());
                 }
-                let sid = sid.as_ptr().cast_mut().cast();
+                // SAFETY: these offsets are within the bounded ACE and the SID header is present.
+                let sid = unsafe { ace.add(SID_OFFSET) };
+                let count = unsafe { sid.add(offset_of!(SID, SubAuthorityCount)).read() };
+                if size - SID_OFFSET != SID_HEADER + usize::from(count) * size_of::<u32>() {
+                    return Err(invalid_acl());
+                }
+                let sid = sid.cast_mut().cast();
                 // SAFETY: the SID and its subauthorities fit within this ACE.
                 if unsafe { IsValidSid(sid) } == 0 {
                     return Err(invalid_acl());
                 }
-                let mask = u32::from_le_bytes(ace[4..8].try_into().unwrap());
+                // SAFETY: the mask is DWORD-aligned and precedes the bounded SID.
+                let mask = unsafe {
+                    ace.add(offset_of!(ACCESS_ALLOWED_ACE, Mask))
+                        .cast::<u32>()
+                        .read()
+                };
                 // SAFETY: both SIDs were supplied by Win32 or validated above.
                 if mask & !FOREIGN_ACCESS != 0 && !unsafe { trusted_sid(sid, user) } {
                     return Err(io::Error::other("Windows DACL grants unsafe access"));
@@ -276,6 +324,9 @@ unsafe fn check_descriptor(owner: PSID, dacl: *const ACL, user: PSID) -> io::Res
             ACCESS_DENIED_ACE_TYPE => {}
             _ => return Err(io::Error::other("unsupported Windows ACE type")),
         }
+    }
+    if offset != used {
+        return Err(invalid_acl());
     }
     Ok(())
 }
@@ -317,7 +368,7 @@ fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn directory_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     // ReFS needs all 128 bits of the file ID when comparing handles.
     let mut info = FILE_ID_INFO::default();
     // SAFETY: file owns the handle and info has the layout and size for FileIdInfo.
@@ -414,7 +465,12 @@ fn open_directory(path: &Path, access: u32) -> io::Result<File> {
         .open(path)
 }
 
-pub(super) fn prepare_folder(root: &Path) -> io::Result<()> {
+pub(super) struct Folder {
+    file: File,
+    user: ProcessUser,
+}
+
+pub(super) fn prepare_folder(root: &Path) -> io::Result<Folder> {
     let (parent, leaf) = parent_and_leaf(root)?;
     fs::create_dir_all(parent)?;
     let root = parent.canonicalize()?.join(leaf);
@@ -429,7 +485,7 @@ pub(super) fn prepare_folder(root: &Path) -> io::Result<()> {
         }
     }
 
-    let access = READ_CONTROL | FILE_READ_ATTRIBUTES;
+    let access = READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
     let folder = open_directory(&root, access)?;
     check_directory(&folder)?;
     check_volume(&folder)?;
@@ -440,7 +496,7 @@ pub(super) fn prepare_folder(root: &Path) -> io::Result<()> {
         // Repairing a folder must not make any previously writable artifact appear trusted.
         let writable = open_directory(&root, access | WRITE_DAC | MAXIMUM_ALLOWED)?;
         check_directory(&writable)?;
-        if directory_identity(&writable)? != directory_identity(&folder)? {
+        if file_identity(&writable)? != file_identity(&folder)? {
             return Err(io::Error::other(
                 "cache directory changed during verification",
             ));
@@ -455,62 +511,297 @@ pub(super) fn prepare_folder(root: &Path) -> io::Result<()> {
             return Err(io::Error::other("cache directory DACL is not protected"));
         }
     }
-    Ok(())
+    Ok(Folder { file: folder, user })
 }
 
-pub(super) fn trusted_entry(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let info = file_information(&file)?;
-    // SAFETY: file owns the live handle.
-    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
-        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+fn component(name: &OsStr) -> io::Result<Vec<u16>> {
+    let name: Vec<_> = name.encode_wide().collect();
+    if name.is_empty()
+        || name.len() > 255
+        || name == [u16::from(b'.')]
+        || name == [u16::from(b'.'); 2]
+        || name
+            .iter()
+            .any(|&word| matches!(word, 0 | 0x2f | 0x3a | 0x5c))
     {
-        return Err(io::Error::other(
-            "entry is not a regular file without a reparse point",
-        ));
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    if info.nNumberOfLinks != 1 {
-        return Err(io::Error::other("entry has multiple hard links"));
-    }
-    // A cache path can be redirected after startup, so verify the entry's volume too.
-    check_volume(&file)?;
-    let descriptor = Descriptor::read(&file)?;
-    descriptor.check(&ProcessUser::get()?)?;
-    // All Windows artifacts are born with protected DACLs. Inherited access may have
-    // changed since an existing file was written.
-    if !descriptor.protected()? {
-        return Err(io::Error::other("entry DACL is not protected"));
-    }
-    Ok(file)
+    Ok(name)
 }
 
-pub(super) fn create_temporary(path: &Path) -> io::Result<File> {
-    let (parent, leaf) = parent_and_leaf(path)?;
-    let path = parent.canonicalize()?.join(leaf);
-    let name = wide(path.as_os_str())?;
-    let private = Descriptor::private(&ProcessUser::get()?, false)?;
-    // SAFETY: the name is NUL-terminated and private outlives its SECURITY_ATTRIBUTES.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &private.attributes(),
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
+fn nt_result(status: NTSTATUS) -> io::Result<()> {
+    if status == STATUS_SUCCESS {
+        Ok(())
+    } else {
+        // SAFETY: accepts an NTSTATUS value and uses no caller memory.
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ))
+    }
+}
+
+impl Folder {
+    fn open(
+        &self,
+        name: &OsStr,
+        access: u32,
+        share: FILE_SHARE_MODE,
+        disposition: NTCREATEFILE_CREATE_DISPOSITION,
+        security: Option<&Descriptor>,
+    ) -> io::Result<File> {
+        let mut name = component(name)?;
+        let length = (name.len() * size_of::<u16>()) as u16;
+        let name = UNICODE_STRING {
+            Length: length,
+            MaximumLength: length,
+            Buffer: name.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.file.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: security.map_or(null(), |descriptor| descriptor.storage.0.cast()),
+            SecurityQualityOfService: null(),
+        };
+        let mut handle = null_mut();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the directory handle and counted single-component name are live.
+        // The optional descriptor and both outputs remain live throughout the call.
+        nt_result(unsafe {
+            NtCreateFile(
+                &mut handle,
+                access | SYNCHRONIZE,
+                &attributes,
+                &mut status,
+                null(),
+                FILE_ATTRIBUTE_NORMAL,
+                share,
+                disposition,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                null(),
+                0,
+            )
+        })?;
+        // SAFETY: successful NtCreateFile returned a new exclusively owned handle.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub(super) fn trusted_entry(&self, name: &OsStr) -> io::Result<File> {
+        let file = self.open(
+            name,
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            None,
+        )?;
+        let info = file_information(&file)?;
+        // SAFETY: file owns the live handle.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != 0
+        {
+            return Err(io::Error::other(
+                "entry is not a regular file without a reparse point",
+            ));
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::Error::other("entry has multiple hard links"));
+        }
+        let descriptor = Descriptor::read(&file)?;
+        descriptor.check(&self.user)?;
+        // Inherited access may have changed since an existing file was written.
+        if !descriptor.protected()? {
+            return Err(io::Error::other("entry DACL is not protected"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn write(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        let private = Descriptor::private(&self.user, false)?;
+        let mut file = loop {
+            let name = temporary_name();
+            match self.open(
+                OsStr::new(&name),
+                GENERIC_WRITE | DELETE,
+                0,
+                FILE_CREATE,
+                Some(&private),
+            ) {
+                Ok(file) => break file,
+                Err(why) if why.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(why) => return Err(why),
+            }
+        };
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| self.publish(&file, name));
+        if result.is_err() {
+            let _ = delete(&file);
+        }
+        result
+    }
+
+    fn publish(&self, file: &File, name: &OsStr) -> io::Result<()> {
+        let name = component(name)?;
+        let length = name.len() * size_of::<u16>();
+        let size = size_of::<FILE_RENAME_INFORMATION>() + length;
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let buffer = storage.as_mut_ptr().cast::<u8>();
+        let info = buffer.cast::<FILE_RENAME_INFORMATION>();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: storage is aligned for the header and holds the entire trailing name.
+        // The destination is a single component under the retained directory handle.
+        nt_result(unsafe {
+            (*info).Anonymous.ReplaceIfExists = true;
+            (*info).RootDirectory = self.file.as_raw_handle();
+            (*info).FileNameLength = length as u32;
+            buffer
+                .add(offset_of!(FILE_RENAME_INFORMATION, FileName))
+                .cast::<u16>()
+                .copy_from_nonoverlapping(name.as_ptr(), name.len());
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                buffer.cast(),
+                size as u32,
+                FileRenameInformation,
+            )
+        })
+    }
+
+    pub(super) fn cleanup(&self, current: Option<&str>, limit: u64) -> io::Result<()> {
+        let mut candidates = Vec::new();
+        let mut total = 0u128;
+        self.for_each_name(|name| {
+            let path = Path::new(&name);
+            let name_text = name.to_string_lossy();
+            let temporary = name_text.starts_with('.') && name_text.ends_with(".tmp");
+            let artifact = current.is_some() && path.extension().is_some_and(|ext| ext == "cwasm");
+            if !(temporary || artifact) {
+                return;
+            }
+            let Ok((file, metadata)) = self.inspect_for_cleanup(&name) else {
+                return;
+            };
+            let modified = metadata.modified().ok();
+            if temporary {
+                if modified
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|age| age > STALE_TEMPORARY)
+                {
+                    let _ = delete(&file);
+                }
+            } else if current.is_some_and(|engine| current_entry(path, engine)) {
+                total += u128::from(metadata.len());
+                if let (Some(modified), Ok(identity)) = (modified, file_identity(&file)) {
+                    candidates.push((modified, name, metadata.len(), identity));
+                }
+            } else {
+                let _ = delete(&file);
+            }
+        })?;
+        if total > u128::from(limit) {
+            candidates.sort_unstable();
+            for (_, name, size, identity) in candidates {
+                if total <= u128::from(limit) {
+                    break;
+                }
+                if let Ok((file, _)) = self.inspect_for_cleanup(&name)
+                    && file_identity(&file).is_ok_and(|current| current == identity)
+                    && delete(&file).is_ok()
+                {
+                    total -= u128::from(size);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn inspect_for_cleanup(&self, name: &OsStr) -> io::Result<(File, fs::Metadata)> {
+        let file = self.open(
+            name,
+            FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            None,
+        )?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != 0
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((file, metadata))
+    }
+
+    fn for_each_name(&self, mut visit: impl FnMut(OsString)) -> io::Result<()> {
+        const NAME: usize = offset_of!(FILE_NAMES_INFORMATION, FileName);
+        // One record per call. The buffer holds a header and an NTFS/ReFS name (255 UTF-16 units).
+        let mut buffer = [0u32; 256];
+        let mut restart = true;
+        loop {
+            let mut io_status = IO_STATUS_BLOCK::default();
+            // SAFETY: the directory is synchronous, both outputs are live, and no async callback is supplied.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    self.file.as_raw_handle(),
+                    null_mut(),
+                    None,
+                    null(),
+                    &mut io_status,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(&buffer) as u32,
+                    FileNamesInformation,
+                    true,
+                    null(),
+                    restart,
+                )
+            };
+            if status == STATUS_NO_MORE_FILES || (restart && status == STATUS_NO_SUCH_FILE) {
+                return Ok(());
+            }
+            nt_result(status)?;
+            restart = false;
+            let used = io_status.Information;
+            if !(NAME..=size_of_val(&buffer)).contains(&used) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // The fixed header contains only u32 fields. The name can extend past the declared struct.
+            let length = buffer
+                [offset_of!(FILE_NAMES_INFORMATION, FileNameLength) / size_of::<u32>()]
+                as usize;
+            if length > used - NAME || !length.is_multiple_of(size_of::<u16>()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // SAFETY: the name starts at an aligned offset and lies inside the reported record.
+            let name = unsafe {
+                std::slice::from_raw_parts(
+                    buffer.as_ptr().cast::<u8>().add(NAME).cast::<u16>(),
+                    length / size_of::<u16>(),
+                )
+            };
+            visit(OsString::from_wide(name));
+        }
+    }
+}
+
+fn delete(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the file owns a live handle and info matches FileDispositionInfo.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        // ERROR_FILE_EXISTS is AlreadyExists, so the caller retries with a fresh name.
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: successful CreateFileW returned a new exclusively owned handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

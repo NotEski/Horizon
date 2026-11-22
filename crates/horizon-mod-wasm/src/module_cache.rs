@@ -1,10 +1,11 @@
 //! Persistent, account-trusted Wasmtime artifacts. Only the game supplies this root.
 use sha2::{Digest, Sha256};
-use std::fs;
 #[cfg(not(windows))]
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(windows))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wasmtime::{Engine, Module};
@@ -12,8 +13,6 @@ use wasmtime::{Engine, Module};
 #[cfg(windows)]
 #[path = "module_cache_windows.rs"]
 mod windows;
-#[cfg(windows)]
-use windows::{create_temporary, prepare_folder, trusted_entry};
 
 /// The budget for current-engine entries: 1 GiB holds 30 copies of the largest measured
 /// `.cwasm` (34,039,320 bytes, from a 12.5 MB wasm module) plus headroom. 30 modules is
@@ -33,6 +32,8 @@ pub(crate) const CACHE_DIR: &str = ".horizon-cache/wasm";
 
 pub(crate) struct ModuleCache {
     pub(super) root: PathBuf,
+    #[cfg(windows)]
+    folder: Option<windows::Folder>,
     pub(super) disabled: Option<String>,
     warned: AtomicBool,
     pub(crate) budget: crate::compile_budget::CompileBudget,
@@ -84,9 +85,28 @@ impl ModuleCache {
     }
 
     fn prepare(root: PathBuf, limit: Option<u64>) -> Self {
-        let disabled = prepare_folder(&root)
+        #[cfg(windows)]
+        let prepared = windows::prepare_folder(&root);
+        #[cfg(not(windows))]
+        let prepared = prepare_folder(&root);
+        let disabled = prepared
+            .as_ref()
             .err()
             .map(|why| format!("folder {}: {why}", root.display()));
+        #[cfg(windows)]
+        if let (Ok(folder), Some(limit)) = (&prepared, limit) {
+            let current = match crate::runtime::engine() {
+                Ok(engine) => Some(Self::engine_part(&engine)),
+                Err(why) => {
+                    log::debug!("wasm cache artifact cleanup skipped: {why}");
+                    None
+                }
+            };
+            if let Err(why) = folder.cleanup(current.as_deref(), limit) {
+                log::debug!("wasm cache directory enumeration {}: {why}", root.display());
+            }
+        }
+        #[cfg(not(windows))]
         if let Some(limit) = limit.filter(|_| disabled.is_none()) {
             remove_stale_temporaries(&root);
             match crate::runtime::engine() {
@@ -103,6 +123,8 @@ impl ModuleCache {
         }
         Self {
             root,
+            #[cfg(windows)]
+            folder: prepared.ok(),
             budget: crate::compile_budget::CompileBudget::default(),
             #[cfg(test)]
             compiles: AtomicU64::new(0),
@@ -245,14 +267,18 @@ impl ModuleCache {
     }
 
     fn load_cached(&self, engine: &Engine, path: &Path) -> Option<Module> {
-        match trusted_entry(path) {
+        #[cfg(windows)]
+        let entry = self.folder.as_ref()?.trusted_entry(path.file_name()?);
+        #[cfg(not(windows))]
+        let entry = trusted_entry(path);
+        match entry {
             Ok(file) => {
-                // SAFETY: the opened regular file has one link and can only be written
-                // by the account's trust boundary (also SYSTEM and Administrators on
-                // Windows). Checking the same handle makes path replacement immaterial.
-                // Windows also excludes concurrent write opens. Cache writers serialize
-                // for this engine into private temporaries and replace entries by rename,
-                // leaving live mappings intact. Wasmtime checks format and compatibility.
+                // SAFETY: the opened regular file has one link and grants write access
+                // only to trusted principals (the user and, on Windows, SYSTEM and
+                // Administrators). Windows anchors opens to the audited folder and
+                // excludes concurrent writers. This is the handle we checked. Cache
+                // writers publish new files by rename, preserving live mappings.
+                // Wasmtime checks format and engine compatibility.
                 match unsafe { Module::deserialize_open_file(engine, file) } {
                     Ok(module) => return Some(module),
                     Err(why) => self.warn_once(path, &why),
@@ -274,18 +300,29 @@ impl ModuleCache {
     }
 
     pub(super) fn write(&self, path: &Path, module: &Module) -> wasmtime::Result<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let bytes = module.serialize()?;
+        #[cfg(windows)]
+        self.folder
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?
+            .write(
+                path.file_name()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+                &bytes,
+            )?;
+        #[cfg(not(windows))]
+        self.write_path(path, &bytes)?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn write_path(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let (temporary, mut file) = loop {
-            let temporary = self.root.join(format!(
-                ".{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let temporary = self.root.join(temporary_name());
             match create_temporary(&temporary) {
                 Ok(file) => break (temporary, file),
                 Err(why) if why.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(why) => return Err(why.into()),
+                Err(why) => return Err(why),
             }
         };
         let result = (|| {
@@ -294,7 +331,7 @@ impl ModuleCache {
                 use std::os::unix::fs::PermissionsExt;
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             #[cfg(all(test, unix))]
             if std::env::var("HORIZON_COMPILER_MODE").as_deref() == Ok("midwrite") {
                 assert!(!path.exists());
@@ -311,9 +348,17 @@ impl ModuleCache {
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        result?;
-        Ok(())
+        result
     }
+}
+
+fn temporary_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// A `Hasher` that feeds every write into one sha256, so `Hash` impls can join the key.
@@ -330,8 +375,10 @@ impl Hasher for KeyDigest {
 
 /// Temporary files a crashed write left behind. Only ones older than an hour are removed, so a
 /// second game writing into the same folder right now keeps its file.
+const STALE_TEMPORARY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[cfg(not(windows))]
 fn remove_stale_temporaries(root: &Path) {
-    const STALE: std::time::Duration = std::time::Duration::from_secs(3600);
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -346,7 +393,7 @@ fn remove_stale_temporaries(root: &Path) {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STALE);
+            .is_some_and(|age| age > STALE_TEMPORARY);
         if old {
             let _ = fs::remove_file(entry.path());
         }
@@ -354,6 +401,7 @@ fn remove_stale_temporaries(root: &Path) {
 }
 
 /// Names carry both digests so obsolete artifacts need never be opened.
+#[cfg(not(windows))]
 fn remove_obsolete_entries(root: &Path, current_engine: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -391,6 +439,7 @@ fn current_entry(path: &Path, current_engine: &str) -> bool {
 }
 
 /// Only runs in the constructor, before this launch can write any entries.
+#[cfg(not(windows))]
 fn enforce_size_limit(root: &Path, current_engine: &str, limit: u64) {
     let Ok(entries) = fs::read_dir(root) else {
         return;

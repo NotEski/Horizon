@@ -66,6 +66,33 @@ fn descriptor_rules() {
     }
 }
 
+#[test]
+fn descriptor_ignores_unused_acl_storage() {
+    use std::mem::MaybeUninit;
+
+    let user = ProcessUser::get().unwrap();
+    let mut storage = MaybeUninit::<[u32; 64]>::uninit();
+    let acl = storage.as_mut_ptr().cast::<ACL>();
+    // SAFETY: the storage is aligned and writable for the ACL's advertised capacity.
+    // InitializeAcl initializes the empty ACL, whose free space need not be initialized.
+    unsafe {
+        assert_ne!(
+            InitializeAcl(acl, size_of_val(&storage) as u32, ACL_REVISION),
+            0
+        );
+        assert!(usize::from((*acl).AclSize) > size_of::<ACL>());
+        check_descriptor(user.sid(), acl, user.sid()).unwrap();
+    }
+}
+
+fn trusted_entry(cache: &ModuleCache, path: &Path) -> io::Result<File> {
+    cache
+        .folder
+        .as_ref()
+        .unwrap()
+        .trusted_entry(path.file_name().unwrap())
+}
+
 fn check_private(file: &File) {
     let user = ProcessUser::get().unwrap();
     let descriptor = Descriptor::read(file).unwrap();
@@ -81,7 +108,7 @@ fn created_folder_and_entry_are_private() {
     let folder = open_directory(&cache.root, READ_CONTROL | FILE_READ_ATTRIBUTES).unwrap();
     check_private(&folder);
     assert_compiled(&cache, &engine, &bytes);
-    check_private(&trusted_entry(&entry(&cache, &engine, &bytes)).unwrap());
+    check_private(&trusted_entry(&cache, &entry(&cache, &engine, &bytes)).unwrap());
     assert_cached(&ModuleCache::new(cache.root.clone()), &engine, &bytes);
 }
 
@@ -99,21 +126,14 @@ fn grant_everyone_write(file: &File, protection: u32) {
     .unwrap();
 }
 
-fn refuses_artifact(cache: &ModuleCache, engine: &Engine, bytes: &[u8]) {
-    let path = entry(cache, engine, bytes);
-    let artifact = wrong_artifact(engine);
-    replace_artifact(&path, &artifact);
-    // The planted file itself passes all entry checks. Folder refusal must stop the load.
-    drop(trusted_entry(&path).unwrap());
-    for _ in 0..2 {
-        assert_compiled(cache, engine, bytes);
-    }
-    assert_eq!(fs::read(path).unwrap(), artifact);
-}
-
 #[test]
 fn everyone_writable_folder_disables_cache() {
     let (_dir, cache, engine, bytes) = fixture();
+    let path = entry(&cache, &engine, &bytes);
+    let artifact = wrong_artifact(&engine);
+    replace_artifact(&cache, &path, &artifact);
+    // The planted file itself passes all entry checks. Folder refusal must stop the load.
+    drop(trusted_entry(&cache, &path).unwrap());
     let folder = open_directory(&cache.root, WRITE_DAC | READ_CONTROL).unwrap();
     grant_everyone_write(&folder, UNPROTECTED_DACL_SECURITY_INFORMATION);
     assert!(!Descriptor::read(&folder).unwrap().protected().unwrap());
@@ -133,14 +153,17 @@ fn everyone_writable_folder_disables_cache() {
             .check(&ProcessUser::get().unwrap())
             .is_err()
     );
-    refuses_artifact(&disabled, &engine, &bytes);
+    for _ in 0..2 {
+        assert_compiled(&disabled, &engine, &bytes);
+    }
+    assert_eq!(fs::read(path).unwrap(), artifact);
 }
 
 #[test]
 fn writable_entry_is_replaced_with_private_dacl() {
     let (_dir, cache, engine, bytes) = fixture();
     let path = entry(&cache, &engine, &bytes);
-    replace_artifact(&path, &wrong_artifact(&engine));
+    replace_artifact(&cache, &path, &wrong_artifact(&engine));
     let file = OpenOptions::new()
         .access_mode(WRITE_DAC)
         .open(&path)
@@ -148,13 +171,13 @@ fn writable_entry_is_replaced_with_private_dacl() {
     grant_everyone_write(&file, PROTECTED_DACL_SECURITY_INFORMATION);
     drop(file);
     assert!(
-        trusted_entry(&path)
+        trusted_entry(&cache, &path)
             .unwrap_err()
             .to_string()
             .contains("DACL grants unsafe access")
     );
     assert_compiled(&cache, &engine, &bytes);
-    check_private(&trusted_entry(&path).unwrap());
+    check_private(&trusted_entry(&cache, &path).unwrap());
     assert_cached(&cache, &engine, &bytes);
 }
 
@@ -182,10 +205,10 @@ fn junction_root_is_refused() {
 
 #[test]
 fn symlink_entry_is_not_followed() {
-    let (dir, cache, engine, bytes) = fixture();
-    let target = dir.path().join("target");
+    let (_dir, cache, engine, bytes) = fixture();
+    let target = cache.root.join("target");
     let artifact = wrong_artifact(&engine);
-    replace_artifact(&target, &artifact);
+    replace_artifact(&cache, &target, &artifact);
     let path = entry(&cache, &engine, &bytes);
     match std::os::windows::fs::symlink_file(&target, &path) {
         Ok(()) => {}
@@ -196,7 +219,7 @@ fn symlink_entry_is_not_followed() {
         Err(why) => panic!("create symlink: {why}"),
     }
     assert!(
-        trusted_entry(&path)
+        trusted_entry(&cache, &path)
             .unwrap_err()
             .to_string()
             .contains("reparse point")
@@ -212,10 +235,10 @@ fn hard_linked_entry_is_not_read() {
     let path = entry(&cache, &engine, &bytes);
     let alias = dir.path().join("alias");
     let artifact = wrong_artifact(&engine);
-    replace_artifact(&path, &artifact);
+    replace_artifact(&cache, &path, &artifact);
     fs::hard_link(&path, &alias).unwrap();
     assert!(
-        trusted_entry(&path)
+        trusted_entry(&cache, &path)
             .unwrap_err()
             .to_string()
             .contains("multiple hard links")
@@ -250,7 +273,7 @@ fn unprotected_entry_is_replaced() {
     let path = entry(&cache, &engine, &bytes);
     fs::write(&path, wrong_artifact(&engine)).unwrap();
     assert!(
-        trusted_entry(&path)
+        trusted_entry(&cache, &path)
             .unwrap_err()
             .to_string()
             .contains("DACL is not protected")
@@ -266,11 +289,49 @@ fn entry_with_an_open_writer_is_refused() {
     let path = entry(&cache, &engine, &bytes);
     let writer = OpenOptions::new().write(true).open(&path).unwrap();
     assert_eq!(
-        trusted_entry(&path).unwrap_err().raw_os_error(),
+        trusted_entry(&cache, &path).unwrap_err().raw_os_error(),
         Some(ERROR_SHARING_VIOLATION as i32)
     );
     drop(writer);
     assert_cached(&cache, &engine, &bytes);
+}
+
+#[test]
+fn cache_operations_keep_using_the_audited_directory_after_a_rename() {
+    let (dir, cache, engine, bytes) = fixture();
+    assert_compiled(&cache, &engine, &bytes);
+    let moved = dir.path().join("moved");
+    fs::rename(&cache.root, &moved).unwrap();
+    fs::create_dir(&cache.root).unwrap();
+    let obsolete = "obsolete.cwasm";
+    fs::write(moved.join(obsolete), b"old cache entry").unwrap();
+    fs::write(cache.root.join(obsolete), b"replacement directory").unwrap();
+
+    cache
+        .folder
+        .as_ref()
+        .unwrap()
+        .cleanup(Some(&ModuleCache::engine_part(&engine)), u64::MAX)
+        .unwrap();
+    assert!(!moved.join(obsolete).exists());
+    assert_eq!(
+        fs::read(cache.root.join(obsolete)).unwrap(),
+        b"replacement directory"
+    );
+    assert_cached(&cache, &engine, &bytes);
+
+    let bytes = wasm(43);
+    let path = entry(&cache, &engine, &bytes);
+    assert_eq!(
+        cache.load_or_compile(&engine, &bytes).unwrap().1,
+        Source::Compiled
+    );
+    assert!(moved.join(path.file_name().unwrap()).is_file());
+    assert!(!path.exists());
+    assert_eq!(
+        cache.load_or_compile(&engine, &bytes).unwrap().1,
+        Source::Cached
+    );
 }
 
 #[test]

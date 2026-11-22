@@ -284,6 +284,7 @@ folder ownership and permissions, then checks each opened entry is a regular fil
 current user, not writable by group or others, and has only one hard link. Symlink entries are
 refused. On Windows, the cache requires a local volume that enforces Windows ACLs. The game
 checks the owner and discretionary access control list on the opened folder and on every entry.
+It keeps the verified folder open and uses that handle for cache lookups, writes and cleanup.
 Only the current user, SYSTEM and Administrators may have write access. New artifacts have
 protected access lists. The game refuses reparse points and entries with multiple hard links
 or open writers. If the folder check fails on Windows, the game logs a warning and compiles
