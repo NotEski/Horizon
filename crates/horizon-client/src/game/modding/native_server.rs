@@ -1342,7 +1342,14 @@ impl Game<'_> {
             .lan
             .as_ref()
             .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
-            .map(|g| (g.conn, g.name.clone(), g.personal_sidebar, g.sent_sidebar));
+            .map(|g| {
+                (
+                    g.conn,
+                    g.name.clone(),
+                    g.personal_sidebar,
+                    g.sent_sidebar_claims_slot,
+                )
+            });
         let board = &self.score.board;
         let team_slot = found
             .as_ref()
@@ -1355,7 +1362,7 @@ impl Game<'_> {
                 Some(3 + index as i32)
             });
         let was_set = found.as_ref().is_some_and(|(_, _, set, _)| *set);
-        let one_shot = found.as_ref().is_some_and(|(.., sent)| *sent);
+        let one_shot_claims_slot = found.as_ref().is_some_and(|(.., claims_slot)| *claims_slot);
         let slots: Vec<i32> = std::iter::once(1).chain(team_slot).collect();
         let mut packets = Self::sidebar_packets(SIDEBAR_OBJECTIVE, sidebar, was_set, &slots);
         if sidebar.is_none() && was_set {
@@ -1378,8 +1385,7 @@ impl Game<'_> {
                     }));
                 }
             }
-            // A one-shot sidebar sent while this one showed was held back: slot 1 is its now.
-            if one_shot {
+            if one_shot_claims_slot {
                 packets.push(C::SetDisplayObjective(play::SetDisplayObjective {
                     slot: 1,
                     objective: SENT_SIDEBAR_OBJECTIVE.to_owned(),
@@ -1397,11 +1403,12 @@ impl Game<'_> {
     }
     /// A one-shot sidebar in that player's slot 1, on an objective of its own
     /// (`SENT_SIDEBAR_OBJECTIVE`): the world's scoreboard may take the slot back
-    /// later, and a team's sidebar slot still wins on the client. While a
-    /// personal sidebar (`native_sidebar`) shows, the objective is sent without
-    /// taking the slot, and it takes slot 1 when that one is cleared. None
-    /// removes only this objective and gives slot 1 back to the world's sidebar
-    /// objective, unless the personal one shows. False when they aren't on.
+    /// later, and a team's sidebar slot still wins on the client. An installed
+    /// personal sidebar (`native_sidebar`) defers the one-shot display write
+    /// until cleared, even if the world has already taken slot 1. A world
+    /// update to slot 1 after the one-shot send cancels the deferred write.
+    /// None removes this objective and restores the world's sidebar if the
+    /// one-shot sidebar still owns slot 1. False when they aren't on.
     pub(super) fn native_send_sidebar(
         &mut self,
         uuid: u128,
@@ -1412,13 +1419,19 @@ impl Game<'_> {
             .lan
             .as_ref()
             .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
-            .map(|g| (g.conn, g.personal_sidebar, g.sent_sidebar));
-        let managed = found.is_some_and(|(_, managed, _)| managed);
-        let existed = found.is_some_and(|(.., sent)| sent);
+            .map(|g| {
+                (
+                    g.conn,
+                    g.personal_sidebar,
+                    g.sent_sidebar_exists,
+                    g.sent_sidebar_claims_slot,
+                )
+            });
+        let (_, managed, existed, claims_slot) = found.unwrap_or_default();
         let slots: &[i32] = if managed { &[] } else { &[1] };
         let mut packets = Self::sidebar_packets(SENT_SIDEBAR_OBJECTIVE, sidebar, existed, slots);
         if sidebar.is_none()
-            && existed
+            && claims_slot
             && !managed
             && let Some(world) = self
                 .score
@@ -1434,7 +1447,10 @@ impl Game<'_> {
         if sent && let Some((conn, ..)) = found {
             let set = sidebar.is_some();
             if let Some(host) = self.lan.as_mut() {
-                host.hub.update_guest(conn, |g| g.sent_sidebar = set);
+                host.hub.update_guest(conn, |g| {
+                    g.sent_sidebar_exists = set;
+                    g.sent_sidebar_claims_slot = set;
+                });
             }
         }
         sent

@@ -182,27 +182,41 @@ mod tests {
     fn send_sidebar_shows_its_own_objective_and_gives_the_slot_back() {
         with_guests(|game| {
             let rx = listen(game);
-            world_objective(
-                game,
-                "world_board",
-                horizon_client::scoreboard::SLOT_SIDEBAR,
-            );
+            game.load_scoreboard();
+            let sidebar_slot = horizon_client::scoreboard::SLOT_SIDEBAR;
+            world_objective(game, "world_board", sidebar_slot);
+            game.lan_sync_scoreboard();
+            assert_eq!(displays(&sent(&rx)), [(1, "world_board".to_owned())]);
             let player = game.player(12).unwrap();
-            let sidebar = Sidebar::new(Text::literal("SMP"), Vec::new());
-            assert_eq!(player.send_sidebar(game, Some(sidebar)), Ok(true));
+            let sidebar = || Some(Sidebar::new(Text::literal("SMP"), Vec::new()));
+            let one_shot = (1, SENT_SIDEBAR_OBJECTIVE.to_owned());
+            assert_eq!(player.send_sidebar(game, sidebar()), Ok(true));
             let shown = sent(&rx);
             assert_eq!(objectives(&shown), [(0, SENT_SIDEBAR_OBJECTIVE.to_owned())]);
-            assert_eq!(displays(&shown), [(1, SENT_SIDEBAR_OBJECTIVE.to_owned())]);
-            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
-            assert!(!guest.personal_sidebar && guest.sent_sidebar);
+            assert_eq!(displays(&shown), std::slice::from_ref(&one_shot));
+
+            world_objective(game, "world_team", "sidebar.team.red");
+            game.lan_sync_scoreboard();
+            assert_eq!(
+                displays(&sent(&rx)),
+                [(team_slot("red"), "world_team".to_owned())]
+            );
 
             assert_eq!(player.send_sidebar(game, None), Ok(true));
             let cleared = sent(&rx);
-            assert_eq!(
-                objectives(&cleared),
-                [(1, SENT_SIDEBAR_OBJECTIVE.to_owned())]
-            );
+            assert_eq!(objectives(&cleared), std::slice::from_ref(&one_shot));
             assert_eq!(displays(&cleared), [(1, "world_board".to_owned())]);
+
+            assert_eq!(player.send_sidebar(game, sidebar()), Ok(true));
+            assert_eq!(displays(&sent(&rx)), std::slice::from_ref(&one_shot));
+            world_objective(game, "world_takeover", sidebar_slot);
+            game.lan_sync_scoreboard();
+            assert_eq!(displays(&sent(&rx)), [(1, "world_takeover".to_owned())]);
+
+            assert_eq!(player.send_sidebar(game, None), Ok(true));
+            let cleared = sent(&rx);
+            assert_eq!(objectives(&cleared), [one_shot]);
+            assert!(displays(&cleared).is_empty());
         });
     }
 
@@ -217,6 +231,7 @@ mod tests {
             let sidebar = || Some(Sidebar::new(Text::literal("SMP"), Vec::new()));
             let managed = (1, SIDEBAR_OBJECTIVE.to_owned());
             let one_shot = (1, SENT_SIDEBAR_OBJECTIVE.to_owned());
+            let world = (1, "world_board".to_owned());
 
             // Managed first: the one-shot calls leave it shown.
             assert_eq!(game.player_set_sidebar(player, sidebar()), Ok(true));
@@ -247,16 +262,37 @@ mod tests {
             assert_eq!(objectives(&cleared), std::slice::from_ref(&managed));
             assert_eq!(displays(&cleared).last(), Some(&one_shot));
 
-            // One-shot first: the managed sidebar is created once, and the one-shot clear
-            // removes only its own objective.
+            // The world takes slot 1 before the managed sidebar is shown.
             assert_eq!(game.player_send_sidebar(player, None), Ok(true));
             sent(&rx);
             assert_eq!(game.player_send_sidebar(player, sidebar()), Ok(true));
             sent(&rx);
+            world_objective(game, &world.1, horizon_client::scoreboard::SLOT_SIDEBAR);
+            game.lan_sync_scoreboard();
+            assert_eq!(displays(&sent(&rx)), std::slice::from_ref(&world));
+
             assert_eq!(game.player_set_sidebar(player, sidebar()), Ok(true));
             let shown = sent(&rx);
             assert_eq!(objectives(&shown), [(0, SIDEBAR_OBJECTIVE.to_owned())]);
             assert_eq!(displays(&shown), std::slice::from_ref(&managed));
+            assert_eq!(game.player_set_sidebar(player, None), Ok(true));
+            let cleared = sent(&rx);
+            assert_eq!(objectives(&cleared), std::slice::from_ref(&managed));
+            assert_eq!(displays(&cleared), std::slice::from_ref(&world));
+
+            // A fresh one-shot sidebar is waiting for slot 1 again when it is removed.
+            assert_eq!(game.player_set_sidebar(player, sidebar()), Ok(true));
+            assert_eq!(displays(&sent(&rx)), std::slice::from_ref(&managed));
+            assert_eq!(game.player_send_sidebar(player, sidebar()), Ok(true));
+            let held = sent(&rx);
+            assert_eq!(
+                objectives(&held),
+                [
+                    (1, SENT_SIDEBAR_OBJECTIVE.to_owned()),
+                    (0, SENT_SIDEBAR_OBJECTIVE.to_owned())
+                ]
+            );
+            assert!(displays(&held).is_empty());
             assert_eq!(game.player_send_sidebar(player, None), Ok(true));
             let removed = sent(&rx);
             assert_eq!(
@@ -276,6 +312,8 @@ mod tests {
                     .unwrap()
                     .personal_sidebar
             );
+            assert_eq!(game.player_set_sidebar(player, None), Ok(true));
+            assert_eq!(displays(&sent(&rx)), [world]);
         });
     }
 

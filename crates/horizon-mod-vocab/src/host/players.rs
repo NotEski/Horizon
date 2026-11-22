@@ -710,10 +710,12 @@ pub trait PlayersBackendMut {
     /// Side: server.
     /// Sends a one-shot sidebar to the player's sidebar slot, with the same checks and
     /// refusals as `player_set_sidebar`. The world's scoreboard can later replace the
-    /// slot, and a team's sidebar slot still wins on the client. It has an objective of
-    /// its own, so it never removes or replaces the sidebar `player_set_sidebar` shows:
-    /// while that one shows, this one waits and takes the slot when it is cleared.
-    /// None removes only this one and gives the slot back to the world's sidebar.
+    /// slot, and a team's sidebar slot still wins on the client. The one-shot sidebar
+    /// has its own objective. A managed sidebar installed by `player_set_sidebar`
+    /// defers the one-shot display write until `player_set_sidebar` clears it with
+    /// `None`, even if the world has already taken slot 1. A world update to slot 1
+    /// after the one-shot send cancels the deferred write. `None` removes the one-shot
+    /// objective and restores the world's sidebar if the one-shot sidebar still owns the slot.
     #[access(WorldOnly)]
     fn player_send_sidebar(
         &mut self,
