@@ -210,6 +210,9 @@ pub struct Installed {
     /// Whether it is a native mod in the format from before the `.hmod` SDK
     /// ([`legacy_format`]): it stays installed but no build takes it.
     pub legacy: bool,
+    /// Whether it declares the removed `[[inject]]` ([`retired_inject`]): its id comes from its
+    /// manifest, but no build takes it.
+    pub inject: bool,
 }
 
 impl Installed {
@@ -224,6 +227,11 @@ impl Installed {
         if self.retired() {
             return Some(crate::i18n::tr(
                 "Old format (.hnmod): ask its author to republish it as .hmod",
+            ));
+        }
+        if self.inject && !self.switch {
+            return Some(crate::i18n::tr(
+                "Uses the removed [[inject]] and shares its id with another mod: remove this file.",
             ));
         }
         self.legacy.then(legacy_note)
@@ -329,6 +337,7 @@ pub fn untracked(home: &Path) -> Vec<Installed> {
                 // A retired `.hnmod` never switches the live mod, even when the archive reads.
                 switch: hmod && (package.is_ok() || retired.is_some()),
                 legacy: github && package.is_err() && legacy_format(&path),
+                inject: retired.is_some(),
                 icon: package.map(|p| p.icon.map(Arc::new)),
             })
         })
@@ -349,7 +358,8 @@ pub fn untracked(home: &Path) -> Vec<Installed> {
                 .iter()
                 .enumerate()
                 .any(|(j, id)| j != i && id.as_ref() == Some(&row.id));
-        if !row.native() && shared {
+        // A retired `[[inject]]` file beside its replacement would switch the replacement too.
+        if (!row.native() || row.inject) && shared {
             row.switch = false;
         }
     }
@@ -853,24 +863,41 @@ capabilities = ['registries']
         assert!(enabled(home.path()).is_empty());
     }
 
-    #[test]
-    fn a_mod_with_the_removed_inject_keeps_its_id_and_switch() {
+    /// `<file>.hmod` in `home`'s native folder: a package whose id is the TOML value `id`, with
+    /// `[[inject]]` when `inject`.
+    fn write_hmod(home: &Path, file: &str, id: &str, inject: bool) {
         use std::io::Write;
-        let home = tempfile::tempdir().unwrap();
-        let folder = home.path().join(native_mods::INSTALLED);
+        let folder = home.join(native_mods::INSTALLED);
         fs::create_dir_all(&folder).unwrap();
         let pin = "a".repeat(40);
-        let mut zip = zip::ZipWriter::new(fs::File::create(folder.join("listener.hmod")).unwrap());
-        zip.start_file(
-            horizon_platform::mod_package::manifest::MANIFEST,
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        zip.write_all(format!(
-            "id = 'tick_listener'\nname = 'Tick'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n[[inject]]\nid = 'tick'\nat = 'game::tick'\nkind = 'head'\nwith = 'tick'\n"
-        ).as_bytes())
-        .unwrap();
+        let mut manifest = format!(
+            "id = {id}\nname = 'Tick'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n"
+        );
+        if inject {
+            manifest +=
+                "[[inject]]\nid = 'tick'\nat = 'game::tick'\nkind = 'head'\nwith = 'tick'\n";
+        }
+        let mut zip =
+            zip::ZipWriter::new(fs::File::create(folder.join(format!("{file}.hmod"))).unwrap());
+        for (name, bytes) in [
+            ("horizon-mod.toml", manifest.as_str()),
+            (
+                "Cargo.toml",
+                "[package]\nname = 'tick'\nversion = '1.0.0'\n",
+            ),
+            ("src/lib.rs", "pub fn hooks() {}\n"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes.as_bytes()).unwrap();
+        }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn a_mod_with_the_removed_inject_keeps_its_id_and_switch() {
+        let home = tempfile::tempdir().unwrap();
+        write_hmod(home.path(), "listener", "'tick_listener'", true);
         let files = untracked(home.path());
         assert_eq!(files.len(), 1);
         assert_eq!(
@@ -878,6 +905,48 @@ capabilities = ['registries']
             "the manifest's id, not the file name"
         );
         assert!(files[0].switch, "the Mods page can turn it off");
+        assert_eq!(files[0].note(), None);
+    }
+
+    #[test]
+    fn a_retired_inject_file_beside_its_replacement_switches_only_the_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        write_hmod(home.path(), "old_listener", "'tick_listener'", true);
+        write_hmod(home.path(), "tick_listener", "'tick_listener'", false);
+        let rows: Vec<_> = untracked(home.path())
+            .iter()
+            .map(|f| (f.file.clone(), f.id.clone(), f.switch, f.note().is_some()))
+            .collect();
+        let folder = native_mods::INSTALLED;
+        assert_eq!(
+            rows,
+            [
+                (
+                    format!("{folder}/old_listener.hmod"),
+                    "tick_listener".into(),
+                    false,
+                    true
+                ),
+                (
+                    format!("{folder}/tick_listener.hmod"),
+                    "tick_listener".into(),
+                    true,
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retired_inject_file_with_an_id_no_manifest_could_have_gets_no_switch() {
+        let home = tempfile::tempdir().unwrap();
+        for (file, id) in [("broken", "\"tick\\nmod.other:true\""), ("upper", "'Tick'")] {
+            write_hmod(home.path(), file, id, true);
+        }
+        for file in untracked(home.path()) {
+            assert!(!file.switch, "{}", file.file);
+            assert!(!file.id.contains('\n'), "{:?}", file.id);
+        }
     }
 
     #[test]
