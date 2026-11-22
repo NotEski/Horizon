@@ -230,16 +230,16 @@ fn prepare_output(
         .reserve(MOD_EXPORT_START_CHARGE)
         .map_err(|_| ExportError::BudgetExhausted)?;
     let (folder, encoder) = if let Some(config) = encoder {
-        let (folder, pipe) = EncoderPipe::spawn_for_mod(game, spec, &config, Arc::clone(budget))
-            .map_err(encoder_error)?;
+        let (folder, pipe) =
+            EncoderPipe::spawn_for_mod(game, spec, &config, Arc::clone(budget), charge)
+                .map_err(encoder_error)?;
         (folder, Some(pipe))
     } else {
         (
-            ExportFolder::create(game, &spec.name).map_err(folder_error)?,
+            ExportFolder::create_charged(game, &spec.name, charge).map_err(folder_error)?,
             None,
         )
     };
-    charge.commit();
     Ok((Arc::new(folder), encoder))
 }
 

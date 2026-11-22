@@ -181,6 +181,7 @@ impl EncoderPipe {
         spec: &ExportSpec,
         config: &EncoderConfig,
         budget: Arc<ByteBudget>,
+        charge: Reservation<'_>,
     ) -> Result<(ExportFolder, Self), EncoderStartError> {
         let destination_error = EncoderStartError::Destination;
         let destination = ExportDestination::open(game, &spec.name).map_err(destination_error)?;
@@ -192,7 +193,7 @@ impl EncoderPipe {
             spec.size,
             spec.fps,
             FRAME_EXPORT_STALL_TIMEOUT,
-            || destination.create().map_err(destination_error),
+            || destination.create(Some(charge)).map_err(destination_error),
         )?;
         pipe.budget = Some(budget);
         Ok((folder, pipe))
@@ -541,10 +542,12 @@ mod tests {
             hud: false,
         };
         let pixels = vec![19; 16 * 16 * 3];
-        let budget = Arc::new(ByteBudget::new(pixels.len() as u64));
+        let budget = Arc::new(ByteBudget::new((1 << 20) + pixels.len() as u64));
+        let charge = budget.reserve(1 << 20).unwrap();
         EncoderPipe::check_config(&config).unwrap();
         let (folder, mut output) =
-            EncoderPipe::spawn_for_mod(game.path(), &spec, &config, budget).unwrap();
+            EncoderPipe::spawn_for_mod(game.path(), &spec, &config, Arc::clone(&budget), charge)
+                .unwrap();
         assert_eq!(
             output.write(0, [16, 16], &pixels).unwrap(),
             pixels.len() as u64
@@ -568,6 +571,8 @@ mod tests {
         let destination = ExportDestination::open(game.path(), "take").unwrap();
         destination.check_absent().unwrap();
         let staging = destination.stage().unwrap();
+        let budget = ByteBudget::new(1 << 20);
+        let charge = budget.reserve(1 << 20).unwrap();
 
         let result = EncoderPipe::spawn_staged(
             &staging,
@@ -578,13 +583,16 @@ mod tests {
             || {
                 let winner = ExportFolder::create(game.path(), "take").unwrap();
                 fs::write(winner.path().join("video.mp4"), b"existing video").unwrap();
-                destination.create().map_err(EncoderStartError::Destination)
+                destination
+                    .create(Some(charge))
+                    .map_err(EncoderStartError::Destination)
             },
         );
         assert!(matches!(
             result,
             Err(EncoderStartError::Destination(DirError::Exists))
         ));
+        assert!(budget.fits(1 << 20));
         drop(staging);
 
         let exports = game.path().join("exports");
@@ -595,6 +603,48 @@ mod tests {
             fs::read(winner.join("video.mp4")).unwrap(),
             b"existing video"
         );
+    }
+
+    #[test]
+    fn a_claimed_take_stays_charged_when_output_publication_fails() {
+        let game = tempfile::tempdir().unwrap();
+        let config = encoder_fixture(game.path(), SUPPORTS_FD, "exec cat", "");
+        let destination = ExportDestination::open(game.path(), "take").unwrap();
+        let staging = destination.stage().unwrap();
+        let budget = ByteBudget::new(1 << 20);
+        let charge = budget.reserve(1 << 20).unwrap();
+
+        let result = EncoderPipe::spawn_staged(
+            &staging,
+            &config,
+            [16, 16],
+            (30, 1),
+            Duration::from_secs(5),
+            || {
+                let folder = destination
+                    .create(Some(charge))
+                    .map_err(EncoderStartError::Destination)?;
+                folder
+                    .create_new("video.mp4")
+                    .unwrap()
+                    .write_all(b"existing video")
+                    .unwrap();
+                Ok(folder)
+            },
+        );
+        assert!(
+            matches!(result, Err(EncoderStartError::Folder(err)) if err.kind() == io::ErrorKind::AlreadyExists)
+        );
+        drop(staging);
+
+        let exports = game.path().join("exports");
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+        assert!(exports.join("take/encoder.log").is_file());
+        assert_eq!(
+            fs::read(exports.join("take/video.mp4")).unwrap(),
+            b"existing video"
+        );
+        assert!(!budget.fits(1));
     }
 
     #[test]

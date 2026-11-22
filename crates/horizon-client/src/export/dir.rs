@@ -1,4 +1,4 @@
-use super::ExportSpec;
+use super::{ExportSpec, Reservation};
 use crate::file_id::valid_export_name;
 #[cfg(not(windows))]
 use cap_fs_ext::DirExt;
@@ -160,8 +160,12 @@ impl<'a> ExportDestination<'a> {
         Staging::create(&self.exports)
     }
 
-    pub(super) fn create(&self) -> Result<ExportFolder, DirError> {
+    pub(super) fn create(&self, charge: Option<Reservation<'_>>) -> Result<ExportFolder, DirError> {
         self.exports.create_dir(self.name).map_err(take_error)?;
+        // The take remains even if opening it or publishing output fails.
+        if let Some(charge) = charge {
+            charge.commit();
+        }
         Ok(ExportFolder {
             dir: open_directory(&self.exports, self.name).map_err(DirError::Folder)?,
             path: self.path.clone(),
@@ -179,7 +183,16 @@ fn take_error(err: io::Error) -> DirError {
 
 impl ExportFolder {
     pub fn create(game_dir: &Path, name: &str) -> Result<Self, DirError> {
-        ExportDestination::open(game_dir, name)?.create()
+        ExportDestination::open(game_dir, name)?.create(None)
+    }
+
+    /// Commit the reservation when the take directory is created.
+    pub fn create_charged(
+        game_dir: &Path,
+        name: &str,
+        charge: Reservation<'_>,
+    ) -> Result<Self, DirError> {
+        ExportDestination::open(game_dir, name)?.create(Some(charge))
     }
 
     pub fn path(&self) -> &Path {
@@ -534,7 +547,7 @@ mod tests {
         let staging = destination.stage().unwrap();
         let mut pending = staging.create_new("video.mp4").unwrap();
         let mut output = pending.file.try_clone().unwrap();
-        let folder = destination.create().unwrap();
+        let folder = destination.create(None).unwrap();
 
         pending.publish_to(&folder).unwrap();
         output.write_all(b"saved").unwrap();
