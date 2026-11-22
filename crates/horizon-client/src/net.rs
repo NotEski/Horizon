@@ -838,7 +838,10 @@ impl Reason {
                 let text = json_text(&v, lang);
                 let root = v.as_array().and_then(|a| a.first()).unwrap_or(&v);
                 Self {
-                    text: if text.is_empty() && !reason_json.trim().is_empty() {
+                    text: if text.is_empty()
+                        && !is_json_component(&v, 0)
+                        && !reason_json.trim().is_empty()
+                    {
                         reason_json.chars().take(200).collect()
                     } else {
                         text
@@ -1668,6 +1671,35 @@ fn brand() -> Vec<u8> {
     w.data
 }
 
+/// Returns whether `v` is a recognisable JSON chat component (as opposed to an
+/// arbitrary unknown JSON payload like `{"custom": ...}` or `null`).
+fn is_json_component(v: &serde_json::Value, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match v {
+        serde_json::Value::String(_)
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_) => true,
+        serde_json::Value::Array(a) => {
+            !a.is_empty() && a.iter().all(|e| is_json_component(e, depth + 1))
+        }
+        serde_json::Value::Object(o) => [
+            "text",
+            "translate",
+            "keybind",
+            "selector",
+            "score",
+            "nbt",
+            "object",
+            "extra",
+        ]
+        .iter()
+        .any(|k| o.contains_key(*k)),
+        serde_json::Value::Null => false,
+    }
+}
+
 /// Flatten a JSON chat component (login disconnects are JSON).
 /// At most `horizon_protocol::text::MAX_TEXT` bytes, as `plain`: a login-phase reason from a
 /// server is any JSON it likes.
@@ -1724,15 +1756,8 @@ fn append_json_text(v: &serde_json::Value, lang: &Language, out: &mut String, de
                 push_capped(out, &horizon_protocol::text::format_java(&pattern, &args));
             } else if let Some(key) = o.get("keybind").and_then(serde_json::Value::as_str) {
                 push_capped(out, lang.get(key).map_or(key, String::as_str));
-            } else if let Some(selector) = o.get("selector").and_then(serde_json::Value::as_str) {
-                push_capped(out, selector);
-            } else if let Some(name) = o
-                .get("score")
-                .and_then(|s| s.get("name"))
-                .and_then(serde_json::Value::as_str)
-            {
-                push_capped(out, name);
             }
+            // Vanilla leaves unresolved `selector` and `score` contents empty on the client.
             if let Some(extra) = o.get("extra").and_then(serde_json::Value::as_array) {
                 for e in extra {
                     if out.len() >= MAX_TEXT {
@@ -2228,7 +2253,7 @@ mod tests {
     }
 
     #[test]
-    fn login_reason_supports_keybind_selector_score_and_ignores_null() {
+    fn login_reason_supports_keybind_and_leaves_unresolved_selector_score_and_null_empty() {
         let mut lang = Language::default();
         lang.insert("key.jump".into(), "Space".into());
         let v = serde_json::json!({
@@ -2237,12 +2262,28 @@ mod tests {
                 { "keybind": "key.jump" },
                 " ",
                 { "selector": "@p" },
-                " ",
                 { "score": { "name": "Alex" } },
                 null
             ]
         });
-        assert_eq!(json_text(&v, &lang), "Space @p Alex");
+        assert_eq!(json_text(&v, &lang), "Space ");
+    }
+
+    #[test]
+    fn login_reason_valid_empty_components_stay_blank() {
+        assert_eq!(Reason::component(r#""""#, &Language::default()).text, "");
+        assert_eq!(
+            Reason::component(r#"{"text":""}"#, &Language::default()).text,
+            ""
+        );
+        assert_eq!(
+            Reason::component(r#"{"selector":"@p"}"#, &Language::default()).text,
+            ""
+        );
+        assert_eq!(
+            Reason::component(r#"{"score":{"name":"Alex"}}"#, &Language::default()).text,
+            ""
+        );
     }
 
     #[test]
