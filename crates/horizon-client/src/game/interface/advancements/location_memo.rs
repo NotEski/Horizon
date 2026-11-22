@@ -22,8 +22,8 @@ thread_local! {
     /// Test only: no evaluation is skipped (the way it was).
     pub(super) static NO_MEMO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only: the evaluations that skipped the criteria that only ask where the player is.
-    /// Test only: the parts of the key a memo does not look at (1 tree, 2 dimension, 4 biome), as
-    /// controls.
+    /// Test only: the parts of the key a memo does not look at (1 tree, 2 dimension, 4 biome,
+    /// 8 reload count), as controls.
     pub(super) static IGNORED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static SKIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -145,7 +145,7 @@ impl LocationMemo {
         let ignored = IGNORED.get();
         #[cfg(not(test))]
         let ignored = 0u8;
-        self.reloads == reloads
+        (ignored & 8 != 0 || self.reloads == reloads)
             && (ignored & 1 != 0 || Arc::ptr_eq(&self.tree, tree))
             && (ignored & 2 != 0 || self.dimension == dimension)
             && (ignored & 4 != 0 || self.biome == biome)

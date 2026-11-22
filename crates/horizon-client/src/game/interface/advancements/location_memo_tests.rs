@@ -213,9 +213,9 @@ fn a_reload_asks_the_criteria_again() {
     ) {
         return;
     }
-    // The control: a memo that does not look at the tree misses the reload.
+    // The control: a memo that looks at neither the tree nor the reload count misses the reload.
     let blind = std::env::var("HORIZON_LOCATION_RELOAD_CHILD").as_deref() == Ok("blind");
-    IGNORED.set(u8::from(blind));
+    IGNORED.set(if blind { 1 | 8 } else { 0 });
     let scratch = std::env::current_dir().unwrap().join("reload-data");
     with_guests(|game| {
         game.set_allow_commands(true);
@@ -286,15 +286,26 @@ fn a_reload_asks_the_criteria_again() {
         fill(game, "minecraft:plains");
         tag("cold", "plains");
         tag("warm", "desert");
+        // A tree with one location criterion that is unmet at plains, so a memo is made before
+        // the reload (a tree without a location criterion makes none).
+        let before = scratch.join("before");
+        std::fs::create_dir_all(before.join("data/pre/advancement")).unwrap();
+        std::fs::write(
+            before.join("data/pre/advancement/desert.json"),
+            criterion(r#"{"biomes": "minecraft:desert"}"#),
+        )
+        .unwrap();
+        game.adv.tree = Arc::new(Tree::load(&before.join("data")));
         // Before the reload the pack's advancements are not in the tree.
         assert!(eval(game).is_empty());
         SKIPS.set(0);
         assert!(eval(game).is_empty());
+        assert!(SKIPS.get() > 0, "a memo was made before the reload");
         reload(game);
         // The tree is another one, with the pack's: `cold` holds plains.
         if blind {
-            // A memo that does not look at the tree asks the old tree's criteria still: the new
-            // `cold` is not asked at the place the memo was found at.
+            // A memo that looks at neither asks the old tree's criteria still: the new `cold` is
+            // not asked at the place the memo was found at.
             assert!(eval(game).is_empty(), "the memo without the tree is blind");
             return;
         }
