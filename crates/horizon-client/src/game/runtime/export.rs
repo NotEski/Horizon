@@ -7,7 +7,7 @@ use horizon_client::{
         EncoderConfig, EncoderPipe, ExportClock, ExportFolder, ExportManifest, ExportSpec, Format,
         FrameStep, Progress, Writer,
     },
-    gfx::{ExportFrame, pack_uniforms::FrameTiming},
+    gfx::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT, pack_uniforms::FrameTiming},
     packet_source::PacketSource as _,
 };
 use serde_json::{Value, json};
@@ -196,7 +196,7 @@ pub(super) struct Session {
     frame_elapsed: Duration,
     replay: Option<ReplayTime>,
     pending: Option<u32>,
-    draining: Option<&'static str>,
+    draining: Option<Drain>,
     submitted: u32,
     folder: Arc<ExportFolder>,
     gpu: String,
@@ -205,6 +205,69 @@ pub(super) struct Session {
     writer: Option<JoinHandle<std::io::Result<u64>>>,
     cancel_encoder: Option<Box<dyn FnOnce() + Send>>,
     progress: Arc<Progress>,
+}
+
+struct Drain {
+    state: &'static str,
+    writer_progress: Option<(u32, Instant)>,
+    manifest: Option<ManifestJob>,
+}
+
+impl Drain {
+    fn new(state: &'static str) -> Self {
+        Self {
+            state,
+            writer_progress: None,
+            manifest: None,
+        }
+    }
+}
+
+struct ManifestJob {
+    event: Value,
+    worker: std::io::Result<JoinHandle<std::io::Result<()>>>,
+}
+
+impl ManifestJob {
+    fn spawn(event: Value, publish: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> Self {
+        Self {
+            event,
+            worker: thread::Builder::new()
+                .name("export-manifest".into())
+                .spawn(publish),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        match &self.worker {
+            Ok(worker) => worker.is_finished(),
+            Err(_) => true,
+        }
+    }
+
+    /// Collect a completed publication, or let it finish independently when quitting.
+    fn finish(self) -> Value {
+        let outcome = self.worker.and_then(|writer| {
+            if writer.is_finished() {
+                writer
+                    .join()
+                    .map_err(|_| std::io::Error::other("export manifest thread panicked"))?
+            } else {
+                Ok(())
+            }
+        });
+        let mut event = self.event;
+        if let Err(error) = outcome {
+            if event["ok"] == true {
+                event["state"] = json!("failed");
+                event["ok"] = json!(false);
+                event["error"] = json!(error.to_string());
+            } else {
+                log::warn!("could not publish export.json: {error}");
+            }
+        }
+        event
+    }
 }
 
 struct ReplayTime {
@@ -251,16 +314,6 @@ impl Session {
         self.replay.as_ref().map(|r| f64::from(r.partial))
     }
 
-    fn manifest(&self, state: &str, frames_written: u32) -> std::io::Result<()> {
-        self.folder.write_manifest(&ExportManifest {
-            spec: &self.spec,
-            state,
-            frames_written,
-            build: horizon_core::release::VERSION,
-            gpu: &self.gpu,
-        })
-    }
-
     fn writer_finished(&self) -> bool {
         self.writer.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -272,7 +325,11 @@ impl Session {
         }
     }
 
-    fn finish(&mut self, mut state: &str, mut error: Option<String>) -> Value {
+    fn begin_manifest(
+        &mut self,
+        mut state: &'static str,
+        mut error: Option<String>,
+    ) -> ManifestJob {
         // An abort can leave a sink inside a blocking write. Its worker still
         // owns cleanup, and must not hold up the game or its closing save.
         if let Some(writer) = self.writer.take().filter(JoinHandle::is_finished) {
@@ -290,17 +347,54 @@ impl Session {
             state = "failed";
         }
         let frames_written = self.progress.frames();
-        if let Err(e) = self.manifest(state, frames_written) {
-            state = "failed";
-            error.get_or_insert_with(|| e.to_string());
-        }
-        let mut value = self.status(state);
-        value["frames_written"] = json!(frames_written);
+        let mut event = self.status(state);
+        event["frames_written"] = json!(frames_written);
         if let Some(error) = error {
-            value["ok"] = json!(false);
-            value["error"] = json!(error);
+            event["ok"] = json!(false);
+            event["error"] = json!(error);
         }
-        value
+        let folder = Arc::clone(&self.folder);
+        let spec = self.spec.clone();
+        let gpu = self.gpu.clone();
+        ManifestJob::spawn(event, move || {
+            folder.write_manifest(&ExportManifest {
+                spec: &spec,
+                state,
+                frames_written,
+                build: horizon_core::release::VERSION,
+                gpu: &gpu,
+            })
+        })
+    }
+
+    /// Called once the renderer has handed off all copies. The writer owns
+    /// the remaining file or pipe writes and its final flush.
+    fn poll_writer_finish(&mut self, now: Instant, budget: Duration) -> Result<()> {
+        let finished = self.writer_finished();
+        let drain = self.draining.as_mut().unwrap();
+        if !finished {
+            let frames = self.progress.frames();
+            let (previous, deadline) = drain.writer_progress.get_or_insert((frames, now + budget));
+            if *previous != frames {
+                (*previous, *deadline) = (frames, now + budget);
+            }
+            if now >= *deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "export writer stalled while finishing",
+                )
+                .into());
+            }
+        } else {
+            let state = drain.state;
+            let manifest = self.begin_manifest(state, None);
+            self.draining.as_mut().unwrap().manifest = Some(manifest);
+        }
+        Ok(())
+    }
+
+    fn take_manifest(&mut self) -> Option<ManifestJob> {
+        self.draining.as_mut()?.manifest.take()
     }
 
     fn status(&self, state: &str) -> Value {
@@ -484,7 +578,7 @@ impl Game<'_> {
         if let Some(session) = &mut self.export
             && session.draining.is_none()
         {
-            session.draining = Some(state);
+            session.draining = Some(Drain::new(state));
             session.pending = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.begin_finish_frame_export();
@@ -502,27 +596,32 @@ impl Game<'_> {
         let Some(session) = &mut self.export else {
             return;
         };
+        if let Some(manifest) = session.take_manifest() {
+            // Output has already finished and only its manifest is being published.
+            self.finish_export(manifest.finish());
+            return;
+        }
         session.cancel_output();
         if let Some(renderer) = &mut self.renderer
             && let Err(e) = renderer.abort_frame_export()
         {
             error.get_or_insert_with(|| e.to_string());
         }
-        self.finish_export(
+        let manifest = session.begin_manifest(
             "failed",
             Some(error.unwrap_or_else(|| "export readback stopped".into())),
         );
+        self.finish_export(manifest.finish());
     }
 
-    fn finish_export(&mut self, state: &str, error: Option<String>) {
-        let mut session = self.export.take().expect("active export");
+    fn finish_export(&mut self, mut event: Value) {
+        let session = self.export.take().expect("active export");
         self.ui.hide_gui = session.previous_hide_gui;
         if session.server_clock
             && let Some(server) = &self.integrated
         {
             server.export_clock(false);
         }
-        let mut event = session.finish(state, error);
         self.resume_flight_clock();
         self.replay.last_tick = Some(Instant::now());
         self.previous = Instant::now();
@@ -540,20 +639,30 @@ impl Game<'_> {
     }
 
     pub(super) fn poll_export(&mut self) {
-        let Some(session) = &self.export else {
+        let Some(session) = &mut self.export else {
             return;
         };
+        if let Some(manifest) = session.draining.as_ref().and_then(|d| d.manifest.as_ref()) {
+            if manifest.is_finished() {
+                let event = session.take_manifest().unwrap().finish();
+                self.finish_export(event);
+            }
+            return;
+        }
         if let Some(error) = session.progress.error() {
             self.abort_export(Some(error.to_string()));
-        } else if let Some(state) = session.draining {
-            match self
+        } else if session.draining.is_some() {
+            let drained = self
                 .renderer
                 .as_mut()
-                .map_or(Ok(true), |r| r.poll_finish_frame_export())
-            {
-                Ok(true) if session.writer_finished() => self.finish_export(state, None),
-                Ok(_) => {}
-                Err(error) => self.abort_export(Some(error.to_string())),
+                .map_or(Ok(true), |r| r.poll_finish_frame_export());
+            let result = match drained {
+                Ok(true) => session.poll_writer_finish(Instant::now(), FRAME_EXPORT_STALL_TIMEOUT),
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.abort_export(Some(error.to_string()));
             }
         } else if self
             .renderer
@@ -1140,7 +1249,7 @@ mod tests {
     fn cancelling_a_drain_does_not_wait_for_a_blocked_writer() {
         let root = tempfile::tempdir().unwrap();
         let mut session = test_session(root.path());
-        session.draining = Some("stopped");
+        session.draining = Some(Drain::new("stopped"));
         let (release, hold) = sync_channel(0);
         session.writer = Some(thread::spawn(move || {
             hold.recv().unwrap();
@@ -1153,8 +1262,8 @@ mod tests {
         let control = thread::spawn(move || {
             assert!(!session.writer_finished());
             session.cancel_output();
-            let stopped = session.finish("failed", Some("export cancelled".into()));
-            reply.send(stopped).unwrap();
+            let manifest = session.begin_manifest("failed", Some("export cancelled".into()));
+            reply.send(manifest.finish()).unwrap();
         });
         let value = result.recv_timeout(Duration::from_secs(2));
         release.send(()).unwrap();
@@ -1162,6 +1271,65 @@ mod tests {
 
         assert_eq!(value.unwrap()["state"], "failed");
         cancelled.try_recv().unwrap();
+    }
+
+    #[test]
+    fn a_stalled_writer_fails_at_the_finish_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        session.draining = Some(Drain::new("stopped"));
+        let (release, hold) = sync_channel(1);
+        session.writer = Some(thread::spawn(move || {
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(0)
+        }));
+
+        let start = Instant::now();
+        let budget = Duration::from_millis(50);
+        session.poll_writer_finish(start, budget).unwrap();
+        session
+            .poll_writer_finish(start + budget - Duration::from_millis(1), budget)
+            .unwrap();
+        assert!(session.take_manifest().is_none());
+        let err = session
+            .poll_writer_finish(start + budget, budget)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        session.cancel_output();
+        let manifest = session.begin_manifest("failed", Some(err.to_string()));
+        assert_eq!(manifest.finish()["state"], "failed");
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn quitting_detaches_a_blocked_manifest_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        let (release, hold) = sync_channel(1);
+        let (started, publishing) = sync_channel(1);
+        let manifest = ManifestJob::spawn(session.status("stopped"), move || {
+            started.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        publishing.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.draining = Some(Drain {
+            manifest: Some(manifest),
+            ..Drain::new("stopped")
+        });
+        let (reply, result) = sync_channel(1);
+        let control = thread::spawn(move || {
+            let job = session.take_manifest().unwrap();
+            assert!(!job.is_finished());
+            reply.send(job.finish()).unwrap();
+        });
+        let quit = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        control.join().unwrap();
+        assert_eq!(quit.unwrap()["state"], "stopped");
     }
 
     #[test]
@@ -1174,7 +1342,7 @@ mod tests {
             .write(0, session.spec.size, vec![19; 16 * 16 * 3])
             .unwrap();
         session.submitted = 1;
-        session.draining = Some("stopped");
+        session.draining = Some(Drain::new("stopped"));
         session.writer = Some(thread::spawn(move || writer.finish()));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !session.writer_finished() {
@@ -1182,7 +1350,15 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(session.status("draining")["active"], true);
-        let stopped = session.finish(session.draining.unwrap(), None);
+        session
+            .poll_writer_finish(Instant::now(), Duration::from_secs(1))
+            .unwrap();
+        let manifest = session.take_manifest().unwrap();
+        while !manifest.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let stopped = manifest.finish();
         assert_eq!(stopped["active"], false);
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["frames_written"], 1);

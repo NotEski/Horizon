@@ -407,13 +407,16 @@ The reply gives the absolute folder under the game's `exports/` and returns befo
 A PNG sequence is the default. To pipe RGB frames to the configured encoder in `horizon-export.txt`, use
 `--format encoder`. `export status` reports queued steps and frames written. `export stop` replies with
 `draining` while accepted frames are written and the output is finalized. `quit` cancels an active export,
-including one that is draining. Each export ends with `export.json` and an `export` event whose state is
-`finished`, `stopped`, or `failed`. Pass the last event sequence from before the start to
+including one that is draining. A writer that stalls after the last readback has a 60-second finish
+deadline. Successful exports publish `export.json` before the final `export` event. On failure or quit,
+manifest publication can continue in the background. The event's state is `finished`, `stopped`, or
+`failed`. Pass the last event sequence from before the start to
 `wait-for event export --since SEQ` if the export may finish before the wait starts.
 
 Use `--hold` to wait for `export step N`. You can issue control commands such as `tp` and `look` between
 steps. An automatic export accepts read-only commands, `export`, and `quit`. Captures wait for terrain,
-lighting, and uploads to settle, with a 30-second stall limit. Use `--no-settle` to capture immediately.
+lighting, and uploads to settle, with a 30-second stall limit. For a live world they also wait for the
+server to send the view's remaining columns. Use `--no-settle` to capture immediately.
 Use `--hud` to keep the HUD visible.
 
 The fixed clock drives the client and replay playhead. During live capture it also drives a private

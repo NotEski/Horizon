@@ -52,6 +52,11 @@ fn parse(args: &str) -> Result<(u32, f64, PathBuf)> {
     Ok((frames, step_ms, path.trim().into()))
 }
 
+fn capture_terrain_loading(streaming_busy: bool, view_arriving: bool, replaying: bool) -> bool {
+    // Replay columns can only arrive as the recording advances.
+    streaming_busy || (view_arriving && !replaying)
+}
+
 impl Game<'_> {
     /// The drawn world still has terrain or resources to put in place.
     pub(super) fn scene_loading(&self) -> bool {
@@ -67,7 +72,11 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|r| r.level_load.is_active())
             || self.world.chunks.is_empty()
-            || self.streaming.pending() != 0
+            || capture_terrain_loading(
+                self.streaming.busy(),
+                self.view_arriving,
+                self.replay.playing(),
+            )
             || !self.pending_uploads.is_empty()
             || self.remote_backlog() != 0
             || !self.world.dirty_light.is_empty()
@@ -319,8 +328,25 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{capture_terrain_loading, parse};
     use std::path::PathBuf;
+
+    #[test]
+    fn capture_waits_for_streaming_work_and_an_arriving_live_view() {
+        use horizon_client::streaming::ViewArrival;
+        let mut arrival = ViewArrival::default();
+        let now = std::time::Instant::now();
+        let view = ((0, 0), 2);
+
+        let arriving = arrival.arriving(view, now, |_| false);
+        assert!(capture_terrain_loading(false, arriving, false));
+        assert!(!capture_terrain_loading(false, arriving, true));
+
+        let arriving = arrival.arriving(view, now, |_| true);
+        assert!(capture_terrain_loading(true, arriving, false));
+        assert!(capture_terrain_loading(true, arriving, true));
+        assert!(!capture_terrain_loading(false, arriving, false));
+    }
 
     #[test]
     fn the_path_is_the_rest_of_the_line_and_the_counts_are_bounded() {
