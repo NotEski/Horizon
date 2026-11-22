@@ -223,6 +223,18 @@ impl Game<'_> {
                     .extend(self.settings.keys.translate_all(key));
             }
         }
+        if locked {
+            // Only releases reach here. Keep the physical state current without dispatching clicks.
+            if let WindowEvent::MouseInput { button, .. } = &event
+                && self.physical_buttons.remove(button)
+                && let Some(export) = &mut self.export
+            {
+                export
+                    .released_mappings
+                    .extend(self.settings.keys.translate_mouse_all(*button));
+            }
+            return;
+        }
         if matches!(
             &event,
             WindowEvent::MouseInput {
@@ -236,17 +248,9 @@ impl Game<'_> {
         if let WindowEvent::MouseInput { state, button, .. } = &event {
             if *state == ElementState::Pressed {
                 self.physical_buttons.insert(*button);
-            } else if self.physical_buttons.remove(button)
-                && locked
-                && let Some(export) = &mut self.export
-            {
-                export
-                    .released_mappings
-                    .extend(self.settings.keys.translate_mouse_all(*button));
+            } else {
+                self.physical_buttons.remove(button);
             }
-        }
-        if locked {
-            return;
         }
         let mouse = if !self.pad_synthetic_input()
             && let WindowEvent::MouseInput { state, button, .. } = &event
