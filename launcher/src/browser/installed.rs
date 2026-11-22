@@ -160,13 +160,22 @@ pub fn plan(source: &dyn Source, project: &Project, everything: bool) -> Result<
         ));
     }
     let mut steps = Vec::new();
-    add(source, project.clone(), everything, false, 0, &mut steps)?;
+    add(
+        source,
+        project.clone(),
+        None,
+        everything,
+        false,
+        0,
+        &mut steps,
+    )?;
     Ok(steps)
 }
 
 fn add(
     source: &dyn Source,
     project: Project,
+    reviewed: Option<&Version>,
     everything: bool,
     dependency: bool,
     depth: usize,
@@ -181,12 +190,17 @@ fn add(
     if let Support::No(why) = project.support() {
         return Err(format!("{} doesn't run in Horizon: {why}", project.title));
     }
-    let versions = source.versions(&project)?;
-    let Some(version) = pick(project.kind, &versions, everything).cloned() else {
-        return Err(match versions.iter().find_map(|v| v.blocked.clone()) {
-            Some(why) => format!("{} can't be installed from here: {why}", project.title),
-            None => format!("{} has no version Horizon runs.", project.title),
-        });
+    let version = match reviewed {
+        Some(version) => version.clone(),
+        None => {
+            let versions = source.versions(&project)?;
+            pick(project.kind, &versions, everything)
+                .cloned()
+                .ok_or_else(|| match versions.iter().find_map(|v| v.blocked.clone()) {
+                    Some(why) => format!("{} can't be installed from here: {why}", project.title),
+                    None => format!("{} has no version Horizon runs.", project.title),
+                })?
+        }
     };
     for id in &version.required {
         let needed = source.project(id).map_err(|_| {
@@ -199,7 +213,7 @@ fn add(
         if needed.kind.folder().is_none() {
             return Err(format!("{} needs {}.", project.title, needed.title));
         }
-        add(source, needed, everything, true, depth + 1, steps)?;
+        add(source, needed, None, everything, true, depth + 1, steps)?;
     }
     steps.push(Step {
         project,
@@ -207,6 +221,39 @@ fn add(
         dependency,
     });
     Ok(())
+}
+
+/// Installs the resource-pack file shown in the launcher review.
+pub fn install_reviewed_resource_pack(
+    source: &dyn Source,
+    project: &Project,
+    version: &Version,
+    everything: bool,
+    home: &Path,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    debug_assert_eq!(
+        (project.source, project.kind),
+        (SourceId::Modrinth, Kind::ResourcePack)
+    );
+    let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
+    let mut steps = Vec::new();
+    add(
+        source,
+        project.clone(),
+        Some(version),
+        everything,
+        false,
+        0,
+        &mut steps,
+    )?;
+    put(
+        source,
+        steps,
+        home,
+        &|kind| kind.folder().expect("plan keeps folder kinds"),
+        progress,
+    )
 }
 
 /// Installs `project` (and what it needs) into the game folder `home`. A project already

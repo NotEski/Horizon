@@ -199,6 +199,67 @@ pub fn version_files(version: &str) -> Result<Vec<FileRef>, String> {
         .ok_or_else(|| format!("Modrinth: no version {version}."))
 }
 
+/// Compatibility of the exact file offered by the resource-pack browser.
+pub fn resource_pack_support(
+    project: &Project,
+    version: &Version,
+) -> Result<super::Support, String> {
+    let metadata = get(&format!("{API}/version/{}", encode(&version.id)))?;
+    pack_support(project.support(), &metadata, &get)
+}
+
+pub(super) fn pack_support(
+    base: super::Support,
+    version: &Value,
+    read: &dyn Fn(&str) -> Result<Value, String>,
+) -> Result<super::Support, String> {
+    use super::Support;
+    use crate::i18n::tr;
+
+    let mut optional_mod = false;
+    for dependency in version["dependencies"].as_array().into_iter().flatten() {
+        let required = match dependency["dependency_type"].as_str() {
+            Some("required") => true,
+            Some("optional") if !optional_mod => false,
+            _ => continue,
+        };
+        let resolved;
+        let id = if let Some(project_id) = dependency["project_id"].as_str() {
+            Some(project_id)
+        } else if let Some(version_id) = dependency["version_id"].as_str() {
+            resolved = read(&format!("{API}/version/{}", encode(version_id)))?;
+            resolved["project_id"].as_str()
+        } else {
+            None
+        };
+        let is_mod = match id {
+            Some(id) => {
+                let project = read(&format!("{API}/project/{}", encode(id)))?;
+                project["project_type"] == "mod"
+                    && strings(&project["loaders"])
+                        .iter()
+                        .any(|l| super::java::LOADERS.contains(&l.as_str()))
+            }
+            None => dependency["file_name"].as_str().is_some_and(|file| {
+                file.rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jar"))
+            }),
+        };
+        if is_mod && required {
+            return Ok(Support::No(tr("This version requires Java mods that the resource-pack installer cannot install.").into()));
+        }
+        optional_mod |= is_mod;
+    }
+    if optional_mod && base.installable() {
+        let why = tr("Features that use optional Java mods may be missing in Horizon.");
+        return Ok(Support::Partial(match base.reason() {
+            Some(other) => [other, why].join(" "),
+            None => why.into(),
+        }));
+    }
+    Ok(base)
+}
+
 /// Projects' icons in one request (`GET /projects?ids=[…]`, at most 100 ids): id → icon URL, for
 /// those that have one.
 pub fn icons(ids: &[String]) -> Result<Vec<(String, String)>, String> {

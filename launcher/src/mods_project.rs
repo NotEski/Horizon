@@ -105,13 +105,20 @@ const TABS: [(Tab, &str); 3] = [
 /// The open project page.
 pub(super) struct Opened {
     pub(super) project: Project,
+    request: u64,
     tab: Tab,
     details: Option<Result<Arc<Details>, String>>,
     versions: Option<Result<Arc<[ProjectVersion]>, String>>,
+    pub(super) pack_review: Option<Result<PackReview, String>>,
     version_list: cull::Cull,
     checked_versions: HashMap<String, horizon_port_pack::check::Verdict>,
     /// The gallery image shown large.
     shot: usize,
+}
+
+pub(super) struct PackReview {
+    pub(super) version: Version,
+    pub(super) support: Support,
 }
 
 /// Cached verdicts are read with the version request, never while drawing a frame.
@@ -125,6 +132,7 @@ pub(super) struct ProjectVersion {
 #[derive(Default)]
 pub(super) struct Browse {
     pub(super) open: Option<Opened>,
+    request: u64,
     pub(super) filters: Filters,
     pub(super) show_filters: bool,
     /// The Sort by dropdown's list is open.
@@ -140,6 +148,7 @@ pub(super) struct Browse {
 pub(super) enum Loaded {
     Details((SourceId, String), Result<Arc<Details>, String>),
     Versions((SourceId, String), Result<Vec<ProjectVersion>, String>),
+    PackReview(u64, Result<PackReview, String>),
     Checked(
         (SourceId, String),
         String,
@@ -173,6 +182,11 @@ impl Launcher {
                     o.version_list.reset();
                 }
             }
+            Loaded::PackReview(request, review) => {
+                if let Some(o) = b.open.as_mut().filter(|o| o.request == request) {
+                    o.pack_review = Some(review);
+                }
+            }
             Loaded::Checked(key, version, verdict) => {
                 if let Some(o) = open(b, &key) {
                     o.checked_versions.insert(version, verdict);
@@ -197,13 +211,36 @@ impl Launcher {
         let key = (project.source, project.id.clone());
         let tx = self.mods.tx.clone();
         let p = project.clone();
+        let needs_review = self.mods.needs_pack_review(&p);
+        let everything = self.mods.everything || self.mods.browse.filters.other_version();
+        self.mods.browse.request += 1;
+        let request = self.mods.browse.request;
         std::thread::spawn(move || {
             let Some(source) = browser::source(p.source) else {
                 return;
             };
             let d = source.details(&p).map(Arc::new);
             let _ = tx.send(Event::Loaded(Loaded::Details(key.clone(), d)));
-            let v = source.versions(&p).map(|versions| {
+            let versions = source.versions(&p);
+            if needs_review {
+                let review = versions
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(|versions| {
+                        let version =
+                            browser::pick(p.kind, versions, everything).ok_or_else(|| {
+                                tr("This pack has no version to install for this selection.")
+                                    .to_string()
+                            })?;
+                        let support = browser::modrinth::resource_pack_support(&p, version)?;
+                        Ok(PackReview {
+                            version: version.clone(),
+                            support,
+                        })
+                    });
+                let _ = tx.send(Event::Loaded(Loaded::PackReview(request, review)));
+            }
+            let v = versions.map(|versions| {
                 let home = backend::game_home();
                 versions
                     .into_iter()
@@ -222,9 +259,11 @@ impl Launcher {
         });
         self.mods.browse.open = Some(Opened {
             project,
+            request,
             tab: Tab::Description,
             details: None,
             versions: None,
+            pack_review: None,
             version_list: cull::Cull::default(),
             checked_versions: HashMap::new(),
             shot: 0,
@@ -504,13 +543,18 @@ impl Launcher {
         for l in &tags.loaders {
             let on = f.loader.as_deref() == Some(l.as_str());
             let value = l.clone();
-            loaders = loaders.child(chip(format!("mods-loader-{l}"), l.clone(), on).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
+            loaders = loaders.child(
+                chip(
+                    format!("mods-loader-{l}"),
+                    details::loader_label(l).into(),
+                    on,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let v = value.clone();
                     this.mods_filter(|f| f.loader = if on { None } else { Some(v) });
                     cx.notify();
-                }),
-            ));
+                })),
+            );
         }
         let mut versions = row(tr("Game version"));
         if let Some(grass) = self.grass_mark(20.) {
@@ -647,7 +691,11 @@ impl Launcher {
             ));
         }
         if let Some(l) = &f.loader {
-            picked.push(("loader".into(), l.clone(), Rc::new(|f| f.loader = None)));
+            picked.push((
+                "loader".into(),
+                details::loader_label(l).into(),
+                Rc::new(|f| f.loader = None),
+            ));
         }
         if let Some(v) = &f.game_version {
             picked.push((
@@ -704,7 +752,17 @@ impl Launcher {
         let p = o.project.clone();
         let tab = o.tab;
         let shot = o.shot;
-        let support = self.mods.support(&p);
+        let review = o.pack_review.as_ref();
+        let review_pending = self.mods.needs_pack_review(&p) && review.is_none();
+        let review_failed = matches!(review, Some(Err(_)));
+        let support = match review {
+            Some(Ok(review)) => review.support.clone(),
+            Some(Err(error)) => Support::No(trf(
+                "Could not check this version's dependencies: {error}",
+                &[("error", error)],
+            )),
+            None => self.mods.support(&p),
+        };
         let color = match support {
             Support::Works => t.success,
             Support::Partial(_) => t.warn,
@@ -764,7 +822,7 @@ impl Launcher {
         let icon = self.mods_icon(&p, 72.);
         let busy = self.mods.busy.as_ref().map(|b| b.0.clone());
         let installed = self.mods.entry(&p).is_some();
-        let checking = self.mods.checking(&p);
+        let checking = review_pending || self.mods.checking(&p);
         let mut action = div().flex().items_center().gap(px(8.)).child(
             caps(if checking {
                 tr("Checking")
@@ -865,6 +923,21 @@ impl Launcher {
                 text(theme::UI)
                     .text_color(t.ink_soft)
                     .child(why.to_string()),
+            );
+        }
+        if review_failed {
+            let project = p.clone();
+            page = page.child(
+                button(
+                    "mods-retry-pack-check",
+                    tr("Try again"),
+                    Kind::Secondary,
+                    &t,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mods_open(project.clone());
+                    cx.notify();
+                })),
             );
         }
         if let Some(Checking::Done(c)) = self.mods.checks.get(&(p.source, p.id.clone())) {

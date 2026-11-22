@@ -65,6 +65,39 @@ fn support_by_kind() {
 }
 
 #[test]
+fn selected_resource_pack_version_distinguishes_required_and_optional_mods() {
+    let read = |url: &str| match url.rsplit('/').next().unwrap() {
+        "entity-model-features" => Ok(json!({"project_type": "mod", "loaders": ["fabric"]})),
+        "emf-version" => Ok(json!({"project_id": "entity-model-features"})),
+        "another-pack" => Ok(json!({"project_type": "resourcepack", "loaders": ["minecraft"]})),
+        _ => panic!("unexpected metadata request: {url}"),
+    };
+    let verify = |dependencies| {
+        modrinth::pack_support(
+            Support::Works,
+            &json!({ "dependencies": dependencies }),
+            &read,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(verify(json!([])), Support::Works);
+    assert_eq!(
+        verify(json!([{"dependency_type": "required", "project_id": "another-pack"}])),
+        Support::Works
+    );
+    let optional = verify(json!([{"dependency_type": "optional", "version_id": "emf-version"}]));
+    assert!(matches!(optional, Support::Partial(_)));
+    assert!(optional.reason().unwrap().contains("optional Java mods"));
+    let required = verify(json!([
+        {"dependency_type": "optional", "version_id": "emf-version"},
+        {"dependency_type": "required", "project_id": "entity-model-features"}
+    ]));
+    assert!(matches!(required, Support::No(_)));
+    assert!(required.reason().unwrap().contains("requires Java mods"));
+}
+
+#[test]
 fn picks_the_newest_version_that_runs() {
     let versions = [
         version("snapshot", &["26.4-snapshot-5"], &["minecraft"]),
