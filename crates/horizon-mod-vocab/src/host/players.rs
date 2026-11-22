@@ -43,6 +43,14 @@ pub trait PlayersServerHost {
     #[access(WorldOnly)]
     fn server_set_max_players(&mut self, max_players: u32) -> Result<(), PlayerLimitRefusal>;
     /// Side: server.
+    /// The text of the mod command whose `run_mod_command` listeners are running, as
+    /// submitted and without its leading slash; for `execute … run` and `return run`,
+    /// the leaf command after `run`. Whitespace is kept as typed. This is untrusted
+    /// input: read validated values from `CommandInvocation`'s typed arguments. None
+    /// outside a `run_mod_command` listener.
+    #[access(WorldOnly)]
+    fn mod_command_raw(&self) -> Option<String>;
+    /// Side: server.
     /// Read a real player's inventory by UUID. Reads live slots when they are online,
     /// or the existing player file after pending saves finish. Refuses while the
     /// player is joining, dead or swapped out.
@@ -725,6 +733,21 @@ pub trait PlayersBackendMut {
     /// and is gone when they leave. False when they aren't on.
     #[access(WorldOnly)]
     fn player_set_sidebar(
+        &mut self,
+        player: PlayerRef,
+        sidebar: Option<Sidebar>,
+    ) -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// Sends a one-shot sidebar to the player's sidebar slot, with the same checks and
+    /// refusals as `player_set_sidebar`. The world's scoreboard can later replace the
+    /// slot, and a team's sidebar slot still wins on the client. The one-shot sidebar
+    /// has its own objective. A managed sidebar installed by `player_set_sidebar`
+    /// defers the one-shot display write until `player_set_sidebar` clears it with
+    /// `None`, even if the world has already taken slot 1. A world update to slot 1
+    /// after the one-shot send cancels the deferred write. `None` removes the one-shot
+    /// objective and restores the world's sidebar if the one-shot sidebar still owns the slot.
+    #[access(WorldOnly)]
+    fn player_send_sidebar(
         &mut self,
         player: PlayerRef,
         sidebar: Option<Sidebar>,
