@@ -256,6 +256,68 @@ pub fn install_reviewed_resource_pack(
     )
 }
 
+/// Check the exact update before replacing the installed file. Partly compatible
+/// updates need the player's confirmation; ordinary updates go straight through.
+pub fn update_modrinth_resource_pack(
+    source: &dyn Source,
+    entry: &Entry,
+    home: &Path,
+    confirm: &dyn Fn(&Version, &str) -> bool,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    update_resource_pack_with(
+        source,
+        entry,
+        home,
+        super::modrinth::resource_pack_dependencies,
+        confirm,
+        progress,
+    )
+}
+
+fn update_resource_pack_with(
+    source: &dyn Source,
+    entry: &Entry,
+    home: &Path,
+    review: impl FnOnce(&Version) -> Result<Support, String>,
+    confirm: &dyn Fn(&Version, &str) -> bool,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    use crate::i18n::tr;
+
+    let project = source.project(&entry.project)?;
+    if project.kind != Kind::ResourcePack || project.source != SourceId::Modrinth {
+        return Err(tr("This project is no longer a Modrinth resource pack.").into());
+    }
+    let versions = source.versions(&project)?;
+    let version = pick(project.kind, &versions, true)
+        .ok_or_else(|| tr("This pack has no version to install for this selection.").to_string())?;
+    if Installed::load(home)
+        .find(entry.source, &entry.project)
+        .is_some_and(|current| current.version == version.id && !file_missing(home, current))
+    {
+        return Ok(Vec::new());
+    }
+    match review(version)? {
+        Support::No(reason) => return Err(reason),
+        Support::Partial(reason) if !confirm(version, &reason) => {
+            return Err(tr("Update canceled.").into());
+        }
+        _ => {}
+    }
+
+    // The UI can wait for an answer while another launcher changes the pack.
+    let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
+    let installed = Installed::load(home);
+    let still_installed = installed
+        .find(entry.source, &entry.project)
+        .is_some_and(|current| current.version == entry.version && !file_missing(home, current));
+    if !still_installed {
+        return Err(tr("The installed pack changed while this update was being checked.").into());
+    }
+    install_reviewed_resource_pack(source, &project, version, true, home, progress)
+}
+
 /// Installs `project` (and what it needs) into the game folder `home`. A project already
 /// installed is updated to the version chosen. `progress` gets a line per file and the fraction.
 pub fn install(

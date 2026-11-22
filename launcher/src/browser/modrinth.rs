@@ -204,8 +204,16 @@ pub fn resource_pack_support(
     project: &Project,
     version: &Version,
 ) -> Result<super::Support, String> {
+    version_pack_support(project.support(), version)
+}
+
+pub(super) fn resource_pack_dependencies(version: &Version) -> Result<super::Support, String> {
+    version_pack_support(super::Support::Works, version)
+}
+
+fn version_pack_support(base: super::Support, version: &Version) -> Result<super::Support, String> {
     let metadata = get(&format!("{API}/version/{}", encode(&version.id)))?;
-    pack_support(project.support(), &metadata, &get)
+    pack_support(base, &metadata, &get)
 }
 
 pub(super) fn pack_support(

@@ -43,6 +43,12 @@ pub(super) enum Event {
     Found(u64, usize, Result<Vec<Project>, String>),
     Progress(String, f32),
     Done(Result<String, String>, bool),
+    PackUpdateReview {
+        title: String,
+        reason: String,
+        reply: Sender<bool>,
+    },
+    UpdateApplied(PathBuf, (SourceId, String)),
     Updates(HashMap<(SourceId, String), String>),
     /// A Java mod's check: its jar read, or why it couldn't be.
     Checked((SourceId, String), Result<Box<Check>, String>),
@@ -63,6 +69,21 @@ pub(super) enum Checking {
     Running,
     Done(Box<Check>),
     Failed(String),
+}
+
+pub(super) enum InstallRequest {
+    Browse(Box<Project>),
+    Palette(Box<Project>),
+    Installed(SourceId, String),
+}
+
+impl InstallRequest {
+    pub(super) fn item(&self) -> (SourceId, &str) {
+        match self {
+            Self::Browse(p) | Self::Palette(p) => (p.source, &p.id),
+            Self::Installed(source, id) => (*source, id),
+        }
+    }
 }
 
 pub(super) struct Mods {
@@ -261,6 +282,25 @@ impl Mods {
         browse_source(self.kind, self.source, self.java.as_ref())
     }
 
+    fn install_kind(&self, request: &InstallRequest) -> Option<PackKind> {
+        match request {
+            InstallRequest::Browse(p) if p.kind == self.kind && p.source == self.source() => {
+                Some(p.kind)
+            }
+            InstallRequest::Palette(p)
+                if p.kind == PackKind::Mod && p.source == SourceId::Horizon =>
+            {
+                Some(p.kind)
+            }
+            InstallRequest::Installed(source, id) => self
+                .installed
+                .iter()
+                .find(|e| e.source == *source && e.project == *id)
+                .map(|e| e.kind),
+            _ => None,
+        }
+    }
+
     fn reset_browse_context(&mut self) {
         self.asked = false;
         self.everything = false;
@@ -384,7 +424,7 @@ impl Mods {
     }
 
     pub(super) fn needs_pack_review(&self, p: &Project) -> bool {
-        self.java.is_none() && p.kind == PackKind::ResourcePack && p.source == SourceId::Modrinth
+        reviews_resource_pack(p.kind, p.source, self.java.as_ref())
     }
 }
 
@@ -487,7 +527,11 @@ impl Launcher {
     }
 
     /// Called with the launcher's other work: what the background sent.
-    pub(super) fn mods_tick(&mut self) -> bool {
+    pub(super) fn mods_tick(
+        &mut self,
+        window: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut changed = false;
         let mut to_check = Vec::new();
         let mut loaded = Vec::new();
@@ -544,6 +588,35 @@ impl Launcher {
                     if modpack {
                         // The Modpacks page reads its list again.
                         self.packs_loaded = None;
+                    }
+                }
+                Event::PackUpdateReview {
+                    title,
+                    reason,
+                    reply,
+                } => {
+                    match cx.update_window(window, |_, window, cx| {
+                        window.prompt(
+                            gpui::PromptLevel::Warning,
+                            &title,
+                            Some(&reason),
+                            &[tr("Cancel"), tr("Update")],
+                            cx,
+                        )
+                    }) {
+                        Ok(answer) => cx
+                            .spawn(async move |_, _| {
+                                let _ = reply.send(matches!(answer.await, Ok(1)));
+                            })
+                            .detach(),
+                        Err(_) => {
+                            let _ = reply.send(false);
+                        }
+                    }
+                }
+                Event::UpdateApplied(home, key) => {
+                    if m.home() == home {
+                        m.updates.remove(&key);
                     }
                 }
                 Event::Updates(found) => m.updates = found,
@@ -851,49 +924,103 @@ impl Launcher {
 
     /// What Update all updates and what its button counts: each installed pack a newer version
     /// was found for, but not a Horizon mod whose file is gone now (its row offers Remove).
-    pub(super) fn mods_updatable(&self) -> Vec<(SourceId, String, String)> {
+    pub(super) fn mods_updatable(&self) -> Vec<&installed::Entry> {
         let home = self.mods.home();
-        let mut todo: Vec<(SourceId, String, String)> = (self.mods.installed.iter())
+        let mut todo: Vec<_> = self
+            .mods
+            .installed
+            .iter()
             .filter(|e| {
                 self.mods
                     .updates
                     .contains_key(&(e.source, e.project.clone()))
             })
             .filter(|e| self.mods.java.is_some() || !installed::file_missing(&home, e))
-            .map(|e| (e.source, e.project.clone(), e.title.clone()))
             .collect();
-        todo.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        todo.dedup_by(|a, b| a.source == b.source && a.project == b.project);
         todo
     }
 
     /// Updates every installed pack a newer version was found for, one after the other on a
     /// thread, each checked as an install is. One failing doesn't stop the others.
     pub(super) fn mods_update_all(&mut self) {
-        let todo = self.mods_updatable();
+        self.mods_load();
+        let todo = self.mods_updatable().into_iter().cloned().collect();
+        self.mods_update_entries(todo);
+    }
+
+    fn mods_update_entries(&mut self, todo: Vec<installed::Entry>) {
         if self.mods.busy.is_some() || todo.is_empty() {
             return;
         }
         self.mods.message = None;
-        self.mods.busy = Some(("all".into(), "Updating…".into(), 0.));
-        self.mods.updates.clear();
+        self.mods.busy = Some(("all".into(), tr("Updating…").into(), 0.));
         let tx = self.mods.tx.clone();
         let home = self.mods.home();
         let java = self.mods.java.clone();
+        let instance = self
+            .selected_instance()
+            .map_or_else(|| tr("Horizon").to_owned(), |i| i.name.clone());
         std::thread::spawn(move || {
             let count = todo.len();
             let (mut done, mut failed) = (Vec::new(), Vec::new());
-            for (i, (source_id, id, title)) in todo.into_iter().enumerate() {
+            for (i, entry) in todo.into_iter().enumerate() {
                 let step = |line: &str, f: f32| {
                     let overall = (i as f32 + f) / count as f32;
                     let _ = tx.send(Event::Progress(
-                        format!("{} of {count}: {line}", i + 1),
+                        trf(
+                            "{current} of {count}: {line}",
+                            &[
+                                ("current", &(i + 1).to_string()),
+                                ("count", &count.to_string()),
+                                ("line", line),
+                            ],
+                        ),
                         overall,
                     ));
                 };
-                let updated = browser::source(source_id)
-                    .ok_or_else(|| trf("{source} isn't set up.", &[("source", source_id.label())]))
+                let updated = browser::source(entry.source)
+                    .ok_or_else(|| {
+                        trf(
+                            "{source} isn't set up.",
+                            &[("source", entry.source.label())],
+                        )
+                    })
                     .and_then(|source| {
-                        let p = source.project(&id)?;
+                        if reviews_resource_pack(entry.kind, entry.source, java.as_ref()) {
+                            return installed::update_modrinth_resource_pack(
+                                &*source,
+                                &entry,
+                                &home,
+                                &|version, reason| {
+                                    let (reply, answer) = channel();
+                                    let title = trf(
+                                        "Update {pack} to {version} in {instance}?",
+                                        &[
+                                            ("pack", &entry.title),
+                                            ("version", &version.number),
+                                            ("instance", &instance),
+                                        ],
+                                    );
+                                    tx.send(Event::PackUpdateReview {
+                                        title,
+                                        reason: reason.to_owned(),
+                                        reply,
+                                    })
+                                    .is_ok()
+                                        && answer.recv().unwrap_or(false)
+                                },
+                                &step,
+                            );
+                        }
+                        let p = source.project(&entry.project)?;
+                        if p.kind != entry.kind || !can_install_in(p.kind, p.source, java.as_ref())
+                        {
+                            return Err(tr(
+                                "This pack cannot be installed in the selected instance.",
+                            )
+                            .into());
+                        }
                         match &java {
                             Some(target) => {
                                 java_instance::install(&*source, target, &p, &home, &step)
@@ -902,58 +1029,56 @@ impl Launcher {
                         }
                     });
                 match updated {
-                    Ok(entries) => done.extend(
-                        entries
-                            .into_iter()
-                            .filter(|e| e.project == id)
-                            .map(|e| format!("{} {}", e.title, e.number)),
-                    ),
-                    Err(e) => failed.push(format!("{title}: {e}")),
+                    Ok(entries) => {
+                        done.extend(
+                            entries
+                                .into_iter()
+                                .filter(|e| e.project == entry.project)
+                                .map(|e| format!("{} {}", e.title, e.number)),
+                        );
+                        let _ = tx.send(Event::UpdateApplied(
+                            home.clone(),
+                            (entry.source, entry.project),
+                        ));
+                    }
+                    Err(e) => failed.push(trf(
+                        "{pack}: {reason}",
+                        &[("pack", &entry.title), ("reason", &e)],
+                    )),
                 }
             }
             let updated = match done.is_empty() {
                 true => String::new(),
-                false => format!("Updated {}, checksums checked.", done.join(", ")),
+                false => trf(
+                    "Updated {packs}, checksums checked.",
+                    &[("packs", &done.join(", "))],
+                ),
             };
             let result = match failed.is_empty() {
+                true if updated.is_empty() => Ok(tr("Already up to date.").into()),
                 true => Ok(updated),
-                false => Err(format!("{updated} Not updated: {}", failed.join("; "))
-                    .trim()
-                    .to_string()),
+                false => Err(format!(
+                    "{updated}\n{}",
+                    trf("Not updated: {packs}", &[("packs", &failed.join("\n"))])
+                )
+                .trim()
+                .to_string()),
             };
             let _ = tx.send(Event::Done(result, false));
         });
     }
 
     /// Installs (or updates) a project on a thread: a pack into its folder, a modpack into
-    /// Modpacks. `known` is the project when the page has it; else it is asked for first.
-    pub(super) fn mods_install(&mut self, source: SourceId, id: String, known: Option<Project>) {
+    /// Modpacks.
+    pub(super) fn mods_install(&mut self, request: InstallRequest) {
         if self.mods.busy.is_some() {
             return;
         }
         self.mods_load();
-        let kind = match &known {
-            Some(p)
-                if p.source == source
-                    && p.id == id
-                    && p.kind == self.mods.kind
-                    && source == self.mods.source() =>
-            {
-                p.kind
-            }
-            Some(_) => return,
-            None => {
-                let Some(entry) = self
-                    .mods
-                    .installed
-                    .iter()
-                    .find(|e| e.source == source && e.project == id)
-                else {
-                    return;
-                };
-                entry.kind
-            }
+        let Some(kind) = self.mods.install_kind(&request) else {
+            return;
         };
+        let (source, id) = request.item();
         if !can_install_in(kind, source, self.mods.java.as_ref()) {
             self.mods.message = Some(Err(tr(
                 "This pack cannot be installed in the selected instance.",
@@ -961,8 +1086,25 @@ impl Launcher {
             .into()));
             return;
         }
+        if matches!(request, InstallRequest::Installed(..))
+            && reviews_resource_pack(kind, source, self.mods.java.as_ref())
+        {
+            if let Some(entry) = self
+                .mods
+                .installed
+                .iter()
+                .find(|e| e.source == source && e.project == id)
+            {
+                self.mods_update_entries(vec![entry.clone()]);
+            }
+            return;
+        }
+        let pack = match &request {
+            InstallRequest::Browse(p) if self.mods.needs_pack_review(p) => Some(p.as_ref()),
+            _ => None,
+        };
         let mut reviewed_version = None;
-        if let Some(p) = known.as_ref().filter(|p| self.mods.needs_pack_review(p)) {
+        if let Some(p) = pack {
             let open = self
                 .mods
                 .browse
@@ -984,14 +1126,19 @@ impl Launcher {
         // The first native mod: the trust notice, before anything is installed.
         let first_native = source == SourceId::Horizon
             && self.settings.native_mods_allowed_at.is_none()
-            && horizon::is_native_mod(&id);
+            && horizon::is_native_mod(id);
         if first_native {
-            self.pending_consent = Some(PendingConsent::Install(source, id, known));
+            self.pending_consent = Some(PendingConsent::Install(request));
             self.content_scroll
                 .handle
                 .set_offset(gpui::point(px(0.), px(0.)));
             return;
         }
+        let id = id.to_owned();
+        let known = match request {
+            InstallRequest::Browse(p) | InstallRequest::Palette(p) => Some(*p),
+            InstallRequest::Installed(..) => None,
+        };
         self.mods.message = None;
         self.mods.busy = Some((id.clone(), format!("Asking {}…", source.label()), 0.));
         self.mods.updates.remove(&(source, id.clone()));
@@ -1652,7 +1799,7 @@ impl Launcher {
                 } else {
                     let (source, id) = key.clone();
                     update = update.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.mods_install(source, id.clone(), None);
+                        this.mods_install(InstallRequest::Installed(source, id.clone()));
                         cx.notify();
                     }));
                 }
@@ -1676,7 +1823,10 @@ impl Launcher {
                     let id = e.project.clone();
                     recommended =
                         recommended.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.mods_install(SourceId::Horizon, id.clone(), None);
+                            this.mods_install(InstallRequest::Installed(
+                                SourceId::Horizon,
+                                id.clone(),
+                            ));
                             cx.notify();
                         }));
                 }
@@ -1959,7 +2109,7 @@ impl Launcher {
                 } else {
                     let p = p.clone();
                     install = install.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.mods_install(p.source, p.id.clone(), Some(p.clone()));
+                        this.mods_install(InstallRequest::Browse(Box::new(p.clone())));
                         cx.notify();
                     }));
                 }
@@ -2107,9 +2257,54 @@ fn can_install_in(kind: PackKind, source: SourceId, java: Option<&Target>) -> bo
     }
 }
 
+fn reviews_resource_pack(kind: PackKind, source: SourceId, java: Option<&Target>) -> bool {
+    java.is_none() && kind == PackKind::ResourcePack && source == SourceId::Modrinth
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project(kind: PackKind, source: SourceId) -> Project {
+        Project {
+            source,
+            id: "example".into(),
+            slug: "example".into(),
+            title: "Example".into(),
+            summary: String::new(),
+            author: String::new(),
+            downloads: 0,
+            page: String::new(),
+            icon: None,
+            license: String::new(),
+            kind,
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            blocked: None,
+        }
+    }
+
+    #[gpui::test]
+    fn palette_install_is_independent_of_the_active_pack_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            mods.set_kind(PackKind::ResourcePack);
+            let registry_mod = Box::new(project(PackKind::Mod, SourceId::Horizon));
+            let browse = InstallRequest::Browse(registry_mod.clone());
+            let palette = InstallRequest::Palette(registry_mod);
+            assert_eq!(mods.source(), SourceId::Modrinth);
+            assert_eq!(mods.install_kind(&browse), None);
+            let kind = mods.install_kind(&palette).unwrap();
+            let (source, _) = palette.item();
+            assert!(can_install_in(kind, source, None));
+
+            let java = Target {
+                minecraft: "1.21.1".into(),
+                loader: Some("fabric".into()),
+            };
+            assert!(!can_install_in(kind, source, Some(&java)));
+        });
+    }
 
     #[gpui::test]
     fn empty_results_after_switching_instances_drop_the_cached_card(cx: &mut gpui::TestAppContext) {
@@ -2118,22 +2313,8 @@ mod tests {
             mods.set_target(Some("horizon".into()), Some(PathBuf::from("horizon")), None);
             mods.set_kind(PackKind::Shader);
             mods.source = SourceId::Modrinth;
-            let project = Project {
-                source: SourceId::Modrinth,
-                id: "shader".into(),
-                slug: "shader".into(),
-                title: "Shader".into(),
-                summary: String::new(),
-                author: String::new(),
-                downloads: 0,
-                page: String::new(),
-                icon: None,
-                license: String::new(),
-                kind: PackKind::Shader,
-                game_versions: Vec::new(),
-                loaders: vec!["iris".into()],
-                blocked: None,
-            };
+            let mut project = project(PackKind::Shader, SourceId::Modrinth);
+            project.loaders.push("iris".into());
             mods.results.push(project);
             mods.searched = true;
             assert!(mods.picked_project().is_some());

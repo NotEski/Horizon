@@ -476,7 +476,7 @@ impl Launcher {
                 .when(can_install, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        this.mods_install(known.source, known.id.clone(), Some(known.clone()));
+                        this.mods_install(InstallRequest::Browse(Box::new(known.clone())));
                         cx.notify();
                     }))
                 })
@@ -672,7 +672,7 @@ impl Launcher {
             .when(busy.is_some(), |d| d.opacity(0.5))
             .when(busy.is_none(), |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods_install(known.source, known.id.clone(), Some(known.clone()));
+                    this.mods_install(InstallRequest::Browse(Box::new(known.clone())));
                     cx.notify();
                 }))
             })

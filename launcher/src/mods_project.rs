@@ -848,7 +848,9 @@ impl Launcher {
             } else {
                 let p = p.clone();
                 install = install.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods_install(p.source, p.id.clone(), Some(p.clone()));
+                    this.mods_install(crate::mods_page::InstallRequest::Browse(Box::new(
+                        p.clone(),
+                    )));
                     cx.notify();
                 }));
             }

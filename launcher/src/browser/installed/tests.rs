@@ -175,6 +175,68 @@ fn installs_with_dependencies_then_updates_and_removes() {
 }
 
 #[test]
+fn resource_pack_update_reviews_the_version_it_will_install() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut fake = Fake::default();
+    fake.add(project("pack", Kind::ResourcePack));
+    fake.release("pack", "1", &[], b"original", false);
+    let pack = fake.project("pack").unwrap();
+    let original = install(&fake, &pack, false, home, NONE).unwrap().remove(0);
+
+    let review = |version: &Version| {
+        let deps = match version.number.as_str() {
+            "2" => json!([{"dependency_type": "required", "project_id": "java-mod"}]),
+            "3" => json!([{"dependency_type": "optional", "project_id": "java-mod"}]),
+            "4" => json!([]),
+            other => panic!("unexpected version {other}"),
+        };
+        crate::browser::modrinth::pack_support(
+            Support::Works,
+            &json!({"dependencies": deps}),
+            &|_| Ok(json!({"project_type": "mod", "loaders": ["fabric"]})),
+        )
+    };
+    let no_prompt = |_: &Version, _: &str| panic!("this update must not ask");
+
+    fake.release("pack", "2", &["java-mod"], b"required", false);
+    let error =
+        update_resource_pack_with(&fake, &original, home, review, &no_prompt, NONE).unwrap_err();
+    assert!(error.contains("requires Java mods"), "{error}");
+    assert_eq!(fs::read(home.join(&original.file)).unwrap(), b"original");
+
+    fake.release("pack", "3", &[], b"optional", false);
+    let decline = |version: &Version, reason: &str| {
+        assert_eq!(version.number, "3");
+        assert!(reason.contains("optional Java mods"), "{reason}");
+        false
+    };
+    assert!(update_resource_pack_with(&fake, &original, home, review, &decline, NONE).is_err());
+    assert_eq!(fs::read(home.join(&original.file)).unwrap(), b"original");
+
+    let approve = |version: &Version, _: &str| {
+        assert_eq!(version.number, "3");
+        assert_eq!(fs::read(home.join(&original.file)).unwrap(), b"original");
+        fake.release("pack", "4", &[], b"plain", false);
+        true
+    };
+    let approved = update_resource_pack_with(&fake, &original, home, review, &approve, NONE)
+        .unwrap()
+        .remove(0);
+    assert_eq!(approved.number, "3");
+    assert_eq!(fs::read(home.join(&approved.file)).unwrap(), b"optional");
+    assert!(!home.join(&original.file).exists());
+
+    let latest = update_resource_pack_with(&fake, &approved, home, review, &no_prompt, NONE)
+        .unwrap()
+        .remove(0);
+    assert_eq!(latest.number, "4");
+    assert_eq!(fs::read(home.join(&latest.file)).unwrap(), b"plain");
+}
+
+#[test]
 fn nothing_is_installed_when_a_check_fails() {
     let home = home("refuse");
     let mut fake = Fake::default();
