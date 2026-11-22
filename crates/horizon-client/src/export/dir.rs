@@ -1,8 +1,10 @@
 use super::ExportSpec;
 use crate::file_id::valid_export_name;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(not(windows))]
+use cap_fs_ext::DirExt;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use serde::Serialize;
 use std::fmt;
 use std::fs::File;
@@ -85,84 +87,250 @@ impl ExportFolder {
     }
 
     pub fn create_new(&self, file: &str) -> io::Result<File> {
-        if !valid_export_name(file) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid export file name",
-            ));
-        }
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        self.dir
-            .open_with(file, &options)
-            .map(cap_std::fs::File::into_std)
+        create_new(&self.dir, file, &new_file_options())
     }
 
-    /// Keep a newly created file only if the operation that needs it succeeds.
-    pub(super) fn create_pending<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> io::Result<(PendingFile<'a>, File)> {
-        let file = self.create_new(name)?;
-        Ok((
-            PendingFile {
-                dir: &self.dir,
-                name,
-                keep: false,
-            },
-            file,
-        ))
+    pub(super) fn check_absent(&self, name: &str) -> io::Result<()> {
+        match self.dir.symlink_metadata(name) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn stage(&self) -> io::Result<Staging<'_>> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
+        let name = format!(".export-{:032x}.tmp", u128::from_ne_bytes(nonce));
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        self.dir.create_dir_with(&name, &builder)?;
+        let dir = open_staging_dir(&self.dir, &name)?;
+        Ok(Staging {
+            dir: Some(dir),
+            export: &self.dir,
+        })
     }
 
     /// Record the final result once, including partial output from a stopped or failed export.
     pub fn write_manifest(&self, manifest: &ExportManifest<'_>) -> io::Result<()> {
-        let mut json = serde_json::to_vec_pretty(manifest)?;
-        json.push(b'\n');
-        let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
-        let name = format!(".export-{:016x}.tmp", u64::from_ne_bytes(nonce));
-        let (_pending, mut file) = self.create_pending(&name)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        // Publishing via a hard link fails if export.json already exists.
-        self.dir.hard_link(&name, &self.dir, "export.json")
+        let staging = self.stage()?;
+        let mut pending = staging.create_new("export.json")?;
+        serde_json::to_writer_pretty(&mut pending.file, manifest)?;
+        pending.file.write_all(b"\n")?;
+        pending.file.sync_all()?;
+        pending.publish()
     }
 }
 
-pub(super) struct PendingFile<'a> {
-    dir: &'a Dir,
-    name: &'a str,
-    keep: bool,
+pub(super) struct Staging<'a> {
+    dir: Option<Dir>,
+    export: &'a Dir,
 }
 
-impl PendingFile<'_> {
-    pub(super) fn keep(mut self) {
-        self.keep = true;
+impl Staging<'_> {
+    pub(super) fn create_new<'a>(&'a self, name: &'a str) -> io::Result<StagedFile<'a>> {
+        let dir = self.dir.as_ref().expect("staging owns its directory");
+        let options = new_file_options();
+        #[cfg(unix)]
+        let options = {
+            use cap_std::fs::OpenOptionsExt as _;
+            let mut options = options;
+            options.mode(0o600);
+            options
+        };
+        #[cfg(windows)]
+        let options = {
+            let mut options = options;
+            use cap_std::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Foundation::GENERIC_WRITE;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ};
+            // The encoder uses a duplicate of this handle. Deny independent
+            // writers and renames until the staged file is published.
+            options
+                .access_mode(GENERIC_WRITE | DELETE)
+                .share_mode(FILE_SHARE_READ);
+            options
+        };
+        let file = create_new(dir, name, &options)?;
+        let staged = StagedFile {
+            #[cfg(not(windows))]
+            staging: dir,
+            export: self.export,
+            file,
+            name,
+            published: false,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = staged.file.metadata()?;
+            check_private_writes(metadata.uid(), metadata.mode())?;
+        }
+        Ok(staged)
     }
 }
 
-impl Drop for PendingFile<'_> {
+impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        if !self.keep {
-            let _ = self.dir.remove_file(self.name);
+        let Some(dir) = self.dir.take() else { return };
+        #[cfg(windows)]
+        let _ = horizon_threads::file_publish::delete_on_close(&dir);
+        #[cfg(not(windows))]
+        let _ = dir.remove_open_dir();
+    }
+}
+
+pub(super) struct StagedFile<'a> {
+    #[cfg(not(windows))]
+    staging: &'a Dir,
+    export: &'a Dir,
+    pub(super) file: File,
+    name: &'a str,
+    published: bool,
+}
+
+impl StagedFile<'_> {
+    pub(super) fn publish(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            horizon_threads::file_publish::rename_new(
+                self.file.as_handle(),
+                self.export.as_handle(),
+                self.name,
+            )?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+            use rustix::io::Errno;
+            match renameat_with(
+                self.staging,
+                self.name,
+                self.export,
+                self.name,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "export filesystem does not support atomic no-replace rename",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        )))]
+        return Err(io::ErrorKind::Unsupported.into());
+
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            #[cfg(windows)]
+            let _ = horizon_threads::file_publish::delete_on_close(&self.file);
+            #[cfg(not(windows))]
+            let _ = self.staging.remove_file(self.name);
         }
     }
 }
 
-fn open_directory(parent: &Dir, name: impl AsRef<Path>) -> io::Result<Dir> {
-    let dir = parent.open_dir_nofollow(name)?;
-    #[cfg(windows)]
-    if crate::file_id::reparse_point(&dir.try_clone()?.into_std_file().metadata()?) {
+fn new_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    options
+}
+
+fn create_new(dir: &Dir, name: &str, options: &OpenOptions) -> io::Result<File> {
+    if !valid_export_name(name) {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "export directory is a reparse point",
+            io::ErrorKind::InvalidInput,
+            "invalid export file name",
         ));
     }
+    dir.open_with(name, options)
+        .map(cap_std::fs::File::into_std)
+}
+
+#[cfg(not(windows))]
+fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
+    parent.open_dir_nofollow(name)
+}
+
+#[cfg(unix)]
+fn open_staging_dir(parent: &Dir, name: &str) -> io::Result<Dir> {
+    use cap_std::fs::MetadataExt as _;
+
+    let dir = open_directory(parent, name)?;
+    let metadata = dir.dir_metadata()?;
+    // A filesystem may synthesize modes. Require ownership and exclusive write
+    // access so other users cannot swap a staged name before publication.
+    check_private_writes(metadata.uid(), metadata.mode())?;
     Ok(dir)
+}
+
+#[cfg(unix)]
+fn check_private_writes(uid: u32, mode: u32) -> io::Result<()> {
+    if uid != rustix::process::geteuid().as_raw() || mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "export staging must be writable only by the player",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
+    open_windows_dir(parent, name, 0)
+}
+
+#[cfg(windows)]
+fn open_staging_dir(parent: &Dir, name: &str) -> io::Result<Dir> {
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    open_windows_dir(parent, name, DELETE)
+}
+
+#[cfg(windows)]
+fn open_windows_dir(parent: &Dir, name: &str, extra_access: u32) -> io::Result<Dir> {
+    use cap_std::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .access_mode(GENERIC_READ | FILE_TRAVERSE | extra_access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    let file = parent.open_with(name, &options)?.into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || crate::file_id::reparse_point(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "export directory is not a plain directory",
+        ));
+    }
+    Ok(Dir::from_std_file(file))
 }
 
 #[cfg(test)]
@@ -229,6 +397,28 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), folder.path()).unwrap();
         folder.create_new("frame_000000.png").unwrap();
         assert!(exports.join("moved/frame_000000.png").is_file());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_publication_follows_the_open_export_directory() {
+        let game = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let folder = ExportFolder::create(game.path(), "take").unwrap();
+        let staging = folder.stage().unwrap();
+        let mut output = staging.create_new("video.mp4").unwrap();
+        output.file.write_all(b"video").unwrap();
+
+        let moved = folder.path().with_file_name("moved");
+        fs::rename(folder.path(), &moved).unwrap();
+        std::os::unix::fs::symlink(outside.path(), folder.path()).unwrap();
+        output.publish().unwrap();
+        drop(output);
+        drop(staging);
+
+        assert_eq!(fs::read(moved.join("video.mp4")).unwrap(), b"video");
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 1);
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 

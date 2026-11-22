@@ -79,8 +79,11 @@ impl EncoderPipe {
         timeout: Duration,
     ) -> io::Result<Self> {
         let video_name = format!("video.{}", config.container);
-        let (video_file, output) = folder.create_pending(&video_name)?;
-        let (log_file, log) = folder.create_pending("encoder.log")?;
+        folder.check_absent("encoder.log")?;
+        folder.check_absent(&video_name)?;
+        let staging = folder.stage()?;
+        let mut log = staging.create_new("encoder.log")?;
+        let mut output = staging.create_new(&video_name)?;
         let muxer = match config.container {
             "mkv" => "matroska",
             other => other,
@@ -97,11 +100,13 @@ impl EncoderPipe {
             .args(&config.args)
             .args(["-f", muxer, "fd:"])
             .stdin(Stdio::piped())
-            .stdout(output)
-            .stderr(log);
+            .stdout(output.file.try_clone()?)
+            .stderr(log.file.try_clone()?);
         let (child, stdin) = EncoderChild::spawn(command, timeout)?;
-        video_file.keep();
-        log_file.keep();
+        // Keep failures confined to staging. If publication races an existing
+        // destination, leave any log already published in place.
+        log.publish()?;
+        output.publish()?;
         Ok(Self {
             stdin: Some(stdin),
             child: Some(child),

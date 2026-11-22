@@ -9,6 +9,8 @@ pub mod allocator_stats;
 #[cfg(target_os = "windows")]
 pub mod boot_paint;
 pub mod callgrind;
+#[cfg(windows)]
+pub mod file_publish;
 pub mod heap_census;
 #[cfg(target_os = "linux")]
 pub mod heap_sample;

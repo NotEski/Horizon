@@ -55,22 +55,33 @@ impl EncoderConfig {
     }
 
     pub(super) fn validate_output_args(&self) -> io::Result<()> {
-        let has_faststart = |flags: &str| {
-            flags
-                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .any(|flag| flag == "faststart")
-        };
-        if matches!(self.container, "mp4" | "mov")
-            && (self
-                .args
-                .windows(2)
-                .any(|pair| pair[0] == "-movflags" && has_faststart(&pair[1]))
-                || self
-                    .args
-                    .iter()
-                    .filter_map(|arg| arg.strip_prefix("-movflags="))
-                    .any(has_faststart))
-        {
+        if !matches!(self.container, "mp4" | "mov") {
+            return Ok(());
+        }
+        let movflags = self.args.iter().enumerate().filter_map(|(index, arg)| {
+            if arg == "-movflags" {
+                self.args.get(index + 1).map(String::as_str)
+            } else {
+                arg.strip_prefix("-movflags=")
+            }
+        });
+        // FFmpeg replaces a previous option with an unsigned value and appends
+        // values that start with + or -. Only the final assignment and its
+        // following modifiers reach the muxer.
+        let flags: Vec<_> = movflags.collect();
+        let start = flags
+            .iter()
+            .rposition(|value| !value.starts_with(['+', '-']))
+            .unwrap_or(0);
+        let faststart = flags[start..].iter().try_fold(false, |enabled, flags| {
+            apply_movflags(enabled, flags).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "use named MOV flags or literal masks without +faststart when exporting MP4 or MOV",
+                )
+            })
+        })?;
+        if faststart {
             // Faststart reopens the output for reading, and bare fd: reads stdin.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -149,6 +160,70 @@ impl EncoderConfig {
     }
 }
 
+fn apply_movflags(mut faststart: bool, mut value: &str) -> Option<bool> {
+    loop {
+        let operation = value.as_bytes().first().copied()?;
+        if matches!(operation, b'+' | b'-') {
+            value = &value[1..];
+        }
+        let end = value.find(['+', '-']).unwrap_or(value.len());
+        let bit = movflag_faststart(value[..end].trim())?;
+        faststart = match operation {
+            b'+' => faststart || bit,
+            b'-' => faststart && !bit,
+            _ => bit,
+        };
+        if end == value.len() {
+            return Some(faststart);
+        }
+        value = &value[end..];
+    }
+}
+
+fn movflag_faststart(value: &str) -> Option<bool> {
+    const FASTSTART: u32 = 1 << 7;
+    match value {
+        "faststart" | "all" | "max" => Some(true),
+        "default"
+        | "none"
+        | "min"
+        | "cmaf"
+        | "dash"
+        | "default_base_moof"
+        | "delay_moov"
+        | "disable_chpl"
+        | "empty_moov"
+        | "frag_custom"
+        | "frag_discont"
+        | "frag_every_frame"
+        | "frag_keyframe"
+        | "global_sidx"
+        | "hybrid_fragmented"
+        | "isml"
+        | "negative_cts_offsets"
+        | "omit_tfhd_offset"
+        | "prefer_icc"
+        | "rtphint"
+        | "separate_moof"
+        | "skip_sidx"
+        | "skip_trailer"
+        | "use_metadata_tags"
+        | "write_colr"
+        | "write_gama" => Some(false),
+        literal => {
+            let mask = match literal
+                .strip_prefix("0x")
+                .or_else(|| literal.strip_prefix("0X"))
+            {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => literal.parse::<u32>(),
+            }
+            .ok()?;
+            Some(mask & FASTSTART != 0)
+        }
+    }
+}
+
 fn supports_fd_output(protocols: &str) -> bool {
     protocols
         .lines()
@@ -211,23 +286,40 @@ fn rejects_faststart_for_mp4_and_mov_outputs() {
     };
     for container in ["mp4", "mov"] {
         config.container = container;
-        for flags in [
-            "faststart",
-            "+faststart",
-            "frag_keyframe+faststart",
-            "+faststart+empty_moov",
-            "(faststart)",
-            "faststart*1",
+        for (args, valid) in [
+            (&["-movflags", "faststart"][..], false),
+            (&["-movflags", "+faststart"][..], false),
+            (&["-movflags", "+faststart-frag_keyframe"][..], false),
+            (&["-movflags", "frag_keyframe+faststart"][..], false),
+            (&["-movflags", "128"][..], false),
+            (&["-movflags", "0x80"][..], false),
+            (&["-movflags", "all"][..], false),
+            (&["-movflags", "64*2"][..], false),
+            (&["-movflags", "(faststart)"][..], false),
+            (&["-movflags", "faststart*1"][..], false),
+            (&["-movflags=frag_keyframe+faststart"][..], false),
+            (&["-movflags", "-faststart"][..], true),
+            (&["-movflags", "0x84-128"][..], true),
+            (&["-movflags", "+frag_keyframe+empty_moov"][..], true),
+            (
+                &["-movflags", "+faststart", "-movflags", "-faststart"][..],
+                true,
+            ),
+            (&["-movflags", "+faststart", "-movflags", "0"][..], true),
+            (
+                &["-movflags", "+faststart", "-movflags", "+use_metadata_tags"][..],
+                false,
+            ),
+            (&["-movflags", "0", "-movflags", "128"][..], false),
         ] {
-            config.args = vec!["-movflags".into(), flags.into()];
-            let error = config.validate_output_args().unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains("remove +faststart"));
+            config.args = args.iter().map(|&arg| arg.to_owned()).collect();
+            let result = config.validate_output_args();
+            assert_eq!(result.is_ok(), valid, "{args:?}: {result:?}");
+            if let Err(error) = result {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("+faststart"));
+            }
         }
-        config.args = vec!["-movflags=frag_keyframe+faststart".into()];
-        assert!(config.validate_output_args().is_err());
-        config.args = vec!["-movflags".into(), "+frag_keyframe+empty_moov".into()];
-        assert!(config.validate_output_args().is_ok());
     }
     config.container = "mkv";
     config.args = vec!["-movflags".into(), "+faststart".into()];
