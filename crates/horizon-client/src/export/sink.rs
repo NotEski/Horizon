@@ -1,5 +1,6 @@
 use super::process::EncoderChild;
 use super::{EncoderConfig, ExportFolder};
+use crate::gfx::FRAME_EXPORT_STALL_TIMEOUT;
 use std::io::{self, BufWriter, Write as _};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -61,7 +62,7 @@ impl EncoderPipe {
         size: [u32; 2],
         fps: (u32, u32),
     ) -> io::Result<Self> {
-        Self::spawn_with_timeout(folder, config, size, fps, Duration::from_secs(60))
+        Self::spawn_with_timeout(folder, config, size, fps, FRAME_EXPORT_STALL_TIMEOUT)
     }
 
     fn spawn_with_timeout(

@@ -267,7 +267,7 @@ impl Game<'_> {
         if self.error.is_none() && self.safe_start_proof.exit() {
             horizon_client::gfx::safe_start::clear(&Self::options_path());
         }
-        self.end_export("stopped", None);
+        self.cancel_export_on_quit();
         self.end_screenshot_sequence(Err("cancelled: the game is closing".into()));
         self.pad_close_output();
         if let Err(e) = self.save_for_exit() {
@@ -298,6 +298,7 @@ impl Game<'_> {
                 return;
             }
         }
+        self.poll_export();
         if self.pending_save.is_some() {
             match self.poll_closing_save() {
                 Ok(true) => event_loop.exit(),
@@ -347,7 +348,6 @@ impl Game<'_> {
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
         self.settle_after_run(event_loop);
         self.pause_if_inactive();
-        self.poll_export();
         if let Some(limit) = self.options.time_limit()
             && self.started.elapsed() > limit
         {

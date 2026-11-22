@@ -196,6 +196,7 @@ pub(super) struct Session {
     frame_elapsed: Duration,
     replay: Option<ReplayTime>,
     pending: Option<u32>,
+    draining: Option<&'static str>,
     submitted: u32,
     folder: Arc<ExportFolder>,
     gpu: String,
@@ -211,6 +212,7 @@ struct ReplayTime {
     /// Recording positions share the export clock's integer nanoseconds.
     cursor_ns: u64,
     pre_roll: bool,
+    initial_tick_phase: bool,
     partial: f32,
 }
 
@@ -249,18 +251,31 @@ impl Session {
         self.replay.as_ref().map(|r| f64::from(r.partial))
     }
 
-    fn manifest(&self, state: &str) -> std::io::Result<()> {
+    fn manifest(&self, state: &str, frames_written: u32) -> std::io::Result<()> {
         self.folder.write_manifest(&ExportManifest {
             spec: &self.spec,
             state,
-            frames_written: self.progress.frames(),
+            frames_written,
             build: horizon_core::release::VERSION,
             gpu: &self.gpu,
         })
     }
 
+    fn writer_finished(&self) -> bool {
+        self.writer.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn cancel_output(&mut self) {
+        self.progress.cancel();
+        if let Some(cancel) = self.cancel_encoder.take() {
+            cancel();
+        }
+    }
+
     fn finish(&mut self, mut state: &str, mut error: Option<String>) -> Value {
-        if let Some(writer) = self.writer.take() {
+        // An abort can leave a sink inside a blocking write. Its worker still
+        // owns cleanup, and must not hold up the game or its closing save.
+        if let Some(writer) = self.writer.take().filter(JoinHandle::is_finished) {
             match writer.join() {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
@@ -274,11 +289,13 @@ impl Session {
         if error.is_some() {
             state = "failed";
         }
-        if let Err(e) = self.manifest(state) {
+        let frames_written = self.progress.frames();
+        if let Err(e) = self.manifest(state, frames_written) {
             state = "failed";
             error.get_or_insert_with(|| e.to_string());
         }
         let mut value = self.status(state);
+        value["frames_written"] = json!(frames_written);
         if let Some(error) = error {
             value["ok"] = json!(false);
             value["error"] = json!(error);
@@ -288,7 +305,7 @@ impl Session {
 
     fn status(&self, state: &str) -> Value {
         json!({
-            "ok": true, "active": state == "running", "state": state,
+            "ok": true, "active": matches!(state, "running" | "draining"), "state": state,
             "path": self.folder.path(), "frames_written": self.progress.frames(),
             "frames_submitted": self.submitted, "frames": self.spec.frames,
             "held": self.requests.held(), "queued": self.requests.remaining,
@@ -300,11 +317,15 @@ impl Session {
 impl Game<'_> {
     pub(super) fn export_gate(&mut self, words: &[&str]) -> Result<()> {
         if words.first() == Some(&"quit") {
-            self.end_export("stopped", None);
+            self.cancel_export_on_quit();
         }
-        self.export
-            .as_ref()
-            .map_or(Ok(()), |s| s.requests.check_command(words))
+        match &self.export {
+            Some(session) if session.draining.is_some() && !allowed_while_running(words) => {
+                Err("export output is draining".into())
+            }
+            Some(session) => session.requests.check_command(words),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn frame_export_command(&mut self, words: &[&str]) -> Result<Value> {
@@ -312,18 +333,31 @@ impl Game<'_> {
             ["start", args @ ..] => self.start_export(parse_start(args)?),
             ["step", n] => {
                 let session = self.export.as_mut().ok_or("no active export")?;
+                if session.draining.is_some() {
+                    return Err("export output is draining".into());
+                }
                 session.requests.add(n.parse()?)?;
                 Ok(session.status("running"))
             }
-            ["stop"] => Ok(self.end_export("stopped", None)),
-            ["status"] => Ok(self
-                .export
-                .as_ref()
-                .map_or_else(idle, |s| s.status("running"))),
+            ["stop"] => {
+                self.begin_export_drain("stopped");
+                Ok(self.export_status())
+            }
+            ["status"] => Ok(self.export_status()),
             _ => Err(
                 "usage: export start NAME --size WxH --fps N[/D] | step N | stop | status".into(),
             ),
         }
+    }
+
+    fn export_status(&self) -> Value {
+        self.export.as_ref().map_or_else(idle, |s| {
+            s.status(if s.draining.is_some() {
+                "draining"
+            } else {
+                "running"
+            })
+        })
     }
 
     fn start_export(&mut self, start: Start) -> Result<Value> {
@@ -363,12 +397,9 @@ impl Game<'_> {
             generation: self.replay.generation,
             cursor_ns: (driver.position_ms_f64() * NS_PER_MS as f64).round() as u64,
             pre_roll: self.replay.standalone,
+            initial_tick_phase: true,
             partial: (self.replay.virtual_tick_ms / 50.0).clamp(0.0, 1.0),
         });
-        let mut clock = clock;
-        if let Some(replay) = &replay {
-            clock.set_tick_phase((f64::from(replay.partial) * self.export_tick_ns() as f64) as u64);
-        }
         let server_clock = replay.is_none()
             && self
                 .integrated
@@ -387,6 +418,7 @@ impl Game<'_> {
             frame_elapsed: Duration::ZERO,
             replay,
             pending: None,
+            draining: None,
             submitted: 0,
             folder,
             gpu,
@@ -433,14 +465,14 @@ impl Game<'_> {
         }
         self.export = Some(session);
         if let Err(error) = setup {
-            self.end_export("failed", Some(error.to_string()));
+            self.abort_export(Some(error.to_string()));
             return Err(error);
         }
         if server_clock && let Some(server) = &self.integrated {
             server.export_clock(true);
             if server.call(|_| ()).is_none() {
                 let error = "could not acquire the integrated server's export clock";
-                self.end_export("failed", Some(error.into()));
+                self.abort_export(Some(error.into()));
                 return Err(error.into());
             }
         }
@@ -448,57 +480,87 @@ impl Game<'_> {
         Ok(response)
     }
 
-    pub(super) fn end_export(&mut self, state: &str, mut error: Option<String>) -> Value {
-        let Some(mut session) = self.export.take() else {
-            return idle();
+    pub(super) fn begin_export_drain(&mut self, state: &'static str) {
+        if let Some(session) = &mut self.export
+            && session.draining.is_none()
+        {
+            session.draining = Some(state);
+            session.pending = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.begin_finish_frame_export();
+            }
+        }
+    }
+
+    pub(super) fn cancel_export_on_quit(&mut self) {
+        if self.export.is_some() {
+            self.abort_export(Some("export cancelled because the game is closing".into()));
+        }
+    }
+
+    pub(super) fn abort_export(&mut self, mut error: Option<String>) {
+        let Some(session) = &mut self.export else {
+            return;
         };
+        session.cancel_output();
+        if let Some(renderer) = &mut self.renderer
+            && let Err(e) = renderer.abort_frame_export()
+        {
+            error.get_or_insert_with(|| e.to_string());
+        }
+        self.finish_export(
+            "failed",
+            Some(error.unwrap_or_else(|| "export readback stopped".into())),
+        );
+    }
+
+    fn finish_export(&mut self, state: &str, error: Option<String>) {
+        let mut session = self.export.take().expect("active export");
         self.ui.hide_gui = session.previous_hide_gui;
         if session.server_clock
             && let Some(server) = &self.integrated
         {
             server.export_clock(false);
         }
-        let abort = state == "failed" || error.is_some();
-        if abort && let Some(cancel) = session.cancel_encoder.take() {
-            cancel();
-        }
-        if let Some(renderer) = &mut self.renderer {
-            let outcome = if abort {
-                renderer.abort_frame_export()
-            } else {
-                renderer.end_frame_export()
-            };
-            if let Err(e) = outcome {
-                error.get_or_insert_with(|| e.to_string());
-            }
-        }
-        let value = session.finish(state, error);
+        let mut event = session.finish(state, error);
         self.resume_flight_clock();
         self.replay.last_tick = Some(Instant::now());
         self.previous = Instant::now();
         if !thread::panicking() {
             self.notify_window_resize();
         }
-        let mut event = value.clone();
         event["event"] = json!("export");
         self.events.note(self.ticks, event);
-        value
     }
 
     pub(super) fn export_held(&self) -> bool {
-        self.export.as_ref().is_some_and(|s| s.requests.held())
+        self.export
+            .as_ref()
+            .is_some_and(|s| s.requests.held() || s.draining.is_some())
     }
 
-    /// Check output failures even while a capture is waiting for a step.
     pub(super) fn poll_export(&mut self) {
-        if let Some(error) = self.export.as_ref().and_then(|s| s.progress.error()) {
-            self.end_export("failed", Some(error.to_string()));
+        let Some(session) = &self.export else {
+            return;
+        };
+        if let Some(error) = session.progress.error() {
+            self.abort_export(Some(error.to_string()));
+        } else if let Some(state) = session.draining {
+            match self
+                .renderer
+                .as_mut()
+                .map_or(Ok(true), |r| r.poll_finish_frame_export())
+            {
+                Ok(true) if session.writer_finished() => self.finish_export(state, None),
+                Ok(_) => {}
+                Err(error) => self.abort_export(Some(error.to_string())),
+            }
         } else if self
             .renderer
             .as_ref()
             .is_some_and(|r| r.frame_export_failed())
         {
-            self.end_export("failed", None);
+            self.abort_export(None);
         }
     }
 
@@ -533,48 +595,49 @@ impl Game<'_> {
     }
 
     pub(super) fn export_begin_frame(&mut self) -> Result<Option<FrameStep>> {
-        if self
-            .export
-            .as_ref()
-            .is_none_or(|s| s.requests.held() || s.pending.is_some())
-        {
+        if self.export_held() || self.export.as_ref().is_none_or(|s| s.pending.is_some()) {
             return Ok(None);
         }
 
-        let tick_ns = self.export_tick_ns();
         if let Some(replay) = self.export.as_mut().unwrap().replay.as_mut()
             && std::mem::take(&mut replay.pre_roll)
         {
             let pos = replay.cursor_ns / NS_PER_MS;
             replay.cursor_ns = pos * NS_PER_MS;
+            replay.initial_tick_phase = false;
+            let tick_ns = self.export_tick_ns();
             self.pre_roll_export(pos as u32)?;
+            if self.export_held() {
+                return Ok(None);
+            }
             self.export
                 .as_mut()
                 .ok_or("the replay closed")?
                 .clock
                 .set_tick_phase(pos * NS_PER_MS % tick_ns);
         }
-        if !self.export_ready()? {
-            return Ok(None);
-        }
-        let index = self.export.as_ref().ok_or("no frame export")?.submitted;
-        index.checked_add(1).ok_or("export frame index overflow")?;
-        if !self
-            .renderer
-            .as_mut()
-            .ok_or("no renderer")?
-            .try_arm_export_frame(index)?
-        {
-            return Ok(None);
-        }
-        let step = self.next_export_step()?;
-        self.export.as_mut().unwrap().begin_capture();
-        Ok(Some(step))
+        let ready = self.export_ready()?;
+        capture_when_ready(
+            ready,
+            self,
+            |game| {
+                let index = game.export.as_ref().ok_or("no frame export")?.submitted;
+                index.checked_add(1).ok_or("export frame index overflow")?;
+                game.renderer
+                    .as_mut()
+                    .ok_or("no renderer")?
+                    .try_arm_export_frame(index)
+            },
+            |game| {
+                let step = game.next_export_step()?;
+                game.export.as_mut().unwrap().begin_capture();
+                Ok(step)
+            },
+        )
     }
 
     fn next_export_step(&mut self) -> Result<FrameStep> {
-        let tick_ns = self.export_tick_ns();
-        let session = self.export.as_mut().ok_or("no frame export")?;
+        let session = self.export.as_ref().ok_or("no frame export")?;
         let speed = match &session.replay {
             Some(replay) if replay.generation == self.replay.generation => {
                 let driver = self.replay.export_driver().ok_or("the replay closed")?;
@@ -588,6 +651,15 @@ impl Game<'_> {
             None if self.replay.playing() => return Err("a replay opened during export".into()),
             None => 1.0,
         };
+        let tick_ns = self.export_tick_ns();
+        let session = self.export.as_mut().unwrap();
+        if let Some(replay) = &mut session.replay
+            && std::mem::take(&mut replay.initial_tick_phase)
+        {
+            session
+                .clock
+                .set_tick_phase((f64::from(replay.partial) * tick_ns as f64) as u64);
+        }
         Ok(session
             .clock
             .step((speed * 1_000_000.0).round() as u32, tick_ns)?)
@@ -644,9 +716,14 @@ impl Game<'_> {
                 .ok_or("the replay closed")?
                 .duration_ms(),
         ) * NS_PER_MS;
-        let finish = drive_replay_frame(step, start, end, |time| match time {
-            ReplayFrameTime::Tick(ns) => self.export_replay_tick(ns, event_loop),
-            ReplayFrameTime::End(ns) => self.export_replay_to(recording_ms(ns)),
+        let finish = drive_replay_frame(step, start, end, |time| {
+            if self.export.as_ref().is_some_and(|s| s.draining.is_some()) {
+                return Ok(());
+            }
+            match time {
+                ReplayFrameTime::Tick(ns) => self.export_replay_tick(ns, event_loop),
+                ReplayFrameTime::End(ns) => self.export_replay_to(recording_ms(ns)),
+            }
         })?;
         self.report_export_replay(step.partial);
         Ok(finish)
@@ -698,10 +775,10 @@ impl Game<'_> {
         // A portal sends Respawn before it knows where the player will land.
         // Advance through the recorded loading interval without consuming a capture.
         let cursor = replay.cursor_ns;
-        let step = self.next_export_step()?;
         if self.replay.driver.as_ref().is_some_and(|r| r.is_finished()) {
-            self.end_export("finished", None);
+            self.begin_export_drain("finished");
         } else {
+            let step = self.next_export_step()?;
             self.clock.advance_set(step.sim, step.ticks, step.partial);
             self.apply_export_replay_step(&step, cursor, None)?;
         }
@@ -709,6 +786,9 @@ impl Game<'_> {
     }
 
     pub(super) fn export_draw(&mut self) -> bool {
+        if self.export.as_ref().is_some_and(|s| s.draining.is_some()) {
+            return false;
+        }
         let draw = (|| -> Result<bool> {
             let pending = self.export.as_ref().and_then(|s| s.pending);
             let renderer = self.renderer.as_mut().ok_or("no renderer")?;
@@ -745,7 +825,7 @@ impl Game<'_> {
                 let replay_ended = session.replay.is_some()
                     && self.replay.driver.as_ref().is_some_and(|r| r.is_finished());
                 if limit || replay_ended {
-                    self.end_export("finished", None);
+                    self.begin_export_drain("finished");
                 }
             } else {
                 return Err("renderer refused an armed export frame".into());
@@ -755,7 +835,7 @@ impl Game<'_> {
         match draw {
             Ok(drawn) => drawn,
             Err(error) => {
-                self.end_export("failed", Some(error.to_string()));
+                self.abort_export(Some(error.to_string()));
                 false
             }
         }
@@ -765,9 +845,21 @@ impl Game<'_> {
 impl Drop for Game<'_> {
     fn drop(&mut self) {
         if self.export.is_some() {
-            self.end_export("failed", Some("game dropped during export".into()));
+            self.abort_export(Some("game dropped during export".into()));
         }
     }
+}
+
+fn capture_when_ready<T>(
+    ready: bool,
+    state: &mut T,
+    reserve: impl FnOnce(&mut T) -> Result<bool>,
+    advance: impl FnOnce(&mut T) -> Result<FrameStep>,
+) -> Result<Option<FrameStep>> {
+    if ready && reserve(state)? {
+        return advance(state).map(Some);
+    }
+    Ok(None)
 }
 
 fn recording_ms(ns: u64) -> f64 {
@@ -985,16 +1077,44 @@ mod tests {
     }
 
     #[test]
-    fn stopping_flushes_queued_frames_and_writes_the_final_status() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = Arc::new(ExportFolder::create(root.path(), "take").unwrap());
+    fn the_tick_target_is_sampled_only_after_settle_and_slot_reservation() {
+        let mut state = (ExportClock::new((24, 1)).unwrap(), 0);
+        for (ready, slot, expected_calls) in [
+            (false, false, 0),
+            (false, true, 0),
+            (true, false, 0),
+            (true, true, 1),
+            (true, false, 1),
+            (true, true, 2),
+        ] {
+            let step = capture_when_ready(
+                ready,
+                &mut state,
+                |_| {
+                    assert!(ready, "reserving a slot before settling");
+                    Ok(slot)
+                },
+                |(clock, samples)| {
+                    *samples += 1;
+                    Ok(clock.step(1_000_000, 50_000_000)?)
+                },
+            )
+            .unwrap();
+            assert_eq!(state.1, expected_calls);
+            if ready && slot {
+                assert_eq!(step.unwrap().index, expected_calls - 1);
+            } else {
+                assert!(step.is_none());
+            }
+        }
+    }
+
+    fn test_session(root: &std::path::Path) -> Session {
+        let folder = Arc::new(ExportFolder::create(root, "take").unwrap());
         let spec = parse_start(&["take", "--size", "16x16", "--fps", "30"])
             .unwrap()
             .spec;
-        let writer = Writer::png(Arc::clone(&folder), 1).unwrap();
-        let progress = writer.progress();
-        writer.write(0, spec.size, vec![19; 16 * 16 * 3]).unwrap();
-        let mut session = Session {
+        Session {
             clock: ExportClock::new(spec.fps).unwrap(),
             spec,
             requests: Requests::default(),
@@ -1004,17 +1124,65 @@ mod tests {
             frame_elapsed: Duration::ZERO,
             replay: None,
             pending: None,
-            submitted: 1,
+            draining: None,
+            submitted: 0,
             folder,
             gpu: "fixture".into(),
             previous_hide_gui: false,
             server_clock: false,
-            writer: Some(thread::spawn(move || writer.finish())),
+            writer: None,
             cancel_encoder: None,
-            progress,
-        };
-        assert_eq!(session.status("running")["active"], true);
-        let stopped = session.finish("stopped", None);
+            progress: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn cancelling_a_drain_does_not_wait_for_a_blocked_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        session.draining = Some("stopped");
+        let (release, hold) = sync_channel(0);
+        session.writer = Some(thread::spawn(move || {
+            hold.recv().unwrap();
+            Ok(0)
+        }));
+        let (cancel, cancelled) = sync_channel(1);
+        session.cancel_encoder = Some(Box::new(move || cancel.send(()).unwrap()));
+
+        let (reply, result) = sync_channel(1);
+        let control = thread::spawn(move || {
+            assert!(!session.writer_finished());
+            session.cancel_output();
+            let stopped = session.finish("failed", Some("export cancelled".into()));
+            reply.send(stopped).unwrap();
+        });
+        let value = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        control.join().unwrap();
+
+        assert_eq!(value.unwrap()["state"], "failed");
+        cancelled.try_recv().unwrap();
+    }
+
+    #[test]
+    fn stopping_flushes_queued_frames_and_writes_the_final_status() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        let writer = Writer::png(Arc::clone(&session.folder), 1).unwrap();
+        session.progress = writer.progress();
+        writer
+            .write(0, session.spec.size, vec![19; 16 * 16 * 3])
+            .unwrap();
+        session.submitted = 1;
+        session.draining = Some("stopped");
+        session.writer = Some(thread::spawn(move || writer.finish()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.writer_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(session.status("draining")["active"], true);
+        let stopped = session.finish(session.draining.unwrap(), None);
         assert_eq!(stopped["active"], false);
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["frames_written"], 1);

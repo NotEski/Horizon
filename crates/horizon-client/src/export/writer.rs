@@ -31,6 +31,11 @@ impl Progress {
             .map(|err| io::Error::new(err.kind(), err.to_string()))
     }
 
+    /// Stop starting queued frames on an aborted export.
+    pub fn cancel(&self) {
+        self.fail(io::ErrorKind::Interrupted.into());
+    }
+
     fn fail(&self, error: io::Error) {
         self.failure.lock().unwrap().get_or_insert(error);
     }

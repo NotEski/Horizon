@@ -7181,7 +7181,7 @@ impl Game<'_> {
         if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
             return Ok(());
         }
-        self.end_export("failed", Some("the graphics device was lost".into()));
+        self.abort_export(Some("the graphics device was lost".into()));
         // Split-screen compositors and guests share the device; rebuilding one
         // renderer alone would leave the other windows using invalid resources.
         if self.options.paced_by_split {
@@ -9055,6 +9055,7 @@ impl Game<'_> {
                     {
                         return;
                     }
+                    self.cancel_export_on_quit();
                     self.pending_save.as_mut().unwrap().quit = true;
                     self.client_quit.set(ClientQuit::ShuttingDown);
                 }
@@ -10117,7 +10118,7 @@ impl Game<'_> {
                     let step = match self.export_begin_frame() {
                         Ok(step) => step,
                         Err(error) => {
-                            self.end_export("failed", Some(error.to_string()));
+                            self.abort_export(Some(error.to_string()));
                             return Ok(());
                         }
                     };
@@ -10169,7 +10170,7 @@ impl Game<'_> {
                     } else if let Some(step) = &step
                         && let Err(error) = self.export_tick_frame(step, event_loop)
                     {
-                        self.end_export("failed", Some(error.to_string()));
+                        self.abort_export(Some(error.to_string()));
                         return Ok(());
                     }
                     if !exporting {
@@ -10388,7 +10389,7 @@ impl Game<'_> {
         self.screen_chars_typed(typed.as_deref());
         if let Err(e) = result {
             if self.export.is_some() {
-                self.end_export("failed", Some(e.to_string()));
+                self.abort_export(Some(e.to_string()));
             }
             self.error = Some(e);
             self.exit_on_error(event_loop);

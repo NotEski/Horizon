@@ -457,7 +457,7 @@ impl Game<'_> {
     fn fail_studio_replay(&mut self, error: std::io::Error) -> std::io::Error {
         log::error!("Studio replay read failed, closing the replay: {error}");
         if self.export.is_some() {
-            self.end_export("failed", Some(error.to_string()));
+            self.abort_export(Some(error.to_string()));
         }
         self.close_studio_replay();
         error
@@ -1031,7 +1031,7 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|s| s.replay_alpha().is_some())
         {
-            self.end_export("stopped", None);
+            self.begin_export_drain("stopped");
         }
         self.studio_replay_closing();
         if self.replay.driver.take().is_none() {

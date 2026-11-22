@@ -405,8 +405,9 @@ horizon-ctl export start portrait --size 1080x1920 --fps 30000/1001 --frames 90
 
 The reply gives the absolute folder under the game's `exports/` and returns before frames are written.
 A PNG sequence is the default. To pipe RGB frames to the configured encoder in `horizon-export.txt`, use
-`--format encoder`. `export status` reports queued steps and frames written. `export stop` drains accepted
-frames and finalizes the output. Each export ends with `export.json` and an `export` event whose state is
+`--format encoder`. `export status` reports queued steps and frames written. `export stop` replies with
+`draining` while accepted frames are written and the output is finalized. `quit` cancels an active export,
+including one that is draining. Each export ends with `export.json` and an `export` event whose state is
 `finished`, `stopped`, or `failed`. Pass the last event sequence from before the start to
 `wait-for event export --since SEQ` if the export may finish before the wait starts.
 
