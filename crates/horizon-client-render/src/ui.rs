@@ -164,7 +164,7 @@ fn scaling(sprite: &str, r: &Rect, widget_fallback: bool) -> Scaling {
         "gui/sprites/widget/slider_handle" | "gui/sprites/widget/slider_handle_highlighted" => {
             [2, 2, 2, 3]
         }
-        _ => return Scaling::Stretch,
+        _ => [1; 4],
     };
     Scaling::NineSlice(NineSlice {
         width: r.w,
@@ -2497,7 +2497,16 @@ mod tests {
             scaling("gui/sprites/widget/button", &rect, false),
             Scaling::Stretch
         );
-        assert_eq!(scaling("custom/sprite", &rect, true), Scaling::Stretch);
+        assert_eq!(
+            scaling("custom/sprite", &rect, true),
+            Scaling::NineSlice(NineSlice {
+                width: 20,
+                height: 20,
+                border: [1; 4],
+                stretch_inner: false,
+            })
+        );
+        assert_eq!(scaling("custom/sprite", &rect, false), Scaling::Stretch);
     }
     #[test]
     fn gui_scaling_metadata_reads_each_namespace_with_atlas_keys() {
