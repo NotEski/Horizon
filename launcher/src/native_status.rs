@@ -222,6 +222,12 @@ impl Installed {
         self.file.ends_with(".hnmod")
     }
 
+    /// Whether it is a retired `[[inject]]` file whose id another mod has: its row has no switch,
+    /// and removing it leaves `mod.<id>` to that other mod.
+    pub fn shares_id(&self) -> bool {
+        self.inject && !self.switch
+    }
+
     /// Why the file can't load, shown instead of where it came from.
     pub fn note(&self) -> Option<&'static str> {
         if self.retired() {
@@ -229,7 +235,7 @@ impl Installed {
                 "Old format (.hnmod): ask its author to republish it as .hmod",
             ));
         }
-        if self.inject && !self.switch {
+        if self.shares_id() {
             return Some(crate::i18n::tr(
                 "Uses the removed [[inject]] and shares its id with another mod: remove this file.",
             ));
@@ -934,6 +940,43 @@ capabilities = ['registries']
                     false
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn removing_a_github_retired_inject_file_leaves_its_replacement_on() {
+        let home = tempfile::tempdir().unwrap();
+        write_hmod(home.path(), "tick_listener", "'tick_listener'", true);
+        write_hmod(home.path(), "tick_v2", "'tick_listener'", false);
+        let origin = crate::github_mods::Origin {
+            id: "tick_listener".into(),
+            version: "1.0".into(),
+            owner: "acme".into(),
+            repo: "tick".into(),
+            tag: None,
+            commit: "a".repeat(40),
+            asset: None,
+            sha256: String::new(),
+        };
+        let folder = home.path().join(native_mods::INSTALLED);
+        fs::write(
+            folder.join("tick_listener.origin.json"),
+            serde_json::to_string(&origin).unwrap(),
+        )
+        .unwrap();
+        java::set_enabled(home.path(), "tick_listener", true).unwrap();
+        let files = untracked(home.path());
+        let old = files
+            .iter()
+            .find(|f| f.file.ends_with("/tick_listener.hmod"))
+            .unwrap();
+        assert!(old.origin.is_some() && old.shares_id());
+        crate::github_mods::remove_installed(home.path(), old).unwrap();
+        assert!(!folder.join("tick_listener.hmod").exists());
+        assert!(folder.join("tick_v2.hmod").exists());
+        assert!(
+            java::is_enabled(home.path(), "tick_listener"),
+            "the replacement stays on"
         );
     }
 
