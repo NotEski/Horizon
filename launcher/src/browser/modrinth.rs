@@ -18,13 +18,11 @@ fn project_type(kind: Kind) -> &'static str {
     }
 }
 
-/// The kind of a Modrinth project; its shader packs (the shaders/ format) are not offered. A
-/// data pack says it is a `mod` (most also ship a mod build): the search for data packs marks
-/// its hits, and an install into a world asks for its data pack files.
+/// Modrinth can return data packs as `mod` projects. The data pack search marks its hits so
+/// an install into a world asks for the data pack files.
 fn kind_of(project_type: &str) -> Option<Kind> {
     Kind::ALL
         .into_iter()
-        .filter(|k| !matches!(k, Kind::Shader | Kind::DataPack))
         .find(|k| self::project_type(*k) == project_type)
 }
 
@@ -47,6 +45,9 @@ pub(super) fn facets(query: &Query) -> String {
             }
         }
         None => {}
+    }
+    if query.kind == Kind::ResourcePack && !query.everything {
+        all.push(vec!["categories!=modded".into()]);
     }
     let loaders: Vec<String> = match &f.loader {
         // Quilt loads Fabric mods: what runs on Quilt.
@@ -129,6 +130,11 @@ pub(super) fn parse_hit(hit: &Value) -> Option<Project> {
 pub(super) fn parse_project(p: &Value) -> Option<Project> {
     let kind = kind_of(p["project_type"].as_str()?)?;
     let slug = text(&p["slug"]);
+    let mut loaders = strings(&p["loaders"]);
+    if kind == Kind::ResourcePack {
+        loaders.extend(strings(&p["categories"]));
+        loaders.extend(strings(&p["additional_categories"]));
+    }
     Some(Project {
         source: SourceId::Modrinth,
         id: p["id"].as_str()?.to_owned(),
@@ -145,7 +151,7 @@ pub(super) fn parse_project(p: &Value) -> Option<Project> {
         license: text(&p["license"]["id"]),
         kind,
         game_versions: strings(&p["game_versions"]),
-        loaders: strings(&p["loaders"]),
+        loaders,
         blocked: None,
     })
 }
@@ -213,9 +219,6 @@ impl Source for Modrinth {
     }
 
     fn search(&self, query: &Query) -> Result<Vec<Project>, String> {
-        if query.kind == Kind::Shader {
-            return Err(super::SHADERS_ON_HORIZON.into());
-        }
         let found = get(&search_url(query))?;
         Ok(found["hits"]
             .as_array()
@@ -243,6 +246,22 @@ impl Source for Modrinth {
             .filter(|v| v["status"].as_str().is_none_or(|s| s == "listed"))
             .filter_map(parse_version)
             .collect();
+        if project.kind == Kind::Shader {
+            for version in &mut all {
+                version.files.retain(|file| {
+                    file.name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip"))
+                });
+            }
+            all.retain(|version| {
+                !version.files.is_empty()
+                    && version
+                        .loaders
+                        .iter()
+                        .any(|l| super::SHADER_LOADERS.contains(&l.as_str()))
+            });
+        }
         // Modrinth lists newest first already; ISO dates sort as text.
         all.sort_by(|a, b| b.published.cmp(&a.published));
         Ok(all)
@@ -271,8 +290,12 @@ impl Source for Modrinth {
             Kind::DataPack => details::modrinth_tags("mod", c, l, v),
             _ => details::modrinth_tags(project_type(kind), c, l, v),
         };
-        if kind == Kind::DataPack {
-            tags.loaders.clear();
+        match kind {
+            Kind::DataPack => tags.loaders.clear(),
+            Kind::Shader => tags
+                .loaders
+                .retain(|loader| super::SHADER_LOADERS.contains(&loader.as_str())),
+            _ => {}
         }
         Ok(tags)
     }

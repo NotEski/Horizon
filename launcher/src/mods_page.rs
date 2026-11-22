@@ -1,6 +1,6 @@
 //! The Mods page: its tabs are the kinds (mods, modpacks, resource packs, shader packs, data
-//! packs). Search Horizon's own registry for what was made for Horizon, or Modrinth for Java
-//! mods, modpacks, resource packs and data packs (a Java instance's files
+//! packs). Search Horizon's own registry for what was made for Horizon, or Modrinth for
+//! resource packs, shader packs and data packs (a Java instance's supported files
 //! always come from Modrinth, for its version), see where each comes
 //! from and how well it runs (a Java mod's jar is checked first; a Horizon mod says whether it is
 //! signed and what it may do), install it with its checksum checked, turn Horizon mods on and
@@ -30,6 +30,10 @@ const KINDS: [(PackKind, &str, &str); 5] = [
 /// Java mods checked at once.
 const CHECKING: usize = 2;
 const PAGE: usize = 20;
+const SOURCES: [(SourceId, &str); 2] = [
+    (SourceId::Horizon, "Horizon"),
+    (SourceId::Modrinth, "Modrinth"),
+];
 
 #[path = "glass_mods.rs"]
 mod glass_mods;
@@ -67,7 +71,7 @@ pub(super) struct Mods {
     text: LineEdit,
     focus: FocusHandle,
     pub(super) focused: bool,
-    everything: bool,
+    pub(super) everything: bool,
     /// Which search is the current one; answers for older ones are dropped.
     search: u64,
     searching: bool,
@@ -181,16 +185,25 @@ impl Mods {
     pub(super) fn new(cx: &mut App) -> Self {
         let (tx, rx) = channel();
         let page = std::env::var("HORIZON_LAUNCHER_PAGE");
+        let shader_preview = cfg!(debug_assertions) && page.as_deref() == Ok("shaders-modrinth");
         let kind = match page.as_deref() {
             Ok("modpacks") => PackKind::Modpack,
             Ok("resourcepacks") => PackKind::ResourcePack,
             Ok("shaders") => PackKind::Shader,
+            _ if shader_preview => PackKind::Shader,
             Ok("datapacks") => PackKind::DataPack,
             _ => PackKind::Mod,
         };
+        let mut browse = crate::mods_project::Browse::default();
+        browse.show_filters =
+            cfg!(debug_assertions) && std::env::var_os("HORIZON_LAUNCHER_PACK_FILTERS").is_some();
         Self {
             kind,
-            source: source_for(kind),
+            source: if shader_preview {
+                SourceId::Modrinth
+            } else {
+                source_for(kind)
+            },
             text: LineEdit::new(String::new(), 100, 40),
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             focused: false,
@@ -230,7 +243,7 @@ impl Mods {
             shown: None,
             checks: HashMap::new(),
             about: HashMap::new(),
-            browse: Default::default(),
+            browse,
             tx,
             rx,
         }
@@ -249,6 +262,14 @@ impl Mods {
     /// The Java instance `kind` goes into as files, when one is selected.
     pub(super) fn java_for(&self, kind: PackKind) -> Option<&Target> {
         self.java.as_ref().filter(|t| t.takes(kind))
+    }
+
+    pub(super) fn source(&self) -> SourceId {
+        browse_source(self.kind, self.source, self.java.as_ref())
+    }
+
+    fn can_show_everything(&self) -> bool {
+        self.source() == SourceId::Modrinth && self.java.is_none() && self.kind != PackKind::Shader
     }
 
     /// Whether a Java mod's check is still to come before it can be installed.
@@ -271,6 +292,9 @@ impl Mods {
     /// Flips Show everything. Its checks go too: `everything` picks which file a check reads.
     pub(super) fn toggle_everything(&mut self) {
         self.everything = !self.everything;
+        if !self.everything && self.kind == PackKind::ResourcePack {
+            self.browse.filters.categories.retain(|tag| tag != "modded");
+        }
         self.checks.clear();
     }
 
@@ -528,12 +552,9 @@ impl Launcher {
     /// Searches; with `keep`, the rows already listed stay on screen until the new ones arrive,
     /// so the page doesn't shrink (and the scroll doesn't jump to the top) while it waits.
     pub(super) fn mods_search_keeping(&mut self, offset: usize, keep: bool) {
-        // The glass look offers Show everything for Modrinth only: carried over to Horizon's
-        // registry, where it can't be seen or turned off, it would list what the note says is
-        // hidden.
-        let glass = self.theme.glass;
         let m = &mut self.mods;
-        let everything = m.everything && !(glass && m.source == SourceId::Horizon);
+        let source = m.source();
+        let everything = m.everything && source != SourceId::Horizon;
         m.search += 1;
         m.searching = true;
         if offset == 0 {
@@ -557,11 +578,6 @@ impl Launcher {
                 filters: m.browse.filters.clone(),
                 ..Query::new(m.text.text(), m.kind)
             },
-        };
-        // A Java instance's files are Modrinth's; Horizon's registry is for Horizon.
-        let source = match m.java_for(m.kind) {
-            Some(_) => SourceId::Modrinth,
-            None => m.source,
         };
         let (tx, search) = (m.tx.clone(), m.search);
         std::thread::spawn(move || {
@@ -1090,6 +1106,10 @@ impl Launcher {
         // Another version or loader: other results, on the page's next draw.
         if java != self.mods.java {
             self.mods.asked = false;
+            self.mods.everything = false;
+            self.mods.browse.filters = Default::default();
+            self.mods.browse.open = None;
+            self.mods.picked = None;
         }
         self.mods.java = java;
         // The instance moved to another Horizon (picked, or an update it follows): the versions
@@ -1122,6 +1142,7 @@ impl Launcher {
         if self.mods.kind != kind {
             self.mods.kind = kind;
             self.mods.source = source_for(kind);
+            self.mods.everything = false;
             // A data pack goes into a world: one may have been made since.
             if kind == PackKind::DataPack {
                 self.mods.read_worlds();
@@ -1132,6 +1153,32 @@ impl Launcher {
             self.mods.picked = None;
             self.mods_search(0);
         }
+    }
+
+    /// The source control is shared by the Glass and Blocks layouts.
+    pub(super) fn mods_source_switch(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        switches(self.mods.kind, self.mods.java.is_some()).then(|| {
+            let this = cx.entity().downgrade();
+            segments(
+                "mods-sources",
+                &SOURCES,
+                self.mods.source(),
+                &self.theme,
+                move |source, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.mods.source != source {
+                            this.mods.source = source;
+                            this.mods.everything = false;
+                            this.mods.browse.filters = Default::default();
+                            this.mods.browse.open = None;
+                            this.mods.picked = None;
+                            this.mods_search(0);
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+        })
     }
 
     /// Remove, then Remove for good: an installed project leaves the instance on the second
@@ -1206,9 +1253,7 @@ impl Launcher {
         }
         let header = page_header(
             "Mods",
-            "Mods and shader packs made for Horizon from its own reviewed registry, and \
-             resource packs from Modrinth. Each file is checked against its source's checksum \
-             before it reaches your game folder.",
+            tr("Browse the Horizon Registry and find resource, shader and data packs on Modrinth."),
             &t,
         );
         let this = cx.entity().downgrade();
@@ -1240,11 +1285,9 @@ impl Launcher {
                 this.mods_search(0);
                 cx.notify();
             }));
-        // A Java instance's files come from Modrinth, for its version.
-        let java = self.mods.java_for(self.mods.kind).is_some();
         // The registry lists only what was made for Horizon: no "everything", and of the filters
         // only its categories.
-        let registry = self.mods.source == SourceId::Horizon && !java;
+        let registry = self.mods.source() == SourceId::Horizon;
         let filters = self.mods_filters(cx);
         // The registry's sort sits below the GitHub row, above the list it orders.
         let registry_sort = registry.then(|| self.mods_sort_bar(cx));
@@ -1259,7 +1302,11 @@ impl Launcher {
                     .items_center()
                     .gap(px(12.))
                     .child(self.mods_field(cx))
-                    .when(!registry && !java, |d| d.child(toggle)),
+                    .when(self.mods.can_show_everything(), |d| d.child(toggle)),
+            )
+            .children(
+                self.mods_source_switch(cx)
+                    .map(|switch| div().flex().child(switch)),
             )
             .child(filters)
             .children(self.mods_target_line(cx));
@@ -1740,9 +1787,9 @@ impl Launcher {
                     ),
                     &t,
                 );
-            } else if m.source == SourceId::Horizon {
+            } else if m.source() == SourceId::Horizon {
                 tr("Nothing in Horizon's registry matches yet.")
-            } else if m.everything {
+            } else if m.everything || !m.can_show_everything() {
                 tr("Nothing found.")
             } else {
                 tr("Nothing found that runs in Horizon. Show everything lists the rest.")
@@ -1921,15 +1968,74 @@ pub(super) fn auto_update(
     lines
 }
 
-/// Where a kind's tab searches: Horizon's registry, for every kind. (A Java instance's files
-/// are still Modrinth's, for its version: `Mods::java_for`.)
-fn source_for(_kind: PackKind) -> SourceId {
-    SourceId::Horizon
+fn source_for(kind: PackKind) -> SourceId {
+    match kind {
+        PackKind::ResourcePack | PackKind::DataPack => SourceId::Modrinth,
+        PackKind::Mod | PackKind::Modpack | PackKind::Shader => SourceId::Horizon,
+    }
+}
+
+fn switches(kind: PackKind, java: bool) -> bool {
+    !java
+        && matches!(
+            kind,
+            PackKind::ResourcePack | PackKind::Shader | PackKind::DataPack
+        )
+}
+
+fn browse_source(kind: PackKind, picked: SourceId, java: Option<&Target>) -> SourceId {
+    match java {
+        Some(target) if target.takes(kind) => SourceId::Modrinth,
+        Some(_) => SourceId::Horizon,
+        None if switches(kind, false) => picked,
+        None => source_for(kind),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_tabs_use_their_own_sources() {
+        let java = Target {
+            minecraft: "1.21.1".into(),
+            loader: Some("fabric".into()),
+        };
+        for (kind, default, switch, java_source) in [
+            (PackKind::Mod, SourceId::Horizon, false, SourceId::Modrinth),
+            (
+                PackKind::Modpack,
+                SourceId::Horizon,
+                false,
+                SourceId::Horizon,
+            ),
+            (
+                PackKind::ResourcePack,
+                SourceId::Modrinth,
+                true,
+                SourceId::Modrinth,
+            ),
+            (PackKind::Shader, SourceId::Horizon, true, SourceId::Horizon),
+            (
+                PackKind::DataPack,
+                SourceId::Modrinth,
+                true,
+                SourceId::Horizon,
+            ),
+        ] {
+            assert_eq!(source_for(kind), default);
+            assert_eq!(switches(kind, false), switch);
+            assert!(!switches(kind, true));
+            for picked in [SourceId::Horizon, SourceId::Modrinth] {
+                assert_eq!(
+                    browse_source(kind, picked, None),
+                    if switch { picked } else { default }
+                );
+                assert_eq!(browse_source(kind, picked, Some(&java)), java_source);
+            }
+        }
+    }
 
     #[test]
     fn counts_and_checksums_read_short() {

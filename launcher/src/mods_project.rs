@@ -65,6 +65,12 @@ const CATEGORY_NAMES: &[&str] = &[
 /// A category's name in the launcher's language: the tables' translation of its words where they
 /// have one (Modrinth's names), else the name playhorizon.dev gives it.
 fn category_name(slug: &str) -> String {
+    if slug
+        .strip_suffix("x-")
+        .is_some_and(|size| size.parse::<u32>().is_ok())
+    {
+        return slug.to_owned();
+    }
     let words = slug.replace('-', " ");
     let said = tr(&words);
     if said == words {
@@ -294,7 +300,7 @@ impl Launcher {
 
     /// The values the filters can take for the current kind and source, asked for once.
     fn mods_tags(&mut self) -> Option<&Tags> {
-        let key = (self.mods.source, self.mods.kind);
+        let key = (self.mods.source(), self.mods.kind);
         if self.mods.browse.tags_asked.insert(key) {
             let tx = self.mods.tx.clone();
             std::thread::spawn(move || {
@@ -315,8 +321,7 @@ impl Launcher {
 
     /// The orders the current source can sort by, "Best match" first.
     pub(super) fn mods_sorts(&self) -> Vec<(Option<Sort>, &'static str)> {
-        let own =
-            self.mods.source == SourceId::Horizon && self.mods.java_for(self.mods.kind).is_none();
+        let own = self.mods.source() == SourceId::Horizon;
         let all: &[Sort] = if own {
             &browser::horizon::SORTS
         } else {
@@ -434,8 +439,11 @@ impl Launcher {
         let t = self.theme;
         let f = self.mods.browse.filters.clone();
         let sorts = self.mods_sorts();
-        let registry =
-            self.mods.source == SourceId::Horizon && self.mods.java_for(self.mods.kind).is_none();
+        let source = self.mods.source();
+        let registry = source == SourceId::Horizon;
+        let resource = source == SourceId::Modrinth && self.mods.kind == PackKind::ResourcePack;
+        let shader = source == SourceId::Modrinth && self.mods.kind == PackKind::Shader;
+        let hide_modded = resource && !self.mods.everything && self.mods.java.is_none();
         let sort = (!t.glass && !registry).then(|| self.mods_sort_dropdown(&sorts, f.sort, cx));
         let shown = self.mods.browse.show_filters;
         let active = f.categories.len()
@@ -490,9 +498,9 @@ impl Launcher {
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.))
-                .child(caps(tr(title)).text_color(t.muted).w(px(120.)))
+                .child(caps(title).text_color(t.muted).w(px(120.)))
         };
-        let mut loaders = row("Loader");
+        let mut loaders = row(tr("Loader"));
         for l in &tags.loaders {
             let on = f.loader.as_deref() == Some(l.as_str());
             let value = l.clone();
@@ -504,7 +512,7 @@ impl Launcher {
                 }),
             ));
         }
-        let mut versions = row("Game version");
+        let mut versions = row(tr("Game version"));
         if let Some(grass) = self.grass_mark(20.) {
             versions = versions.child(img(grass).size(px(20.)).flex_none());
         }
@@ -519,7 +527,7 @@ impl Launcher {
                 }),
             ));
         }
-        let mut environment = row("Environment");
+        let mut environment = row(tr("Environment"));
         for e in Environment::ALL {
             let on = f.environment == Some(e);
             environment = environment.child(
@@ -531,28 +539,53 @@ impl Launcher {
                 ),
             );
         }
-        let mut categories = row("Categories");
-        for c in &tags.categories {
-            let on = f.categories.contains(&c.name);
-            let value = c.name.clone();
-            categories = categories.child(
-                chip(format!("mods-cat-{}", c.name), category_name(&c.name), on).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let v = value.clone();
-                        this.mods_filter(|f| {
-                            if !f.categories.contains(&v) {
-                                f.categories.push(v);
-                            } else {
-                                f.categories.retain(|x| *x != v);
-                            }
-                        });
-                        cx.notify();
-                    }),
-                ),
+        let grouped = resource || shader;
+        let mut category_rows = Vec::new();
+        for group in tags
+            .categories
+            .chunk_by(|a, b| !grouped || a.header == b.header)
+        {
+            let title = match group[0].header.as_str() {
+                "features" if grouped => tr("Features"),
+                "resolutions" if grouped => tr("Resolutions"),
+                "performance impact" if grouped => tr("Performance"),
+                "categories" if shader => tr("Style"),
+                _ => tr("Categories"),
+            };
+            let mut categories = div().flex().flex_wrap().gap(px(4.));
+            for c in group
+                .iter()
+                .filter(|c| !(hide_modded && c.name == "modded"))
+            {
+                let on = f.categories.contains(&c.name);
+                let value = c.name.clone();
+                categories = categories.child(
+                    chip(format!("mods-cat-{}", c.name), category_name(&c.name), on).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let v = value.clone();
+                            this.mods_filter(|f| {
+                                if on {
+                                    f.categories.retain(|x| *x != v);
+                                } else {
+                                    f.categories.push(v);
+                                }
+                            });
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            category_rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(caps(title).text_color(t.muted).w(px(120.)).flex_none())
+                    .child(categories.flex_1().min_w_0()),
             );
         }
         let _ = CATEGORY_NAMES;
-        let mut tag_row = row("Tags");
+        let mut tag_row = row(tr("Tags"));
         for tag in &tags.tags {
             let on = f.tags.contains(tag);
             let value = tag.clone();
@@ -577,9 +610,12 @@ impl Launcher {
             },
         ));
         if !registry {
-            bar = bar.child(loaders).child(versions).child(environment);
+            bar = bar
+                .children((!resource && !tags.loaders.is_empty()).then_some(loaders))
+                .children((!shader).then_some(versions))
+                .children((!grouped).then_some(environment));
         }
-        bar = bar.child(categories);
+        bar = bar.children(category_rows);
         if registry && !tags.tags.is_empty() {
             bar = bar.child(tag_row);
         }
