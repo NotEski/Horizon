@@ -17,7 +17,13 @@ pub struct Progress {
     failure: Mutex<Option<io::Error>>,
     frames: AtomicU32,
     bytes: AtomicU64,
-    publication: Mutex<()>,
+    publication: Mutex<Publication>,
+}
+
+#[derive(Default)]
+struct Publication {
+    fenced: bool,
+    in_flight_publishes: usize,
 }
 
 impl Progress {
@@ -29,32 +35,57 @@ impl Progress {
         self.bytes.load(Ordering::Acquire)
     }
 
-    /// Read both counters after any publication already inside the gate.
+    /// Read the counters together.
     pub fn snapshot(&self) -> (u32, u64) {
         let _publication = self.publication.lock().unwrap();
         (self.frames(), self.bytes())
     }
 
-    /// Serialize only the final rename and its counters. Encoding and staging
-    /// run outside the gate. A rename admitted before cancellation is accounted
-    /// for by the terminal snapshot; one arriving later is refused.
+    /// Freeze the confirmed counters and report whether a rename was still in flight.
+    /// An admitted rename can still complete after this returns.
+    pub fn freeze_and_snapshot(&self) -> (u32, u64, bool) {
+        let mut publication = self.publication.lock().unwrap();
+        publication.fenced = true;
+        (
+            self.frames(),
+            self.bytes(),
+            publication.in_flight_publishes != 0,
+        )
+    }
+
+    /// The gate protects admission and accounting. A worker must release it before
+    /// touching the filesystem so teardown can still take a terminal snapshot.
     pub(super) fn publish_frame(
         &self,
         bytes: u64,
         publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<u64> {
-        let _publication = self.publication.lock().unwrap();
-        if let Some(error) = self.error() {
-            return Err(error);
+        {
+            let mut publication = self.publication.lock().unwrap();
+            if let Some(error) = self.error() {
+                return Err(error);
+            }
+            if publication.fenced {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            publication.in_flight_publishes += 1;
         }
-        publish()?;
-        self.add_frame(bytes);
+
+        let result = publish();
+        let mut publication = self.publication.lock().unwrap();
+        publication.in_flight_publishes -= 1;
+        result?;
+        if !publication.fenced {
+            self.add_frame(bytes);
+        }
         Ok(bytes)
     }
 
     pub(super) fn record_frame(&self, bytes: u64) {
-        let _publication = self.publication.lock().unwrap();
-        self.add_frame(bytes);
+        let publication = self.publication.lock().unwrap();
+        if !publication.fenced {
+            self.add_frame(bytes);
+        }
     }
 
     fn add_frame(&self, bytes: u64) {
@@ -318,6 +349,57 @@ mod tests {
         assert_eq!(worker.1.unwrap_err().to_string(), "budget exhausted");
         assert_eq!(progress.snapshot(), worker.0);
         assert!(!folder.path().join("frame_000001.png").exists());
+    }
+
+    #[test]
+    fn a_stalled_png_rename_does_not_block_the_terminal_snapshot() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let game = tempfile::tempdir().unwrap();
+        let folder = Arc::new(ExportFolder::create(game.path(), "take").unwrap());
+        let budget = Arc::new(ByteBudget::new(1024));
+        let progress = Progress::default();
+        let mut sink = PngSequence::with_budget(Arc::clone(&folder), budget);
+        let first = sink.write_tracked(0, [2, 2], &[0; 12], &progress).unwrap();
+        let (renaming, entered) = sync_channel(0);
+        let (release, resume) = sync_channel(1);
+        let (report, snapshot) = sync_channel(1);
+
+        let (frozen, rejected) = thread::scope(|scope| {
+            let (progress, folder) = (&progress, &folder);
+            let worker = scope.spawn(move || {
+                let staging = folder.stage().unwrap();
+                let mut pending = staging.create_new("frame_000001.png").unwrap();
+                let image = std::fs::read(folder.path().join("frame_000000.png")).unwrap();
+                pending.file.write_all(&image).unwrap();
+                progress.publish_frame(image.len() as u64, || {
+                    renaming.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    pending.publish()
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            scope.spawn(move || {
+                progress.cancel();
+                let frozen = progress.freeze_and_snapshot();
+                let rejected = progress
+                    .publish_frame(1, || panic!("a later rename entered the fenced gate"))
+                    .unwrap_err();
+                report.send((frozen, rejected.kind())).unwrap();
+            });
+
+            let result = snapshot.recv_timeout(Duration::from_secs(2));
+            // Unblock the worker even when the regression is present.
+            release.send(()).unwrap();
+            assert_eq!(worker.join().unwrap().unwrap(), first);
+            result.expect("abort and snapshot should finish while the rename remains stalled")
+        });
+
+        assert_eq!(frozen, (1, first, true));
+        assert_eq!(rejected, io::ErrorKind::Interrupted);
+        assert!(folder.path().join("frame_000001.png").is_file());
+        assert_eq!(progress.snapshot(), (1, first));
     }
 
     #[test]

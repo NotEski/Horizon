@@ -481,13 +481,19 @@ impl Session {
                 }
             }
         }
+        let snapshot = self
+            .is_mod_export()
+            .then(|| self.progress.freeze_and_snapshot());
+        if let Some((_, _, true)) = snapshot {
+            error
+                .get_or_insert_with(|| "export output interrupted".into())
+                .push_str(" (frame publication in progress, output unconfirmed)");
+        }
         if error.is_some() {
             state = "failed";
         }
         let mut event = self.status(state);
-        let frames_written = if self.is_mod_export() {
-            // On abort the publication gate is already closed by cancel_output.
-            let (frames, bytes) = self.progress.snapshot();
+        let frames_written = if let Some((frames, bytes, _)) = snapshot {
             event["bytes_written"] = json!(bytes);
             frames
         } else {

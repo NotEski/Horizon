@@ -46,9 +46,10 @@ publication has failed. It reports `Finished` for a completed or gracefully
 stopped capture and `Failed` for setup or output failure, including an export
 interrupted by leaving a world or losing the server connection. If the
 manifest rename exceeds its deadline, the client resumes and reports `Failed`
-even if the rename may still complete. The terminal status stays available
-until another mod capture is accepted. Start the next take from a later client
-hook.
+even if the rename may still complete. If a frame rename is already in progress
+when a capture fails, the final counts include the frames confirmed at teardown.
+An in-flight rename can still add a PNG later. The terminal status stays available
+until another mod capture is accepted. Start the next take from a later client hook.
 
 Mod exports share a 64 GiB budget per game session. Each accepted directory
 costs 1 MiB against it. Frames cost their uncompressed RGB size, or their
