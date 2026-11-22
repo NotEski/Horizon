@@ -8,6 +8,32 @@ use std::{borrow::Cow, collections::HashMap};
 
 mod resolve;
 
+#[cfg(test)]
+pub(crate) mod work_budget {
+    use std::cell::Cell;
+
+    thread_local! { static REMAINING: Cell<Option<usize>> = const { Cell::new(None) }; }
+
+    pub(crate) fn check_step() {
+        REMAINING.with(|budget| {
+            if let Some(remaining) = budget.get() {
+                budget.set(Some(
+                    remaining
+                        .checked_sub(1)
+                        .expect("tag traversal exceeded its work budget"),
+                ));
+            }
+        });
+    }
+
+    pub(crate) fn with_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+        REMAINING.with(|budget| budget.set(Some(limit)));
+        let result = run();
+        REMAINING.with(|budget| budget.set(None));
+        result
+    }
+}
+
 /// A tag's entries over its layers, in order: an id or `#tag`, and whether
 /// the entry removes (`TagLoader.EntryWithSource.remove`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
