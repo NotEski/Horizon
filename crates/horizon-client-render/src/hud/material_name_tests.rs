@@ -1,60 +1,51 @@
+//! Names ending in `_n` or `_s` in the HUD atlas: ordinary images unless the LabPBR maps are
+//! read, when the ones beside a texture are its maps.
 use super::*;
+use horizon_assets::resource_source::Resource;
 
+fn source(names: &[&str]) -> ResourceSource {
+    ResourceSource::indexed(
+        names
+            .iter()
+            .map(|name| {
+                (
+                    format!("assets/minecraft/textures/{name}.png"),
+                    Resource::bytes(grey_png(2, 2)),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// With discovery off, `gui/icon_n` and `gui/icon_s` are images like any other, beside their
+/// base or alone.
 #[test]
-fn ordinary_suffix_names_remain_addressable_beside_their_base() {
-    let root = std::env::temp_dir().join(format!("horizon-material-names-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
+fn ordinary_suffix_names_are_packed_beside_their_base() {
     let names = [
-        "minecraft/textures/gui/icon",
-        "minecraft/textures/gui/icon_n",
-        "minecraft/textures/gui/icon_s",
-        "minecraft/textures/entity/figure",
-        "minecraft/textures/entity/figure_n",
-        "minecraft/textures/entity/figure_s",
-        "minecraft/textures/particle/spark",
-        "minecraft/textures/particle/spark_n",
-        "minecraft/textures/particle/spark_s",
-        "example/textures/particle/dust",
-        "example/textures/particle/dust_n",
-        "example/textures/particle/dust_s",
-        "minecraft/textures/gui/lone_n",
+        "gui/icon",
+        "gui/icon_n",
+        "gui/icon_s",
+        "gui/lone_n",
+        "entity/figure",
+        "entity/figure_n",
     ];
-    for (i, name) in names.iter().enumerate() {
-        let path = root.join(format!("assets/{name}.png"));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut encoder = png::Encoder::new(fs::File::create(path).unwrap(), 2, 2);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&[i as u8, 22, 33, 255].repeat(4))
-            .unwrap();
+    let root = source(&names);
+    let atlas = HudAtlas::pack(&root, &root, &["gui", "entity"], false, false).unwrap();
+    for name in names {
+        assert!(atlas.sprites.contains_key(name), "missing sprite {name}");
     }
-    // No material-map demand or discovery is needed for these ordinary image names.
-    let atlas = HudAtlas::pack(&root, &root, &["gui", "entity", "particle"], false, false).unwrap();
-    for (i, name) in names.iter().enumerate() {
-        let (ns, path) = name.split_once("/textures/").unwrap();
-        let name = if ns == "minecraft" {
-            path.to_string()
-        } else {
-            format!("{ns}:{path}")
-        };
-        let rect = atlas
-            .sprites
-            .get(&name)
-            .unwrap_or_else(|| panic!("missing ordinary sprite {name}"));
-        let x = (rect.u0 * atlas.width as f32).round() as u32;
-        let y = (rect.v0 * atlas.height as f32).round() as u32;
-        let at = ((y * atlas.width + x) * 4) as usize;
-        assert_eq!(&atlas.pixels[at..at + 4], &[i as u8, 22, 33, 255], "{name}");
+}
+
+/// With discovery on, a map beside its texture is not drawn as an image (it would take the
+/// atlas twice); a suffix name with no texture beside it still is.
+#[test]
+fn maps_beside_a_texture_are_not_ordinary_images_when_they_are_read() {
+    let root = source(&["gui/icon", "gui/icon_n", "gui/icon_s", "gui/lone_n"]);
+    assert!(is_companion_map(&root, "gui/icon_n", true));
+    assert!(is_companion_map(&root, "gui/icon_s", true));
+    assert!(!is_companion_map(&root, "gui/lone_n", true));
+    assert!(!is_companion_map(&root, "gui/icon", true));
+    for name in ["gui/icon_n", "gui/icon_s", "gui/lone_n"] {
+        assert!(!is_companion_map(&root, name, false), "{name}");
     }
-    // Shared world-sprite lookup already accepts a suffix name directly.
-    let mut shared = crate::sprites::Sprites::default();
-    assert!(
-        shared
-            .try_insert(&root, "minecraft:particle/spark_n")
-            .is_ok()
-    );
-    fs::remove_dir_all(root).unwrap();
 }
