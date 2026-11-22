@@ -1,0 +1,2 @@
+# Readback from a real graphics device at portrait export size.
+horizon-client-render gfx::frame_export::tests::portrait_readbacks_keep_frame_order_rows_and_rgb_channels lib daily slow

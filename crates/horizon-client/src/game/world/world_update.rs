@@ -119,7 +119,9 @@ impl Game<'_> {
         if let Err(e) = horizon_client::spans::time("poll_remote", || self.poll_remote()) {
             log::warn!("Horizon: {e}");
         }
-        if let Err(e) = self.advance_studio_replay() {
+        if self.export.is_none()
+            && let Err(e) = self.advance_studio_replay()
+        {
             log::warn!("Horizon Studio replay: {e}");
         }
         // The renderer laid translucent quads out again (a shader pack's flat terrain came

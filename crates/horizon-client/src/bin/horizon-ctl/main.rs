@@ -146,6 +146,7 @@ pub struct Session {
     pub paced: bool,
     /// The pause menu `--paced` opened, which the next action closes.
     pub(crate) held: bool,
+    exporting: bool,
 }
 
 impl Session {
@@ -158,6 +159,7 @@ impl Session {
             client: None,
             paced: false,
             held: false,
+            exporting: false,
         }
     }
     /// A failure while No AI is on: every command refuses (help aside).
@@ -182,6 +184,11 @@ impl Session {
             self.client = None;
         }
         let reply = result?;
+        if line.starts_with("export ")
+            && let Some(active) = reply["active"].as_bool()
+        {
+            self.exporting = active;
+        }
         if reply.get("error").is_some() {
             return Err(Failure {
                 reply,

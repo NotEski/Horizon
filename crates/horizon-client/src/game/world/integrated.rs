@@ -91,6 +91,7 @@ struct Flags {
     fail_tick: AtomicBool,
     /// `Minecraft.pause`: a single-player pause screen is open.
     paused: AtomicBool,
+    export_clock: AtomicBool,
     stop: AtomicBool,
     finished: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -318,6 +319,29 @@ impl Integrated {
             Err(RecvTimeoutError::Disconnected) => None,
         }
     }
+    /// Keep transport and chunk work running while the offscreen client owns simulation time.
+    pub(super) fn export_clock(&self, active: bool) {
+        self.flags.export_clock.store(active, Ordering::Release);
+    }
+
+    /// Finish one server tick before the export client consumes this tick's packets.
+    pub(super) fn export_tick(&self) -> Result<()> {
+        let flags = Arc::clone(&self.flags);
+        self.call(move |game| {
+            if !flags.export_clock.load(Ordering::Acquire) {
+                return Err("the server's export clock was released".to_owned());
+            }
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                game.server_tick_deadline = Some(Instant::now() + game.clock.tick_duration());
+                game.follow_distances(&flags);
+                game.tick_server_measured(false).map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|panic| Err(super::dedicated::panic_message(panic.as_ref())))
+        })
+        .ok_or("the server did not answer an export tick")??;
+        Ok(())
+    }
+
     /// `execute`: run `f` on the server thread between two ticks, without
     /// waiting for it. False once the server has stopped.
     pub fn post(&self, f: impl FnOnce(&mut Game<'_>) + Send + 'static) -> bool {
@@ -833,7 +857,8 @@ impl Game<'_> {
                 continue;
             }
             self.server_tick_deadline = Some(next + self.clock.tick_duration());
-            let paused = flags.paused.load(Ordering::Relaxed);
+            let export_clock = flags.export_clock.load(Ordering::Acquire);
+            let paused = export_clock || flags.paused.load(Ordering::Relaxed);
             let ticked =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     #[cfg(test)]
@@ -842,7 +867,7 @@ impl Game<'_> {
                         self.experience.total = 37;
                         panic!("integrated tick fixture");
                     }
-                    if paused && !was_paused {
+                    if paused && !was_paused && !export_clock {
                         // IntegratedServer.tickServer: the tick the game pauses saves
                         // everything (saveEverything, without flushing), as an
                         // autosave does.

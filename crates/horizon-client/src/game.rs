@@ -1645,6 +1645,7 @@ struct Game<'a> {
     pending_screenshot: Option<pending_screenshot::Pending>,
     /// `screenshot-sequence` while it runs.
     screenshot_sequence: Option<screenshot_sequence::Sequence>,
+    export: Option<export::Session>,
     /// `render-capture DIR`: replied once the renderer wrote the scene.
     pending_render_capture: Option<std::sync::mpsc::Sender<String>>,
     pending_bench: Option<(Instant, std::sync::mpsc::Sender<String>, bool)>,
@@ -7180,6 +7181,7 @@ impl Game<'_> {
         if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
             return Ok(());
         }
+        self.end_export("failed", Some("the graphics device was lost".into()));
         // Split-screen compositors and guests share the device; rebuilding one
         // renderer alone would leave the other windows using invalid resources.
         if self.options.paced_by_split {
@@ -8579,7 +8581,8 @@ impl Game<'_> {
         pack_inputs.frame_timing = self
             .screenshot_sequence
             .as_ref()
-            .map(screenshot_sequence::Sequence::timing);
+            .map(screenshot_sequence::Sequence::timing)
+            .or_else(|| self.export.as_ref().map(export::Session::timing));
         pr.lap("pr_shader_inputs");
         // Fog hooks may clear particles too. They must run before the final clear
         // boundary, not while constructing Frame after geometry has been extracted.
@@ -10105,9 +10108,25 @@ impl Game<'_> {
                     self.sync_ime();
                     let now = Instant::now();
                     horizon_threads::work::tick_start();
-                    let elapsed = now.duration_since(self.previous);
-                    self.frame_ticks = elapsed.as_secs_f32() * 20.0;
+                    let wall = now.duration_since(self.previous);
                     self.previous = now;
+                    if self.export_held() {
+                        return Ok(());
+                    }
+                    let exporting = self.export.is_some();
+                    let step = match self.export_begin_frame() {
+                        Ok(step) => step,
+                        Err(error) => {
+                            self.end_export("failed", Some(error.to_string()));
+                            return Ok(());
+                        }
+                    };
+                    let elapsed = step
+                        .as_ref()
+                        .map_or(if exporting { Duration::ZERO } else { wall }, |step| {
+                            step.real
+                        });
+                    self.frame_ticks = elapsed.as_secs_f32() * 20.0;
                     self.upload_pace.frame(elapsed);
                     self.studio_fly(elapsed);
                     // Arrow-key camera controls belong to gameplay; chat and
@@ -10139,12 +10158,18 @@ impl Game<'_> {
                     self.heal_hold_latches();
                     horizon_hooks::engine::published(self.is_published());
                     self.report_activity();
-                    let target = self.tick_target_millis();
-                    let steps = self.clock.advance(elapsed, target);
-                    // Once per frame, whatever `steps` is: `tick` never runs on the title, and a frame with
-                    // no client tick would leave a queued `request_world` waiting. The title draws after this.
-                    self.drain_native_world_request()?;
-                    self.client_tick_steps(steps, Some(event_loop))?;
+                    // A queued world request also runs on a frame with no ticks.
+                    if !exporting {
+                        let target = self.tick_target_millis();
+                        let steps = self.clock.advance(elapsed, target);
+                        self.drain_native_world_request()?;
+                        self.client_tick_steps(steps, Some(event_loop))?;
+                    } else if let Some(step) = &step
+                        && let Err(error) = self.export_tick_frame(step, event_loop)
+                    {
+                        self.end_export("failed", Some(error.to_string()));
+                        return Ok(());
+                    }
                     self.extras_frame(elapsed);
                     self.extras_retry()?;
                     self.apply_mouse_look();
@@ -10153,7 +10178,11 @@ impl Game<'_> {
                     self.tick_world_icon();
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
-                    let rendered = self.render_and_flip(elapsed)?;
+                    let rendered = if exporting && self.export.is_some() {
+                        self.export_draw(elapsed)
+                    } else {
+                        self.render_and_flip(elapsed)?
+                    };
                     self.native_frame_end()?;
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.
@@ -10180,14 +10209,16 @@ impl Game<'_> {
                             }
                             let settled =
                                 self.screen == Screen::Playing && !self.streaming.terrain_loading();
-                            frame_autotune::observe(
-                                &self.settings.horizon,
-                                settled,
-                                (&mut self.gpu_culling_auto, &mut self.dynamic_resolution),
-                                &mut self.frame_graph,
-                                r,
-                                (ms(cpu), ms(elapsed)),
-                            );
+                            if !exporting {
+                                frame_autotune::observe(
+                                    &self.settings.horizon,
+                                    settled,
+                                    (&mut self.gpu_culling_auto, &mut self.dynamic_resolution),
+                                    &mut self.frame_graph,
+                                    r,
+                                    (ms(cpu), ms(elapsed)),
+                                );
+                            }
                             self.frame_stats.record_cpu(ms(cpu));
                             let render = r.last_encode;
                             self.frame_stats.record_phases([
@@ -10202,7 +10233,9 @@ impl Game<'_> {
                         self.frame_stats.record_gpu(&r.gpu_times);
                         r.gpu_times.clear();
                     }
-                    self.limit_frame();
+                    if !exporting {
+                        self.limit_frame();
+                    }
                     let paused = self.pauses_game();
                     if paused != self.pause {
                         let mut cancel = false;
@@ -10346,6 +10379,9 @@ impl Game<'_> {
         // open, after the key's own effects (`KeyboardHandler.charTyped`).
         self.screen_chars_typed(typed.as_deref());
         if let Err(e) = result {
+            if self.export.is_some() {
+                self.end_export("failed", Some(e.to_string()));
+            }
             self.error = Some(e);
             self.exit_on_error(event_loop);
         }
@@ -10869,6 +10905,7 @@ impl<'a> Game<'a> {
             perf: Default::default(),
             pending_screenshot: None,
             screenshot_sequence: None,
+            export: None,
             pending_render_capture: None,
             pending_bench: None,
             flight: None,

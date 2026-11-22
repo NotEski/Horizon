@@ -29,6 +29,7 @@ impl FrameSink for PngSequence {
         let mut file = self.folder.create_new(&format!("frame_{index:06}.png"))?;
         let mut encoder = png::Encoder::new(BufWriter::new(&mut file), size[0], size[1]);
         encoder.set_color(png::ColorType::Rgb);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header()?;

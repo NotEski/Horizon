@@ -40,6 +40,7 @@ impl Game<'_> {
             })
     }
     pub(super) fn begin_closing_save(&mut self, quit: bool) -> Result<()> {
+        self.end_export("stopped", None);
         if quit {
             self.client_quit.set(ClientQuit::ShuttingDown);
         }
@@ -321,7 +322,7 @@ impl Game<'_> {
     /// the save has one. The Select World list shows it as the world's preview.
     pub(super) fn tick_world_icon(&mut self) {
         // Its grab would take a sequence's frame.
-        if self.screenshot_sequence.is_some() {
+        if self.screenshot_sequence.is_some() || self.export.is_some() {
             return;
         }
         let Some(icon) = self.world_icon.as_ref() else {

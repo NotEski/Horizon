@@ -960,7 +960,9 @@ impl Game<'_> {
     /// `Util.getMillis` for what the frame shows (the world border's scroll, the hearts' blink,
     /// the glint's under the switch): under `HORIZON_STILL`, the world's ticks in milliseconds.
     pub(super) fn visual_millis(&self) -> i64 {
-        if self.clock.still() {
+        if let Some(export) = &self.export {
+            export.millis()
+        } else if self.clock.still() {
             self.visual_ticks() as i64 * 50
         } else {
             self.started.elapsed().as_millis() as i64

@@ -20,6 +20,18 @@ pub struct FrameStep {
     /// Each tick's real timestamp minus the frame's start, with both timestamps
     /// floored to whole nanoseconds.
     pub tick_offsets_ns: SmallVec<[i64; 4]>,
+    first_sim_tick_ns: i128,
+    tick_ns: u64,
+}
+
+impl FrameStep {
+    /// Recording-time offsets. Converting the floored real offsets back through the playback
+    /// speed could leave a tick just short of a packet timestamp.
+    pub fn simulation_tick_offsets_ns(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.ticks).map(|n| {
+            (self.first_sim_tick_ns + i128::from(n) * i128::from(self.tick_ns)).max(0) as u64
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +74,11 @@ impl ExportClock {
         })
     }
 
+    /// Start at an existing tick phase, such as the position of a replay after pre-roll.
+    pub fn set_tick_phase(&mut self, elapsed_ns: u64) {
+        self.acc = u128::from(elapsed_ns) * self.numerator * SPEED_SCALE;
+    }
+
     /// Advance one frame. A shorter tick duration can make ticks due at offset zero.
     /// A speed of zero advances only real time and retains the simulation phase.
     pub fn step(&mut self, speed_micro: u32, tick_ns: u64) -> Result<FrameStep, ClockError> {
@@ -98,6 +115,8 @@ impl ExportClock {
             tick_offsets_ns.push(offset as i64);
         }
 
+        let first_sim_tick_ns = (self.sim_fraction as i128 + tick as i128 - self.acc as i128)
+            .div_euclid(sim_divisor as i128);
         self.index = next;
         self.acc = elapsed % tick;
         let sim_output = self.sim_fraction + sim;
@@ -111,6 +130,8 @@ impl ExportClock {
             ticks: ticks as u32,
             partial: partial.min(1.0 - f32::EPSILON / 2.0),
             tick_offsets_ns,
+            first_sim_tick_ns,
+            tick_ns,
         })
     }
 }

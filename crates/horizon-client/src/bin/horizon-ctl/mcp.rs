@@ -105,13 +105,18 @@ impl Session {
         let cmd = commands::COMMANDS
             .iter()
             .find(|c| c.mcp && commands::tool_name(c) == name);
-        let pace = self.paced && cmd.is_some_and(|c| !still(c));
+        let mut pace = self.paced && cmd.is_some_and(|c| !still(c));
+        if pace && self.exporting {
+            pace = !self
+                .game("export status")
+                .is_ok_and(|state| state["active"] == true);
+        }
         if pace && std::mem::take(&mut self.held) && self.screen_now().as_deref() == Some("paused")
         {
             let _ = self.run(&["resume".to_owned()]);
         }
         let out = self.call_tool(name, args);
-        if pace && self.screen_now().as_deref() == Some("playing") {
+        if pace && !self.exporting && self.screen_now().as_deref() == Some("playing") {
             self.held = self.run(&["pause".to_owned()]).is_ok();
         }
         out

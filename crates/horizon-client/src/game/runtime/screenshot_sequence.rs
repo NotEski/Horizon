@@ -53,14 +53,9 @@ fn parse(args: &str) -> Result<(u32, f64, PathBuf)> {
 }
 
 impl Game<'_> {
-    /// Why a sequence can't start (or go on) now, if it can't.
-    fn sequence_refusal(&self) -> Option<&'static str> {
-        let g = &self.settings.horizon;
-        if !self.clock.still() {
-            Some("screenshot-sequence needs HORIZON_STILL=1")
-        } else if !self.clock.frozen() || self.clock.stepping() || self.clock.sprinting() {
-            Some("screenshot-sequence needs the world frozen (/tick freeze), not stepping")
-        } else if self.title.is_some()
+    /// The drawn world still has terrain or resources to put in place.
+    pub(super) fn scene_loading(&self) -> bool {
+        self.title.is_some()
             || self.screen != Screen::Playing
             || self.player.is_none()
             || self.integrated_starting.is_some()
@@ -71,14 +66,22 @@ impl Game<'_> {
                 .remote
                 .as_ref()
                 .is_some_and(|r| r.level_load.is_active())
-            || self.flight.is_some()
             || self.world.chunks.is_empty()
             || self.streaming.pending() != 0
             || !self.pending_uploads.is_empty()
             || self.remote_backlog() != 0
             || !self.world.dirty_light.is_empty()
             || !self.world.dirty_sections.is_empty()
-        {
+    }
+
+    /// Why a sequence can't start (or go on) now, if it can't.
+    fn sequence_refusal(&self) -> Option<&'static str> {
+        let g = &self.settings.horizon;
+        if !self.clock.still() {
+            Some("screenshot-sequence needs HORIZON_STILL=1")
+        } else if !self.clock.frozen() || self.clock.stepping() || self.clock.sprinting() {
+            Some("screenshot-sequence needs the world frozen (/tick freeze), not stepping")
+        } else if self.flight.is_some() || self.scene_loading() {
             Some("screenshot-sequence needs a loaded world in play, with nothing left to load")
         } else if self.lod.is_some() || self.far_terrain_choice().0 > 0 {
             // Far tiles load and fade in on the wall clock.
@@ -151,8 +154,8 @@ impl Game<'_> {
             return Ok(Some(json!({ "ok": true, "cancelled": running })));
         }
         let (frames, step_ms, path) = parse(args)?;
-        if self.screenshot_sequence.is_some() {
-            return Err("a screenshot sequence is already running".into());
+        if self.screenshot_sequence.is_some() || self.export.is_some() {
+            return Err("a capture is already running".into());
         }
         let renderer = self.renderer.as_ref().ok_or("no renderer yet")?;
         if self.pending_screenshot.is_some() || renderer.screenshot.is_some() {

@@ -1,0 +1,971 @@
+//! The control socket's fixed-clock offscreen export session.
+
+use super::{EventLoopCtl, Game, Screen};
+use horizon_client::{
+    Result,
+    export::{
+        EncoderConfig, EncoderPipe, ExportClock, ExportFolder, ExportManifest, ExportSpec, Format,
+        FrameStep, Progress, Writer,
+    },
+    gfx::{ExportFrame, pack_uniforms::FrameTiming},
+    packet_source::PacketSource as _,
+};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, mpsc::sync_channel},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const STALL: Duration = Duration::from_secs(30);
+const NS_PER_MS: u64 = 1_000_000;
+
+struct Start {
+    spec: ExportSpec,
+    hold: bool,
+    settle: bool,
+}
+
+fn parse_start(args: &[&str]) -> Result<Start> {
+    let [name, tail @ ..] = args else {
+        return Err("export start needs a name".into());
+    };
+    let mut tail = tail;
+    let mut size = None;
+    let mut fps = None;
+    let mut frames = None;
+    let mut seconds = None;
+    let mut format = Format::PngSequence;
+    let mut hud = false;
+    let mut hold = false;
+    let mut settle = true;
+    while let [flag, rest @ ..] = tail {
+        tail = rest;
+        match *flag {
+            "--hud" => hud = true,
+            "--hold" => hold = true,
+            "--no-settle" => settle = false,
+            "--size" | "--fps" | "--frames" | "--seconds" | "--format" => {
+                let [value, rest @ ..] = tail else {
+                    return Err(format!("missing value for {flag}").into());
+                };
+                tail = rest;
+                match *flag {
+                    "--size" => {
+                        let (w, h) = value.split_once(['x', 'X']).ok_or("size must be WxH")?;
+                        size = Some([w.parse()?, h.parse()?]);
+                    }
+                    "--fps" => {
+                        let (num, den) = value.split_once('/').unwrap_or((value, "1"));
+                        fps = Some((num.parse()?, den.parse()?));
+                    }
+                    "--frames" => frames = Some(value.parse::<u32>()?),
+                    "--seconds" => seconds = Some(value.parse::<f64>()?),
+                    "--format" => {
+                        format = match *value {
+                            "png" => Format::PngSequence,
+                            "encoder" => Format::Encoder,
+                            _ => return Err("format must be png or encoder".into()),
+                        };
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Err(format!("unknown export option {flag}").into()),
+        }
+    }
+    let fps = fps.ok_or("export start needs --fps")?;
+    let frames = match (frames, seconds) {
+        (Some(_), Some(_)) => return Err("give either --frames or --seconds".into()),
+        (Some(n), None) if n > 0 => n,
+        (Some(_), None) => return Err("--frames must be positive".into()),
+        (None, Some(s)) if s.is_finite() && s > 0.0 => {
+            (s * f64::from(fps.0) / f64::from(fps.1)).ceil() as u32
+        }
+        (None, Some(_)) => return Err("--seconds must be positive and finite".into()),
+        (None, None) => 0,
+    };
+    let spec = ExportSpec {
+        name: (*name).into(),
+        size: size.ok_or("export start needs --size")?,
+        fps,
+        frames,
+        format,
+        hud,
+    };
+    spec.validate(8192)?;
+    Ok(Start { spec, hold, settle })
+}
+
+#[derive(Default)]
+struct Requests {
+    hold: bool,
+    remaining: u32,
+}
+
+impl Requests {
+    fn held(&self) -> bool {
+        self.hold && self.remaining == 0
+    }
+
+    fn add(&mut self, count: u32) -> Result<u32> {
+        if !self.hold || count == 0 {
+            return Err("export step needs a held export and a positive frame count".into());
+        }
+        self.remaining = self
+            .remaining
+            .checked_add(count)
+            .ok_or("too many export steps queued")?;
+        Ok(self.remaining)
+    }
+
+    fn captured(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+}
+
+fn allowed_while_running(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [] | [
+            "export"
+                | "quit"
+                | "hello"
+                | "help"
+                | "status"
+                | "state"
+                | "inventory"
+                | "entities"
+                | "entity"
+                | "looking-at"
+                | "find-block"
+                | "input-log"
+                | "memory"
+                | "worlds"
+                | "ui"
+                | "block"
+                | "getblock"
+                | "biome"
+                | "chunk"
+                | "raycast"
+                | "light"
+                | "blocks"
+                | "screen"
+                | "messages"
+                | "menu"
+                | "narration"
+                | "mobs"
+                | "simulation"
+                | "chat-log"
+                | "events"
+                | "wait-for"
+                | "record-status"
+                | "record-list",
+            ..
+        ] | ["container", _, _, _]
+            | ["studio", "replay" | "record", "status"]
+            | ["profile", "status"]
+            | ["stats"]
+            | ["stats", "raw"]
+    )
+}
+
+pub(super) struct Session {
+    spec: ExportSpec,
+    requests: Requests,
+    settle: bool,
+    stall_since: Option<Instant>,
+    clock: ExportClock,
+    real: Duration,
+    frame_elapsed: Duration,
+    replay: Option<ReplayTime>,
+    pending: Option<u32>,
+    submitted: u32,
+    folder: Arc<ExportFolder>,
+    gpu: String,
+    previous_hide_gui: bool,
+    server_clock: bool,
+    writer: Option<JoinHandle<std::io::Result<u64>>>,
+    progress: Arc<Progress>,
+}
+
+struct ReplayTime {
+    generation: u64,
+    /// Recording positions share the export clock's integer nanoseconds.
+    cursor_ns: u64,
+    pre_roll: bool,
+    partial: f32,
+}
+
+impl Session {
+    pub(super) fn elapsed(&self) -> Duration {
+        self.real
+    }
+
+    pub(super) fn frame_elapsed(&self) -> Duration {
+        self.frame_elapsed
+    }
+
+    pub(super) fn millis(&self) -> i64 {
+        self.elapsed().as_millis() as i64
+    }
+
+    pub(super) fn timing(&self) -> FrameTiming {
+        let (num, den) = self.spec.fps;
+        FrameTiming::nth(
+            self.submitted.saturating_add(1),
+            1000.0 * f64::from(den) / f64::from(num),
+        )
+    }
+
+    pub(super) fn replay_alpha(&self) -> Option<f64> {
+        self.replay.as_ref().map(|r| f64::from(r.partial))
+    }
+
+    fn manifest(&self, state: &str) -> std::io::Result<()> {
+        self.folder.write_manifest(&ExportManifest {
+            spec: &self.spec,
+            state,
+            frames_written: self.progress.frames(),
+            build: horizon_core::release::VERSION,
+            gpu: &self.gpu,
+        })
+    }
+
+    fn finish(&mut self, mut state: &str, mut error: Option<String>) -> Value {
+        if let Some(writer) = self.writer.take() {
+            match writer.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    error.get_or_insert_with(|| e.to_string());
+                }
+                Err(_) => {
+                    error.get_or_insert_with(|| "export output thread panicked".into());
+                }
+            }
+        }
+        if error.is_some() {
+            state = "failed";
+        }
+        if let Err(e) = self.manifest(state) {
+            state = "failed";
+            error.get_or_insert_with(|| e.to_string());
+        }
+        let mut value = self.status(state);
+        if let Some(error) = error {
+            value["ok"] = json!(false);
+            value["error"] = json!(error);
+        }
+        value
+    }
+
+    fn status(&self, state: &str) -> Value {
+        json!({
+            "ok": true, "active": state == "running", "state": state,
+            "path": self.folder.path(), "frames_written": self.progress.frames(),
+            "frames_submitted": self.submitted, "frames": self.spec.frames,
+            "held": self.requests.held(), "queued": self.requests.remaining,
+            "size": self.spec.size, "fps": self.spec.fps,
+        })
+    }
+}
+
+impl Game<'_> {
+    pub(super) fn export_gate(&mut self, words: &[&str]) -> Result<()> {
+        if words.first() == Some(&"quit") {
+            self.end_export("stopped", None);
+        }
+        if self.export.as_ref().is_some_and(|s| !s.requests.hold) && !allowed_while_running(words) {
+            return Err("an export is running; wait for it or use export stop".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn frame_export_command(&mut self, words: &[&str]) -> Result<Value> {
+        match words {
+            ["start", args @ ..] => self.start_export(parse_start(args)?),
+            ["step", n] => {
+                let session = self.export.as_mut().ok_or("no active export")?;
+                session.requests.add(n.parse()?)?;
+                Ok(session.status("running"))
+            }
+            ["stop"] => Ok(self.end_export("stopped", None)),
+            ["status"] => Ok(self
+                .export
+                .as_ref()
+                .map_or_else(idle, |s| s.status("running"))),
+            _ => Err(
+                "usage: export start NAME --size WxH --fps N[/D] | step N | stop | status".into(),
+            ),
+        }
+    }
+
+    fn start_export(&mut self, start: Start) -> Result<Value> {
+        if self.export.is_some()
+            || self.screenshot_sequence.is_some()
+            || self.pending_screenshot.is_some()
+            || self.repro.replaying()
+            || self.tick_script.playing()
+        {
+            return Err("another capture or script is active".into());
+        }
+        if !self.options.offscreen
+            || self.options.paced_by_split
+            || self.title.is_some()
+            || self.screen != Screen::Playing
+            || self.player.is_none()
+            || self.pending_save.is_some()
+        {
+            return Err("export needs a world in play with --offscreen".into());
+        }
+        let renderer = self.renderer.as_ref().ok_or("no renderer")?;
+        if renderer.screenshot.is_some() {
+            return Err("a screenshot is already pending".into());
+        }
+        start
+            .spec
+            .validate(renderer.device.limits().max_texture_dimension_2d)?;
+        let gpu = renderer.export_adapter_name();
+        let game_dir = Self::game_dir();
+        let encoder = match start.spec.format {
+            Format::PngSequence => None,
+            Format::Encoder => Some(EncoderConfig::load(&game_dir, true)?),
+        };
+        let clock = ExportClock::new(start.spec.fps)?;
+        let folder = Arc::new(ExportFolder::create(&game_dir, &start.spec.name)?);
+        let replay = self.replay.export_driver().map(|driver| ReplayTime {
+            generation: self.replay.generation,
+            cursor_ns: (driver.position_ms_f64() * NS_PER_MS as f64).round() as u64,
+            pre_roll: self.replay.standalone,
+            partial: (self.replay.virtual_tick_ms / 50.0).clamp(0.0, 1.0),
+        });
+        let mut clock = clock;
+        if let Some(replay) = &replay {
+            clock.set_tick_phase((f64::from(replay.partial) * self.export_tick_ns() as f64) as u64);
+        }
+        let server_clock = replay.is_none()
+            && self
+                .integrated
+                .as_ref()
+                .is_some_and(|s| s.published().is_none());
+        let mut session = Session {
+            spec: start.spec,
+            requests: Requests {
+                hold: start.hold,
+                remaining: 0,
+            },
+            settle: start.settle,
+            stall_since: None,
+            clock,
+            real: Duration::ZERO,
+            frame_elapsed: Duration::ZERO,
+            replay,
+            pending: None,
+            submitted: 0,
+            folder,
+            gpu,
+            previous_hide_gui: self.ui.hide_gui,
+            server_clock,
+            writer: None,
+            progress: Arc::default(),
+        };
+        let setup = (|| -> Result<()> {
+            let (out, frames) = sync_channel::<ExportFrame>(3);
+            let renderer = self.renderer.as_mut().ok_or("no renderer")?;
+            renderer.begin_frame_export(session.spec.size, out)?;
+            let recycle = renderer
+                .frame_export_recycler()
+                .ok_or("no export recycle queue")?;
+            let writer = if let Some(config) = encoder {
+                Writer::encoder(EncoderPipe::spawn(
+                    &session.folder,
+                    &config,
+                    session.spec.size,
+                    session.spec.fps,
+                )?)?
+            } else {
+                Writer::png(Arc::clone(&session.folder), 2)?
+            };
+            session.progress = writer.progress();
+            session.writer = Some(thread::Builder::new().name("export-output".into()).spawn(
+                move || {
+                    let result = frames.into_iter().try_for_each(|frame| {
+                        writer.write_recycled(frame.index, frame.size, frame.rgb, &recycle)
+                    });
+                    let finished = writer.finish();
+                    result.and(finished)
+                },
+            )?);
+            Ok(())
+        })();
+        let response = session.status("running");
+        if !session.spec.hud {
+            self.ui.hide_gui = true;
+        }
+        self.export = Some(session);
+        if let Err(error) = setup {
+            self.end_export("failed", Some(error.to_string()));
+            return Err(error);
+        }
+        if server_clock && let Some(server) = &self.integrated {
+            server.export_clock(true);
+            if server.call(|_| ()).is_none() {
+                let error = "could not acquire the integrated server's export clock";
+                self.end_export("failed", Some(error.into()));
+                return Err(error.into());
+            }
+        }
+        self.notify_window_resize();
+        Ok(response)
+    }
+
+    pub(super) fn end_export(&mut self, state: &str, mut error: Option<String>) -> Value {
+        let Some(mut session) = self.export.take() else {
+            return idle();
+        };
+        self.ui.hide_gui = session.previous_hide_gui;
+        if session.server_clock
+            && let Some(server) = &self.integrated
+        {
+            server.export_clock(false);
+        }
+        if let Some(renderer) = &mut self.renderer
+            && let Err(e) = renderer.end_frame_export()
+        {
+            error.get_or_insert_with(|| e.to_string());
+        }
+        let value = session.finish(state, error);
+        self.resume_flight_clock();
+        self.replay.last_tick = Some(Instant::now());
+        self.previous = Instant::now();
+        if !thread::panicking() {
+            self.notify_window_resize();
+        }
+        let mut event = value.clone();
+        event["event"] = json!("export");
+        self.events.note(self.ticks, event);
+        value
+    }
+
+    pub(super) fn export_held(&self) -> bool {
+        self.export.as_ref().is_some_and(|s| s.requests.held())
+    }
+
+    /// Check output failures even while a capture is waiting for a step.
+    pub(super) fn poll_export(&mut self) {
+        if let Some(error) = self.export.as_ref().and_then(|s| s.progress.error()) {
+            self.end_export("failed", Some(error.to_string()));
+        } else if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.frame_export_failed())
+        {
+            self.end_export("failed", None);
+        }
+    }
+
+    fn export_ready(&mut self) -> Result<bool> {
+        let Some(session) = self.export.as_ref() else {
+            return Ok(false);
+        };
+        let ready = !session.settle || !self.scene_loading();
+        let session = self.export.as_mut().unwrap();
+        if !ready
+            && session
+                .stall_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= STALL
+        {
+            return Err("export stalled waiting for terrain and uploads for 30 seconds".into());
+        }
+        Ok(ready)
+    }
+
+    fn export_tick_ns(&self) -> u64 {
+        (f64::from(self.tick_target_millis()) * NS_PER_MS as f64)
+            .round()
+            .max(1.0) as u64
+    }
+
+    pub(super) fn export_begin_frame(&mut self) -> Result<Option<FrameStep>> {
+        if let Some(session) = &mut self.export {
+            session.frame_elapsed = Duration::ZERO;
+        }
+        if self
+            .export
+            .as_ref()
+            .is_none_or(|s| s.requests.held() || s.pending.is_some())
+            || !self.export_ready()?
+        {
+            return Ok(None);
+        }
+
+        let tick_ns = self.export_tick_ns();
+        if let Some(replay) = self.export.as_mut().unwrap().replay.as_mut()
+            && std::mem::take(&mut replay.pre_roll)
+        {
+            let pos = replay.cursor_ns / NS_PER_MS;
+            replay.cursor_ns = pos * NS_PER_MS;
+            self.pre_roll_export(pos as u32)?;
+            self.export
+                .as_mut()
+                .ok_or("the replay closed")?
+                .clock
+                .set_tick_phase(pos * NS_PER_MS % tick_ns);
+            if !self.export_ready()? {
+                return Ok(None);
+            }
+        }
+        let session = self.export.as_mut().ok_or("no frame export")?;
+        let speed = match &session.replay {
+            Some(replay) if replay.generation == self.replay.generation => {
+                let driver = self.replay.export_driver().ok_or("the replay closed")?;
+                if (driver.position_ms_f64() * NS_PER_MS as f64).round() as u64 != replay.cursor_ns
+                {
+                    return Err("the replay position changed outside the export clock".into());
+                }
+                driver.speed()
+            }
+            Some(_) => return Err("the replay changed during export".into()),
+            None if self.replay.playing() => return Err("a replay opened during export".into()),
+            None => 1.0,
+        };
+        let step = session
+            .clock
+            .step((speed * 1_000_000.0).round() as u32, tick_ns)?;
+        u32::try_from(step.index + 1)?;
+        session.pending = Some(step.index as u32);
+        session.real += step.real;
+        session.frame_elapsed = step.real;
+        Ok(Some(step))
+    }
+
+    pub(super) fn export_tick_frame(
+        &mut self,
+        step: &FrameStep,
+        event_loop: &dyn EventLoopCtl,
+    ) -> Result<()> {
+        let steps = self.clock.advance_set(step.sim, step.ticks, step.partial);
+        let Some(replay) = self.export.as_ref().and_then(|s| s.replay.as_ref()) else {
+            if self.export.as_ref().is_some_and(|s| s.server_clock) {
+                for _ in 0..steps {
+                    self.integrated
+                        .as_ref()
+                        .ok_or("the integrated server stopped")?
+                        .export_tick()?;
+                    self.poll_remote()?;
+                    self.client_tick_steps(1, Some(event_loop))?;
+                }
+            } else {
+                self.client_tick_steps(steps, Some(event_loop))?;
+            }
+            return Ok(());
+        };
+        let cursor = self.step_export_replay(step, replay.cursor_ns, Some(event_loop))?;
+        if let Some(replay) = self.export.as_mut().and_then(|s| s.replay.as_mut()) {
+            replay.cursor_ns = cursor;
+            replay.partial = step.partial;
+        }
+        Ok(())
+    }
+
+    pub(super) fn step_export_replay(
+        &mut self,
+        step: &FrameStep,
+        start: u64,
+        event_loop: Option<&dyn EventLoopCtl>,
+    ) -> Result<u64> {
+        let end = u64::from(
+            self.replay
+                .driver
+                .as_ref()
+                .ok_or("the replay closed")?
+                .duration_ms(),
+        ) * NS_PER_MS;
+        let finish = drive_replay_frame(step, start, end, |time| match time {
+            ReplayFrameTime::Tick(ns) => self.export_replay_tick(ns, event_loop),
+            ReplayFrameTime::End(ns) => self.export_replay_to(recording_ms(ns)),
+        })?;
+        self.report_export_replay(step.partial);
+        Ok(finish)
+    }
+
+    fn export_replay_tick(
+        &mut self,
+        time_ns: u64,
+        event_loop: Option<&dyn EventLoopCtl>,
+    ) -> Result<()> {
+        self.export_replay_to(recording_ms(time_ns))?;
+        if self.replay.playing() {
+            self.tick_replay_player_model();
+            self.client_tick_steps(1, event_loop)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pre_roll_export(&mut self, pos: u32) -> Result<()> {
+        let (start, ticks) = pre_roll_times(pos);
+        self.seek_studio_replay(start)?;
+        self.replay.seek_report = false;
+        for time in ticks {
+            self.export_replay_tick(time, None)?;
+        }
+        self.export_replay_to(f64::from(pos))?;
+        self.report_export_replay((pos % 50) as f32 / 50.0);
+        Ok(())
+    }
+
+    pub(super) fn export_draw(&mut self, elapsed: Duration) -> bool {
+        let draw = (|| -> Result<bool> {
+            let pending = self.export.as_ref().and_then(|s| s.pending);
+            let capture = if let Some(index) = pending
+                && self.export_ready()?
+            {
+                self.renderer
+                    .as_mut()
+                    .ok_or("no renderer")?
+                    .arm_export_frame(index)?;
+                true
+            } else {
+                false
+            };
+            if self.export.as_ref().is_some_and(|s| !s.spec.hud) {
+                self.ui.hide_gui = true;
+            }
+            let drawn = self.render_and_flip(elapsed)?;
+            let copy_submitted = capture
+                && self
+                    .renderer
+                    .as_mut()
+                    .is_some_and(|renderer| !renderer.disarm_export_frame());
+            if drawn && copy_submitted {
+                let session = self.export.as_mut().ok_or("export ended before capture")?;
+                session.pending = None;
+                session.stall_since = None;
+                session.submitted += 1;
+                session.requests.captured();
+                let limit = session.spec.frames != 0 && session.submitted >= session.spec.frames;
+                let replay_ended = session.replay.is_some()
+                    && self.replay.driver.as_ref().is_some_and(|r| r.is_finished());
+                if limit || replay_ended {
+                    self.end_export("finished", None);
+                }
+            } else if (!drawn || capture)
+                && self.export.as_mut().is_some_and(|s| {
+                    s.stall_since.get_or_insert_with(Instant::now).elapsed() >= STALL
+                })
+            {
+                return Err("export stalled drawing a frame for 30 seconds".into());
+            }
+            Ok(drawn)
+        })();
+        match draw {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                self.end_export("failed", Some(error.to_string()));
+                false
+            }
+        }
+    }
+}
+
+impl Drop for Game<'_> {
+    fn drop(&mut self) {
+        self.end_export("stopped", None);
+    }
+}
+
+fn recording_ms(ns: u64) -> f64 {
+    ns as f64 / NS_PER_MS as f64
+}
+
+enum ReplayFrameTime {
+    Tick(u64),
+    End(u64),
+}
+
+fn drive_replay_frame(
+    step: &FrameStep,
+    start: u64,
+    end: u64,
+    mut advance: impl FnMut(ReplayFrameTime) -> Result<()>,
+) -> Result<u64> {
+    let finish = (start + step.sim.as_nanos() as u64).min(end);
+    for time in step
+        .simulation_tick_offsets_ns()
+        .map(|offset| start + offset)
+        .take_while(|&time| time <= finish)
+    {
+        advance(ReplayFrameTime::Tick(time))?;
+    }
+    advance(ReplayFrameTime::End(finish))?;
+    Ok(finish)
+}
+
+fn pre_roll_times(pos: u32) -> (u32, impl Iterator<Item = u64>) {
+    let start = pos.saturating_sub(1000);
+    // Align to the recording's 20 Hz boundaries. The snapshot supplies time zero.
+    let first = (u64::from(start) / 50 + 1) * 50;
+    let ticks = (first..=u64::from(pos))
+        .step_by(50)
+        .map(|time| time * NS_PER_MS);
+    (start, ticks)
+}
+
+fn idle() -> Value {
+    json!({ "ok": true, "active": false, "state": "idle" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_client::{
+        packet_source::{PacketSource, TimestampedPacket},
+        studio::{McprWriter, Metadata, ReplayDriver},
+    };
+    use horizon_protocol::{buf::Reader, packets::play};
+
+    #[test]
+    fn held_export_accepts_exactly_the_requested_frames_and_automatic_export_gates_commands() {
+        let parsed = parse_start(&[
+            "take",
+            "--size",
+            "1080x1920",
+            "--fps",
+            "30000/1001",
+            "--seconds",
+            "2",
+            "--hold",
+            "--no-settle",
+        ])
+        .unwrap();
+        assert_eq!(parsed.spec.frames, 60);
+        assert!(parsed.hold && !parsed.settle);
+        let mut requests = Requests {
+            hold: parsed.hold,
+            remaining: 0,
+        };
+        assert!(requests.held());
+        assert_eq!(requests.add(2).unwrap(), 2);
+        requests.captured();
+        assert!(!requests.held());
+        requests.captured();
+        assert!(requests.held());
+        assert!(requests.add(0).is_err());
+        assert!(Requests::default().add(2).is_err());
+
+        for words in [
+            &["tp", "0", "64", "0"][..],
+            &["look", "0", "0"],
+            &["stats", "reset"],
+            &["studio", "replay", "seek", "0"],
+        ] {
+            assert!(!allowed_while_running(words));
+        }
+        for words in [
+            &["export", "status"][..],
+            &["export", "stop"],
+            &["events"],
+            &["looking-at"],
+            &["find-block", "stone"],
+            &["wait-for", "event", "export"],
+            &["quit"],
+        ] {
+            assert!(allowed_while_running(words));
+        }
+        assert_eq!(idle()["active"], false);
+    }
+
+    #[test]
+    fn stopping_flushes_queued_frames_and_writes_the_final_status() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = Arc::new(ExportFolder::create(root.path(), "take").unwrap());
+        let spec = parse_start(&["take", "--size", "16x16", "--fps", "30"])
+            .unwrap()
+            .spec;
+        let writer = Writer::png(Arc::clone(&folder), 1).unwrap();
+        let progress = writer.progress();
+        writer.write(0, spec.size, vec![19; 16 * 16 * 3]).unwrap();
+        let mut session = Session {
+            clock: ExportClock::new(spec.fps).unwrap(),
+            spec,
+            requests: Requests::default(),
+            settle: true,
+            stall_since: None,
+            real: Duration::ZERO,
+            frame_elapsed: Duration::ZERO,
+            replay: None,
+            pending: None,
+            submitted: 1,
+            folder,
+            gpu: "fixture".into(),
+            previous_hide_gui: false,
+            server_clock: false,
+            writer: Some(thread::spawn(move || writer.finish())),
+            progress,
+        };
+        assert_eq!(session.status("running")["active"], true);
+        let stopped = session.finish("stopped", None);
+        assert_eq!(stopped["active"], false);
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(stopped["frames_written"], 1);
+        let dir = session.folder.path();
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("export.json")).unwrap()).unwrap();
+        assert_eq!(manifest["state"], "stopped");
+        assert_eq!(manifest["frames_written"], 1);
+        let file =
+            std::io::BufReader::new(std::fs::File::open(dir.join("frame_000000.png")).unwrap());
+        let mut reader = png::Decoder::new(file).read_info().unwrap();
+        let mut pixels = vec![0; 16 * 16 * 3];
+        reader.next_frame(&mut pixels).unwrap();
+        assert!(pixels.iter().all(|&p| p == 19));
+    }
+
+    /// A replay packet schedules a three-tick entity move. At a clock boundary
+    /// the packet must reach the entity before the corresponding client tick.
+    #[derive(Default)]
+    struct Entity {
+        x: f64,
+        target: f64,
+        ticks: u32,
+    }
+
+    impl Entity {
+        fn packets(&mut self, packets: Vec<TimestampedPacket>) {
+            for pkt in packets {
+                if let Ok(play::Clientbound::EntityPositionSync(sync)) =
+                    play::Clientbound::decode(pkt.id, &pkt.payload)
+                    && let play::PositionPath::Linear([x, ..]) = sync.path
+                {
+                    self.target = x;
+                    self.ticks = 3;
+                }
+            }
+        }
+
+        fn tick(&mut self) {
+            if self.ticks != 0 {
+                self.x += (self.target - self.x) / f64::from(self.ticks);
+                self.ticks -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn replay_frame_rates_and_pre_roll_deliver_moves_at_the_same_recording_ticks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("moves.mcpr");
+        let mut writer = McprWriter::new(
+            path.clone(),
+            Metadata {
+                duration: 1500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut store = |ms, packet: play::Clientbound| {
+            let raw = packet.encode();
+            let mut input = Reader::new(&raw);
+            let id = input.varint().unwrap();
+            writer.write_packet(ms, id, input.rest()).unwrap();
+        };
+        store(
+            0,
+            play::Clientbound::Login(play::Login {
+                player_id: 1,
+                hardcore: false,
+                levels: vec!["minecraft:overworld".into()],
+                max_players: 1,
+                chunk_radius: 2,
+                simulation_distance: 2,
+                reduced_debug_info: false,
+                show_death_screen: true,
+                limited_crafting: false,
+                spawn: play::SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    seed: 0,
+                    game_type: 0,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: false,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                },
+                online_mode: false,
+                enforces_secure_chat: false,
+            }),
+        );
+        for (time, x) in [
+            (100, 6.0),
+            (200, 15.0),
+            (800, 18.0),
+            (950, 27.0),
+            (1000, 37.0),
+        ] {
+            store(
+                time,
+                play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+                    id: 2,
+                    path: play::PositionPath::Linear([x, 64.0, 0.0]),
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: true,
+                }),
+            );
+        }
+        writer.finish(1500).unwrap();
+        let open = || ReplayDriver::open(&path).unwrap();
+        let mut driver = open();
+        let mut normal = Entity::default();
+        for _ in 0..20 {
+            normal.packets(driver.advance(Duration::from_millis(50)).unwrap());
+            normal.tick();
+        }
+        assert_eq!(driver.position_ms(), 1000);
+        // The move at 950 got one tick (18 -> 21) before the move at 1000 replaced it.
+        assert_eq!(normal.x, 21.0 + 16.0 / 3.0);
+
+        for (fps, speed) in [(24, 1), (30, 1), (60, 1), (24, 2), (30, 3), (60, 3)] {
+            let mut clock = ExportClock::new((fps, 1)).unwrap();
+            let mut driver = open();
+            let mut actual = Entity::default();
+            let mut cursor = 0;
+            while cursor < 1_000_000_000 {
+                let step = clock.step(speed * 1_000_000, 50_000_000).unwrap();
+                cursor = drive_replay_frame(&step, cursor, 1_000_000_000, |time| {
+                    let ns = match time {
+                        ReplayFrameTime::Tick(ns) | ReplayFrameTime::End(ns) => ns,
+                    };
+                    actual.packets(driver.advance_to(recording_ms(ns))?);
+                    if matches!(time, ReplayFrameTime::Tick(_)) {
+                        actual.tick();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(driver.position_ms(), 1000);
+            assert_eq!(actual.x, normal.x, "{fps} fps at {speed}x");
+        }
+
+        // Reconstruct a standalone replay sought past the target. Pre-roll
+        // supplies all the entity ticks that a direct seek skipped.
+        driver.seek_and_collect(1200).unwrap();
+        let (start, ticks) = pre_roll_times(1000);
+        let mut rebuilt = Entity::default();
+        rebuilt.packets(driver.seek_and_collect(start).unwrap());
+        let mut pre_rolled = 0;
+        for time in ticks {
+            pre_rolled += 1;
+            rebuilt.packets(driver.advance_to(recording_ms(time)).unwrap());
+            rebuilt.tick();
+        }
+        assert_eq!(pre_rolled, 20);
+        assert_eq!(rebuilt.x, normal.x);
+        assert_eq!(rebuilt.ticks, normal.ticks);
+    }
+}
