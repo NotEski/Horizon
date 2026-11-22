@@ -315,6 +315,7 @@ fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
     let build = "the Nov 13 update";
     let made_for = OTHER_BUILD.to_owned();
     let age = Age::Newer;
+    let directions = "Update this instance to another Horizon version to use it: instance settings, Installation, Game version.";
     let misfit = Misfit {
         id: "hook:player_logged_in".into(),
         change: Change::Changed,
@@ -331,7 +332,7 @@ fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
             "{message}"
         );
         assert!(message.contains(expected), "{message}");
-        assert!(message.contains("Update this instance"), "{message}");
+        assert!(message.ends_with(directions), "{message}");
         assert!(!message.contains("Since then"), "{message}");
         assert!(!message.contains("Ask its author"), "{message}");
     }
@@ -344,7 +345,7 @@ fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
         Verdict::NoList { made_for, age },
     ] {
         let message = refusal("Greeter", &verdict, build);
-        assert!(message.contains("Update this instance"), "{message}");
+        assert!(message.ends_with(directions), "{message}");
         assert!(!message.contains("author"), "{message}");
     }
 }
@@ -368,7 +369,11 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
             change: Change::Changed,
         }],
     };
-    let off = [("Greeter".to_owned(), short(&misfit))];
+    let off = [LeftOut {
+        id: "Greeter".into(),
+        version: "1.0".into(),
+        why: update_why(&misfit),
+    }];
     assert_eq!(
         update_summary(build, 4, &off),
         "Move to nightly-2026-11-20 (9a8b7c6)? 3 of your 4 native mods fit it.\nGreeter does \
@@ -380,6 +385,42 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
         why: "[[native.mixin]]",
     };
     assert_eq!(short(&exact), "it changes the game's own code");
+}
+
+#[test]
+fn an_update_that_is_still_too_old_directs_the_player_to_the_mods_build() {
+    let verdict = Verdict::Exact {
+        made_for: OTHER_BUILD.into(),
+        age: Age::Newer,
+        why: "internals",
+    };
+    let off = [LeftOut {
+        id: "Greeter".into(),
+        version: "1.0".into(),
+        why: update_why(&verdict),
+    }];
+    assert_eq!(
+        update_summary("the Nov 20 update", 1, &off),
+        "Move to the Nov 20 update? 0 of your 1 native mods fit it.\nGreeter does not: it uses the game's internals. It will be switched off. To use it, update this instance to the version it was made for."
+    );
+}
+
+#[test]
+fn a_world_stop_keeps_the_instance_update_directions_without_forecasting_the_build() {
+    let verdict = Verdict::NoList {
+        made_for: OTHER_BUILD.into(),
+        age: Age::Newer,
+    };
+    let Route::Unfit {
+        pending_actions, ..
+    } = unfit_route("Greeter", &verdict, "the Nov 20 update")
+    else {
+        panic!("a newer exact-build mod should be unfit");
+    };
+    assert_eq!(
+        pending_actions,
+        "The build is stopped until you choose under Native mod build; Greeter stays on until then. Update this instance to another Horizon version to use it: instance settings, Installation, Game version."
+    );
 }
 
 #[test]
@@ -403,7 +444,7 @@ fn the_worlds_buttons_and_the_stopped_mod_say_what_is_so() {
     assert_eq!(back_up_and_update(1), "Back up this world and update");
     assert_eq!(back_up_and_update(2), "Back up these worlds and update");
     assert_eq!(
-        actions_pending("Greeter"),
+        actions_pending("Greeter", None),
         "The build is stopped until you choose under Native mod build; Greeter stays on until then."
     );
     assert!(did_not_build_pending("Greeter").contains("stays on until you choose"));

@@ -54,14 +54,6 @@ fn misfits(count: usize) -> Vec<Misfit> {
         .collect()
 }
 
-fn unfit(name: &str, verdict: Verdict) -> Route {
-    Route::Unfit {
-        headline: fit::headline(name, &verdict),
-        line: fit::line(name, &verdict, BUILD),
-        actions: fit::actions(name, &verdict),
-    }
-}
-
 fn row(name: &str, kind: ModKind, error: Option<&str>) -> ModRow {
     ModRow {
         file: format!("mods/{name}.hmod"),
@@ -291,10 +283,11 @@ impl Launcher {
             }
             ("update", key) => {
                 let to = "nightly-2026-11-13".to_owned();
-                let off = [(
-                    "hitbox-plus".to_owned(),
-                    "it changes the game's own code".to_owned(),
-                )];
+                let off = [nm::LeftOut {
+                    id: "hitbox-plus".into(),
+                    version: "1.2.0".into(),
+                    why: nm::Why::Unfit("it changes the game's own code".into()),
+                }];
                 let (summary, worlds) = match key {
                     "some" => (fit::update_summary(BUILD, 3, &off), Vec::new()),
                     "world" => (
@@ -369,7 +362,7 @@ impl Launcher {
                         Verdict::Fits { .. } => Route::Fits {
                             line: fit::line(name, &verdict, BUILD),
                         },
-                        _ => unfit(name, verdict),
+                        _ => fit::unfit_route(name, &verdict, BUILD),
                     };
                     mods.push((name.to_owned(), route));
                     rows.push(row(name, ModKind::Native, None));

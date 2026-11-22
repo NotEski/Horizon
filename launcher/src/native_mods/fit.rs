@@ -8,7 +8,7 @@
 //!
 //! People read "made for" (a mod's pin) and "fits"; builds by their Nightly names; and items as
 //! what they are ("the hook `player_logged_in`"), never surface ids or hashes.
-use super::{api, prebuilt, sdk_cache};
+use super::{api, prebuilt, sdk_cache, LeftOut, Route, Why};
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::mod_surface;
 use mod_surface::uses::{self, Change, Fit, ItemKind, Misfit, UsesTable};
@@ -290,13 +290,32 @@ pub fn headline(name: &str, verdict: &Verdict) -> String {
     }
 }
 
+/// The status and guidance for a mod that cannot be built against this game.
+pub fn unfit_route(name: &str, verdict: &Verdict, build: &str) -> Route {
+    let direction = verdict.newer_build().map(update_direction);
+    Route::Unfit {
+        headline: headline(name, verdict),
+        line: line(name, verdict, build),
+        actions: actions(name, direction.as_deref()),
+        pending_actions: actions_pending(name, direction.as_deref()),
+    }
+}
+
+fn update_direction(made_for: &str) -> String {
+    trf(
+        "Update this instance to {made_for} to use it: instance settings, Installation, Game version.",
+        &[("made_for", &sdk_cache::known_name(made_for))],
+    )
+}
+
 /// What the player can do about a mod the build can't use.
-pub fn actions(name: &str, verdict: &Verdict) -> String {
-    if let Some(made_for) = verdict.newer_build() {
-        return trf(
-            "The game will be built without {mod}, which stays installed. Update this instance to {made_for} or newer to use it: instance settings, Installation, Game version.",
-            &[("mod", name), ("made_for", &sdk_cache::known_name(made_for))],
+fn actions(name: &str, direction: Option<&str>) -> String {
+    if let Some(direction) = direction {
+        let omitted = trf(
+            "The game will be built without {mod}, which stays installed.",
+            &[("mod", name)],
         );
+        return format!("{omitted} {direction}");
     }
     trf(
         "The game will be built without {mod}, which stays installed. Ask its author for an update made for this game.",
@@ -306,7 +325,7 @@ pub fn actions(name: &str, verdict: &Verdict) -> String {
 
 /// Why a mod the build can't use won't be built, in a few words: what changed, or why it is
 /// tied to its own build.
-pub fn short(verdict: &Verdict) -> String {
+fn short(verdict: &Verdict) -> String {
     match verdict {
         Verdict::MadeFor | Verdict::Fits { .. } => String::new(),
         Verdict::Exact { why, .. } if *why == "internals" => {
@@ -318,9 +337,19 @@ pub fn short(verdict: &Verdict) -> String {
     }
 }
 
+/// Why an offered update would switch a mod off.
+pub(super) fn update_why(verdict: &Verdict) -> Why {
+    let why = short(verdict);
+    if verdict.newer_build().is_some() {
+        Why::Newer(why)
+    } else {
+        Why::Unfit(why)
+    }
+}
+
 /// What updating to `build` does to the instance's `total` native mods, said before anything is
-/// downloaded (design-fit §10.1): how many fit, and each one that will be switched off (id, why).
-pub fn update_summary(build: &str, total: usize, off: &[(String, String)]) -> String {
+/// downloaded (design-fit §10.1): how many fit, and each one that will be switched off.
+pub fn update_summary(build: &str, total: usize, off: &[LeftOut]) -> String {
     if off.is_empty() {
         return if total == 1 {
             trf(
@@ -344,14 +373,30 @@ pub fn update_summary(build: &str, total: usize, off: &[(String, String)]) -> St
     );
     let lines: Vec<String> = off
         .iter()
-        .map(|(name, why)| {
-            trf(
-                "{mod} does not: {why}. It will be switched off until its author makes a version that fits.",
-                &[("mod", name), ("why", why)],
-            )
+        .map(|left| {
+            let name = &left.id;
+            match &left.why {
+                Why::Newer(why) => trf(
+                    "{mod} does not: {why}. It will be switched off. To use it, update this instance to the version it was made for.",
+                    &[("mod", name), ("why", why.trim_end_matches('.'))],
+                ),
+                Why::Unfit(why) => update_off(name, why),
+                Why::Needs(library) => update_off(
+                    name,
+                    &trf("it needs {library}, which doesn't fit", &[("library", library)]),
+                ),
+                _ => left.label(),
+            }
         })
         .collect();
     format!("{head}\n{}", lines.join("\n"))
+}
+
+fn update_off(name: &str, why: &str) -> String {
+    trf(
+        "{mod} does not: {why}. It will be switched off until its author makes a version that fits.",
+        &[("mod", name), ("why", why.trim_end_matches('.'))],
+    )
 }
 
 /// Said under an update's summary when worlds were saved with a mod it switches off.
@@ -381,7 +426,7 @@ pub fn refusal(name: &str, verdict: &Verdict, build: &str) -> String {
         "{}\n{}\n{}",
         headline(name, verdict),
         line(name, verdict, build),
-        actions(name, verdict)
+        actions(name, verdict.newer_build().map(update_direction).as_deref())
     )
 }
 
@@ -495,12 +540,16 @@ pub fn did_not_build_last(name: &str) -> String {
     )
 }
 
-/// [`actions`] while the stop for worlds saved with `name` is on screen.
-pub fn actions_pending(name: &str) -> String {
-    trf(
+/// What the mod's status says while a world prevents its omission.
+fn actions_pending(name: &str, direction: Option<&str>) -> String {
+    let pending = trf(
         "The build is stopped until you choose under Native mod build; {mod} stays on until then.",
         &[("mod", name)],
-    )
+    );
+    match direction {
+        Some(direction) => format!("{pending} {direction}"),
+        None => pending,
+    }
 }
 
 #[cfg(test)]
