@@ -352,6 +352,16 @@ mod tests {
     }
 
     #[test]
+    fn freezing_progress_fences_new_publications_without_cancellation() {
+        let progress = Progress::default();
+        assert_eq!(progress.freeze_and_snapshot(), (0, 0, false));
+        let error = progress
+            .publish_frame(1, || panic!("a rename started after the snapshot"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn a_stalled_png_rename_does_not_block_the_terminal_snapshot() {
         use std::io::Write as _;
         use std::time::Duration;

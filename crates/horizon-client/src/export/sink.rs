@@ -165,11 +165,13 @@ impl EncoderPipe {
         Self::spawn_verified(folder, config, size, fps, timeout)
     }
 
-    fn check_config(config: &EncoderConfig) -> io::Result<()> {
+    /// Check encoder capabilities before reserving a take directory or budget.
+    pub fn check_config(config: &EncoderConfig) -> io::Result<()> {
         config.validate_output_args()?;
         config.verify_fd_output(ENCODER_PROBE_TIMEOUT)
     }
 
+    /// Start an encoder after `check_config` accepted its configuration.
     pub fn spawn_for_mod(
         folder: &ExportFolder,
         config: &EncoderConfig,
@@ -177,7 +179,6 @@ impl EncoderPipe {
         fps: (u32, u32),
         budget: Arc<ByteBudget>,
     ) -> Result<Self, EncoderStartError> {
-        Self::check_config(config).map_err(EncoderStartError::Encoder)?;
         let mut pipe =
             Self::spawn_configured(folder, config, size, fps, FRAME_EXPORT_STALL_TIMEOUT)?;
         pipe.budget = Some(budget);
@@ -246,10 +247,13 @@ impl EncoderPipe {
         self.stdin.take();
         self.child.take().ok_or_else(closed_stdin)?.finish()
     }
-}
 
-impl FrameSink for EncoderPipe {
-    fn write(&mut self, _index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64> {
+    fn write_frame(
+        &mut self,
+        size: [u32; 2],
+        rgb: &[u8],
+        progress: Option<&Progress>,
+    ) -> io::Result<u64> {
         if size != self.size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -262,13 +266,12 @@ impl FrameSink for EncoderPipe {
             .as_mut()
             .zip(self.child.as_ref())
             .ok_or_else(closed_stdin)?;
-        let result = match &self.budget {
-            Some(budget) => {
-                let reservation = budget.reserve(rgb.len() as u64)?;
-                write_reserved_rgb(stdin, reservation, rgb, || child.writing())
-            }
-            None => write_rgb(stdin, child, rgb),
-        };
+        let reservation = self
+            .budget
+            .as_ref()
+            .map(|budget| budget.reserve(rgb.len() as u64))
+            .transpose()?;
+        let result = write_rgb(stdin, rgb, || child.writing(), reservation, progress);
         if child.idle() {
             match result {
                 Ok(()) => return Ok(rgb.len() as u64),
@@ -282,21 +285,21 @@ impl FrameSink for EncoderPipe {
             format!("encoder closed stdin ({status})"),
         ))
     }
+}
+
+impl FrameSink for EncoderPipe {
+    fn write(&mut self, _index: u32, size: [u32; 2], rgb: &[u8]) -> io::Result<u64> {
+        self.write_frame(size, rgb, None)
+    }
 
     fn write_tracked(
         &mut self,
-        index: u32,
+        _index: u32,
         size: [u32; 2],
         rgb: &[u8],
         progress: &Progress,
     ) -> io::Result<u64> {
-        let bytes = self.write(index, size, rgb)?;
-        if self.budget.is_some() {
-            progress.publish_frame(bytes, || Ok(()))
-        } else {
-            progress.record_frame(bytes);
-            Ok(bytes)
-        }
+        self.write_frame(size, rgb, Some(progress))
     }
 
     fn finish(mut self: Box<Self>) -> io::Result<()> {
@@ -308,19 +311,23 @@ impl FrameSink for EncoderPipe {
     }
 }
 
-fn write_rgb(stdin: &mut ChildStdin, child: &EncoderChild, mut rgb: &[u8]) -> io::Result<()> {
-    write_rgb_remaining(stdin, &mut rgb, || child.writing())
-}
-
-fn write_reserved_rgb(
+fn write_rgb(
     stdin: &mut impl io::Write,
-    mut reservation: Reservation<'_>,
     mut rgb: &[u8],
     writing: impl FnMut() -> bool,
+    reservation: Option<Reservation<'_>>,
+    progress: Option<&Progress>,
 ) -> io::Result<()> {
     let size = rgb.len();
     let result = write_rgb_remaining(stdin, &mut rgb, writing);
-    reservation.spend((size - rgb.len()) as u64);
+    if let Some(mut reservation) = reservation {
+        reservation.spend((size - rgb.len()) as u64);
+    }
+    if rgb.is_empty()
+        && let Some(progress) = progress
+    {
+        progress.record_frame(size as u64);
+    }
     result
 }
 
@@ -389,17 +396,48 @@ fn a_partial_encoder_write_charges_only_the_bytes_the_pipe_accepted() {
     let rgb = [1; 12];
     let mut pipe = BrokenPipe(Vec::new());
     let reservation = budget.reserve(12).unwrap();
+    let progress = Progress::default();
     assert_eq!(
-        write_reserved_rgb(&mut pipe, reservation, &rgb, || true)
+        write_rgb(&mut pipe, &rgb, || true, Some(reservation), Some(&progress))
             .unwrap_err()
             .kind(),
         io::ErrorKind::BrokenPipe
     );
+    assert_eq!(progress.snapshot(), (0, 0));
     assert_eq!(pipe.0, [1; 3]);
     let mut another_pipe = Vec::new();
     let reservation = budget.reserve(9).unwrap();
-    write_reserved_rgb(&mut another_pipe, reservation, &rgb[..9], || true).unwrap();
+    write_rgb(
+        &mut another_pipe,
+        &rgb[..9],
+        || true,
+        Some(reservation),
+        None,
+    )
+    .unwrap();
     assert_eq!(another_pipe, [1; 9]);
+    assert!(!budget.fits(1));
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_encoder_transfer_is_counted_when_the_pipe_then_closes() {
+    let rgb = [1; 12];
+    let mut pipe = Vec::new();
+    let budget = ByteBudget::new(12);
+    let progress = Progress::default();
+    let mut health = [true, false].into_iter();
+    let error = write_rgb(
+        &mut pipe,
+        &rgb,
+        || health.next().unwrap(),
+        Some(budget.reserve(12).unwrap()),
+        Some(&progress),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(pipe, rgb);
+    assert_eq!(progress.snapshot(), (1, 12));
     assert!(!budget.fits(1));
 }
 
@@ -467,6 +505,7 @@ mod tests {
         let folder = ExportFolder::create(game.path(), "limited").unwrap();
         let pixels = vec![19; 16 * 16 * 3];
         let budget = Arc::new(ByteBudget::new(pixels.len() as u64));
+        EncoderPipe::check_config(&config).unwrap();
         let mut output =
             EncoderPipe::spawn_for_mod(&folder, &config, [16, 16], (30, 1), budget).unwrap();
         assert_eq!(

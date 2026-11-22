@@ -396,6 +396,33 @@ impl Session {
         }
     }
 
+    fn begin_drain(&mut self, state: &'static str, renderer: Option<&mut super::Renderer>) {
+        if self.draining.is_none() {
+            self.draining = Some(Drain::new(state));
+            self.pending = None;
+            if let Some(renderer) = renderer {
+                renderer.begin_finish_frame_export();
+            }
+        }
+    }
+
+    fn interrupt_for_world_exit(
+        &mut self,
+        reason: &'static str,
+        renderer: Option<&mut super::Renderer>,
+    ) {
+        // The control socket has always drained to "stopped" on world exit.
+        // Mods hear whether the world interrupted their take, after the same drain.
+        self.begin_drain("stopped", renderer);
+        self.note_world_exit(reason);
+    }
+
+    pub(super) fn interrupt_for_replay_close(&mut self, renderer: Option<&mut super::Renderer>) {
+        if self.replay.is_some() {
+            self.interrupt_for_world_exit("export interrupted because the replay closed", renderer);
+        }
+    }
+
     pub(super) fn request_stop(&mut self) {
         self.stop_requested = true;
     }
@@ -803,23 +830,14 @@ impl Game<'_> {
     }
 
     pub(super) fn begin_export_drain(&mut self, state: &'static str) {
-        if let Some(session) = &mut self.export
-            && session.draining.is_none()
-        {
-            session.draining = Some(Drain::new(state));
-            session.pending = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.begin_finish_frame_export();
-            }
+        if let Some(session) = &mut self.export {
+            session.begin_drain(state, self.renderer.as_mut());
         }
     }
 
     pub(super) fn interrupt_export_for_world_exit(&mut self, reason: &'static str) {
-        // The control socket has always drained to "stopped" on world exit.
-        // Mods hear whether the world interrupted their take, after the same drain.
-        self.begin_export_drain("stopped");
         if let Some(session) = &mut self.export {
-            session.note_world_exit(reason);
+            session.interrupt_for_world_exit(reason, self.renderer.as_mut());
         }
     }
 
@@ -1718,6 +1736,61 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn replacing_a_replay_drains_its_capture_to_a_failed_manifest() {
+        use crate::game::{native_replay_tests::write_recording, replay::Replay};
+        use horizon_client::studio::ReplayDriver;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("outgoing.mcpr");
+        write_recording(&path, 1000, &[]);
+        let mut replay = Replay::default();
+        replay.driver = Some(Box::new(ReplayDriver::open(&path).unwrap()));
+        replay.recording = "outgoing".into();
+        let mut session = test_session(root.path());
+        assert_eq!(
+            replay
+                .take_replaced_recording(Some(&mut session), None)
+                .as_deref(),
+            Some("outgoing")
+        );
+        assert!(
+            session.draining.is_none(),
+            "a live capture is independent of the replay"
+        );
+
+        replay.driver = Some(Box::new(ReplayDriver::open(&path).unwrap()));
+        replay.recording = "outgoing".into();
+        session.mod_request = Some(1);
+        session.replay = Some(ReplayTime {
+            generation: replay.generation,
+            cursor_ns: 0,
+            pre_roll: false,
+            initial_tick_phase: false,
+            partial: 0.0,
+        });
+
+        assert_eq!(
+            replay
+                .take_replaced_recording(Some(&mut session), None)
+                .as_deref(),
+            Some("outgoing")
+        );
+        assert!(replay.driver.is_none());
+        session.poll_writer_finish(Instant::now(), STALL).unwrap();
+        let job = session.take_manifest().unwrap();
+        job.worker.unwrap().join().unwrap().unwrap();
+        let status = session.mod_completion(&job.event).unwrap();
+        assert_eq!((status.request, status.state), (1, ExportState::Failed));
+        assert_eq!(
+            job.event["error"],
+            "export interrupted because the replay closed"
+        );
+        let bytes = std::fs::read(session.folder.path().join("export.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest["state"], "failed");
     }
 
     #[test]

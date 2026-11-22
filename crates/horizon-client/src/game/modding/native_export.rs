@@ -220,7 +220,10 @@ fn prepare_output(
     let encoder = match spec.format {
         Format::PngSequence => None,
         Format::Encoder => {
-            Some(EncoderConfig::load(game, false).map_err(|_| ExportError::EncoderUnavailable)?)
+            let config =
+                EncoderConfig::load(game, false).map_err(|_| ExportError::EncoderUnavailable)?;
+            EncoderPipe::check_config(&config).map_err(|_| ExportError::EncoderUnavailable)?;
+            Some(config)
         }
     };
     let folder = Arc::new(ExportFolder::create(game, &spec.name).map_err(folder_error)?);
@@ -337,5 +340,34 @@ mod tests {
             prepare_output(&bad_game, &state.budget, &spec).err(),
             Some(ExportError::Folder)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_without_fd_output_leaves_the_take_name_and_budget_available() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let game = tempfile::tempdir().unwrap();
+        let encoder = game.path().join("encoder");
+        fs::write(
+            &encoder,
+            "#!/bin/sh\nprintf 'Input:\\n  fd\\nOutput:\\n  pipe\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&encoder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(game.path().join("horizon-export.txt"), "encoder=encoder\n").unwrap();
+        let state = NativeExport::default();
+        let mut spec =
+            export_spec(&ExportRequest::new("take", [16, 16], (30, 1), 1), 8192).unwrap();
+        spec.format = Format::Encoder;
+
+        assert_eq!(
+            prepare_output(game.path(), &state.budget, &spec).err(),
+            Some(ExportError::EncoderUnavailable)
+        );
+        assert!(!game.path().join("exports").exists());
+        assert!(state.budget.fits(MOD_EXPORT_BUDGET));
+        spec.format = Format::PngSequence;
+        prepare_output(game.path(), &state.budget, &spec).unwrap();
     }
 }
