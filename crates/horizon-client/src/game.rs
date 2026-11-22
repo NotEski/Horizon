@@ -1036,6 +1036,7 @@ struct Game<'a> {
     /// Keys whose first press a mod cancelled (`key_mapping_pre`): their repeats are never held.
     rejected_keys: HashSet<KeyCode>,
     physical_buttons: HashSet<MouseButton>,
+    agent_mouse_holds: [bool; 2],
     drag_button: Option<MouseButton>,
     /// Control + left click as a right click (macOS).
     right_click_emulation: horizon_client_input::mouse::RightClickEmulation,
@@ -10578,6 +10579,7 @@ impl<'a> Game<'a> {
             physical_keys: HashSet::new(),
             rejected_keys: HashSet::new(),
             physical_buttons: HashSet::new(),
+            agent_mouse_holds: [false; 2],
             drag_button: None,
             right_click_emulation: Default::default(),
             left: false,

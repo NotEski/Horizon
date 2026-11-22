@@ -1,6 +1,6 @@
 //! The control socket's fixed-clock offscreen export session.
 
-use super::{EventLoopCtl, Game, Screen, Vec3};
+use super::{EventLoopCtl, Game, KeyCode, MouseButton, Screen, Vec3};
 use horizon_client::{
     Result,
     export::{
@@ -12,6 +12,7 @@ use horizon_client::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{Arc, mpsc::sync_channel},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -202,6 +203,7 @@ pub(super) struct Session {
     folder: Arc<ExportFolder>,
     gpu: String,
     previous_hide_gui: bool,
+    pub(super) released_mappings: HashSet<std::result::Result<KeyCode, MouseButton>>,
     server_clock: bool,
     writer: Option<JoinHandle<std::io::Result<u64>>>,
     cancel_encoder: Option<Box<dyn FnOnce() + Send>>,
@@ -572,6 +574,7 @@ impl Game<'_> {
             folder,
             gpu,
             previous_hide_gui: self.ui.hide_gui,
+            released_mappings: HashSet::new(),
             server_clock,
             writer: None,
             cancel_encoder: None,
@@ -676,6 +679,7 @@ impl Game<'_> {
     fn finish_export(&mut self, mut event: Value) {
         let session = self.export.take().expect("active export");
         self.ui.hide_gui = session.previous_hide_gui;
+        self.reconcile_export_releases(&session.released_mappings);
         if session.server_clock
             && let Some(server) = &self.integrated
         {
@@ -1326,6 +1330,7 @@ mod tests {
             folder,
             gpu: "fixture".into(),
             previous_hide_gui: false,
+            released_mappings: HashSet::new(),
             server_clock: false,
             writer: None,
             cancel_encoder: None,

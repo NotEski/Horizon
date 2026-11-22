@@ -214,8 +214,13 @@ impl Game<'_> {
             if event.state == ElementState::Pressed {
                 self.physical_keys.insert(key);
                 horizon_client::keybinds::learn_layout(event);
-            } else {
-                self.physical_keys.remove(&key);
+            } else if self.physical_keys.remove(&key)
+                && locked
+                && let Some(export) = &mut self.export
+            {
+                export
+                    .released_mappings
+                    .extend(self.settings.keys.translate_all(key));
             }
         }
         if matches!(
@@ -231,8 +236,13 @@ impl Game<'_> {
         if let WindowEvent::MouseInput { state, button, .. } = &event {
             if *state == ElementState::Pressed {
                 self.physical_buttons.insert(*button);
-            } else {
-                self.physical_buttons.remove(button);
+            } else if self.physical_buttons.remove(button)
+                && locked
+                && let Some(export) = &mut self.export
+            {
+                export
+                    .released_mappings
+                    .extend(self.settings.keys.translate_mouse_all(*button));
             }
         }
         if locked {

@@ -1312,11 +1312,9 @@ impl Game<'_> {
     }
     pub(in crate::game) fn send_export_view_position(&mut self) {
         if !self.replay.playing()
-            && let Some(remote) = &mut self.remote
+            && let Some(remote) = &self.remote
         {
-            remote.position_sender.request_position();
-            let input = remote.last_input;
-            self.remote_send_state(input);
+            self.remote_send_state(remote.last_input);
         }
     }
 

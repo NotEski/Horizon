@@ -21,6 +21,14 @@ impl PositionSender {
         self.reminder = POSITION_REMINDER_TICKS - 1;
     }
 
+    /// While export waits for view streaming, a chunk crossing cannot wait for another tick.
+    pub fn request_position_for_chunk_change(&mut self, position: [f64; 3]) {
+        let column = |[x, _, z]: [f64; 3]| ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4);
+        if column(self.position) != column(position) {
+            self.request_position();
+        }
+    }
+
     #[horizon_mod_api_macros::replaceable]
     pub fn update(
         &mut self,
@@ -98,7 +106,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_requested_position_is_sent_even_when_moving_less_than_the_threshold() {
+    fn a_chunk_crossing_is_sent_even_when_export_movement_is_below_the_threshold() {
         let mut sender = PositionSender::default();
         let rotation = (0.0, 0.0);
         let start = [15.99995, 64.0, 0.0];
@@ -106,11 +114,12 @@ mod tests {
         assert!(sender.update(start, rotation, false, false).is_some());
         assert!(sender.update(end, rotation, false, false).is_none());
 
-        sender.request_position();
+        sender.request_position_for_chunk_change(end);
         let Some(S::MovePlayerPos(packet)) = sender.update(end, rotation, false, false) else {
             panic!("the server didn't get the new position");
         };
         assert_eq!([packet.x, packet.y, packet.z], end);
+        sender.request_position_for_chunk_change(end);
         assert!(sender.update(end, rotation, false, false).is_none());
     }
 }

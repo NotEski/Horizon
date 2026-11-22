@@ -919,6 +919,7 @@ impl Game<'_> {
                 }
                 self.left = false;
                 self.right = false;
+                self.agent_mouse_holds = [false; 2];
                 ok()
             }
             "mouse" => {
