@@ -10121,14 +10121,10 @@ impl Game<'_> {
                             return Ok(());
                         }
                     };
-                    let elapsed = step.as_ref().map_or_else(
-                        || {
-                            self.export
-                                .as_ref()
-                                .map_or(wall, export::Session::frame_elapsed)
-                        },
-                        |step| step.real,
-                    );
+                    let elapsed = self
+                        .export
+                        .as_ref()
+                        .map_or(wall, export::Session::frame_elapsed);
                     let advance_frame = !exporting || step.is_some();
                     if advance_frame {
                         self.frame_ticks = elapsed.as_secs_f32() * 20.0;

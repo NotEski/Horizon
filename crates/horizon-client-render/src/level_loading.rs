@@ -144,6 +144,17 @@ impl LevelLoadTracker {
     pub fn is_active(&self) -> bool {
         self.state.is_some()
     }
+    /// Whether a recorded load needs more packets before it can settle locally.
+    pub fn needs_load_packets(&self, has_player_column: bool) -> bool {
+        match self.state {
+            Some(ClientState::WaitingForServer { .. }) => true,
+            Some(ClientState::WaitingForPlayerChunk {
+                player_section_ready,
+                ..
+            }) => !player_section_ready && !has_player_column,
+            _ => false,
+        }
+    }
     /// `loadingPacketsReceived`: `LEVEL_CHUNKS_LOAD_START` came.
     pub fn loading_packets_received(&mut self) {
         if let Some(ClientState::WaitingForServer { timeout_after }) = self.state {

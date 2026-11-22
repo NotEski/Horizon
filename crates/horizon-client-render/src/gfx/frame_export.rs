@@ -10,14 +10,11 @@ use std::{
         mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use wgpu::TextureFormat;
 
 const SLOTS: usize = 3;
-// Give the receiver time to drain each queued frame during shutdown. If it
-// has stopped reading, keep the output already delivered and report the stall.
-const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct ExportFrame {
     pub index: u32,
@@ -41,7 +38,7 @@ pub(super) struct Readbacks {
     bgra: bool,
     copies: Option<SyncSender<Copy>>,
     recycle: SyncSender<Vec<u8>>,
-    closing: Arc<AtomicBool>,
+    aborting: Arc<AtomicBool>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -73,13 +70,16 @@ impl Readbacks {
 
         let (copies, ready) = sync_channel::<Copy>(SLOTS);
         let (recycle, recycled) = sync_channel::<Vec<u8>>(SLOTS);
-        let closing = Arc::new(AtomicBool::new(false));
-        let finish = Arc::clone(&closing);
+        let aborting = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&aborting);
         let device = device.clone();
         let worker = thread::Builder::new()
             .name("frame-readback".into())
             .spawn(move || {
                 for copy in ready {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
                     let slice = copy.buffer.slice(..);
                     let (mapped, result) = sync_channel(1);
                     slice.map_async(wgpu::MapMode::Read, move |status| {
@@ -105,7 +105,7 @@ impl Readbacks {
                     copy.buffer.unmap();
                     send_frame(
                         &out,
-                        &finish,
+                        &cancel,
                         ExportFrame {
                             index: copy.index,
                             size,
@@ -125,7 +125,7 @@ impl Readbacks {
             bgra: false,
             copies: Some(copies),
             recycle,
-            closing,
+            aborting,
             worker: Some(worker),
         })
     }
@@ -195,7 +195,6 @@ impl Readbacks {
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.closing.store(true, Ordering::Release);
         self.copies.take();
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
@@ -205,21 +204,25 @@ impl Readbacks {
         }
         Ok(())
     }
+
+    fn abort(&mut self) -> Result<()> {
+        self.aborting.store(true, Ordering::Release);
+        self.finish()
+    }
 }
 
 impl Drop for Readbacks {
     fn drop(&mut self) {
-        let _ = self.finish();
+        let _ = self.abort();
     }
 }
 
 fn send_frame(
     out: &SyncSender<ExportFrame>,
-    closing: &AtomicBool,
+    aborting: &AtomicBool,
     mut frame: ExportFrame,
 ) -> io::Result<()> {
-    let mut deadline = None;
-    loop {
+    while !aborting.load(Ordering::Acquire) {
         match out.try_send(frame) {
             Ok(()) => return Ok(()),
             Err(TrySendError::Disconnected(_)) => {
@@ -230,16 +233,9 @@ fn send_frame(
             }
             Err(TrySendError::Full(pending)) => frame = pending,
         }
-        if closing.load(Ordering::Acquire)
-            && Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + OUTPUT_TIMEOUT)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "export receiver stalled while draining readbacks",
-            ));
-        }
         thread::park_timeout(Duration::from_millis(2));
     }
+    Ok(())
 }
 
 fn rgb_order(format: TextureFormat) -> Option<bool> {
@@ -351,11 +347,24 @@ impl Renderer {
             .map(|export| export.recycle.clone())
     }
 
+    /// Drain accepted frames. The consumer must keep reading or drop its receiver.
     pub fn end_frame_export(&mut self) -> Result<()> {
+        self.close_frame_export(Readbacks::finish)
+    }
+
+    /// Cancel pending readbacks even if the receiver is still connected.
+    pub fn abort_frame_export(&mut self) -> Result<()> {
+        self.close_frame_export(Readbacks::abort)
+    }
+
+    fn close_frame_export(
+        &mut self,
+        close: impl FnOnce(&mut Readbacks) -> Result<()>,
+    ) -> Result<()> {
         let Some(mut readbacks) = self.frame_export.take() else {
             return Ok(());
         };
-        let outcome = readbacks.finish();
+        let outcome = close(&mut readbacks);
         let [width, height] = readbacks.original_size;
         self.land_frame();
         if self.device_lost() {
@@ -373,6 +382,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     #[ignore = "daily"]
@@ -392,16 +402,60 @@ mod tests {
         let now = Instant::now();
         assert!(!readbacks.try_arm(SLOTS as u32).unwrap());
         assert!(now.elapsed() < Duration::from_secs(1));
-        let error = readbacks.finish().unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::TimedOut
-        );
+        readbacks.abort().unwrap();
         assert!(now.elapsed() < Duration::from_secs(5));
         assert!(matches!(
             receiver.try_recv(),
             Err(TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn graceful_drain_keeps_every_frame_for_a_slow_receiver() {
+        let _gpu = super::super::test_gpu::lock();
+        let Some(adapter) = super::super::test_gpu::adapter() else {
+            return;
+        };
+        let (device, queue) = super::super::test_gpu::device(&adapter);
+        let size = [16, 16];
+        let (out, frames) = sync_channel(1);
+        let mut readbacks = Readbacks::new(&device, size, size, out).unwrap();
+        for index in 0..SLOTS as u32 {
+            assert!(readbacks.try_arm(index).unwrap());
+            let (_, buffer) = readbacks.armed.as_ref().unwrap();
+            let bytes = vec![index as u8 + 1; (padded_row(size[0]) * size[1]) as usize];
+            queue.write_buffer(buffer, 0, &bytes);
+            readbacks.submitted(queue.submit([])).unwrap();
+        }
+
+        let (start, started) = sync_channel(0);
+        let (done, finished) = sync_channel(1);
+        let drain = thread::spawn(move || {
+            start.send(()).unwrap();
+            done.send(readbacks.finish().map_err(|e| e.to_string()))
+                .unwrap();
+        });
+        started.recv().unwrap();
+        // Hold the consumer beyond the old one-second shutdown cutoff.
+        let still_draining = finished.recv_timeout(Duration::from_millis(1500));
+        let received: Vec<_> = frames.into_iter().collect();
+        drain.join().unwrap();
+
+        assert!(matches!(
+            still_draining,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        finished.try_recv().unwrap().unwrap();
+        assert_eq!(received.len(), SLOTS);
+        for (index, frame) in received.into_iter().enumerate() {
+            assert_eq!(frame.index, index as u32);
+            assert_eq!(frame.size, size);
+            assert_eq!(
+                frame.rgb,
+                vec![index as u8 + 1; (size[0] * size[1] * 3) as usize]
+            );
+        }
     }
 
     #[test]

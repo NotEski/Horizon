@@ -418,7 +418,9 @@ Use `--hud` to keep the HUD visible.
 The fixed clock drives the client and replay playhead. During live capture it also drives a private
 integrated server. External and published servers keep their own clocks. A standalone replay seeks back up to one second and ticks forward to the original
 position before capturing. An in-world replay starts where it is because it cannot rebuild the live world by
-seeking backwards.
+seeking backwards. With settling enabled, replay exports advance through recorded portal
+loading intervals without writing frames. The output resumes at the next consecutive frame index
+once the destination has settled.
 
 ### Repeatable screenshots
 

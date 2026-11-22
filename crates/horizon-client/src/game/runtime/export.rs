@@ -179,6 +179,8 @@ fn allowed_while_running(words: &[&str]) -> bool {
             | ["lan" | "friends" | "pad", "status"]
             | ["profile", "status", "--side", "client" | "server"]
             | ["book" | "emote" | "gpu-passes" | "trace"]
+            | ["render-capture" | "parallel-tick" | "gpu-culling"]
+            | ["section-draws" | "section-cull" | "section-sides" | "sculk"]
             | ["stats"]
             | ["stats", "raw"]
     )
@@ -219,6 +221,16 @@ impl Session {
 
     pub(super) fn frame_elapsed(&self) -> Duration {
         self.frame_elapsed
+    }
+
+    fn begin_capture(&mut self) {
+        let (num, den) = self.spec.fps;
+        let next = u128::from(self.submitted) + 1;
+        let ns = next * 1_000_000_000 * u128::from(den) / u128::from(num);
+        let end = Duration::from_nanos(ns as u64);
+        self.frame_elapsed = end - self.real;
+        self.real = end;
+        self.pending = Some(self.submitted);
     }
 
     pub(super) fn millis(&self) -> i64 {
@@ -446,16 +458,19 @@ impl Game<'_> {
         {
             server.export_clock(false);
         }
-        if let Some(renderer) = &mut self.renderer
-            && let Err(e) = renderer.end_frame_export()
-        {
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-                && let Some(cancel) = session.cancel_encoder.take()
-            {
-                cancel();
+        let abort = state == "failed" || error.is_some();
+        if abort && let Some(cancel) = session.cancel_encoder.take() {
+            cancel();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            let outcome = if abort {
+                renderer.abort_frame_export()
+            } else {
+                renderer.end_frame_export()
+            };
+            if let Err(e) = outcome {
+                error.get_or_insert_with(|| e.to_string());
             }
-            error.get_or_insert_with(|| e.to_string());
         }
         let value = session.finish(state, error);
         self.resume_flight_clock();
@@ -494,8 +509,8 @@ impl Game<'_> {
         if !session.settle {
             return Ok(true);
         }
-        // Respawn can arrive in the replay remainder after its last client
-        // tick. Poll only loading completion while the next tick is held.
+        // The player's section can become ready without a client tick while
+        // the export waits for uploads and the loading screen's close delay.
         self.tick_client_load();
         let ready = !self.scene_loading();
         let session = self.export.as_mut().unwrap();
@@ -522,7 +537,6 @@ impl Game<'_> {
             .export
             .as_ref()
             .is_none_or(|s| s.requests.held() || s.pending.is_some())
-            || !self.export_ready()?
         {
             return Ok(None);
         }
@@ -539,10 +553,27 @@ impl Game<'_> {
                 .ok_or("the replay closed")?
                 .clock
                 .set_tick_phase(pos * NS_PER_MS % tick_ns);
-            if !self.export_ready()? {
-                return Ok(None);
-            }
         }
+        if !self.export_ready()? {
+            return Ok(None);
+        }
+        let index = self.export.as_ref().ok_or("no frame export")?.submitted;
+        index.checked_add(1).ok_or("export frame index overflow")?;
+        if !self
+            .renderer
+            .as_mut()
+            .ok_or("no renderer")?
+            .try_arm_export_frame(index)?
+        {
+            return Ok(None);
+        }
+        let step = self.next_export_step()?;
+        self.export.as_mut().unwrap().begin_capture();
+        Ok(Some(step))
+    }
+
+    fn next_export_step(&mut self) -> Result<FrameStep> {
+        let tick_ns = self.export_tick_ns();
         let session = self.export.as_mut().ok_or("no frame export")?;
         let speed = match &session.replay {
             Some(replay) if replay.generation == self.replay.generation => {
@@ -557,22 +588,9 @@ impl Game<'_> {
             None if self.replay.playing() => return Err("a replay opened during export".into()),
             None => 1.0,
         };
-        if !self
-            .renderer
-            .as_mut()
-            .ok_or("no renderer")?
-            .try_arm_export_frame(session.submitted)?
-        {
-            return Ok(None);
-        }
-        let step = session
+        Ok(session
             .clock
-            .step((speed * 1_000_000.0).round() as u32, tick_ns)?;
-        u32::try_from(step.index + 1)?;
-        session.pending = Some(step.index as u32);
-        session.real += step.real;
-        session.frame_elapsed = step.real;
-        Ok(Some(step))
+            .step((speed * 1_000_000.0).round() as u32, tick_ns)?)
     }
 
     pub(super) fn export_tick_frame(
@@ -596,7 +614,16 @@ impl Game<'_> {
             }
             return Ok(());
         };
-        let cursor = self.step_export_replay(step, replay.cursor_ns, Some(event_loop))?;
+        self.apply_export_replay_step(step, replay.cursor_ns, Some(event_loop))
+    }
+
+    fn apply_export_replay_step(
+        &mut self,
+        step: &FrameStep,
+        start: u64,
+        event_loop: Option<&dyn EventLoopCtl>,
+    ) -> Result<()> {
+        let cursor = self.step_export_replay(step, start, event_loop)?;
         if let Some(replay) = self.export.as_mut().and_then(|s| s.replay.as_mut()) {
             replay.cursor_ns = cursor;
             replay.partial = step.partial;
@@ -650,17 +677,49 @@ impl Game<'_> {
         Ok(())
     }
 
+    fn settle_export_replay(&mut self) -> Result<()> {
+        let Some(replay) = self.export.as_ref().and_then(|s| s.replay.as_ref()) else {
+            return Ok(());
+        };
+        let has_player_column = self.player.as_ref().is_some_and(|player| {
+            let at = player.position;
+            self.world
+                .chunks
+                .contains_key(&((at.x.floor() as i32) >> 4, (at.z.floor() as i32) >> 4))
+        });
+        if !self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.level_load.needs_load_packets(has_player_column))
+        {
+            return Ok(());
+        }
+
+        // A portal sends Respawn before it knows where the player will land.
+        // Advance through the recorded loading interval without consuming a capture.
+        let cursor = replay.cursor_ns;
+        let step = self.next_export_step()?;
+        if self.replay.driver.as_ref().is_some_and(|r| r.is_finished()) {
+            self.end_export("finished", None);
+        } else {
+            self.clock.advance_set(step.sim, step.ticks, step.partial);
+            self.apply_export_replay_step(&step, cursor, None)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn export_draw(&mut self) -> bool {
         let draw = (|| -> Result<bool> {
             let pending = self.export.as_ref().and_then(|s| s.pending);
             let renderer = self.renderer.as_mut().ok_or("no renderer")?;
             renderer.flush_frame_export_uploads();
+            if !self.export_ready()? {
+                self.settle_export_replay()?;
+                return Ok(false);
+            }
             let Some(index) = pending else {
                 return Ok(false);
             };
-            if !self.export_ready()? {
-                return Ok(false);
-            }
             let renderer = self.renderer.as_mut().ok_or("no renderer")?;
             if !renderer.try_arm_export_frame(index)? {
                 return Ok(false);
@@ -705,7 +764,9 @@ impl Game<'_> {
 
 impl Drop for Game<'_> {
     fn drop(&mut self) {
-        self.end_export("stopped", None);
+        if self.export.is_some() {
+            self.end_export("failed", Some("game dropped during export".into()));
+        }
     }
 }
 
@@ -829,6 +890,13 @@ mod tests {
             &["profile", "status", "--side", "client"],
             &["trace"],
             &["gpu-passes"],
+            &["render-capture"],
+            &["parallel-tick"],
+            &["gpu-culling"],
+            &["section-draws"],
+            &["section-cull"],
+            &["section-sides"],
+            &["sculk"],
         ] {
             assert!(running.check_command(query).is_ok(), "{query:?}");
         }
@@ -844,32 +912,66 @@ mod tests {
             &["profile", "server", "start"],
             &["trace", "out.hzperf"],
             &["gpu-passes", "on"],
+            &["render-capture", "on"],
+            &["render-capture", "start"],
+            &["parallel-tick", "on"],
+            &["gpu-culling", "off"],
+            &["section-draws", "flat"],
+            &["section-cull", "off"],
+            &["section-sides", "on"],
+            &["sculk", "warn", "4"],
+            &["hurtlog"],
         ] {
             assert!(running.check_command(mutation).is_err(), "{mutation:?}");
         }
     }
 
     #[test]
-    fn settling_completes_a_level_load_started_in_the_replay_remainder() {
+    fn replay_settling_reaches_load_start_and_chunk_packets_after_respawn() {
         use horizon_client::level_loading::{LevelLoadTracker, PlayerCheck, Reason};
 
+        // These packets arrive in three separate 30 fps steps. Respawn
+        // arrives after the first frame's last tick, as at a portal.
+        let mut packets = [20, 60, 85].into_iter().enumerate().peekable();
         let mut clock = ExportClock::new((30, 1)).unwrap();
-        let step = clock.step(1_000_000, 50_000_000).unwrap();
         let mut load = LevelLoadTracker::new(100);
-        let mut ticks = 0;
-        let cursor = drive_replay_frame(&step, 0, 1_000_000_000, |time| {
-            match time {
-                ReplayFrameTime::Tick(_) => ticks += 1,
-                ReplayFrameTime::End(_) => {
-                    // The respawn and position packets arrived after the last tick.
-                    load.start_client_load(1_000, Reason::Other);
-                    load.loading_packets_received();
+        let mut ticks = Vec::new();
+        let mut has_player_column = false;
+        let mut advance = |start, load: &mut LevelLoadTracker, has_player_column: &mut bool| {
+            let step = clock.step(1_000_000, 50_000_000).unwrap();
+            drive_replay_frame(&step, start, 1_000_000_000, |time| {
+                let cursor = match time {
+                    ReplayFrameTime::Tick(ns) | ReplayFrameTime::End(ns) => ns,
+                };
+                while let Some((packet, _)) = packets.next_if(|&(_, ms)| ms * NS_PER_MS <= cursor) {
+                    match packet {
+                        0 => load.start_client_load(1_000, Reason::NetherPortal),
+                        1 => load.loading_packets_received(),
+                        2 => *has_player_column = true,
+                        _ => unreachable!(),
+                    }
                 }
-            }
-            Ok(())
-        })
-        .unwrap();
+                if let ReplayFrameTime::Tick(ns) = time {
+                    ticks.push(ns);
+                }
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        let mut cursor = advance(0, &mut load, &mut has_player_column);
+        assert_eq!(cursor, 33_333_333);
         assert!(load.is_active());
+        assert!(load.needs_load_packets(true));
+        while load.needs_load_packets(has_player_column) {
+            cursor = advance(cursor, &mut load, &mut has_player_column);
+            assert!(cursor <= 100_000_000);
+        }
+        assert_eq!(cursor, 100_000_000);
+        assert_eq!(ticks, [50_000_000, 100_000_000]);
+        assert!(has_player_column);
+        assert!(load.is_active());
+
         let player = PlayerCheck {
             outside_build_height: false,
             spectator: false,
@@ -877,11 +979,9 @@ mod tests {
         };
         assert!(!load.poll_client_load(1_010, false, player));
         assert!(!load.poll_client_load(1_020, true, player));
+        assert!(!load.needs_load_packets(false));
         assert!(load.poll_client_load(1_120, true, player));
         assert!(!load.is_active());
-        assert_eq!(cursor, 33_333_333);
-        assert_eq!(ticks, 0);
-        assert_eq!(clock.step(1_000_000, 50_000_000).unwrap().ticks, 1);
     }
 
     #[test]
