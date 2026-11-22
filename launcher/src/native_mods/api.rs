@@ -1,7 +1,9 @@
 //! The launcher's generated executable for trait mods.
 use super::{internals, Bundle};
-use horizon_platform::mod_package::index::native::dependency_tables;
-pub(super) use horizon_platform::mod_package::index::native::INTERNALS_PACKAGE;
+use horizon_platform::mod_package::index::native::{dependency_tables, has_mod_api_dependency};
+pub(super) use horizon_platform::mod_package::index::native::{
+    INTERNALS_PACKAGE, MOD_API_PACKAGE as API_PACKAGE,
+};
 use std::fs;
 use std::path::Path;
 
@@ -88,7 +90,6 @@ pub(super) struct Project<'a> {
 
 /// The mod API's package, the one crate every mod depends on.
 pub(super) const POINTS_PACKAGE: &str = "horizon-mod-points";
-pub(super) const API_PACKAGE: &str = "horizon-mod-api";
 
 /// Each game package a mod may depend on, with its library's name.
 pub(super) const PACKAGES: [(&str, &str); 3] = [
@@ -319,10 +320,7 @@ impl<'a> Project<'a> {
                 }
             }
         }
-        if !api_deps
-            .iter()
-            .any(|api| api.target.is_none() && api.package == API_PACKAGE)
-        {
+        if !has_mod_api_dependency(&cargo) {
             return Err(ProjectError::ApiDependency { mod_id: mod_id() });
         }
         Ok(Self {

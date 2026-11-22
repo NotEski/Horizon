@@ -103,8 +103,11 @@ pub(crate) fn compatibility_hint(
             "Nightly compatibility: exact-build-only ({reason}). Pinned to Nightly build {pin}. Rebuild for each Nightly."
         ));
     }
-    if cargo.is_none() {
+    let Some(cargo) = cargo else {
         return Some("Nightly compatibility: unknown (could not read Cargo.toml).".into());
+    };
+    if !native::has_mod_api_dependency(&cargo) {
+        return Some("Nightly compatibility: unavailable (Cargo.toml is missing a [dependencies] entry for horizon-mod-api).".into());
     }
     Some("Nightly compatibility: portable. Carries forward automatically across Nightlies while the API items it uses stay unchanged. No daily rebuild needed.".into())
 }
@@ -215,6 +218,27 @@ mod tests {
             Some(
                 "Nightly compatibility: portable. Carries forward automatically across Nightlies while the API items it uses stay unchanged. No daily rebuild needed."
             )
+        );
+    }
+
+    #[test]
+    fn native_mod_with_uses_requires_an_unconditional_api_dependency() {
+        let manifest = native_manifest("", "");
+        let uses = Uses { items: vec![] }.table(PIN).to_json();
+        for cargo in [
+            b"[dependencies]\nserde = '1'".as_slice(),
+            b"[target.'cfg(unix)'.dependencies]\nhorizon-mod-api = { path = '.horizon/sdk/api/crates/horizon-mod-api' }",
+        ] {
+            assert_eq!(
+                compatibility_hint(&manifest, Some(cargo), Ok(Some(uses.as_bytes()))).as_deref(),
+                Some("Nightly compatibility: unavailable (Cargo.toml is missing a [dependencies] entry for horizon-mod-api).")
+            );
+        }
+        let alias = b"[dependencies]\napi = { package = 'horizon-mod-api', path = '.horizon/sdk/api/crates/horizon-mod-api' }";
+        assert!(
+            compatibility_hint(&manifest, Some(alias), Ok(Some(uses.as_bytes())))
+                .unwrap()
+                .starts_with("Nightly compatibility: portable.")
         );
     }
 

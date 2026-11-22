@@ -13,6 +13,9 @@ pub fn prebuilt_prefix() -> String {
     format!("horizon-prebuilt-v{}-", crate::sdk::PACKAGE_FORMAT)
 }
 
+/// The API package every native mod depends on.
+pub const MOD_API_PACKAGE: &str = "horizon-mod-api";
+
 /// The per-mod facade's package, rewritten to its generated crate by the launcher.
 pub const INTERNALS_PACKAGE: &str = "horizon-internals";
 
@@ -29,6 +32,24 @@ pub fn dependency_tables(
     std::iter::once((None, cargo.get("dependencies")))
         .chain(targets)
         .filter_map(|(target, table)| Some((target, table?.as_table()?)))
+}
+
+fn has_dependency(deps: &toml::Table, package: &str) -> bool {
+    deps.iter().any(|(key, value)| {
+        value
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(key)
+            == package
+    })
+}
+
+/// Whether the native mod declares the API package in its unconditional dependencies.
+pub fn has_mod_api_dependency(cargo: &toml::Table) -> bool {
+    cargo
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|deps| has_dependency(deps, MOD_API_PACKAGE))
 }
 
 /// The game-code dependency that ties a native mod to its pinned build, when declared.
@@ -65,15 +86,7 @@ pub fn changes_game(
     let facade = cargo
         .into_iter()
         .flat_map(dependency_tables)
-        .any(|(_, deps)| {
-            deps.iter().any(|(key, value)| {
-                value
-                    .get("package")
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or(key)
-                    == INTERNALS_PACKAGE
-            })
-        });
+        .any(|(_, deps)| has_dependency(deps, INTERNALS_PACKAGE));
     (!manifest.internals.is_empty() || facade).then_some("internals")
 }
 
