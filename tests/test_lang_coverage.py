@@ -1,8 +1,10 @@
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from tools import lang_coverage
@@ -49,20 +51,27 @@ class GameCoverageTests(unittest.TestCase):
         self.assertEqual(by_code(rows, "xx")["same"], ["a"])
         self.assertEqual(by_code(rows, "en_us")["same"], [])
 
-    def test_templates_format_as_the_game_formats_them(self):
-        # The same cases the game's own formatter is tested on (text.rs), so the two cannot drift.
+    def test_templates_parse_and_format_as_the_game_reads_them(self):
+        # The same cases the game's own parser and formatter are tested on (text.rs), so the two
+        # cannot drift.
         fixture = Path(__file__).parent / "fixtures/translation_templates.json"
         for case in json.loads(fixture.read_text(encoding="utf-8"))["cases"]:
-            with self.subTest(template=case["template"]):
+            with self.subTest(template=case["template"][:40]):
+                pieces = lang_coverage.translation_pieces(case["template"])
+                self.assertEqual(None if pieces is None else
+                                 [piece for piece in pieces if isinstance(piece, int)],
+                                 case["fields"])
                 self.assertEqual(lang_coverage.format_translation(case["template"], case["args"]),
                                  case["out"])
 
     def test_the_fields_a_template_fills_in_and_one_the_game_cannot_format(self):
-        self.assertEqual(lang_coverage.template_fields("%s of %1$s, 100% sure, %.2f, %%"), [0, 0])
-        self.assertEqual(lang_coverage.template_fields("%2$s before %1$s"), [0, 1])
-        self.assertEqual(lang_coverage.template_fields("100% is plain text"), [])
-        self.assertIsNone(lang_coverage.template_fields("%s %q"))
-        self.assertIsNone(lang_coverage.template_fields("in %"))
+        self.assertEqual(lang_coverage.template("%s of %1$s, 100% sure, %.2f, %%"),
+                         ([0, 0], " of , 100% sure, %.2f, %"))
+        self.assertEqual(lang_coverage.template("%2$s before %1$s")[0], [0, 1])
+        self.assertEqual(lang_coverage.template("%33$s")[0], [32])
+        self.assertEqual(lang_coverage.template("100% is plain text")[0], [])
+        for text in ("%s %q", "in %", "%0$s"):
+            self.assertIsNone(lang_coverage.template(text), text)
 
     def test_a_changed_or_unformattable_placeholder_is_reported_and_a_reordered_one_is_not(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,12 +86,54 @@ class GameCoverageTests(unittest.TestCase):
             self.assertEqual([entry["key"] for entry in by_code(rows, code)["placeholders"]],
                              ["z"], code)
 
+    def test_an_argument_past_any_count_or_text_that_looks_like_one_is_no_argument(self):
+        plain = set()
+        self.assertFalse(lang_coverage.formats_like("k", "Durability", "Durability %33$s", plain))
+        self.assertFalse(lang_coverage.formats_like("k", "%s", "0", plain))
+        self.assertTrue(lang_coverage.formats_like("k", "%s" * 33, "%33$s" + "%s" * 32, plain))
+
+    def test_a_percent_sign_english_writes_as_two_is_kept(self):
+        plain = set()
+        self.assertTrue(lang_coverage.formats_like("k", "50%% off %s", "50 % de %s", plain))
+        self.assertTrue(lang_coverage.formats_like("k", "50%% off %s", "%s: 50%%", plain))
+        self.assertFalse(lang_coverage.formats_like("k", "50%% off %s", "50 off %s", plain))
+
     def test_a_key_read_as_plain_text_only_has_to_fill_in_nothing(self):
         plain = {"k"}
         self.assertTrue(lang_coverage.formats_like("k", "Durability in %", "En %", plain))
         self.assertTrue(lang_coverage.formats_like("k", "Durability in %", "En 100%%", plain))
         self.assertFalse(lang_coverage.formats_like("k", "Durability in %", "En %s", plain))
+        self.assertFalse(lang_coverage.formats_like("k", "Durability in %", "En %33$s", plain))
         self.assertFalse(lang_coverage.formats_like("other", "Durability in %", "En %", plain))
+
+    def test_the_plain_text_list_may_only_shrink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            listed = root / "tools/lang_unformattable.json"
+            listed.parent.mkdir()
+
+            def git(*command):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *command],
+                               cwd=root, check=True, capture_output=True)
+
+            git("init", "-q")
+            (root / "x").write_text("x")
+            git("add", "x")
+            git("commit", "-qm", "no list yet")
+            with mock.patch.multiple(lang_coverage, ROOT=root, UNFORMATTABLE_FILE=listed):
+                # Without the file the base holds only what the list was made with.
+                listed.write_text(json.dumps(dict.fromkeys(lang_coverage.UNFORMATTABLE_SEED, "")))
+                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), [])
+                listed.write_text(json.dumps({"a": "", "b": ""}))
+                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), ["a", "b"])
+                git("add", "tools/lang_unformattable.json")
+                git("commit", "-qm", "list")
+                listed.write_text(json.dumps({"a": ""}))
+                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), [])
+                listed.write_text(json.dumps({"a": "", "c": ""}))
+                self.assertEqual(lang_coverage.allow_list_growth("HEAD"), ["c"])
+                with self.assertRaises(ValueError):
+                    lang_coverage.allow_list_growth("no-such-revision")
 
     def test_a_control_character_is_stray_unless_it_is_a_tab_or_bidi_control_english_has(self):
         self.assertEqual(lang_coverage.stray_controls("a", "b\nc"), [])

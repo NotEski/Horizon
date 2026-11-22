@@ -1221,9 +1221,22 @@ pub fn format_translation(template: &str, args: &[Text]) -> Text {
     let text = format_translation_origin(template, args, Origin::Local);
     Text::from_spans(text.rendered.spans)
 }
-pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: Origin) -> Text {
-    let mut out = Text::default();
-    let mut bytes = 0usize;
+
+/// One part of a translation template as [`format_translation`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TemplatePiece {
+    /// Text shown as it is, `%%` already a percent sign.
+    Literal(String),
+    /// A field filled with the argument at this index (`%0$s` asks for `usize::MAX`, which no
+    /// call has).
+    Argument(usize),
+}
+
+/// The pieces of `template` in order, or `None` where [`format_translation`] shows it as
+/// written whatever its arguments: a conversion other than `%s` or `%%` (`%d`, `%q`), a `%` at
+/// the end, `%1$` or `%1$%`. The lang checks hold every translation to this.
+pub(crate) fn translation_pieces(template: &str) -> Option<Vec<TemplatePiece>> {
+    let mut pieces = Vec::new();
     let mut literal = String::new();
     let mut next = 0usize;
     let chars: Vec<char> = template.chars().collect();
@@ -1270,50 +1283,69 @@ pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: O
                         next - 1
                     }
                 };
-                let Some(arg) = args.get(index) else {
-                    return Text::from_spans(vec![Span {
-                        text: template.into(),
-                        style: Style::default(),
-                        origin,
-                    }]);
-                };
-                bytes = bytes
-                    .saturating_add(literal.len())
-                    .saturating_add(arg.rendered.spans.iter().map(|s| s.text.len()).sum());
-                if out
-                    .rendered
-                    .spans
-                    .len()
-                    .saturating_add(arg.rendered.spans.len())
-                    >= MAX_TRANSLATION_SPANS
-                    || bytes > MAX_TRANSLATION_BYTES
-                {
-                    return Text::from_spans(vec![Span {
-                        text: template.into(),
-                        style: Style::default(),
-                        origin,
-                    }]);
-                }
                 if !literal.is_empty() {
-                    out.rendered.spans.push(Span {
-                        origin,
-                        text: std::mem::take(&mut literal),
-                        style: Style::default(),
-                    });
+                    pieces.push(TemplatePiece::Literal(std::mem::take(&mut literal)));
                 }
-                out.rendered
-                    .spans
-                    .extend(arg.rendered.spans.iter().cloned());
+                pieces.push(TemplatePiece::Argument(index));
                 i = j + 1;
             }
-            _ => {
-                return Text::from_spans(vec![Span {
-                    text: template.into(),
-                    style: Style::default(),
-                    origin,
-                }]);
-            }
+            _ => return None,
         }
+    }
+    if !literal.is_empty() {
+        pieces.push(TemplatePiece::Literal(literal));
+    }
+    Some(pieces)
+}
+
+pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: Origin) -> Text {
+    let verbatim = || {
+        Text::from_spans(vec![Span {
+            text: template.into(),
+            style: Style::default(),
+            origin,
+        }])
+    };
+    let Some(pieces) = translation_pieces(template) else {
+        return verbatim();
+    };
+    let mut out = Text::default();
+    let mut bytes = 0usize;
+    let mut literal = String::new();
+    for piece in pieces {
+        let index = match piece {
+            TemplatePiece::Literal(text) => {
+                literal.push_str(&text);
+                continue;
+            }
+            TemplatePiece::Argument(index) => index,
+        };
+        let Some(arg) = args.get(index) else {
+            return verbatim();
+        };
+        bytes = bytes
+            .saturating_add(literal.len())
+            .saturating_add(arg.rendered.spans.iter().map(|s| s.text.len()).sum());
+        if out
+            .rendered
+            .spans
+            .len()
+            .saturating_add(arg.rendered.spans.len())
+            >= MAX_TRANSLATION_SPANS
+            || bytes > MAX_TRANSLATION_BYTES
+        {
+            return verbatim();
+        }
+        if !literal.is_empty() {
+            out.rendered.spans.push(Span {
+                origin,
+                text: std::mem::take(&mut literal),
+                style: Style::default(),
+            });
+        }
+        out.rendered
+            .spans
+            .extend(arg.rendered.spans.iter().cloned());
     }
     if !literal.is_empty() {
         out.rendered.spans.push(Span {
@@ -1891,6 +1923,17 @@ mod tests {
                 case["out"].as_str().unwrap(),
                 "{template:?}"
             );
+            let fields: Option<Vec<usize>> = translation_pieces(template).map(|pieces| {
+                pieces
+                    .into_iter()
+                    .filter_map(|piece| match piece {
+                        TemplatePiece::Argument(index) => Some(index),
+                        TemplatePiece::Literal(_) => None,
+                    })
+                    .collect()
+            });
+            let want: Option<Vec<usize>> = serde_json::from_value(case["fields"].clone()).unwrap();
+            assert_eq!(fields, want, "{template:?}");
         }
     }
     #[test]

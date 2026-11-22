@@ -187,6 +187,37 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual({path.name: path.read_bytes() for path in lang.iterdir()}, before)
                 self.assertFalse(review.exists())
 
+    def test_an_export_nested_too_deep_for_the_parser_fails_naming_its_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            export.mkdir()
+            (export / "es-ES.json").write_bytes(b"[" * 100_000)
+            code, _, err = run("--translations", export, "--approved", root / "approved",
+                               "--lang", lang, "--review", review)
+            self.assertEqual(code, 1)
+            self.assertIn("es_es (export/es-ES.json): not JSON: nested too deep", err)
+
+    def test_an_unknown_or_doubled_language_in_either_folder_fails_before_anything_is_written(self):
+        cases = {  # file name, folder, what the message says
+            "unknown, proofread only": ("klingon.json", "approved", "approved/klingon.json"),
+            "doubled": ("es.json", "export", "es-ES.json and es.json are both es_es"),
+            "doubled, proofread only": ("es.json", "approved", "es-ES.json and es.json are both"),
+        }
+        for name, (stray, folder, message) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root, lang, review, export = self.fixture(tmp)
+                write(export, "de-DE.json", {"horizon.a": "Apfel"})  # mapped, never written
+                write(export, "es-ES.json", {"horizon.c": "Picota"})
+                write(root / "approved", "es-ES.json", {"horizon.c": "Picota"})
+                write(root / folder, stray, {"horizon.c": "Guinda"})
+                before = {path.name: path.read_bytes() for path in lang.iterdir()}
+                code, _, err = run("--translations", export, "--approved", root / "approved",
+                                   "--lang", lang, "--review", review)
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+                self.assertEqual({path.name: path.read_bytes() for path in lang.iterdir()}, before)
+                self.assertFalse(review.exists())
+
     def test_an_export_with_nothing_in_it_is_an_empty_language(self):
         for body in (b"", b"[]\n", b"{}"):
             with self.subTest(body), tempfile.TemporaryDirectory() as tmp:

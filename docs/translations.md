@@ -48,13 +48,17 @@ What the project does not check, the import does:
 - **Placeholders.** A translation the game cannot format (`%d`, `%q`, a `%` at the end: the game would show the
   template as written), or that fills in other arguments than the English text, is dropped and reported; the
   language keeps the text it had. `%s %s` and `%2$s %1$s` fill in the same two, so a translation may reorder them.
-  The keys whose English text is read as plain text and never formatted are listed in
-  `tools/lang_unformattable.json`, a list that may only shrink.
+  Where English writes a percent sign as `%%`, the translation still has to show one (`%%`, or a `%` that starts no
+  field, as in `50 %`). The keys whose English text is read as plain text and never formatted are listed in
+  `tools/lang_unformattable.json`, a list that may only shrink: CI's `lang_coverage.py --allow-list-base` fails a
+  pull request that adds a key.
 - **Control characters.** A translation that carries a control character is dropped and reported: a line break is
   fine, a tab or a bidi embedding, override or isolate control only where its English text has one.
-- **Broken exports.** An export that is not a flat map of key to text, repeats a key, is larger than 4 MiB or holds
-  a string longer than 4,096 characters fails the run, naming the language, before anything is written. An empty
-  file or `[]` is a language with nothing exported.
+- **Broken exports.** An export file that names no language the table knows, or a second file for the same
+  language, in either download fails the run before anything is written, and so does an export that is not a flat
+  map of key to text, repeats a key, is larger than 4 MiB (no more is read) or holds a string longer than 4,096
+  characters; the message names the language and the file. An empty file or `[]` is a language with nothing
+  exported.
 - **Untranslated strings.** Crowdin writes the English sentence into a string nobody translated unless the export
   skips them; both downloads ask it to skip (`skip_untranslated_strings`), and the import drops a value that is the
   English text unless the lang file already holds exactly that. A language whose word really is the English one

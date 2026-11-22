@@ -42,6 +42,7 @@ It needs no `.local/`, and writes nothing but the review record, and that only w
 import argparse
 import json
 import re
+import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -66,18 +67,30 @@ def shown(path: Path) -> str:
 USIZE_MAX = 2**64 - 1
 
 
-def format_translation(template: str, args: list[str]) -> str:
-    """The game's `format_translation` (`crates/horizon-client-core/src/text.rs`), on plain text:
-    `%s` takes the next argument, `%n$s` the n-th and `%%` is a percent sign; a percent sign that
-    starts no conversion ("100% sure", "%.2f") is plain text. A template the game refuses (another
-    letter such as `%d` or `%q`, a `%` at the end, an argument it lacks) comes back as written.
-    `tests/fixtures/translation_templates.json` pins this against the game's own test."""
-    out: list[str] = []
+def usize(digits: str) -> int | None:
+    """Rust's `digits.parse::<usize>().ok()`, without building an int from thousands of digits."""
+    significant = digits.lstrip("0") or "0"
+    if len(significant) > len(str(USIZE_MAX)):
+        return None
+    value = int(significant)
+    return value if value <= USIZE_MAX else None
+
+
+def translation_pieces(template: str) -> list[str | int] | None:
+    """The game's `translation_pieces` (`crates/horizon-client-core/src/text.rs`), the parser its
+    formatter runs: literal text (a str, `%%` already a percent sign) and the argument index each
+    field takes (an int; `%0$s` asks for USIZE_MAX), in order. `%s` takes the next argument, `%n$s`
+    the n-th; a percent sign that starts no conversion ("100% sure", "%.2f") is text. None where the
+    game shows the template as written whatever its arguments: another letter such as `%d` or `%q`,
+    a `%` at the end, `%1$` or `%1$%`. `tests/fixtures/translation_templates.json` pins this
+    against the game's own test."""
+    pieces: list[str | int] = []
+    literal: list[str] = []
     following = 0
     i = 0
     while i < len(template):
         if template[i] != "%":
-            out.append(template[i])
+            literal.append(template[i])
             i += 1
             continue
         j = digits = i + 1
@@ -85,72 +98,101 @@ def format_translation(template: str, args: list[str]) -> str:
             j += 1
         number = None
         if j > digits and j < len(template) and template[j] == "$":
-            value = int(template[digits:j])
-            number = value if value <= USIZE_MAX else None  # Rust's `parse::<usize>().ok()`
+            number = usize(template[digits:j])
             j += 1
         else:
             j = digits
         conversion = template[j] if j < len(template) else None
         if conversion == "%" and number is None:
-            out.append("%")
+            literal.append("%")
             i = j + 1
         elif conversion is not None and conversion != "%" and not (
                 conversion.isascii() and conversion.isalpha()):
-            out.append("%")
+            literal.append("%")
             i += 1
         elif conversion == "s":
             if number is None:
                 index = following
                 following += 1
             else:
-                index = number - 1  # `%0$s` wraps past every argument in the game
-            if not 0 <= index < len(args):
-                return template
-            out.append(args[index])
+                index = (number - 1) % (USIZE_MAX + 1)  # Rust's `wrapping_sub(1)`
+            if literal:
+                pieces.append("".join(literal))
+                literal = []
+            pieces.append(index)
             i = j + 1
         else:
-            return template
-    return "".join(out)
+            return None
+    if literal:
+        pieces.append("".join(literal))
+    return pieces
 
 
-MOST_ARGUMENTS = 32
+def format_translation(template: str, args: list[str]) -> str:
+    """The game's `format_translation` on plain text: the template as written when its parser
+    refuses it or it asks for an argument the call lacks."""
+    pieces = translation_pieces(template)
+    if pieces is None or any(isinstance(piece, int) and piece >= len(args) for piece in pieces):
+        return template
+    return "".join(args[piece] if isinstance(piece, int) else piece for piece in pieces)
 
 
-def template_fields(text: str) -> list[int] | None:
-    """The arguments the game fills into `text`, by index, once per use and sorted; None when the
-    game cannot format it and shows the template as written. `lang.rs`'s bundled-file test
-    computes the same from the game's formatter, the same way."""
-    # A template that formats fills the leading `%s` with the first argument; one the formatter
-    # refuses comes back exactly as given.
-    probe = "%s" + text
-    if format_translation(probe, [""] * (MOST_ARGUMENTS + 1)) == probe:
+def template(text: str) -> tuple[list[int], str] | None:
+    """How the game reads `text` as a template: the argument indices it fills in, once per use and
+    sorted, and its literal text; None where it shows the template as written whatever the
+    arguments (`%0$s` included: no call has an argument at USIZE_MAX). `lang.rs`'s bundled-file
+    test computes the same from the game's parser."""
+    pieces = translation_pieces(text)
+    if pieces is None or USIZE_MAX in pieces:
         return None
-    markers = [f"{index}" for index in range(MOST_ARGUMENTS)]
-    out = format_translation(text, markers)
-    return [index for index, marker in enumerate(markers) for _ in range(out.count(marker))]
+    return (sorted(piece for piece in pieces if isinstance(piece, int)),
+            "".join(piece for piece in pieces if isinstance(piece, str)))
 
 
 UNFORMATTABLE_FILE = ROOT / "tools/lang_unformattable.json"
 
 
-def unformattable() -> set[str]:
+def unformattable(body: str | None = None) -> set[str]:
     """The keys whose English text the game cannot format: they are read as plain text, never
-    formatted, so their translations only have to fill in no argument. The list may only shrink
-    (`lang.rs` fails on a listed key whose English formats)."""
-    return set(json.loads(UNFORMATTABLE_FILE.read_text(encoding="utf-8")))
+    formatted, so their translations only have to fill in no argument. The list may only shrink:
+    `--allow-list-base` fails on a key the base did not list, and `lang.rs` on a listed key whose
+    English formats."""
+    return set(json.loads(UNFORMATTABLE_FILE.read_text(encoding="utf-8") if body is None else body))
+
+
+# What the list held when it was made (#19966): a base without the file compares with this, so
+# deleting the file and adding it back cannot grow it either.
+UNFORMATTABLE_SEED = frozenset({"horizon.pvp.hud_armour_percent"})
+
+
+def allow_list_growth(base: str) -> list[str]:
+    """The keys tools/lang_unformattable.json lists that it did not list at `base` (a Git revision);
+    ValueError when `base` names no commit."""
+    def git(*command: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *command], cwd=ROOT, capture_output=True, text=True,
+                              encoding="utf-8")
+
+    if git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}").returncode != 0:
+        raise ValueError(f"{base} is not a commit")
+    before = git("show", f"{base}:{UNFORMATTABLE_FILE.relative_to(ROOT).as_posix()}")
+    listed = unformattable(before.stdout) if before.returncode == 0 else UNFORMATTABLE_SEED
+    return sorted(unformattable() - listed)
 
 
 def formats_like(key: str, english: str, text: str, plain: set[str] | None = None) -> bool:
-    """A translation the game can format, filling in the same arguments as the English text."""
-    want, got = template_fields(english), template_fields(text)
+    """A translation the game can format, filling in the same arguments as the English text, and
+    still showing a percent sign where English writes one as `%%`."""
+    want, got = template(english), template(text)
     if key in (unformattable() if plain is None else plain):
-        return (want or []) == (got or [])
-    return got is not None and got == want
+        return (want or ([], ""))[0] == (got or ([], ""))[0]
+    if got is None or want is None or got[0] != want[0]:
+        return False
+    return "%%" not in english or "%" in got[1]
 
 
 # Unicode's bidirectional embedding, override and isolate controls: one a translation adds can
 # turn the rest of a line around.
-BIDI_CONTROLS = frozenset("‪‫‬‭‮⁦⁧⁨⁩")
+BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
 def stray_controls(english: str, text: str) -> list[str]:
@@ -455,10 +497,23 @@ def main(argv: list[str] | None = None) -> int:
                         help="record these keys of the one --lang file as checked by a person")
     parser.add_argument("--keys-file", type=Path,
                         help="with --mark-reviewed: more keys, one per line (launcher keys are sentences)")
+    parser.add_argument("--allow-list-base", metavar="REVISION",
+                        help="only check that tools/lang_unformattable.json lists no key it did not "
+                             "list at REVISION (CI: the main a pull request merges into), then exit")
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if args.allow_list_base:
+        try:
+            added = allow_list_growth(args.allow_list_base)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
+        for key in added:
+            print(f"{shown(UNFORMATTABLE_FILE)}: {key} is new; the list may only shrink. Make the "
+                  "English text one the game formats instead", file=sys.stderr)
+        return 1 if added else 0
 
     codes = set(args.lang or ())
     if args.crates_dir is None and args.game_dir == GAME:

@@ -209,6 +209,13 @@ class ExportError(Exception):
         super().__init__(f"{code} ({path.parent.name}/{path.name}): {problem}")
 
 
+class InventoryError(ExportError):
+    """An export folder whose files do not name one known language each."""
+
+    def __init__(self, problem: str):
+        Exception.__init__(self, problem)
+
+
 def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     """A JSON object whose keys do not repeat: of two equal keys, which text wins is a guess."""
     entries = dict(pairs)
@@ -217,23 +224,28 @@ def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return entries
 
 
-def read_export(code: str, path: Path) -> dict[str, str]:
-    """One exported language, or ExportError: too large (checked before reading), not a flat map
-    of key to text, a key that repeats, or a string too long. Its layout is Crowdin's to choose."""
+def read_export(code: str, path: Path, wanted: set[str]) -> dict[str, str]:
+    """One exported language, kept to the keys in `wanted` (the English file's), or ExportError:
+    larger than MAX_EXPORT_BYTES (it reads no more than that), not a flat map of key to text, a key
+    that repeats, a string too long or holding a lone surrogate. Its layout is Crowdin's to choose;
+    an empty file or `[]` is a language with nothing exported."""
     try:
-        size = path.stat().st_size
-        if size > MAX_EXPORT_BYTES:
-            raise ExportError(code, path,
-                              f"{size} bytes, more than the {MAX_EXPORT_BYTES} an export may have")
-        body = path.read_bytes().decode("utf-8-sig")
+        with path.open("rb") as file:
+            data = file.read(MAX_EXPORT_BYTES + 1)
+        if len(data) > MAX_EXPORT_BYTES:
+            raise ExportError(code, path, f"more than the {MAX_EXPORT_BYTES} bytes an export may have")
+        body = data.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as error:
         raise ExportError(code, path, f"cannot read: {error}") from None
+    del data
     if not body.strip():
-        return {}  # nothing exported for this language
+        return {}
     try:
         entries = json.loads(body, object_pairs_hook=unique_keys)
     except ValueError as error:  # JSONDecodeError is one
         raise ExportError(code, path, f"not JSON: {error}") from None
+    except RecursionError:
+        raise ExportError(code, path, "not JSON: nested too deep") from None
     if entries == []:
         return {}  # Crowdin writes an empty object as `[]`, as PHP does
     if not isinstance(entries, dict) or not all(
@@ -247,7 +259,31 @@ def read_export(code: str, path: Path) -> dict[str, str]:
             (name + text).encode("utf-8")
         except UnicodeEncodeError:
             raise ExportError(code, path, f"{name!r} holds a lone surrogate (\\ud800)") from None
-    return entries
+    return {name: text for name, text in entries.items() if name in wanted}
+
+
+def inventory(folder: Path, table: dict[str, str]) -> dict[str, Path]:
+    """The export files in `folder` by the game's code, or InventoryError when a file names no
+    language the table knows or two files name the same one."""
+    found: dict[str, Path] = {}
+    unmapped, twice = [], []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        code = language(path.stem, table)
+        if code is None:
+            unmapped.append(f"{folder.name}/{path.name}")
+        elif code in found:
+            twice.append(f"{found[code].name} and {path.name} are both {code}")
+        else:
+            found[code] = path
+    problems = []
+    if unmapped:
+        problems.append(f"not a Crowdin language this table knows: {', '.join(unmapped)} — add it "
+                        "to LOCALES in tools/crowdin_import.py and run again")
+    if twice:
+        problems.append(f"{folder.name}: {'; '.join(twice)}")
+    if problems:
+        raise InventoryError("\n".join(problems))
+    return found
 
 
 def acceptable(name: str, english: str, text: str, plain: set[str]) -> bool:
@@ -361,26 +397,21 @@ def sync_language(code: str, exported: dict[str, str], proofread: dict[str, str]
 
 
 def sync(translations: Path, approved: Path, lang: Path = LANG, review: Path = REVIEW,
-         write: bool = True) -> tuple[list[dict], list[str]]:
-    """Every exported language under `translations`, and the filenames the table does not name."""
+         write: bool = True) -> list[dict]:
+    """Every exported language under `translations`. Both folders' files are mapped, and every
+    export read and checked, before the first language is written: a broken one stops the run with
+    the repository as it was (ExportError)."""
     table = index()
     english_file = lang_coverage.LangFile(lang / "en_us.json")
     if english_file.problem:
         raise SystemExit(f"{lang / 'en_us.json'}: {english_file.problem}")
-    exports, unmapped = [], []
-    # Every export is read and checked before the first language is written, so a broken one stops
-    # the run with the repository as it was.
-    for exported in sorted(translations.glob("*.json")):
-        code = language(exported.stem, table)
-        if code is None:
-            unmapped.append(exported.stem)
-            continue
-        proofread = approved / exported.name
-        exports.append((code, read_export(code, exported),
-                        read_export(code, proofread) if proofread.exists() else None))
-    rows = [sync_language(code, entries, proofread, lang, review, english_file.entries, write)
-            for code, entries, proofread in exports]
-    return rows, unmapped
+    english = english_file.entries
+    exported, proofread = inventory(translations, table), inventory(approved, table)
+    exports = [(code, read_export(code, path, set(english)),
+                read_export(code, proofread[code], set(english)) if code in proofread else None)
+               for code, path in sorted(exported.items())]
+    return [sync_language(code, entries, checked, lang, review, english, write)
+            for code, entries, checked in exports]
 
 
 def stage(lang: Path, folder: Path, write: bool = True) -> tuple[list[dict], list[str]]:
@@ -464,8 +495,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        rows, unmapped = sync(arguments.translations, arguments.approved, arguments.lang,
-                              arguments.review, write=not arguments.dry_run)
+        rows = sync(arguments.translations, arguments.approved, arguments.lang, arguments.review,
+                    write=not arguments.dry_run)
     except ExportError as error:
         print(f"{error}; nothing was written", file=sys.stderr)
         return 1
@@ -486,10 +517,6 @@ def main(argv: list[str] | None = None) -> int:
                   f"the English text, cannot be formatted, add a control character or are the "
                   f"English text, and were not written: {', '.join(row['dropped'][:5])}",
                   file=sys.stderr)
-    if unmapped:
-        print(f"\nnot a Crowdin language this table knows: {', '.join(unmapped)} — add it to "
-              f"LOCALES in tools/crowdin_import.py and run again", file=sys.stderr)
-        return 1
     return 0
 
 

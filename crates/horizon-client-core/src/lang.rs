@@ -962,36 +962,27 @@ mod tests {
             })
             .collect()
     }
-    /// The arguments the game's own formatter fills into `text`, by index, once per use and
-    /// sorted; `None` when it cannot format `text` and shows the template as written (`%d`,
-    /// `%q`, a `%` at the end). `tools/lang_coverage.py` computes the same on its mirror.
-    fn template_fields(text: &str) -> Option<Vec<usize>> {
-        const MOST_ARGUMENTS: usize = 32;
-        // A template that formats fills the leading `%s` with the first argument; one the
-        // formatter refuses comes back exactly as given.
-        let probe = format!("%s{text}");
-        let fillers = vec![crate::text::Text::literal("\u{e002}"); MOST_ARGUMENTS + 1];
-        if crate::text::format_translation(&probe, &fillers).plain() == probe {
-            return None;
+    /// How the game reads `text` as a template, from the formatter's own parser
+    /// (`crate::text::translation_pieces`): the argument indices it fills in, once per use and
+    /// sorted, and its literal text; `None` where it shows the template as written whatever the
+    /// arguments (`%d`, `%q`, a `%` at the end, `%0$s`). `tools/lang_coverage.py` mirrors it.
+    fn template(text: &str) -> Option<(Vec<usize>, String)> {
+        use crate::text::TemplatePiece;
+        let mut fields = Vec::new();
+        let mut literal = String::new();
+        for piece in crate::text::translation_pieces(text)? {
+            match piece {
+                // `%0$s`: no call has an argument at usize::MAX.
+                TemplatePiece::Argument(usize::MAX) => return None,
+                TemplatePiece::Argument(index) => fields.push(index),
+                TemplatePiece::Literal(text) => literal.push_str(&text),
+            }
         }
-        let markers: Vec<String> = (0..MOST_ARGUMENTS)
-            .map(|index| format!("\u{e000}{index}\u{e001}"))
-            .collect();
-        let args: Vec<_> = markers
-            .iter()
-            .map(|marker| crate::text::Text::literal(marker.as_str()))
-            .collect();
-        let out = crate::text::format_translation(text, &args).plain();
-        Some(
-            markers
-                .iter()
-                .enumerate()
-                .flat_map(|(index, marker)| std::iter::repeat_n(index, out.matches(marker).count()))
-                .collect(),
-        )
+        fields.sort_unstable();
+        Some((fields, literal))
     }
     /// The keys whose English text the game cannot format: read as plain text, never formatted.
-    /// The list may only shrink.
+    /// The list may only shrink (`tools/lang_coverage.py --allow-list-base` in CI).
     fn unformattable() -> HashMap<String, String> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1006,23 +997,30 @@ mod tests {
 
     /// What is wrong with one translated `value` of `key`, if anything: the game cannot format
     /// it (it would show the template as written, `%s` and all), it fills in other arguments
-    /// than English, or it carries a control character. A line break is always allowed, a tab
-    /// and a bidi control only where English has one.
+    /// than English, it drops the percent sign English writes as `%%`, or it carries a control
+    /// character. A line break is always allowed, a tab and a bidi control only where English
+    /// has one.
     fn entry_problem(
         key: &str,
         value: &str,
         english: &str,
         plain: &HashMap<String, String>,
     ) -> Option<&'static str> {
-        let fields = template_fields(value);
+        let (read, wanted) = (template(value), template(english));
         if plain.contains_key(key) {
-            if fields.unwrap_or_default() != template_fields(english).unwrap_or_default() {
+            if read.map(|t| t.0).unwrap_or_default() != wanted.map(|t| t.0).unwrap_or_default() {
                 return Some("is read as plain text and must fill in no argument");
             }
-        } else if fields.is_none() {
-            return Some("is a template the game cannot format");
-        } else if fields != template_fields(english) {
-            return Some("changes the placeholders of the English text");
+        } else {
+            let Some((fields, literal)) = read else {
+                return Some("is a template the game cannot format");
+            };
+            if wanted.as_ref().map(|t| &t.0) != Some(&fields) {
+                return Some("changes the placeholders of the English text");
+            }
+            if english.contains("%%") && !literal.contains('%') {
+                return Some("drops the percent sign the English text shows");
+            }
         }
         let stray = value.chars().any(|c| match c {
             '\n' => false,
@@ -1039,6 +1037,7 @@ mod tests {
         let problem = |value: &str, english: &str| entry_problem("k", value, english, &plain);
         assert_eq!(problem("%2$s, %1$s", "%s and %s"), None);
         assert_eq!(problem("50% off %s, %%", "%s"), None);
+        assert_eq!(problem("50 % de %s", "50%% off %s"), None);
         assert_eq!(problem("line\nnext", "line"), None);
         assert_eq!(problem("a\u{2067}b\u{2069}", "\u{2067}x\u{2069}"), None);
         for (value, english) in [
@@ -1048,6 +1047,12 @@ mod tests {
             ("%s", "%s and %s"),
             ("%s %s", "%s"),
             ("%1$s %1$s", "%s %s"),
+            // Past any argument count a probe would supply, and an index no call has.
+            ("Durability %33$s", "Durability"),
+            ("%0$s", "%0$s"),
+            // Text that looks like a filled-in argument is still text.
+            ("\u{e000}0\u{e001}", "%s"),
+            ("50 off %s", "50%% off %s"),
         ] {
             assert!(
                 problem(value, english).is_some(),
@@ -1070,6 +1075,7 @@ mod tests {
             None
         );
         assert!(entry_problem("plain", "En %s", "Durability in %", &plain).is_some());
+        assert!(entry_problem("plain", "En %33$s", "Durability in %", &plain).is_some());
     }
 
     #[test]
@@ -1083,7 +1089,7 @@ mod tests {
                 .get(key)
                 .unwrap_or_else(|| panic!("{key} is not in en_us.json"));
             assert_eq!(
-                template_fields(english),
+                template(english),
                 None,
                 "{key} formats now: take it off tools/lang_unformattable.json"
             );
