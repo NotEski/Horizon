@@ -97,12 +97,14 @@ fn item_tag_cycle_resolves_every_member_and_its_dependents() {
 }
 
 #[test]
-fn a_cyclic_reference_can_restore_a_member_after_a_removal() {
+fn a_cyclic_reference_can_restore_a_member_after_a_nested_removal() {
     let files = [
         tag(
             "item",
             "test:a",
-            vec![json!({"values": ["#test:b", {"id": "test:y", "remove": true}, "#test:c"]})],
+            vec![
+                json!({"values": ["#test:b", {"id": "test:y", "remove": true}, "#test:c", "#test:d"]}),
+            ],
         ),
         tag(
             "item",
@@ -114,9 +116,11 @@ fn a_cyclic_reference_can_restore_a_member_after_a_removal() {
             "test:c",
             vec![json!({"values": ["#test:b", "test:x"]})],
         ),
+        tag("item", "test:d", vec![json!({"values": ["#test:a"]})]),
     ];
     let tags = load_tag_lists(Path::new(""), "item", &PackOverlay::new(&files)).unwrap();
     assert_eq!(tags["test:a"], ["test:x", "test:y"]);
+    assert_eq!(tags["test:d"], ["test:x", "test:y"]);
 }
 
 #[test]

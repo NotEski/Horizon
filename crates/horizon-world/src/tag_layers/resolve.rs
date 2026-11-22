@@ -1,16 +1,15 @@
 use super::TagLayers;
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, rc::Rc};
 
 impl TagLayers {
     /// Resolve all tags after the pack stack has been folded. Dependencies
     /// between strongly connected components are built once. Within a cycle,
     /// each tag gets its own depth-first traversal in entry order, skipping
-    /// references to active ancestors. If the component contains removals,
-    /// build each root's direct references in independent traversals with
-    /// the root excluded. A later reference can then restore an item that
-    /// a previous branch added and the root removed.
-    /// Each traversal visits the component at most once. Acyclic tags are
-    /// built once and can be shared by all traversals.
+    /// references to active ancestors. For cycles with removals, a subtag's
+    /// cached members are specific to the active ancestor set at every depth.
+    /// Many distinct ancestor sets are possible, so after bounded work per
+    /// root, use a fixed dependency order that prunes cyclic edges. Acyclic
+    /// tags are built once and shared by all traversals.
     pub fn resolve_all(raw: HashMap<String, Self>) -> HashMap<String, Vec<String>> {
         let (names, layers): (Vec<_>, Vec<_>) = raw.into_iter().unzip();
         let index: HashMap<_, _> = names
@@ -45,56 +44,121 @@ impl TagLayers {
             let has_removals = tags
                 .iter()
                 .any(|&tag| layers[tag].0.iter().any(|(_, remove)| *remove));
+            // Allow several passes' worth of work per root, regardless of
+            // how many different paths lead to a subtag in this component.
+            let context_budget = tags
+                .iter()
+                .map(|&tag| layers[tag].0.len() + 1)
+                .sum::<usize>()
+                .saturating_mul(4);
             for root in tags {
-                let build = |tag: usize, partial: &HashMap<usize, Vec<String>>| {
-                    layers[tag].build_ordered(|name| {
-                        let members = match index.get(name) {
-                            Some(&id) if component_of[id] == component => {
-                                partial.get(&id).map_or(&[][..], Vec::as_slice)
-                            }
-                            Some(&id) => resolved[id].as_slice(),
-                            None => &[],
-                        };
-                        members.iter().map(|id| Cow::Borrowed(id.as_str()))
-                    })
+                let cycle = CyclicTags {
+                    id: component,
+                    layers: &layers,
+                    dependencies: &dependencies,
+                    component_of: &component_of,
+                    index: &index,
+                    resolved: &resolved,
                 };
-                let mut build_branch = |start, excluded| {
-                    let order = postorder([start], &dependencies, |tag| {
-                        component_of[tag] == component
-                            && Some(tag) != excluded
-                            && !std::mem::replace(&mut seen[tag], true)
-                    });
-                    let mut partial = HashMap::with_capacity(order.len());
-                    for tag in order {
-                        seen[tag] = false;
-                        let members = build(tag, &partial);
-                        partial.insert(tag, members);
-                    }
-                    partial
-                        .remove(&start)
-                        .expect("traversal builds its start tag")
-                };
-
-                let members = if has_removals {
-                    // Context-dependent subtags are shared only within one branch.
-                    // Cache duplicate references from this root by their branch start.
-                    let mut branches = HashMap::new();
-                    for &child in &dependencies[root] {
-                        if child != root && component_of[child] == component {
-                            branches
-                                .entry(child)
-                                .or_insert_with(|| build_branch(child, Some(root)));
-                        }
-                    }
-                    build(root, &branches)
-                } else {
-                    build_branch(root, None)
-                };
-                resolved[root] = members;
+                resolved[root] = has_removals
+                    .then(|| cycle.build_with_ancestors(root, context_budget))
+                    .flatten()
+                    .unwrap_or_else(|| cycle.build_pruned(root, &mut seen));
             }
         }
 
         names.into_iter().zip(resolved).collect()
+    }
+}
+
+struct CyclicTags<'a> {
+    id: usize,
+    layers: &'a [TagLayers],
+    dependencies: &'a [Vec<usize>],
+    component_of: &'a [usize],
+    index: &'a HashMap<&'a str, usize>,
+    resolved: &'a [Vec<String>],
+}
+
+impl CyclicTags<'_> {
+    fn build<'a>(&'a self, tag: usize, local: impl Fn(usize) -> &'a [String]) -> Vec<String> {
+        self.layers[tag].build_ordered(|name| {
+            let members = match self.index.get(name) {
+                Some(&id) if self.component_of[id] == self.id => local(id),
+                Some(&id) => &self.resolved[id],
+                None => &[],
+            };
+            members.iter().map(|id| Cow::Borrowed(id.as_str()))
+        })
+    }
+
+    fn build_with_ancestors(&self, root: usize, mut work_left: usize) -> Option<Vec<String>> {
+        type Context = (usize, Rc<[usize]>);
+        enum Step {
+            Enter(Context),
+            Build(Context, Rc<[usize]>),
+        }
+
+        let root = (root, Rc::from([]));
+        let mut pending = vec![Step::Enter(root.clone())];
+        let mut built = HashMap::<Context, Vec<String>>::new();
+        while let Some(step) = pending.pop() {
+            work_left = work_left.checked_sub(1)?;
+            #[cfg(test)]
+            super::work_budget::check_step();
+            match step {
+                Step::Enter(context) => {
+                    let (tag, ancestors) = &context;
+                    let Err(position) = ancestors.binary_search(tag) else {
+                        continue;
+                    };
+                    if built.contains_key(&context) {
+                        continue;
+                    }
+                    let tag = *tag;
+                    work_left = work_left.checked_sub(self.dependencies[tag].len())?;
+                    // Ancestor order has no effect on which references are skipped.
+                    let mut for_children = ancestors.to_vec();
+                    for_children.insert(position, tag);
+                    let for_children: Rc<[usize]> = for_children.into();
+                    pending.push(Step::Build(context, for_children.clone()));
+                    pending.extend(
+                        self.dependencies[tag]
+                            .iter()
+                            .rev()
+                            .filter(|&&child| self.component_of[child] == self.id)
+                            .map(|&child| Step::Enter((child, for_children.clone()))),
+                    );
+                }
+                Step::Build(context, for_children) => {
+                    work_left = work_left.checked_sub(self.layers[context.0].0.len())?;
+                    let members = self.build(context.0, |child| {
+                        built
+                            .get(&(child, for_children.clone()))
+                            .map_or(&[][..], Vec::as_slice)
+                    });
+                    built.insert(context, members);
+                }
+            }
+        }
+        built.remove(&root)
+    }
+
+    fn build_pruned(&self, root: usize, seen: &mut [bool]) -> Vec<String> {
+        let order = postorder([root], self.dependencies, |tag| {
+            self.component_of[tag] == self.id && !std::mem::replace(&mut seen[tag], true)
+        });
+        // The order fixes which edges survive before any removals are applied.
+        // Only edges to earlier tags are used within this component.
+        let mut built = HashMap::<usize, Vec<String>>::with_capacity(order.len());
+        for tag in order {
+            seen[tag] = false;
+            let members = self.build(tag, |child| {
+                built.get(&child).map_or(&[][..], Vec::as_slice)
+            });
+            built.insert(tag, members);
+        }
+        built.remove(&root).expect("traversal builds its root")
     }
 }
 
