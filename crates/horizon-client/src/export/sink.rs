@@ -1,9 +1,9 @@
+use super::process::EncoderChild;
 use super::{EncoderConfig, ExportFolder};
 use std::io::{self, BufWriter, Write as _};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub trait FrameSink: Send {
     /// Write one packed RGB8 frame. Returns bytes written to the file or pipe.
@@ -41,19 +41,37 @@ impl FrameSink for PngSequence {
 }
 
 pub struct EncoderPipe {
-    child: Child,
     stdin: Option<ChildStdin>,
+    child: Option<EncoderChild>,
     size: [u32; 2],
 }
 
 impl EncoderPipe {
+    /// The encoder must support FFmpeg's seekable `fd:` protocol on stdout.
     pub fn spawn(
         folder: &ExportFolder,
         config: &EncoderConfig,
         size: [u32; 2],
         fps: (u32, u32),
     ) -> io::Result<Self> {
+        Self::spawn_with_timeout(folder, config, size, fps, Duration::from_secs(60))
+    }
+
+    fn spawn_with_timeout(
+        folder: &ExportFolder,
+        config: &EncoderConfig,
+        size: [u32; 2],
+        fps: (u32, u32),
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let output = folder.create_new(&format!("video.{}", config.container))?;
         let log = folder.create_new("encoder.log")?;
+        let muxer = match config.container {
+            "mkv" => "matroska",
+            other => other,
+        };
+        // The fd protocol uses stdout by default for output. It detects the
+        // inherited regular file and allows the muxer to seek on Unix and Windows.
         let mut command = Command::new(&config.program);
         command
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s"])
@@ -62,38 +80,21 @@ impl EncoderPipe {
             .arg(format!("{}/{}", fps.0, fps.1))
             .args(["-i", "-", "-an"])
             .args(&config.args)
-            .arg(format!("video.{}", config.container))
+            .args(["-f", muxer, "fd:"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(output)
             .stderr(log);
-        let mut child = command.current_dir(folder.encoder_working_dir()?).spawn()?;
-        let stdin = child.stdin.take();
-        Ok(Self { child, stdin, size })
+        let (child, stdin) = EncoderChild::spawn(command, timeout)?;
+        Ok(Self {
+            stdin: Some(stdin),
+            child: Some(child),
+            size,
+        })
     }
 
     fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
         self.stdin.take();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                return Ok(status);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.terminate();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "encoder did not exit within 60 seconds",
-                ));
-            }
-            thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
-    }
-
-    fn terminate(&mut self) {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.take().ok_or_else(closed_stdin)?.finish()
     }
 }
 
@@ -106,21 +107,24 @@ impl FrameSink for EncoderPipe {
             ));
         }
         check_frame(size, rgb)?;
-        let stdin = self
+        let (stdin, child) = self
             .stdin
             .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "encoder stdin is closed"))?;
-        match stdin.write_all(rgb) {
-            Ok(()) => Ok(rgb.len() as u64),
-            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
-                let details = match self.wait_for_exit() {
-                    Ok(status) => format!("encoder closed stdin ({status})"),
-                    Err(err) => format!("encoder closed stdin: {err}"),
-                };
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, details))
+            .zip(self.child.as_ref())
+            .ok_or_else(closed_stdin)?;
+        let result = write_rgb(stdin, child, rgb);
+        if child.idle() {
+            match result {
+                Ok(()) => return Ok(rgb.len() as u64),
+                Err(err) if err.kind() != io::ErrorKind::BrokenPipe => return Err(err),
+                Err(_) => {}
             }
-            Err(err) => Err(err),
         }
+        let status = self.wait_for_exit()?;
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("encoder closed stdin ({status})"),
+        ))
     }
 
     fn finish(mut self: Box<Self>) -> io::Result<()> {
@@ -132,10 +136,30 @@ impl FrameSink for EncoderPipe {
     }
 }
 
-impl Drop for EncoderPipe {
-    fn drop(&mut self) {
-        self.terminate();
+fn write_rgb(stdin: &mut ChildStdin, child: &EncoderChild, mut rgb: &[u8]) -> io::Result<()> {
+    if !child.writing() {
+        return Err(closed_stdin());
     }
+    while !rgb.is_empty() {
+        // Bound individual blocking writes so returning from one is evidence of progress.
+        let chunk = &rgb[..rgb.len().min(64 * 1024)];
+        match stdin.write(chunk) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                rgb = &rgb[n..];
+                if !child.writing() {
+                    return Err(closed_stdin());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn closed_stdin() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "encoder stdin is closed")
 }
 
 fn check_frame([width, height]: [u32; 2], rgb: &[u8]) -> io::Result<()> {
@@ -158,8 +182,10 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::thread;
 
     #[test]
+    #[ignore = "daily"]
     fn encoder_early_exit_reports_status_from_write_and_finish() {
         let game = tempfile::tempdir().unwrap();
         fs::write(
@@ -182,6 +208,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn slow_encoder_applies_backpressure_and_receives_frames_in_order() {
         let game = tempfile::tempdir().unwrap();
         let script = game.path().join("test-encoder");
@@ -190,8 +217,8 @@ mod tests {
             &script,
             r#"#!/bin/sh
 printf '%s\n' "$@" >&2
-while [ ! -f read-now ]; do sleep .01; done
-cat > video.mkv
+while [ ! -f "${0%/*}/read-now" ]; do sleep .01; done
+exec cat
 "#,
         )
         .unwrap();
@@ -206,6 +233,11 @@ cat > video.mkv
         let size = [1024, 1024];
         let frame_bytes = 1024 * 1024 * 3;
         let pipe = EncoderPipe::spawn(&folder, &config, size, (30_000, 1001)).unwrap();
+        // Replace the ambient directory name before the child writes any output.
+        let moved = folder.path().with_file_name("moved");
+        fs::rename(folder.path(), &moved).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), folder.path()).unwrap();
         let writer = Writer::encoder(pipe).unwrap();
         let (progress, submitted) = channel();
         let worker = thread::spawn(move || {
@@ -223,18 +255,56 @@ cat > video.mkv
         ];
         let fourth = submitted.recv_timeout(Duration::from_millis(100));
         // Release the child before asserting so a failing test also cleans up.
-        fs::write(folder.path().join("read-now"), []).unwrap();
+        fs::write(game.path().join("read-now"), []).unwrap();
         assert_eq!(worker.join().unwrap().unwrap(), 4 * frame_bytes as u64);
         assert_eq!(first_three, [Ok(0), Ok(1), Ok(2)]);
         assert_eq!(fourth, Err(RecvTimeoutError::Timeout));
-        let video = fs::read(folder.path().join("video.mkv")).unwrap();
+        let video = fs::read(moved.join("video.mkv")).unwrap();
         assert_eq!(video.len(), 4 * frame_bytes);
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         for (index, frame) in video.chunks_exact(frame_bytes).enumerate() {
             assert!(frame.iter().all(|pixel| *pixel == index as u8));
         }
         assert_eq!(
-            fs::read_to_string(folder.path().join("encoder.log")).unwrap(),
-            "-f\nrawvideo\n-pix_fmt\nrgb24\n-s\n1024x1024\n-r\n30000/1001\n-i\n-\n-an\n-metadata\ntitle=one take\nvideo.mkv\n"
+            fs::read_to_string(moved.join("encoder.log")).unwrap(),
+            "-f\nrawvideo\n-pix_fmt\nrgb24\n-s\n1024x1024\n-r\n30000/1001\n-i\n-\n-an\n-metadata\ntitle=one take\n-f\nmatroska\nfd:\n"
         );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_stalled_encoder_releases_submission_and_shutdown_with_a_timeout() {
+        let game = tempfile::tempdir().unwrap();
+        let script = game.path().join("test-encoder");
+        fs::write(&script, "#!/bin/sh\nsleep 10\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            game.path().join("horizon-export.txt"),
+            "encoder=test-encoder\n",
+        )
+        .unwrap();
+        let config = EncoderConfig::load(game.path(), false).unwrap();
+        let folder = ExportFolder::create(game.path(), "take").unwrap();
+        let size = [1024, 1024];
+        let pipe = EncoderPipe::spawn_with_timeout(
+            &folder,
+            &config,
+            size,
+            (60, 1),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let writer = Writer::encoder(pipe).unwrap();
+        let (done, result) = channel();
+        let worker = thread::spawn(move || {
+            let write_error =
+                (0..4).find_map(|index| writer.write(index, size, vec![0; 1024 * 1024 * 3]).err());
+            let _ = done.send((write_error, writer.finish()));
+        });
+
+        let (write_error, finish) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(write_error.unwrap().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(finish.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

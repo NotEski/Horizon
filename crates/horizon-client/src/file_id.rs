@@ -38,6 +38,11 @@ pub fn valid_id(id: &str) -> bool {
         )
 }
 
+/// Export names must also be creatable as Windows file and directory names.
+pub(crate) fn valid_export_name(name: &str) -> bool {
+    valid_id(name) && !name.contains(['<', '>', '"', '|', '?', '*'])
+}
+
 /// A Windows reparse point (a link, a junction, a cloud placeholder) that `is_file` may not show.
 #[cfg(windows)]
 pub fn reparse_point(metadata: &std::fs::Metadata) -> bool {
@@ -76,7 +81,7 @@ mod tests {
         ] {
             assert!(!valid_id(invalid), "{invalid:?}");
         }
-        for valid in ["clip 1", "a.b", "conifer", "録画", &"a".repeat(250)] {
+        for valid in ["clip 1", "a.b", "conifer", "録画", "?", &"a".repeat(250)] {
             assert!(valid_id(valid), "{valid:?}");
         }
         assert!(!valid_id(&"a".repeat(251)));

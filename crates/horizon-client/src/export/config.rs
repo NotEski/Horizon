@@ -47,6 +47,11 @@ impl EncoderConfig {
     /// game directory. Argument quotes group words, with no shell expansion.
     /// Set `allow_path_fallback` only for callers allowed to find ffmpeg in PATH.
     pub fn load(game_dir: &Path, allow_path_fallback: bool) -> Result<Self, ConfigError> {
+        let path = allow_path_fallback.then(|| env::var_os("PATH")).flatten();
+        Self::load_with_path(game_dir, path.as_deref())
+    }
+
+    fn load_with_path(game_dir: &Path, search_path: Option<&OsStr>) -> Result<Self, ConfigError> {
         let config = match fs::read_to_string(game_dir.join(CONFIG_FILE)) {
             Ok(config) => config,
             Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -85,8 +90,7 @@ impl EncoderConfig {
         }
         let program = match program {
             Some(path) => resolve(&game_dir.join(path)),
-            None if allow_path_fallback => env::var_os("PATH").as_deref().and_then(find_ffmpeg),
-            None => None,
+            None => search_path.and_then(find_ffmpeg),
         }
         .ok_or(ConfigError::EncoderUnavailable)?;
         Ok(Self {
@@ -131,11 +135,10 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn resolves_only_configured_or_explicitly_allowed_encoders() {
         let game = tempfile::tempdir().unwrap();
@@ -147,10 +150,14 @@ mod tests {
             EncoderConfig::load(game.path(), false),
             Err(ConfigError::EncoderUnavailable)
         ));
-        assert_eq!(
-            find_ffmpeg(game.path().as_os_str()),
-            Some(bin.canonicalize().unwrap())
-        );
+        let without_ffmpeg = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            EncoderConfig::load_with_path(game.path(), Some(without_ffmpeg.path().as_os_str())),
+            Err(ConfigError::EncoderUnavailable)
+        ));
+        let from_path =
+            EncoderConfig::load_with_path(game.path(), Some(game.path().as_os_str())).unwrap();
+        assert_eq!(from_path.program, bin.canonicalize().unwrap());
 
         fs::write(
             &config,

@@ -3,6 +3,7 @@
 mod clock;
 mod config;
 mod dir;
+mod process;
 mod sink;
 mod writer;
 
@@ -12,7 +13,7 @@ pub use dir::{DirError, ExportFolder, ExportManifest};
 pub use sink::{EncoderPipe, FrameSink, PngSequence};
 pub use writer::Writer;
 
-use crate::file_id::valid_id;
+use crate::file_id::valid_export_name;
 use serde::Serialize;
 use std::fmt;
 
@@ -60,7 +61,7 @@ impl std::error::Error for SpecError {}
 
 impl ExportSpec {
     pub fn validate(&self, max_texture: u32) -> Result<(), SpecError> {
-        if !valid_id(&self.name) {
+        if !valid_export_name(&self.name) {
             return Err(SpecError::InvalidName);
         }
         if self
@@ -120,10 +121,12 @@ mod tests {
             ..spec.clone()
         };
         assert_eq!(too_long.validate(8192), Err(SpecError::TooManyFrames));
-        let unsafe_name = ExportSpec {
-            name: "../portrait".into(),
-            ..spec
-        };
-        assert_eq!(unsafe_name.validate(8192), Err(SpecError::InvalidName));
+        for name in ["../portrait", "portrait?"] {
+            let unsafe_name = ExportSpec {
+                name: name.into(),
+                ..spec.clone()
+            };
+            assert_eq!(unsafe_name.validate(8192), Err(SpecError::InvalidName));
+        }
     }
 }

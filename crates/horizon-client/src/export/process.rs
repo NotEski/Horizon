@@ -1,0 +1,181 @@
+use std::io;
+use std::process::{Child, ChildStdin, Command, ExitStatus};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Idle,
+    Writing(Instant),
+    Closing(Instant),
+    Cancelled,
+    Done,
+}
+
+struct Watch {
+    phase: Mutex<Phase>,
+    changed: Condvar,
+}
+
+impl Watch {
+    fn set(&self, next: Phase) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        match *phase {
+            Phase::Done => return false,
+            // Do not reset a deadline that the supervisor has yet to act on.
+            Phase::Writing(deadline)
+                if !matches!(next, Phase::Cancelled) && Instant::now() >= deadline =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        *phase = next;
+        self.changed.notify_one();
+        true
+    }
+}
+
+/// The supervisor owns the child so it can kill it while the writer is in a
+/// blocking pipe write. The writer only holds the pipe and reports progress.
+pub(super) struct EncoderChild {
+    watch: Arc<Watch>,
+    worker: Option<JoinHandle<io::Result<ExitStatus>>>,
+    timeout: Duration,
+}
+
+impl EncoderChild {
+    pub(super) fn spawn(mut command: Command, timeout: Duration) -> io::Result<(Self, ChildStdin)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        let mut child = ReapChild {
+            child: command.spawn()?,
+            reaped: false,
+        };
+        let stdin = child.child.stdin.take().expect("encoder stdin is piped");
+        let watch = Arc::new(Watch {
+            phase: Mutex::new(Phase::Idle),
+            changed: Condvar::new(),
+        });
+        let watcher = Arc::clone(&watch);
+        let worker = thread::Builder::new()
+            .name("export-encoder".into())
+            .spawn(move || supervise(child, &watcher))?;
+        Ok((
+            Self {
+                watch,
+                worker: Some(worker),
+                timeout,
+            },
+            stdin,
+        ))
+    }
+
+    pub(super) fn writing(&self) -> bool {
+        self.watch
+            .set(Phase::Writing(Instant::now() + self.timeout))
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.watch.set(Phase::Idle)
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<ExitStatus> {
+        self.watch
+            .set(Phase::Closing(Instant::now() + self.timeout));
+        self.join()
+    }
+
+    fn join(&mut self) -> io::Result<ExitStatus> {
+        self.worker
+            .take()
+            .expect("encoder supervisor joins once")
+            .join()
+            .map_err(|_| io::Error::other("encoder supervisor panicked"))?
+    }
+}
+
+impl Drop for EncoderChild {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.watch.set(Phase::Cancelled);
+            let _ = self.join();
+        }
+    }
+}
+
+struct ReapChild {
+    child: Child,
+    reaped: bool,
+}
+
+impl Drop for ReapChild {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, Signal, kill_process_group};
+            // A launcher script can leave the pipe's read end open in a helper.
+            // Signal our group before reaping its leader and releasing its PID.
+            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn supervise(mut child: ReapChild, watch: &Watch) -> io::Result<ExitStatus> {
+    let mut phase = watch.phase.lock().unwrap();
+    let result = loop {
+        let wait = match *phase {
+            Phase::Idle => {
+                phase = watch.changed.wait(phase).unwrap();
+                continue;
+            }
+            Phase::Writing(deadline) => {
+                let Some(wait) = time_left(deadline) else {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "encoder stopped reading frames",
+                    ));
+                };
+                wait
+            }
+            Phase::Closing(deadline) => {
+                match child.child.try_wait() {
+                    Ok(Some(status)) => {
+                        child.reaped = true;
+                        break Ok(status);
+                    }
+                    Err(err) => break Err(err),
+                    Ok(None) => {}
+                }
+                let Some(wait) = time_left(deadline) else {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "encoder did not exit after stdin closed",
+                    ));
+                };
+                wait.min(Duration::from_millis(10))
+            }
+            Phase::Cancelled => break Err(io::ErrorKind::Interrupted.into()),
+            Phase::Done => unreachable!(),
+        };
+        (phase, _) = watch.changed.wait_timeout(phase, wait).unwrap();
+    };
+    *phase = Phase::Done;
+    drop(phase);
+    // Drop kills and reaps the child on timeout, closing its pipe before join returns.
+    drop(child);
+    result
+}
+
+fn time_left(deadline: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(Instant::now())
+}

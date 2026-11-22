@@ -5,6 +5,10 @@ use std::time::Duration;
 
 const NS_PER_SECOND: u128 = 1_000_000_000;
 const SPEED_SCALE: u128 = 1_000_000;
+// At 1 FPS, one frame can cover 20 seconds at maximum replay speed, plus up
+// to one second carried from a tick at the slowest /tick rate. The fastest
+// /tick rate is 10,000 TPS (horizon-command's tree_misc.rs).
+const MAX_TICKS_PER_FRAME: u128 = (mod_api::REPLAY_MAX_SPEED as u128 + 1) * 10_000;
 
 #[derive(Debug)]
 pub struct FrameStep {
@@ -13,8 +17,8 @@ pub struct FrameStep {
     pub sim: Duration,
     pub ticks: u32,
     pub partial: f32,
-    /// Elapsed real nanoseconds from the frame's start, rounded up to the first
-    /// nanosecond at which each simulation tick is due.
+    /// Each tick's real timestamp minus the frame's start, with both timestamps
+    /// floored to whole nanoseconds.
     pub tick_offsets_ns: SmallVec<[i64; 4]>,
 }
 
@@ -41,8 +45,7 @@ pub struct ExportClock {
     numerator: u128,
     ns_times_denominator: u128,
     index: u64,
-    // The phase and fractional duration use millionths of a nanosecond so a speed
-    // change can use exactly the time left by the last frame.
+    // Simulation time is in units of 1 / (numerator * SPEED_SCALE) nanoseconds.
     acc: u128,
     sim_fraction: u128,
 }
@@ -67,23 +70,30 @@ impl ExportClock {
         }
         let index = self.index;
         let next = index.checked_add(1).ok_or(ClockError::FrameIndexOverflow)?;
-        let timestamp = |frame| u128::from(frame) * self.ns_times_denominator / self.numerator;
-        let real_ns = timestamp(next) - timestamp(index);
+        let start = u128::from(index) * self.ns_times_denominator;
+        let end = u128::from(next) * self.ns_times_denominator;
+        let real_ns = end / self.numerator - start / self.numerator;
         let speed = u128::from(speed_micro);
-        let sim = real_ns * speed;
-        let tick = u128::from(tick_ns) * SPEED_SCALE;
+        let sim = self.ns_times_denominator * speed;
+        let sim_divisor = self.numerator * SPEED_SCALE;
+        let tick = u128::from(tick_ns) * sim_divisor;
         let elapsed = self.acc + sim;
-        let ticks = u32::try_from(elapsed / tick).map_err(|_| ClockError::TooManyTicks)?;
+        let ticks = elapsed / tick;
+        if ticks > MAX_TICKS_PER_FRAME {
+            return Err(ClockError::TooManyTicks);
+        }
+
         let mut tick_offsets_ns = SmallVec::new();
         tick_offsets_ns
             .try_reserve_exact(ticks as usize)
             .map_err(|_| ClockError::TooManyTicks)?;
         for n in 1..=ticks {
-            let until_tick = (tick * u128::from(n)).saturating_sub(self.acc);
+            let until_tick = (tick * n).saturating_sub(self.acc);
             let offset = if until_tick == 0 {
                 0
             } else {
-                until_tick.div_ceil(speed)
+                // Include the frame start's fractional real nanosecond before flooring.
+                (start % self.numerator * speed + until_tick) / (self.numerator * speed)
             };
             tick_offsets_ns.push(offset as i64);
         }
@@ -91,14 +101,14 @@ impl ExportClock {
         self.index = next;
         self.acc = elapsed % tick;
         let sim_output = self.sim_fraction + sim;
-        self.sim_fraction = sim_output % SPEED_SCALE;
+        self.sim_fraction = sim_output % sim_divisor;
         // Rounding a phase just below one to f32 can otherwise produce 1.0.
         let partial = (self.acc as f64 / tick as f64) as f32;
         Ok(FrameStep {
             index,
             real: Duration::from_nanos(real_ns as u64),
-            sim: Duration::from_nanos((sim_output / SPEED_SCALE) as u64),
-            ticks,
+            sim: Duration::from_nanos((sim_output / sim_divisor) as u64),
+            ticks: ticks as u32,
             partial: partial.min(1.0 - f32::EPSILON / 2.0),
             tick_offsets_ns,
         })
@@ -154,7 +164,7 @@ mod tests {
     #[test]
     fn speed_and_tick_duration_changes_keep_simulation_time() {
         let mut clock = ExportClock::new((3, 1)).unwrap();
-        // 333333333 real ns at half speed leaves 166666666.5 sim ns.
+        // A third of a second at half speed leaves 166666666⅔ sim ns.
         let first = clock.step(500_000, 200_000_000).unwrap();
         assert_eq!(first.sim.as_nanos(), 166_666_666);
         assert_eq!(first.ticks, 0);
@@ -164,19 +174,56 @@ mod tests {
         assert_eq!(paused.sim, Duration::ZERO);
         assert_eq!(paused.tick_offsets_ns.as_slice(), [0]);
 
-        // This 333333334-ns frame consumes the carried half nanosecond and
-        // produces three ticks, including one at a fractional real nanosecond.
+        // This frame adds exactly half a simulation second and produces three ticks.
         let resumed = clock.step(1_500_000, 175_000_000).unwrap();
-        assert_eq!(resumed.sim.as_nanos(), 500_000_001);
+        assert_eq!(resumed.sim.as_nanos(), 500_000_000);
         assert_eq!(
             resumed.tick_offsets_ns.as_slice(),
-            [88_888_889, 205_555_556, 322_222_223]
+            [88_888_889, 205_555_556, 322_222_222]
         );
-        assert!((resumed.partial - 16_666_667.5 / 175_000_000.0).abs() < 1e-7);
+        assert!((resumed.partial - (1.0 / 60.0) / 0.175).abs() < 1e-7);
 
-        // Another half-speed frame produces a whole nanosecond from two
-        // fractional parts, even though the speed changed between them.
+        // The next half-speed frame still gets the carried fraction.
         let next = clock.step(500_000, 175_000_000).unwrap();
         assert_eq!(next.sim.as_nanos(), 166_666_667);
+    }
+
+    #[test]
+    fn alternating_speeds_land_on_the_exact_sixty_fps_tick_boundaries() {
+        let mut clock = ExportClock::new((60, 1)).unwrap();
+        for _ in 0..60 {
+            let first = clock.step(3_000_000, 50_000_000).unwrap();
+            let second = clock.step(500_000, 50_000_000).unwrap();
+            let third = clock.step(2_500_000, 50_000_000).unwrap();
+            assert_eq!(first.sim.as_nanos(), 50_000_000);
+            assert_eq!(second.sim.as_nanos(), 8_333_333);
+            assert_eq!(third.sim.as_nanos(), 41_666_667);
+            assert_eq!(second.ticks, 0);
+            for step in [first, third] {
+                assert_eq!(
+                    step.tick_offsets_ns.as_slice(),
+                    [step.real.as_nanos() as i64]
+                );
+                assert_eq!(step.partial, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejecting_an_excessive_tick_count_keeps_the_current_frame() {
+        let mut clock = ExportClock::new((60, 1)).unwrap();
+        let first = clock.step(1_000_000, 50_000_000).unwrap();
+        assert_eq!(first.index, 0);
+        assert!(matches!(
+            clock.step(u32::MAX, 1),
+            Err(ClockError::TooManyTicks)
+        ));
+        let second = clock.step(2_000_000, 50_000_000).unwrap();
+        assert_eq!(second.index, 1);
+        assert_eq!(
+            second.tick_offsets_ns.as_slice(),
+            [second.real.as_nanos() as i64]
+        );
+        assert_eq!(second.partial, 0.0);
     }
 }

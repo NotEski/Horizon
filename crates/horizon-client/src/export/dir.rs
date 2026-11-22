@@ -1,6 +1,6 @@
 use super::ExportSpec;
-use crate::file_id::valid_id;
-use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use crate::file_id::valid_export_name;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use serde::Serialize;
@@ -53,7 +53,7 @@ pub struct ExportManifest<'a> {
 
 impl ExportFolder {
     pub fn create(game_dir: &Path, name: &str) -> Result<Self, DirError> {
-        if !valid_id(name) {
+        if !valid_export_name(name) {
             return Err(DirError::InvalidName);
         }
 
@@ -85,7 +85,7 @@ impl ExportFolder {
     }
 
     pub fn create_new(&self, file: &str) -> io::Result<File> {
-        if !valid_id(file) {
+        if !valid_export_name(file) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid export file name",
@@ -107,30 +107,6 @@ impl ExportFolder {
         json.push(b'\n');
         self.create_new("export.json")?.write_all(&json)
     }
-
-    /// The child process needs a path for its working directory. Recheck the parent and
-    /// compare the directory at that path to the handle used for our own writes.
-    pub(super) fn encoder_working_dir(&self) -> io::Result<PathBuf> {
-        let game_path = self
-            .path
-            .parent()
-            .and_then(Path::parent)
-            .expect("export path is a child of the exports directory");
-        let name = self.path.file_name().expect("export directory has a name");
-        let canonical = self.path.canonicalize()?;
-        if canonical != self.path {
-            return Err(folder_moved());
-        }
-        let game = Dir::open_ambient_dir(game_path, ambient_authority())?;
-        let exports = open_directory(&game, EXPORTS)?;
-        let dir = open_directory(&exports, name)?;
-        let current = dir.dir_metadata()?;
-        let original = self.dir.dir_metadata()?;
-        if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
-            return Err(folder_moved());
-        }
-        Ok(canonical)
-    }
 }
 
 fn open_directory(parent: &Dir, name: impl AsRef<Path>) -> io::Result<Dir> {
@@ -145,13 +121,6 @@ fn open_directory(parent: &Dir, name: impl AsRef<Path>) -> io::Result<Dir> {
     Ok(dir)
 }
 
-fn folder_moved() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "export directory moved or was replaced",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,7 +129,10 @@ mod tests {
     #[test]
     fn invalid_names_do_not_touch_disk() {
         let game = tempfile::tempdir().unwrap();
-        for invalid in ["..", "a/b", r"a\b", "CoN.mp4"] {
+        for invalid in [
+            "..", "a/b", r"a\b", "CoN.mp4", "name<", "name>", "name:", "name\"", "name|", "name?",
+            "name*",
+        ] {
             assert!(matches!(
                 ExportFolder::create(game.path(), invalid),
                 Err(DirError::InvalidName)
@@ -211,7 +183,6 @@ mod tests {
         let folder = ExportFolder::create(game.path(), "take").unwrap();
         fs::rename(folder.path(), exports.join("moved")).unwrap();
         std::os::unix::fs::symlink(outside.path(), folder.path()).unwrap();
-        assert!(folder.encoder_working_dir().is_err());
         folder.create_new("frame_000000.png").unwrap();
         assert!(exports.join("moved/frame_000000.png").is_file());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
