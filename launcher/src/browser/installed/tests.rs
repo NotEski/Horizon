@@ -248,6 +248,37 @@ fn resource_pack_update_reviews_the_version_it_will_install() {
 }
 
 #[test]
+fn resource_pack_review_refuses_a_transitive_required_version_pin() {
+    let mut fake = Fake::default();
+    let pack = project("pack", Kind::ResourcePack);
+    fake.add(pack.clone());
+    fake.add(project("dependency", Kind::ResourcePack));
+    fake.add(project("pinned", Kind::ResourcePack));
+    fake.release("pack", "1", &["dependency"], b"pack", false);
+    fake.release("pinned", "2", &[], b"newer release", false);
+    let version = crate::browser::modrinth::parse_version(&serde_json::json!({
+        "id": "dependency-1",
+        "game_versions": [GAME],
+        "loaders": ["minecraft"],
+        "files": [{"url": "https://cdn.modrinth.com/data/dependency/versions/1/dependency.zip", "filename": "dependency.zip"}],
+        "dependencies": [{"project_id": "pinned", "version_id": "pinned-1", "dependency_type": "required"}],
+    }))
+    .unwrap();
+    fake.versions
+        .lock()
+        .unwrap()
+        .insert("dependency".into(), vec![version]);
+    let versions = fake.versions(&pack).unwrap();
+    let error = review_resource_pack(&fake, &pack, &versions, true)
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("required dependency pinned to a specific version"),
+        "{error}"
+    );
+}
+
+#[test]
 fn resource_pack_review_uses_the_selected_release_without_prompting_for_category_warnings() {
     let mut pack = project("pack", Kind::ResourcePack);
     pack.loaders.push("core-shaders".into());

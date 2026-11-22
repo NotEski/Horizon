@@ -176,10 +176,18 @@ pub(super) fn parse_version(v: &Value) -> Option<Version> {
     let required = dependencies
         .clone()
         .filter(|d| d["dependency_type"] == "required");
-    let blocked = required.clone().any(|d| d["project_id"].as_str().is_none()).then(|| {
-        crate::i18n::tr("This version has a required dependency without a project ID. It cannot be installed.").into()
+    let blocked = required.clone().find_map(|d| {
+        use crate::i18n::tr;
+        if d["project_id"].as_str().is_none() {
+            Some(tr("This version has a required dependency without a project ID. It cannot be installed.").into())
+        } else if !d["version_id"].is_null() {
+            Some(tr("This version has a required dependency pinned to a specific version. The installer cannot honor that pin.").into())
+        } else {
+            None
+        }
     });
     let required = required
+        .filter(|d| d["version_id"].is_null())
         .filter_map(|d| d["project_id"].as_str().map(str::to_owned))
         .collect();
     let optional = dependencies
