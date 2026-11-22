@@ -2,6 +2,17 @@
 //! across screens, the hotbar's wheel and bumper steps, and mouse buttons while playing.
 use super::*;
 use horizon_client::{held::HeldKeys, keymapping::ToggleKeys};
+use winit::keyboard::ModifiersState;
+
+fn release_export_modifiers(
+    modifiers: &mut ModifiersState,
+    physical: &HashSet<KeyCode>,
+    keys: &HeldKeys,
+) {
+    horizon_client_input::modifiers::retain_held(modifiers, |key| {
+        physical.contains(&key) || keys.held_by(&key, Source::Agent)
+    });
+}
 
 fn mouse_hold_index(button: MouseButton) -> Option<usize> {
     match button {
@@ -464,6 +475,8 @@ impl Game<'_> {
             self.agent_mouse_holds[0] || self.input_holds("key.attack"),
             self.agent_mouse_holds[1] || self.input_holds("key.use"),
         ];
+        release_export_modifiers(&mut self.modifiers, &self.physical_keys, &self.keys);
+        self.reconcile_export_mouse_buttons([held_elsewhere[2], held_elsewhere[3]]);
         for &mapping in released {
             if self.physical_input_holds(mapping) {
                 continue;
@@ -635,8 +648,9 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeldKeys, KeyCode, MouseButton, Source, ToggleKeys, release_export_mapping,
-        studio_freecam_movement_key, studio_replay_shortcut,
+        HashSet, HeldKeys, KeyCode, ModifiersState, MouseButton, Source, ToggleKeys,
+        release_export_mapping, release_export_modifiers, studio_freecam_movement_key,
+        studio_replay_shortcut,
     };
 
     #[test]
@@ -649,9 +663,25 @@ mod tests {
         }
         keys.press(KeyCode::Space, Source::Pad);
         keys.press(KeyCode::KeyA, Source::Agent);
+        keys.press(KeyCode::ControlLeft, Source::Agent);
         toggles.0[2].set_down(true, false);
         toggles.0[3].set_down(true, false);
-        // The export kept simulating the held inputs until teardown.
+        // The window registered the releases in its physical sets while the gameplay
+        // keys, modifier word and raw mouse latch stayed as they were.
+        let mut modifiers = ModifiersState::SHIFT | ModifiersState::CONTROL | ModifiersState::ALT;
+        let mut raw_mouse = [true, true];
+        let physical_keys = HashSet::from([KeyCode::AltRight]);
+        let physical_buttons = HashSet::new();
+        let held_elsewhere = [false, false, false, true];
+        release_export_modifiers(&mut modifiers, &physical_keys, &keys);
+        crate::game::extras::release_raw_mouse_buttons(
+            &mut raw_mouse,
+            &physical_buttons,
+            [held_elsewhere[2], held_elsewhere[3]],
+        );
+        assert_eq!(modifiers, ModifiersState::CONTROL | ModifiersState::ALT);
+        assert_eq!(raw_mouse, [false, true]);
+
         assert!(keys.raw(&KeyCode::KeyW) && toggles.is_down(2));
         for mapping in [
             Ok(KeyCode::KeyW),
@@ -660,13 +690,7 @@ mod tests {
             Err(MouseButton::Left),
             Err(MouseButton::Right),
         ] {
-            release_export_mapping(
-                mapping,
-                &mut keys,
-                &mut toggles,
-                options,
-                [false, false, false, true],
-            );
+            release_export_mapping(mapping, &mut keys, &mut toggles, options, held_elsewhere);
         }
         assert!(!keys.raw(&KeyCode::KeyW));
         assert!(!keys.held_by(&KeyCode::Space, Source::Keyboard));
