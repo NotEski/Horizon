@@ -213,8 +213,12 @@ pub fn use_real_data_folder() -> Result<()> {
     if has_override() {
         return Err("Data folders are set by HORIZON_LAUNCHER_HOME or HORIZON_HOME".into());
     }
-    let bootstrap = bootstrap_path()?;
-    let mut roots = roots_for_real_folder(&bootstrap)?;
+    use_real_at(&bootstrap_path()?)
+}
+
+fn use_real_at(bootstrap: &Path) -> Result<()> {
+    let _lease = MigrationLease::take(bootstrap)?;
+    let mut roots = roots_for_real_folder(bootstrap)?;
     let metadata =
         fs::symlink_metadata(&roots.launcher).map_err(|e| problem(&roots.launcher, e))?;
     if !is_link(&metadata) {
@@ -238,7 +242,7 @@ pub fn use_real_data_folder() -> Result<()> {
         }
     }
     roots = validate_roots(&roots)?;
-    commit(&bootstrap, &roots)
+    commit(bootstrap, &roots)
 }
 
 fn roots_for_real_folder(bootstrap: &Path) -> Result<Roots> {

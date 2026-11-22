@@ -204,7 +204,7 @@ impl Launcher {
     pub(super) fn location_row(&self, n: usize, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let blocked = self.location_blocked();
-        let real_target = horizon_launcher::data_location::linked_data_folder_target();
+        let real_target = self.location_real_target.as_ref();
         let move_button = button("move-data", "Move…", Kind::Secondary, &t);
         let move_button = if blocked.is_some() {
             disabled(move_button)
@@ -252,6 +252,7 @@ impl Launcher {
             ))
             .children(real_target.as_ref().map(|target| {
                 text(theme::CAPTION)
+                    .px(px(if t.glass { 14. } else { 0. }))
                     .text_color(t.muted)
                     .child(trf(
                         "This data folder links to {path}. Use the real folder to keep files in place; nothing is copied.",
