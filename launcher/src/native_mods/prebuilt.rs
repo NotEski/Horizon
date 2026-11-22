@@ -439,7 +439,6 @@ pub(super) fn wrapper_externs(deps: &Path) -> Result<BTreeMap<String, PathBuf>, 
         "horizon_client",
         "mod_api",
         "mod_vocab",
-        "mod_points",
         "horizon_mod_package",
     ] {
         externs.insert(name.to_owned(), library(deps, name)?);
@@ -937,7 +936,9 @@ pub(super) fn compile_mod<'a>(
     cmd.args(["--crate-type", "dylib", "--crate-name", &krate])
         .arg("-C")
         .arg(format!("metadata={id}"));
-    for name in ["mod_api", "mod_vocab", "mod_points"] {
+    // `mod_points` is an extern only for a mod that names it (`api_dependencies`): it is empty
+    // since the injection points were removed (#19576), and a later SDK may not ship it.
+    for name in ["mod_api", "mod_vocab"] {
         refuse_closure_rlib(id, name, library(name))?;
         cmd.arg("--extern")
             .arg(format!("{name}={}", library(name).display()));
