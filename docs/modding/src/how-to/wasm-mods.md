@@ -251,9 +251,10 @@ refuses the module with an actionable compiler/cache diagnostic: the game never
 retries without the applied budget. A timeout names the exceeded limit (not a
 crash), kills and reaps the child, and removes its private input and unfinished
 writer files. It never records a permanent failure: restarting with a larger
-limit can compile the same module. This child path is Unix-only; Windows continues
-to compile in process with persistent caching disabled. An unavailable or untrusted
-Unix cache refuses compilation until its private writable directory is restored.
+limit can compile the same module. The compiler child is Unix-only. Windows compiles
+cache misses in the game process, saves the result to a trusted cache, and verifies
+each entry before reuse. An unavailable or untrusted Unix cache refuses compilation
+until its private writable directory is restored.
 
 ### Compilation time setting
 

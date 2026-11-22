@@ -4,6 +4,7 @@ use super::super::{
 };
 use super::*;
 use wasmtime::{Engine, Module};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 #[test]
 fn descriptor_rules() {
@@ -116,14 +117,12 @@ fn wrong_artifact(engine: &Engine) -> Vec<u8> {
     Module::new(engine, wasm(99)).unwrap().serialize().unwrap()
 }
 
-fn grant_everyone_write(file: &File, protection: u32) {
+fn everyone_writable() -> Descriptor {
     let sid = ProcessUser::get().unwrap().sid_string().unwrap();
     Descriptor::from_sddl(&format!(
         "O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)(A;;FW;;;WD)"
     ))
     .unwrap()
-    .apply_dacl(file, protection)
-    .unwrap();
 }
 
 #[test]
@@ -135,7 +134,9 @@ fn everyone_writable_folder_disables_cache() {
     // The planted file itself passes all entry checks. Folder refusal must stop the load.
     drop(trusted_entry(&cache, &path).unwrap());
     let folder = open_directory(&cache.root, WRITE_DAC | READ_CONTROL).unwrap();
-    grant_everyone_write(&folder, UNPROTECTED_DACL_SECURITY_INFORMATION);
+    everyone_writable()
+        .apply_dacl(&folder, UNPROTECTED_DACL_SECURITY_INFORMATION)
+        .unwrap();
     assert!(!Descriptor::read(&folder).unwrap().protected().unwrap());
     let disabled = ModuleCache::new(cache.root.clone());
     assert!(
@@ -163,12 +164,19 @@ fn everyone_writable_folder_disables_cache() {
 fn writable_entry_is_replaced_with_private_dacl() {
     let (_dir, cache, engine, bytes) = fixture();
     let path = entry(&cache, &engine, &bytes);
-    replace_artifact(&cache, &path, &wrong_artifact(&engine));
-    let file = OpenOptions::new()
-        .access_mode(WRITE_DAC)
-        .open(&path)
+    let mut file = cache
+        .folder
+        .as_ref()
+        .unwrap()
+        .open(
+            path.file_name().unwrap(),
+            GENERIC_WRITE,
+            0,
+            FILE_CREATE,
+            Some(&everyone_writable()),
+        )
         .unwrap();
-    grant_everyone_write(&file, PROTECTED_DACL_SECURITY_INFORMATION);
+    file.write_all(&wrong_artifact(&engine)).unwrap();
     drop(file);
     assert!(
         trusted_entry(&cache, &path)
@@ -181,20 +189,72 @@ fn writable_entry_is_replaced_with_private_dacl() {
     assert_cached(&cache, &engine, &bytes);
 }
 
+fn create_junction(path: &Path, target: &Path) {
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+
+    let target = target.canonicalize().unwrap();
+    let target: Vec<_> = target.as_os_str().encode_wide().collect();
+    let verbatim = [b'\\', b'\\', b'?', b'\\'].map(u16::from);
+    let print_name = target.strip_prefix(&verbatim).unwrap();
+    assert_eq!(print_name.get(1), Some(&u16::from(b':')));
+    let substitute_name: Vec<_> = OsStr::new(r"\??\")
+        .encode_wide()
+        .chain(print_name.iter().copied())
+        .collect();
+    let substitute_len = u16::try_from(std::mem::size_of_val(substitute_name.as_slice())).unwrap();
+    let print_len = u16::try_from(std::mem::size_of_val(print_name)).unwrap();
+    let print_offset = substitute_len + 2;
+    let data_len = 8 + print_offset + print_len + 2;
+
+    // REPARSE_DATA_BUFFER with byte offsets into its two NUL-terminated names.
+    let mut buffer = Vec::with_capacity(8 + usize::from(data_len));
+    buffer.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    for word in [data_len, 0, 0, substitute_len, print_offset, print_len] {
+        buffer.extend_from_slice(&word.to_le_bytes());
+    }
+    for word in substitute_name
+        .into_iter()
+        .chain([0])
+        .chain(print_name.iter().copied())
+        .chain([0])
+    {
+        buffer.extend_from_slice(&word.to_le_bytes());
+    }
+    fs::create_dir_all(path).unwrap();
+    let directory = open_directory(path, GENERIC_WRITE).unwrap();
+    let mut returned = 0;
+    // SAFETY: the synchronous directory handle and complete input buffer remain live.
+    // The operation has no output buffer or overlapped state.
+    let created = unsafe {
+        DeviceIoControl(
+            directory.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    assert_ne!(
+        created,
+        0,
+        "creating junction: {}",
+        io::Error::last_os_error()
+    );
+}
+
 #[test]
 fn junction_root_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(super::super::CACHE_DIR);
-    fs::create_dir_all(root.parent().unwrap()).unwrap();
     let target = dir.path().join("target");
     prepare_folder(&target).unwrap();
-    let output = std::process::Command::new("cmd.exe")
-        .args(["/D", "/C", "mklink", "/J"])
-        .arg(&root)
-        .arg(&target)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    fs::write(target.join("marker"), b"junction target").unwrap();
+    create_junction(&root, &target);
+    assert_eq!(fs::read(root.join("marker")).unwrap(), b"junction target");
     let cache = ModuleCache::new(root);
     assert!(
         cache.disabled.as_ref().unwrap().contains("reparse point"),
@@ -212,7 +272,10 @@ fn symlink_entry_is_not_followed() {
     let path = entry(&cache, &engine, &bytes);
     match std::os::windows::fs::symlink_file(&target, &path) {
         Ok(()) => {}
-        Err(why) if why.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {
+        Err(why)
+            if why.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32)
+                && std::env::var_os("CI").is_none() =>
+        {
             eprintln!("symlink test skipped: {why}");
             return;
         }
@@ -227,6 +290,40 @@ fn symlink_entry_is_not_followed() {
     assert_compiled(&cache, &engine, &bytes);
     assert_eq!(fs::read(&target).unwrap(), artifact);
     assert_cached(&cache, &engine, &bytes);
+}
+
+fn make_read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn read_only_corrupt_entry_is_replaced() {
+    let (_dir, cache, engine, bytes) = fixture();
+    let path = entry(&cache, &engine, &bytes);
+    replace_artifact(&cache, &path, b"corrupt");
+    make_read_only(&path);
+
+    assert_compiled(&cache, &engine, &bytes);
+    assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+    assert_cached(&cache, &engine, &bytes);
+}
+
+#[test]
+fn startup_cleanup_counts_uppercase_extensions_and_removes_read_only_artifacts() {
+    let (_dir, cache, engine, bytes) = fixture();
+    let obsolete = cache.root.join("obsolete.CWASM");
+    let current = entry(&cache, &engine, &bytes).with_extension("CwAsM");
+    fs::write(&obsolete, b"old").unwrap();
+    make_read_only(&obsolete);
+    replace_artifact(&cache, &current, b"current");
+
+    drop(ModuleCache::new(cache.root.clone()));
+    assert!(!obsolete.exists());
+    assert!(current.is_file());
+    drop(ModuleCache::new_with_limit(cache.root.clone(), 0));
+    assert!(!current.exists());
 }
 
 #[test]

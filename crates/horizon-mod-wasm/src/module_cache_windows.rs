@@ -16,9 +16,11 @@ use windows_sys::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CREATE, FILE_NAMES_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
-            FileNamesInformation, FileRenameInformation, NTCREATEFILE_CREATE_DISPOSITION,
-            NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
+            FILE_OPEN_REPARSE_POINT, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+            FILE_RENAME_INFORMATION, FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
+            FileNamesInformation, FileRenameInformation, FileRenameInformationEx,
+            NTCREATEFILE_CREATE_DISPOSITION, NtCreateFile, NtQueryDirectoryFile,
+            NtSetInformationFile,
         },
     },
     Win32::{
@@ -32,7 +34,7 @@ use windows_sys::{
     },
 };
 
-use super::{STALE_TEMPORARY, current_entry, temporary_name};
+use super::{STALE_TEMPORARY, current_entry, is_cache_artifact, temporary_name};
 
 const FILE_PERSISTENT_ACLS: u32 = 0x8;
 const DRIVE_REMOVABLE: u32 = 2;
@@ -638,7 +640,7 @@ impl Folder {
             .and_then(|()| file.sync_all())
             .and_then(|()| self.publish(&file, name));
         if result.is_err() {
-            let _ = delete(&file);
+            let _ = delete(&file, false);
         }
         result
     }
@@ -650,10 +652,8 @@ impl Folder {
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         let buffer = storage.as_mut_ptr().cast::<u8>();
         let info = buffer.cast::<FILE_RENAME_INFORMATION>();
-        let mut status = IO_STATUS_BLOCK::default();
         // SAFETY: storage is aligned for the header and holds the entire trailing name.
-        // The destination is a single component under the retained directory handle.
-        nt_result(unsafe {
+        unsafe {
             (*info).Anonymous.ReplaceIfExists = true;
             (*info).RootDirectory = self.file.as_raw_handle();
             (*info).FileNameLength = length as u32;
@@ -661,14 +661,36 @@ impl Folder {
                 .add(offset_of!(FILE_RENAME_INFORMATION, FileName))
                 .cast::<u16>()
                 .copy_from_nonoverlapping(name.as_ptr(), name.len());
-            NtSetInformationFile(
-                file.as_raw_handle(),
-                &mut status,
-                buffer.cast(),
-                size as u32,
-                FileRenameInformation,
-            )
-        })
+        }
+        let rename = |class| {
+            let mut status = IO_STATUS_BLOCK::default();
+            // SAFETY: the buffer matches both rename classes and its destination is a
+            // single component under the live, verified directory handle.
+            nt_result(unsafe {
+                NtSetInformationFile(
+                    file.as_raw_handle(),
+                    &mut status,
+                    buffer.cast(),
+                    size as u32,
+                    class,
+                )
+            })
+        };
+        let result = rename(FileRenameInformation);
+        if result
+            .as_ref()
+            .is_err_and(|why| why.kind() == io::ErrorKind::PermissionDenied)
+        {
+            // Windows checks the destination's attribute-write permission on replacement.
+            // The flag leaves attributes on the old file and any aliases intact.
+            // SAFETY: the same aligned rename header provides the extended flags field.
+            unsafe {
+                (*info).Anonymous.Flags =
+                    FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+            }
+            return rename(FileRenameInformationEx);
+        }
+        result
     }
 
     pub(super) fn cleanup(&self, current: Option<&str>, limit: u64) -> io::Result<()> {
@@ -678,7 +700,7 @@ impl Folder {
             let path = Path::new(&name);
             let name_text = name.to_string_lossy();
             let temporary = name_text.starts_with('.') && name_text.ends_with(".tmp");
-            let artifact = current.is_some() && path.extension().is_some_and(|ext| ext == "cwasm");
+            let artifact = current.is_some() && is_cache_artifact(path);
             if !(temporary || artifact) {
                 return;
             }
@@ -691,7 +713,7 @@ impl Folder {
                     .and_then(|time| time.elapsed().ok())
                     .is_some_and(|age| age > STALE_TEMPORARY)
                 {
-                    let _ = delete(&file);
+                    let _ = delete(&file, metadata.permissions().readonly());
                 }
             } else if current.is_some_and(|engine| current_entry(path, engine)) {
                 total += u128::from(metadata.len());
@@ -699,7 +721,7 @@ impl Folder {
                     candidates.push((modified, name, metadata.len(), identity));
                 }
             } else {
-                let _ = delete(&file);
+                let _ = delete(&file, metadata.permissions().readonly());
             }
         })?;
         if total > u128::from(limit) {
@@ -708,9 +730,9 @@ impl Folder {
                 if total <= u128::from(limit) {
                     break;
                 }
-                if let Ok((file, _)) = self.inspect_for_cleanup(&name)
+                if let Ok((file, metadata)) = self.inspect_for_cleanup(&name)
                     && file_identity(&file).is_ok_and(|current| current == identity)
-                    && delete(&file).is_ok()
+                    && delete(&file, metadata.permissions().readonly()).is_ok()
                 {
                     total -= u128::from(size);
                 }
@@ -720,13 +742,24 @@ impl Folder {
     }
 
     fn inspect_for_cleanup(&self, name: &OsStr) -> io::Result<(File, fs::Metadata)> {
-        let file = self.open(
-            name,
-            FILE_READ_ATTRIBUTES | DELETE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            None,
-        )?;
+        let open = |access| {
+            self.open(
+                name,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                None,
+            )
+        };
+        let access = FILE_READ_ATTRIBUTES | DELETE;
+        // Ignoring the read-only attribute requires WRITE_ATTRIBUTES on this same handle.
+        let file = open(access | FILE_WRITE_ATTRIBUTES).or_else(|why| {
+            if why.kind() == io::ErrorKind::PermissionDenied {
+                open(access)
+            } else {
+                Err(why)
+            }
+        })?;
         let metadata = file.metadata()?;
         if metadata.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
             != 0
@@ -787,7 +820,25 @@ impl Folder {
     }
 }
 
-fn delete(file: &File) -> io::Result<()> {
+fn delete(file: &File, read_only: bool) -> io::Result<()> {
+    if read_only {
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: the handle is live and the buffer matches FileDispositionInfoEx.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfoEx,
+                (&info as *const FILE_DISPOSITION_INFO_EX).cast(),
+                size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the file owns a live handle and info matches FileDispositionInfo.
     if unsafe {

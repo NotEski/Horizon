@@ -422,8 +422,7 @@ fn remove_obsolete_entries(root: &Path, current_engine: &str) {
 }
 
 fn current_entry(path: &Path, current_engine: &str) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension == "cwasm")
+    is_cache_artifact(path)
         && path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -436,6 +435,16 @@ fn current_entry(path: &Path, current_engine: &str) -> bool {
                 };
                 hex_digest(engine) && hex_digest(module) && engine == current_engine
             })
+}
+
+fn is_cache_artifact(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        if cfg!(windows) {
+            extension.eq_ignore_ascii_case("cwasm")
+        } else {
+            extension == "cwasm"
+        }
+    })
 }
 
 /// Only runs in the constructor, before this launch can write any entries.
