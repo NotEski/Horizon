@@ -428,7 +428,7 @@ fn update_preview_follows_dependencies_to_the_root_exclusion() {
         ("bridge", "it needs core, which doesn't fit"),
     ] {
         let expected = format!(
-            "{id} does not: {reason}. It will be switched off. To use it, update this instance to the version core was made for."
+            "{id} does not: {reason}. It will be switched off. core was made for a newer game build than this update offers."
         );
         assert!(summary.lines().any(|line| line == expected), "{summary}");
     }

@@ -386,7 +386,7 @@ pub fn update_summary(build: &str, total: usize, off: &[LeftOut]) -> String {
                     let why = trf("it needs {library}, which doesn't fit", &[("library", library)]);
                     match newer_requirement(library, off) {
                         Some(root) => trf(
-                            "{mod} does not: {why}. It will be switched off. To use it, update this instance to the version {library} was made for.",
+                            "{mod} does not: {why}. It will be switched off. {library} was made for a newer game build than this update offers.",
                             &[("mod", name), ("why", &why), ("library", root)],
                         ),
                         None => update_off(name, &why),
