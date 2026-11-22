@@ -67,6 +67,10 @@ pollster = "0.4"
 bytemuck = { version = "1.24", features = ["derive"] }
 glam = "0.30"
 png = "0.18"
+cap-std = "3"
+cap-fs-ext = "3"
+smallvec = "1"
+shlex = "2"
 sha2 = "0.10.9"
 # Server resource packs are checked and cached by their SHA-1, as vanilla does.
 sha1 = "0.10"
