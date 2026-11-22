@@ -406,6 +406,44 @@ fn an_update_that_is_still_too_old_directs_the_player_to_the_mods_build() {
 }
 
 #[test]
+fn update_preview_follows_dependencies_to_the_root_exclusion() {
+    let off = [
+        ("addon", Why::Needs("bridge".into())),
+        ("bridge", Why::Needs("core".into())),
+        ("core", Why::Newer("its API differs".into())),
+        ("old-addon", Why::Needs("old-core".into())),
+        ("old-core", Why::Unfit("its API differs".into())),
+        ("cycle-a", Why::Needs("cycle-b".into())),
+        ("cycle-b", Why::Needs("cycle-a".into())),
+        ("missing-addon", Why::Needs("missing-core".into())),
+    ]
+    .map(|(id, why)| LeftOut {
+        id: id.into(),
+        version: "1.0".into(),
+        why,
+    });
+    let summary = update_summary("the Nov 20 update", off.len(), &off);
+    for (id, reason) in [
+        ("addon", "it needs bridge, which doesn't fit"),
+        ("bridge", "it needs core, which doesn't fit"),
+    ] {
+        let expected = format!(
+            "{id} does not: {reason}. It will be switched off. To use it, update this instance to the version core was made for."
+        );
+        assert!(summary.lines().any(|line| line == expected), "{summary}");
+    }
+    for id in ["old-addon", "cycle-a", "cycle-b", "missing-addon"] {
+        assert!(
+            summary.lines().any(|line| line.starts_with(id)
+                && line.ends_with(
+                    "It will be switched off until its author makes a version that fits."
+                )),
+            "{summary}"
+        );
+    }
+}
+
+#[test]
 fn a_world_stop_keeps_the_instance_update_directions_without_forecasting_the_build() {
     let verdict = Verdict::NoList {
         made_for: OTHER_BUILD.into(),

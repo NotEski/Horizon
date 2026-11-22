@@ -12,6 +12,7 @@ use super::{api, prebuilt, sdk_cache, LeftOut, Route, Why};
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::mod_surface;
 use mod_surface::uses::{self, Change, Fit, ItemKind, Misfit, UsesTable};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -381,15 +382,35 @@ pub fn update_summary(build: &str, total: usize, off: &[LeftOut]) -> String {
                     &[("mod", name), ("why", why.trim_end_matches('.'))],
                 ),
                 Why::Unfit(why) => update_off(name, why),
-                Why::Needs(library) => update_off(
-                    name,
-                    &trf("it needs {library}, which doesn't fit", &[("library", library)]),
-                ),
+                Why::Needs(library) => {
+                    let why = trf("it needs {library}, which doesn't fit", &[("library", library)]);
+                    match newer_requirement(library, off) {
+                        Some(root) => trf(
+                            "{mod} does not: {why}. It will be switched off. To use it, update this instance to the version {library} was made for.",
+                            &[("mod", name), ("why", &why), ("library", root)],
+                        ),
+                        None => update_off(name, &why),
+                    }
+                }
                 _ => left.label(),
             }
         })
         .collect();
     format!("{head}\n{}", lines.join("\n"))
+}
+
+/// Find the newer-build exclusion at the end of a dependency chain, if there is one.
+fn newer_requirement<'a>(mut library: &'a str, off: &'a [LeftOut]) -> Option<&'a str> {
+    let mut visited = HashSet::new();
+    while visited.insert(library) {
+        let left = off.iter().find(|left| left.id == library)?;
+        match &left.why {
+            Why::Needs(next) => library = next,
+            Why::Newer(_) => return Some(&left.id),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn update_off(name: &str, why: &str) -> String {
@@ -464,6 +485,20 @@ pub fn worlds_at_stake(name: &str, build: &str, worlds: &[String]) -> String {
         &[("mod", name), ("build", build)],
     );
     format!("{headline}\n{}", worlds_body(name, worlds))
+}
+
+/// [`worlds_at_stake`] for a mod made for a newer build.
+pub(super) fn worlds_at_stake_newer(
+    name: &str,
+    build: &str,
+    worlds: &[String],
+    made_for: &str,
+) -> String {
+    format!(
+        "{}\n{}",
+        worlds_at_stake(name, build, worlds),
+        update_direction(made_for)
+    )
 }
 
 /// [`worlds_at_stake`] for a mod judged to fit `build` whose compile against it failed.
