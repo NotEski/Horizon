@@ -46,7 +46,7 @@ fn diamond(registry: &str, members: [&str; 3]) -> Vec<(String, Vec<Vec<u8>>)> {
 }
 
 #[test]
-fn item_tag_cycle_resolves_every_member_and_its_dependents() {
+fn item_tag_cycle_rejects_every_member_and_its_dependents() {
     let files = [
         tag(
             "item",
@@ -70,27 +70,9 @@ fn item_tag_cycle_resolves_every_member_and_its_dependents() {
         ),
     ];
     let tags = load_tag_lists(Path::new(""), "item", &PackOverlay::new(&files)).unwrap();
-    assert_eq!(
-        tags["c:dough"],
-        ["minecraft:wheat", "minecraft:bread", "minecraft:cookie"]
-    );
-    assert_eq!(
-        tags["c:doughs"],
-        ["minecraft:bread", "minecraft:wheat", "minecraft:cookie"]
-    );
-    assert_eq!(
-        tags["c:foods/dough"],
-        ["minecraft:wheat", "minecraft:bread", "minecraft:cookie"]
-    );
-    assert_eq!(
-        tags["test:dependent"],
-        [
-            "minecraft:bread",
-            "minecraft:wheat",
-            "minecraft:cookie",
-            "minecraft:egg"
-        ]
-    );
+    for id in ["c:dough", "c:doughs", "c:foods/dough", "test:dependent"] {
+        assert!(tags[id].is_empty(), "{id}");
+    }
 }
 
 #[test]
@@ -152,7 +134,7 @@ fn load_enchantments(fixture: &str, files: &[(String, Vec<Vec<u8>>)]) -> Enchant
 }
 
 #[test]
-fn enchantment_tag_cycle_resolves_in_each_tags_entry_order() {
+fn enchantment_tag_cycle_rejects_its_dependent_tooltip_order() {
     let files = [
         tag(
             "enchantment",
@@ -176,51 +158,9 @@ fn enchantment_tag_cycle_resolves_in_each_tags_entry_order() {
         ),
     ];
     let enchantments = load_enchantments("cycle", &files);
-    for (id, expected) in [
-        (
-            "test:a",
-            [
-                "minecraft:sharpness",
-                "minecraft:unbreaking",
-                "minecraft:mending",
-            ],
-        ),
-        (
-            "test:b",
-            [
-                "minecraft:unbreaking",
-                "minecraft:mending",
-                "minecraft:sharpness",
-            ],
-        ),
-        (
-            "test:c",
-            [
-                "minecraft:mending",
-                "minecraft:sharpness",
-                "minecraft:unbreaking",
-            ],
-        ),
-    ] {
-        assert!(
-            enchantments.tag(id).iter().map(AsRef::as_ref).eq(expected),
-            "{id}"
-        );
+    for id in ["test:a", "test:b", "test:c", "minecraft:tooltip_order"] {
+        assert!(enchantments.tag(id).is_empty(), "{id}");
     }
-    let order: Vec<&str> = enchantments
-        .tag("minecraft:tooltip_order")
-        .iter()
-        .map(AsRef::as_ref)
-        .collect();
-    assert_eq!(
-        order,
-        [
-            "minecraft:protection",
-            "minecraft:unbreaking",
-            "minecraft:mending",
-            "minecraft:sharpness"
-        ]
-    );
 }
 
 #[test]
