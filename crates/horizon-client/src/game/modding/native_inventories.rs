@@ -614,8 +614,10 @@ mod tests {
             let file = playerdata::path(dir.path(), 42);
             let backup = file.with_extension("dat_old");
             let apple = stack("minecraft:apple", 3);
-            let mut saved = Level::default();
-            saved.ender_items = vec![Some(apple.clone())];
+            let saved = Level {
+                ender_items: vec![Some(apple.clone())],
+                ..Level::default()
+            };
             write_dat(&backup, saved.player_tag()).unwrap();
             let backup_before = fs::read(&backup).unwrap();
             game.lan.as_mut().unwrap().hub.update_guest(12, |g| {
