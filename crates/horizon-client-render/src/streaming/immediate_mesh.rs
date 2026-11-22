@@ -31,8 +31,39 @@ pub const NEARBY_IMMEDIATE_DIST_SQ: f64 = 768.0;
 /// While terrain streams in around the player, up to `IMMEDIATE_MESH_LIMIT` nearby sections
 /// stay dirty every frame; meshing all of them on a weak laptop CPU cost several milliseconds
 /// per frame. Player edits never wait on it, and the section that crosses it still finishes,
-/// so a frame can overshoot it by one section mesh.
+/// so a frame can overshoot it by one section mesh; `NEARBY_COOLDOWN_FRAMES` keeps that
+/// overshoot from repeating every frame.
 pub const NEARBY_MESH_BUDGET: Duration = Duration::from_millis(2);
+
+/// Frames without synchronous nearby meshing after a call's nearby meshing ended over
+/// `NEARBY_MESH_BUDGET`.
+///
+/// The budget is checked before each section, so one section that alone costs more than the
+/// budget (dense terrain on a slow CPU) would otherwise be paid every frame. Eight frames
+/// leave the backlog to the workers for about a quarter second at 30 fps (less at higher
+/// frame rates), short enough that the setting still visibly favours nearby sections.
+pub const NEARBY_COOLDOWN_FRAMES: u8 = 8;
+
+/// Counts frames left before nearby sections are meshed synchronously again.
+#[derive(Default)]
+pub(super) struct NearbyCooldown {
+    frames_left: u8,
+}
+
+impl NearbyCooldown {
+    /// Called once per `prioritizeChunkUpdates == 2` frame: whether nearby sections may be
+    /// meshed synchronously this frame, counting a skipped frame down.
+    fn frame_allowed(&mut self) -> bool {
+        if self.frames_left == 0 {
+            return true;
+        }
+        self.frames_left -= 1;
+        false
+    }
+    fn arm(&mut self) {
+        self.frames_left = NEARBY_COOLDOWN_FRAMES;
+    }
+}
 
 /// Whether column `(x, z)` and its eight neighbours are lit and not being relit, so a mesh
 /// built now carries final light.
@@ -90,11 +121,13 @@ fn take_ready_immediate_sections(
 /// Mesh every `player` section, then `nearby` sections in order while `elapsed()` is under
 /// `budget`. A nearby section leaves `dirty` only when it is meshed, so the rest stay queued
 /// for the worker pool; one already gone from `dirty` (taken as a player edit, or dispatched
-/// to a worker) is skipped so an in-flight job for it is not superseded.
+/// to a worker) is skipped so an in-flight job for it is not superseded. Player work counts
+/// against the budget too; if nearby meshing ends over it, `cooldown` is armed.
 fn mesh_within_budget(
     player: &[(i32, i32, i32)],
     nearby: &[(i32, i32, i32)],
     dirty: &mut DirtySections,
+    cooldown: &mut NearbyCooldown,
     budget: Duration,
     elapsed: impl Fn() -> Duration,
     mut mesh: impl FnMut((i32, i32, i32)),
@@ -102,22 +135,33 @@ fn mesh_within_budget(
     for &key in player {
         mesh(key);
     }
+    let mut meshed_nearby = false;
     for &key in nearby {
         if elapsed() >= budget {
             break;
         }
         if dirty.remove(key) {
             mesh(key);
+            meshed_nearby = true;
         }
+    }
+    if meshed_nearby && elapsed() > budget {
+        cooldown.arm();
     }
 }
 
 impl Streaming {
+    /// Called once per `prioritizeChunkUpdates == 2` frame before collecting nearby sections:
+    /// false while `NEARBY_COOLDOWN_FRAMES` is counting down, when the caller passes none.
+    pub fn nearby_meshing_due(&mut self) -> bool {
+        self.nearby_cooldown.frame_allowed()
+    }
+
     /// Synchronously rebuild sections dirtied by individual block edits since `update_world`,
     /// gated by `prioritize_chunk_updates` (`0` = Threaded/none, `1` = Semi-Blocking/player-edited,
     /// `2` = Fully Blocking/nearby), returning meshes ready for immediate GPU upload. `nearby`
     /// (mode `2`, nearest first, from `World::nearby_dirty_sections`) is meshed after the player
-    /// edits within `NEARBY_MESH_BUDGET`.
+    /// edits within `NEARBY_MESH_BUDGET`; an overrun pauses them for `NEARBY_COOLDOWN_FRAMES`.
     pub fn mesh_immediate(
         &mut self,
         world: &mut World,
@@ -207,6 +251,7 @@ impl Streaming {
             &player,
             &nearby,
             &mut world.dirty_sections,
+            &mut self.nearby_cooldown,
             NEARBY_MESH_BUDGET,
             || start.elapsed(),
             |(x, sy, z)| {
@@ -334,6 +379,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nearby_lookup_skips_far_columns_and_keeps_the_in_range_set() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let sy = (64 - world.bottom_y()) >> 4;
+        for (x, z) in [
+            (0, 0),
+            (1, 0),
+            (-2, 0),
+            (2, 0),
+            (1, 1),
+            (100, 100),
+            (-100, 3),
+        ] {
+            world.dirty_sections.insert((x, sy, z));
+        }
+
+        // Camera at (0, 64, 0): column centres at x = 24 and -24 are 704 squared blocks
+        // away, (2, 0) and the diagonal (1, 1) are past 768.
+        assert_eq!(
+            world.nearby_dirty_sections([0, 64, 0], NEARBY_IMMEDIATE_DIST_SQ, IMMEDIATE_MESH_LIMIT),
+            vec![(0, sy, 0), (-2, sy, 0), (1, sy, 0)]
+        );
+    }
+
     /// Runs `mesh_within_budget` with a clock that advances `per_mesh` for every section
     /// meshed, returning the sections meshed in order.
     fn mesh_with_clock(
@@ -343,16 +412,36 @@ mod tests {
         budget: Duration,
         per_mesh: Duration,
     ) -> Vec<(i32, i32, i32)> {
+        mesh_with_costs(
+            player,
+            nearby,
+            dirty,
+            &mut NearbyCooldown::default(),
+            budget,
+            |_| per_mesh,
+        )
+    }
+
+    /// `mesh_within_budget` with a clock that advances `cost(key)` for every section meshed.
+    fn mesh_with_costs(
+        player: &[(i32, i32, i32)],
+        nearby: &[(i32, i32, i32)],
+        dirty: &mut DirtySections,
+        cooldown: &mut NearbyCooldown,
+        budget: Duration,
+        cost: impl Fn((i32, i32, i32)) -> Duration,
+    ) -> Vec<(i32, i32, i32)> {
         let clock = std::cell::Cell::new(Duration::ZERO);
         let mut meshed = Vec::new();
         mesh_within_budget(
             player,
             nearby,
             dirty,
+            cooldown,
             budget,
             || clock.get(),
             |key| {
-                clock.set(clock.get() + per_mesh);
+                clock.set(clock.get() + cost(key));
                 meshed.push(key);
             },
         );
@@ -546,5 +635,62 @@ mod tests {
         assert_eq!(ready[0].0, (0, 0));
         assert!(ready[0].1.contains(4));
         assert!(immediate.is_empty());
+    }
+
+    #[test]
+    fn nearby_overrun_counts_player_work_and_arms_the_cooldown() {
+        let mut dirty = DirtySections::default();
+        let mut cooldown = NearbyCooldown::default();
+        let player = [(0, 4, 0)];
+        let nearby = [(0, 5, 0), (1, 4, 0)];
+        for key in nearby {
+            dirty.insert(key);
+        }
+
+        // 1 ms of player work leaves 1 ms of budget: the first nearby mesh starts, takes
+        // 2 ms and ends the call at 3 ms, over the 2 ms budget.
+        let meshed = mesh_with_costs(
+            &player,
+            &nearby,
+            &mut dirty,
+            &mut cooldown,
+            Duration::from_millis(2),
+            |key| Duration::from_millis(if key == (0, 4, 0) { 1 } else { 2 }),
+        );
+        assert_eq!(meshed, vec![(0, 4, 0), (0, 5, 0)]);
+        assert!(dirty.contains(&(1, 4, 0)));
+        assert!(!cooldown.frame_allowed());
+    }
+
+    #[test]
+    fn cooldown_leaves_nearby_sections_to_workers_then_resumes() {
+        let mut dirty = DirtySections::default();
+        let mut cooldown = NearbyCooldown::default();
+        cooldown.arm();
+        let nearby = [(1, 4, 0)];
+        dirty.insert((1, 4, 0));
+
+        // What `flush_immediate_meshes` does each frame: no nearby list while cooling down.
+        let mut frame = |player: &[(i32, i32, i32)], cooldown: &mut NearbyCooldown| {
+            let nearby: &[_] = if cooldown.frame_allowed() {
+                &nearby
+            } else {
+                &[]
+            };
+            mesh_with_costs(
+                player,
+                nearby,
+                &mut dirty,
+                cooldown,
+                NEARBY_MESH_BUDGET,
+                |_| Duration::ZERO,
+            )
+        };
+        for i in 0..NEARBY_COOLDOWN_FRAMES as i32 {
+            let player = [(0, i, 0)];
+            assert_eq!(frame(&player, &mut cooldown), vec![(0, i, 0)]);
+        }
+        assert_eq!(frame(&[], &mut cooldown), vec![(1, 4, 0)]);
+        assert!(dirty.is_empty());
     }
 }
