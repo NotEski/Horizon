@@ -1606,9 +1606,14 @@ impl Game<'_> {
     }
     /// `Entity.applyEffectsFromBlocks` on a fire-immune entity that is not
     /// burning (`EndCrystal.tick`): the loaded `Fire` is reset to
-    /// `-getFireImmuneTicks()`, which is 0.
+    /// `-getFireImmuneTicks()`, which is 0. Only a crystal that ticked: one in
+    /// an entity-ticking chunk.
     pub(super) fn clear_crystal_fire(&mut self) {
+        let ticking = self.entity_ticking_area();
         for c in &self.crystals {
+            if !ticking(c.position.x.floor() as i32, c.position.z.floor() as i32) {
+                continue;
+            }
             let key = anon_key("minecraft:end_crystal", c.position);
             if let Some((_, Tag::Compound(raw))) = self.persist.anon.get_mut(&key)
                 && let Some(fire) = raw.get_mut(&"Fire".into())
@@ -1646,6 +1651,14 @@ impl Game<'_> {
             if let Some(v) = tag.get(key) {
                 map.insert(key.into(), v.clone());
             }
+        }
+        // `Entity.saveWithoutId` writes `TicksFrozen` only while it is positive,
+        // and only a `LivingEntity` thaws, so these entities keep it unchanged.
+        // Read as an int (`NumericTag.intValue`) and written back as one, whatever tag type was loaded.
+        if let Some(ticks) = horizon_client::save::number(tag.get("TicksFrozen"))
+            && ticks as i32 > 0
+        {
+            map.insert("TicksFrozen".into(), Tag::Int(ticks as i32));
         }
         if !map.is_empty() {
             self.persist.raw.insert(id, Tag::Compound(map));
