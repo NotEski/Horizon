@@ -66,9 +66,21 @@ impl EncoderPipe {
         fps: (u32, u32),
         timeout: Duration,
     ) -> io::Result<Self> {
+        config.validate_output_args()?;
         config.verify_fd_output(ENCODER_PROBE_TIMEOUT)?;
-        let output = folder.create_new(&format!("video.{}", config.container))?;
-        let log = folder.create_new("encoder.log")?;
+        Self::spawn_verified(folder, config, size, fps, timeout)
+    }
+
+    fn spawn_verified(
+        folder: &ExportFolder,
+        config: &EncoderConfig,
+        size: [u32; 2],
+        fps: (u32, u32),
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let video_name = format!("video.{}", config.container);
+        let (video_file, output) = folder.create_pending(&video_name)?;
+        let (log_file, log) = folder.create_pending("encoder.log")?;
         let muxer = match config.container {
             "mkv" => "matroska",
             other => other,
@@ -88,6 +100,8 @@ impl EncoderPipe {
             .stdout(output)
             .stderr(log);
         let (child, stdin) = EncoderChild::spawn(command, timeout)?;
+        video_file.keep();
+        log_file.keep();
         Ok(Self {
             stdin: Some(stdin),
             child: Some(child),
@@ -176,6 +190,34 @@ fn check_frame([width, height]: [u32; 2], rgb: &[u8]) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_encoder_setup_rolls_back_only_its_own_files() {
+    use std::fs;
+
+    let game = tempfile::tempdir().unwrap();
+    let folder = ExportFolder::create(game.path(), "take").unwrap();
+    let config = EncoderConfig {
+        program: game.path().join("missing-encoder.exe"),
+        args: Vec::new(),
+        container: "mp4",
+    };
+    let start =
+        || EncoderPipe::spawn_verified(&folder, &config, [16, 16], (60, 1), Duration::from_secs(1));
+    let log = folder.path().join("encoder.log");
+    fs::write(&log, b"previous log").unwrap();
+
+    let error = start().err().expect("existing log blocks setup");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert!(!folder.path().join("video.mp4").exists());
+    assert_eq!(fs::read(&log).unwrap(), b"previous log");
+
+    fs::remove_file(log).unwrap();
+    let error = start().err().expect("encoder program is missing");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
 }
 
 #[cfg(all(test, unix))]
@@ -307,6 +349,43 @@ exec cat"#,
         worker.join().unwrap();
         assert_eq!(write_error.unwrap().kind(), io::ErrorKind::TimedOut);
         assert_eq!(finish.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "daily"]
+    fn successful_encoder_exit_kills_helpers_without_inherited_pipes() {
+        let game = tempfile::tempdir().unwrap();
+        let config = encoder_fixture(
+            game.path(),
+            SUPPORTS_FD,
+            r#"sleep 10 </dev/null >/dev/null 2>&1 &
+printf '%s' "$!" > "${0%/*}/helper-pid"
+exit 0"#,
+            "",
+        );
+        let folder = ExportFolder::create(game.path(), "take").unwrap();
+        let pipe = EncoderPipe::spawn(&folder, &config, [16, 16], (60, 1)).unwrap();
+        Box::new(pipe).finish().unwrap();
+
+        let pid = fs::read_to_string(game.path().join("helper-pid")).unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            match fs::read_to_string(&stat) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Ok(text)
+                    if text
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, state)| state.starts_with('Z')) =>
+                {
+                    break;
+                }
+                Ok(_) => assert!(Instant::now() < until, "helper {pid} is still running"),
+                Err(error) => panic!("{error}"),
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

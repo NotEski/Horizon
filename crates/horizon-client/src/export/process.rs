@@ -187,10 +187,39 @@ impl ReapChild {
         })
     }
 
+    #[cfg(unix)]
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        // Keep the leader's PID reserved until its group has been signalled.
+        let pid = Pid::from_child(&self.child);
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(Some(_)) => {
+                self.kill_group();
+                self.reaped = true;
+                self.child.wait().map(Some)
+            }
+            Ok(None) | Err(Errno::INTR) => Ok(None),
+            Err(err) => {
+                self.reaped = err == Errno::CHILD;
+                Err(err.into())
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
         self.reaped = status.is_some();
         Ok(status)
+    }
+
+    #[cfg(unix)]
+    fn kill_group(&self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
     }
 }
 
@@ -203,12 +232,7 @@ impl Drop for ReapChild {
             return;
         }
         #[cfg(unix)]
-        {
-            use rustix::process::{Pid, Signal, kill_process_group};
-            // A launcher script can leave the pipe's read end open in a helper.
-            // Signal our group before reaping its leader and releasing its PID.
-            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-        }
+        self.kill_group();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

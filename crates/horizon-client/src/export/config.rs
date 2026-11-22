@@ -54,6 +54,32 @@ impl EncoderConfig {
         Self::load_with_path(game_dir, path.as_deref())
     }
 
+    pub(super) fn validate_output_args(&self) -> io::Result<()> {
+        let has_faststart = |flags: &str| {
+            flags
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .any(|flag| flag == "faststart")
+        };
+        if matches!(self.container, "mp4" | "mov")
+            && (self
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "-movflags" && has_faststart(&pair[1]))
+                || self
+                    .args
+                    .iter()
+                    .filter_map(|arg| arg.strip_prefix("-movflags="))
+                    .any(has_faststart))
+        {
+            // Faststart reopens the output for reading, and bare fd: reads stdin.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remove +faststart from -movflags when exporting MP4 or MOV",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the binary at the resolved path before creating export files.
     pub(super) fn verify_fd_output(&self, timeout: Duration) -> io::Result<()> {
         let mut command = Command::new(&self.program);
@@ -173,6 +199,39 @@ fn requires_fd_in_output_protocols() {
     assert!(supports_fd_output("Input:\n  file\nOutput:\n  fd\n"));
     assert!(!supports_fd_output("Input:\n  fd\nOutput:\n  pipe\n"));
     assert!(!supports_fd_output("Output:\n  fds\nInput:\n  fd\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_faststart_for_mp4_and_mov_outputs() {
+    let mut config = EncoderConfig {
+        program: PathBuf::new(),
+        args: Vec::new(),
+        container: "mp4",
+    };
+    for container in ["mp4", "mov"] {
+        config.container = container;
+        for flags in [
+            "faststart",
+            "+faststart",
+            "frag_keyframe+faststart",
+            "+faststart+empty_moov",
+            "(faststart)",
+            "faststart*1",
+        ] {
+            config.args = vec!["-movflags".into(), flags.into()];
+            let error = config.validate_output_args().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("remove +faststart"));
+        }
+        config.args = vec!["-movflags=frag_keyframe+faststart".into()];
+        assert!(config.validate_output_args().is_err());
+        config.args = vec!["-movflags".into(), "+frag_keyframe+empty_moov".into()];
+        assert!(config.validate_output_args().is_ok());
+    }
+    config.container = "mkv";
+    config.args = vec!["-movflags".into(), "+faststart".into()];
+    assert!(config.validate_output_args().is_ok());
 }
 
 #[cfg(all(test, unix))]

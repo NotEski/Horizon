@@ -101,11 +101,55 @@ impl ExportFolder {
             .map(cap_std::fs::File::into_std)
     }
 
+    /// Keep a newly created file only if the operation that needs it succeeds.
+    pub(super) fn create_pending<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> io::Result<(PendingFile<'a>, File)> {
+        let file = self.create_new(name)?;
+        Ok((
+            PendingFile {
+                dir: &self.dir,
+                name,
+                keep: false,
+            },
+            file,
+        ))
+    }
+
     /// Record the final result once, including partial output from a stopped or failed export.
     pub fn write_manifest(&self, manifest: &ExportManifest<'_>) -> io::Result<()> {
         let mut json = serde_json::to_vec_pretty(manifest)?;
         json.push(b'\n');
-        self.create_new("export.json")?.write_all(&json)
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
+        let name = format!(".export-{:016x}.tmp", u64::from_ne_bytes(nonce));
+        let (_pending, mut file) = self.create_pending(&name)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        // Publishing via a hard link fails if export.json already exists.
+        self.dir.hard_link(&name, &self.dir, "export.json")
+    }
+}
+
+pub(super) struct PendingFile<'a> {
+    dir: &'a Dir,
+    name: &'a str,
+    keep: bool,
+}
+
+impl PendingFile<'_> {
+    pub(super) fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PendingFile<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = self.dir.remove_file(self.name);
+        }
     }
 }
 
@@ -211,6 +255,18 @@ mod tests {
                 gpu: "test adapter",
             })
             .unwrap();
+        let error = folder
+            .write_manifest(&ExportManifest {
+                spec: &spec,
+                state: "failed",
+                frames_written: 0,
+                build: "retry",
+                gpu: "test adapter",
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+
         let json: serde_json::Value =
             serde_json::from_reader(File::open(folder.path().join("export.json")).unwrap())
                 .unwrap();
