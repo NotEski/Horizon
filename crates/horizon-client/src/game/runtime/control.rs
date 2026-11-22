@@ -124,6 +124,7 @@ impl Game<'_> {
             player.flying = true;
             self.previous_position = at;
         }
+        self.notify_export_view_move(at);
         if t >= 1.0
             && let Some(flight) = self.flight.take()
         {
@@ -138,6 +139,13 @@ impl Game<'_> {
             let _ = flight.reply.send(summary.to_string());
         }
     }
+    fn notify_export_view_move(&mut self, at: Vec3) {
+        // The next simulation tick waits while the live server sends the new view.
+        if self.export.is_some() && super::player_chunk(at) != self.streaming.center {
+            self.send_export_view_position();
+        }
+    }
+
     pub(super) fn resume_flight_clock(&mut self) {
         if let Some(flight) = &mut self.flight {
             let now = Instant::now();
@@ -228,7 +236,10 @@ impl Game<'_> {
         // A result still to be answered (a rebuilt renderer carries it over) is left to the
         // next frame, which answers it whether or not it is drawn.
         let renderer = self.renderer.as_mut();
-        if renderer.as_ref().is_none_or(|r| r.screenshot_result.is_none()) {
+        if renderer
+            .as_ref()
+            .is_none_or(|r| r.screenshot_result.is_none())
+        {
             let not_drawn = renderer.as_ref().and_then(|r| r.not_drawn());
             super::pending_screenshot::expire(
                 &mut self.pending_screenshot,
@@ -978,6 +989,7 @@ impl Game<'_> {
                 player.velocity = Vec3::new(0.0, 0.0, 0.0);
                 player.fall_distance = 0.0;
                 self.previous_position = to;
+                self.notify_export_view_move(to);
                 ok()
             }
             "emote" => match words.get(1).copied() {

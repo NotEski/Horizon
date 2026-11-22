@@ -136,6 +136,7 @@ impl Readbacks {
         })
     }
 
+    #[cfg(test)]
     fn arm(&mut self, index: u32) -> Result<()> {
         if !self.try_arm(index)? {
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
@@ -229,15 +230,18 @@ impl Readbacks {
         Ok(())
     }
 
-    fn abort(&mut self) -> Result<()> {
+    fn abort(&mut self) {
         self.state.store(ABORTED, Ordering::Release);
-        self.finish()
+        self.begin_finish();
+        // A mapped copy may still be waiting on the device. Its worker owns
+        // everything it needs until the wait returns.
+        self.worker.take();
     }
 }
 
 impl Drop for Readbacks {
     fn drop(&mut self) {
-        let _ = self.abort();
+        self.abort();
     }
 }
 
@@ -343,14 +347,19 @@ impl Renderer {
 
     /// Arms the copy or returns WouldBlock if all staging buffers are in flight.
     pub fn arm_export_frame(&mut self, index: u32) -> Result<()> {
-        self.frame_export
-            .as_mut()
-            .ok_or("no frame export")?
-            .arm(index)
+        if !self.try_arm_export_frame(index)? {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
+        Ok(())
     }
 
     /// Try to reserve one of the three slots without blocking the control loop.
     pub fn try_arm_export_frame(&mut self, index: u32) -> Result<bool> {
+        if let Some((_, Some(post))) = &mut self.pack_post
+            && !post.poll_export_center_depth(&self.device)?
+        {
+            return Ok(false);
+        }
         self.frame_export
             .as_mut()
             .ok_or("no frame export")?
@@ -414,7 +423,10 @@ impl Renderer {
 
     /// Cancel pending readbacks even if the receiver is still connected.
     pub fn abort_frame_export(&mut self) -> Result<()> {
-        self.close_frame_export(Readbacks::abort)
+        self.close_frame_export(|readbacks| {
+            readbacks.abort();
+            Ok(())
+        })
     }
 
     fn close_frame_export(
@@ -444,6 +456,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn abort_detaches_a_worker_that_cannot_check_for_cancellation() {
+        let (release, blocked) = sync_channel(0);
+        let (done, aborted) = sync_channel(1);
+        let state = Arc::new(AtomicU8::new(CAPTURING));
+        let mut readbacks = Readbacks {
+            original_size: [1, 1],
+            size: [1, 1],
+            available: sync_channel(0).1,
+            armed: None,
+            reserved: None,
+            bgra: false,
+            copies: Some(sync_channel(0).0),
+            recycle: sync_channel(0).0,
+            state: Arc::clone(&state),
+            worker: Some(thread::spawn(move || {
+                blocked.recv().unwrap();
+                Ok(())
+            })),
+        };
+        let game_thread = thread::spawn(move || {
+            readbacks.abort();
+            done.send(readbacks.copies.is_none()).unwrap();
+        });
+        let outcome = aborted.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        game_thread.join().unwrap();
+        assert!(outcome.unwrap());
+        assert_eq!(state.load(Ordering::Acquire), ABORTED);
+    }
+
+    #[test]
     #[ignore = "daily"]
     fn a_connected_non_draining_receiver_never_blocks_arming_or_teardown() {
         let _gpu = super::super::test_gpu::lock();
@@ -470,12 +513,19 @@ mod tests {
         assert!(now.elapsed() < Duration::from_secs(1));
         readbacks.begin_finish();
         assert!(!readbacks.is_finished());
-        readbacks.abort().unwrap();
+        readbacks.abort();
         assert!(now.elapsed() < Duration::from_secs(5));
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(TryRecvError::Disconnected)
-        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match receiver.try_recv() {
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) if Instant::now() < deadline => thread::yield_now(),
+                frame => panic!(
+                    "expected the aborted worker to disconnect, got {}",
+                    frame.is_ok()
+                ),
+            }
+        }
     }
 
     #[test]

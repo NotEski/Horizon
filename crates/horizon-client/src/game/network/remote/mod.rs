@@ -1310,6 +1310,16 @@ impl Game<'_> {
     ) {
         self.remote_player_eating_body(item, ticks, at, eye, pitch, yaw)
     }
+    pub(in crate::game) fn send_export_view_position(&mut self) {
+        if !self.replay.playing()
+            && let Some(remote) = &mut self.remote
+        {
+            remote.position_sender.request_position();
+            let input = remote.last_input;
+            self.remote_send_state(input);
+        }
+    }
+
     fn remote_send_state(&mut self, input: u8) {
         self.remote_send_state_body(input)
     }

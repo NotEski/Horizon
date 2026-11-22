@@ -51,6 +51,14 @@ fn is_input(event: &WindowEvent) -> bool {
     )
 }
 
+fn input_release(event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::KeyboardInput { event, .. } => event.state == ElementState::Released,
+        WindowEvent::MouseInput { state, .. } => *state == ElementState::Released,
+        _ => false,
+    }
+}
+
 /// A person's input during a scripted run is dropped. What the run itself sends (the control
 /// socket, a replay, the game's own) still plays.
 fn locks_out(origin: input_trace::InputOrigin, scripted: bool, event: &WindowEvent) -> bool {
@@ -167,17 +175,21 @@ impl Game<'_> {
         if let Some(modifiers) = held_modifiers(origin, self.unclaimed_window, &event) {
             self.unclaimed_modifiers = Some(modifiers);
         }
-        if locks_out(origin, self.scripted_run(), &event) {
-            return;
-        }
-        if let Some(focused) = held_focus(origin, self.scripted_run(), &event) {
-            self.focus_after_run = Some(focused);
-            return;
-        }
-        match at_unclaimed(origin, self.unclaimed_window, &event) {
-            Unclaimed::Claims => self.claim_window(event_loop),
-            Unclaimed::Dropped => return,
-            Unclaimed::Passes => {}
+        let locked = locks_out(origin, self.scripted_run(), &event);
+        if locked {
+            if !input_release(&event) {
+                return;
+            }
+        } else {
+            if let Some(focused) = held_focus(origin, self.scripted_run(), &event) {
+                self.focus_after_run = Some(focused);
+                return;
+            }
+            match at_unclaimed(origin, self.unclaimed_window, &event) {
+                Unclaimed::Claims => self.claim_window(event_loop),
+                Unclaimed::Dropped => return,
+                Unclaimed::Passes => {}
+            }
         }
         follow_keymap(&mut event);
         // MacosUtil.setCtrlClickEmulatesRightClick: Control + left click is a right click.
@@ -193,7 +205,9 @@ impl Game<'_> {
         }
         // Who caused it, before the event is handled: the trace wants the
         // window's own keys, never the ones the socket made up.
-        self.trace_window_event(origin, &event);
+        if !locked {
+            self.trace_window_event(origin, &event);
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
@@ -220,6 +234,9 @@ impl Game<'_> {
             } else {
                 self.physical_buttons.remove(button);
             }
+        }
+        if locked {
+            return;
         }
         let mouse = if !self.pad_synthetic_input()
             && let WindowEvent::MouseInput { state, button, .. } = &event

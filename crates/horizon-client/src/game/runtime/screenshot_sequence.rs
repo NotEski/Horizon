@@ -62,11 +62,25 @@ fn capture_terrain_loading(
     streaming_busy || (!replaying && view.arrival_incomplete(has_column))
 }
 
+pub(super) enum CaptureMode {
+    Sequence,
+    Export,
+}
+
+impl CaptureMode {
+    fn blocked(self, screen: Screen, terrain_loading: impl FnOnce() -> bool) -> bool {
+        (matches!(self, Self::Sequence) && screen != Screen::Playing) || terrain_loading()
+    }
+}
+
 impl Game<'_> {
+    pub(super) fn scene_loading(&self, mode: CaptureMode) -> bool {
+        mode.blocked(self.screen, || self.capture_terrain_loading())
+    }
+
     /// The drawn world still has terrain or resources to put in place.
-    pub(super) fn scene_loading(&self) -> bool {
+    fn capture_terrain_loading(&self) -> bool {
         self.title.is_some()
-            || self.screen != Screen::Playing
             || self.player.is_none()
             || self.integrated_starting.is_some()
             || self.pending_entry.is_some()
@@ -96,7 +110,7 @@ impl Game<'_> {
             Some("screenshot-sequence needs HORIZON_STILL=1")
         } else if !self.clock.frozen() || self.clock.stepping() || self.clock.sprinting() {
             Some("screenshot-sequence needs the world frozen (/tick freeze), not stepping")
-        } else if self.flight.is_some() || self.scene_loading() {
+        } else if self.flight.is_some() || self.scene_loading(CaptureMode::Sequence) {
             Some("screenshot-sequence needs a loaded world in play, with nothing left to load")
         } else if self.lod.is_some() || self.far_terrain_choice().0 > 0 {
             // Far tiles load and fade in on the wall clock.
@@ -334,6 +348,15 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_recorded_inventory_does_not_block_export_after_terrain_loads() {
+        use super::{CaptureMode, Screen};
+
+        assert!(CaptureMode::Export.blocked(Screen::Inventory, || true));
+        assert!(!CaptureMode::Export.blocked(Screen::Inventory, || false));
+        assert!(CaptureMode::Sequence.blocked(Screen::Inventory, || false));
+    }
+
     use super::{capture_terrain_loading, parse};
     use std::path::PathBuf;
 

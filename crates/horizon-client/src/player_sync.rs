@@ -2,6 +2,8 @@
 use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::play::{self, PlayerPosition, Serverbound as S, relative};
 
+const POSITION_REMINDER_TICKS: u32 = 20;
+
 /// Only movement updates advance this baseline. A teleport acknowledgement is
 /// separate and must not suppress the next tick's corrected position or look.
 #[derive(Default)]
@@ -14,6 +16,11 @@ pub struct PositionSender {
 }
 
 impl PositionSender {
+    /// Send the next position even when a view boundary is closer than the movement threshold.
+    pub fn request_position(&mut self) {
+        self.reminder = POSITION_REMINDER_TICKS - 1;
+    }
+
     #[horizon_mod_api_macros::replaceable]
     pub fn update(
         &mut self,
@@ -24,8 +31,8 @@ impl PositionSender {
     ) -> Option<S> {
         self.reminder += 1;
         let d: [f64; 3] = std::array::from_fn(|i| position[i] - self.position[i]);
-        let moved =
-            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 2.0e-4 * 2.0e-4 || self.reminder >= 20;
+        let moved = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 2.0e-4 * 2.0e-4
+            || self.reminder >= POSITION_REMINDER_TICKS;
         let rotated = rotation.0 - self.rotation.0 != 0.0 || rotation.1 - self.rotation.1 != 0.0;
         let flags = u8::from(on_ground) | u8::from(collision) << 1;
         let [x, y, z] = position;
@@ -84,4 +91,26 @@ pub fn teleport_velocity(
         }
     });
     Vec3::new(result[0], result[1], result[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_requested_position_is_sent_even_when_moving_less_than_the_threshold() {
+        let mut sender = PositionSender::default();
+        let rotation = (0.0, 0.0);
+        let start = [15.99995, 64.0, 0.0];
+        let end = [16.00005, 64.0, 0.0];
+        assert!(sender.update(start, rotation, false, false).is_some());
+        assert!(sender.update(end, rotation, false, false).is_none());
+
+        sender.request_position();
+        let Some(S::MovePlayerPos(packet)) = sender.update(end, rotation, false, false) else {
+            panic!("the server didn't get the new position");
+        };
+        assert_eq!([packet.x, packet.y, packet.z], end);
+        assert!(sender.update(end, rotation, false, false).is_none());
+    }
 }

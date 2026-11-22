@@ -1,6 +1,6 @@
 //! The control socket's fixed-clock offscreen export session.
 
-use super::{EventLoopCtl, Game, Screen};
+use super::{EventLoopCtl, Game, Screen, Vec3};
 use horizon_client::{
     Result,
     export::{
@@ -124,7 +124,7 @@ impl Requests {
     }
 
     fn check_command(&self, words: &[&str]) -> Result<()> {
-        if words.first() == Some(&"pause") || (!self.hold && !allowed_while_running(words)) {
+        if words.first() == Some(&"pause") || (!self.held() && !allowed_while_running(words)) {
             return Err("an export is running; wait for it or use export stop".into());
         }
         Ok(())
@@ -193,6 +193,7 @@ pub(super) struct Session {
     stall_since: Option<Instant>,
     clock: ExportClock,
     real: Duration,
+    visual_origin: i64,
     frame_elapsed: Duration,
     replay: Option<ReplayTime>,
     pending: Option<u32>,
@@ -321,6 +322,10 @@ impl Session {
         self.frame_elapsed
     }
 
+    fn can_begin_frame(&self) -> bool {
+        !self.requests.held() && self.draining.is_none() && self.pending.is_none()
+    }
+
     fn begin_capture(&mut self) {
         let (num, den) = self.spec.fps;
         let next = u128::from(self.submitted) + 1;
@@ -331,8 +336,8 @@ impl Session {
         self.pending = Some(self.submitted);
     }
 
-    pub(super) fn millis(&self) -> i64 {
-        self.elapsed().as_millis() as i64
+    pub(super) fn visual_millis(&self) -> i64 {
+        self.visual_origin + self.elapsed().as_millis() as i64
     }
 
     pub(super) fn timing(&self) -> FrameTiming {
@@ -379,6 +384,7 @@ impl Session {
         if error.is_some() {
             state = "failed";
         }
+        // On abort this is a snapshot. A PNG already being written may still finish.
         let frames_written = self.progress.frames();
         let mut event = self.status(state);
         event["frames_written"] = json!(frames_written);
@@ -557,6 +563,7 @@ impl Game<'_> {
             stall_since: None,
             clock,
             real: Duration::ZERO,
+            visual_origin: self.visual_millis(),
             frame_elapsed: Duration::ZERO,
             replay,
             pending: None,
@@ -674,10 +681,18 @@ impl Game<'_> {
         {
             server.export_clock(false);
         }
+        self.visual_offset = session.visual_millis() - self.base_visual_millis();
         self.resume_flight_clock();
         self.replay.last_tick = Some(Instant::now());
         self.previous = Instant::now();
         if !thread::panicking() {
+            if let Some(size) = self.resize_state.map(|state| state.size)
+                && let Some(renderer) = &mut self.renderer
+                && !renderer.device_lost()
+                && (size.width, size.height) != (renderer.config.width, renderer.config.height)
+            {
+                renderer.resize(size.width, size.height);
+            }
             self.notify_window_resize();
         }
         event["event"] = json!("export");
@@ -740,7 +755,11 @@ impl Game<'_> {
         // The player's section can become ready without a client tick while
         // the export waits for uploads and the loading screen's close delay.
         self.tick_client_load();
-        let ready = !self.scene_loading();
+        let ready = terrain_ready(
+            self.player.as_ref().map(|p| p.position),
+            self.streaming.center,
+            self.scene_loading(super::screenshot_sequence::CaptureMode::Export),
+        );
         let session = self.export.as_mut().unwrap();
         if !ready
             && session
@@ -761,7 +780,7 @@ impl Game<'_> {
     }
 
     pub(super) fn export_begin_frame(&mut self) -> Result<Option<FrameStep>> {
-        if self.export_held() || self.export.as_ref().is_none_or(|s| s.pending.is_some()) {
+        if !self.export.as_ref().is_some_and(Session::can_begin_frame) {
             return Ok(None);
         }
 
@@ -804,18 +823,19 @@ impl Game<'_> {
 
     fn next_export_step(&mut self) -> Result<FrameStep> {
         let session = self.export.as_ref().ok_or("no frame export")?;
-        let speed = match &session.replay {
+        let (speed, remaining_ns) = match &session.replay {
             Some(replay) if replay.generation == self.replay.generation => {
                 let driver = self.replay.export_driver().ok_or("the replay closed")?;
                 if (driver.position_ms_f64() * NS_PER_MS as f64).round() as u64 != replay.cursor_ns
                 {
                     return Err("the replay position changed outside the export clock".into());
                 }
-                driver.speed()
+                let duration = u64::from(driver.duration_ms()) * NS_PER_MS;
+                (driver.speed(), duration.saturating_sub(replay.cursor_ns))
             }
             Some(_) => return Err("the replay changed during export".into()),
             None if self.replay.playing() => return Err("a replay opened during export".into()),
-            None => 1.0,
+            None => (1.0, u64::MAX),
         };
         let tick_ns = self.export_tick_ns();
         let session = self.export.as_mut().unwrap();
@@ -828,7 +848,7 @@ impl Game<'_> {
         }
         Ok(session
             .clock
-            .step((speed * 1_000_000.0).round() as u32, tick_ns)?)
+            .step_until((speed * 1_000_000.0).round() as u32, tick_ns, remaining_ns)?)
     }
 
     pub(super) fn export_tick_frame(
@@ -1016,6 +1036,11 @@ impl Drop for Game<'_> {
     }
 }
 
+fn terrain_ready(player: Option<Vec3>, center: (i32, i32), loading: bool) -> bool {
+    // Simulation or a flight can move after update_world tracked the view.
+    !loading && player.is_some_and(|at| super::player_chunk(at) == center)
+}
+
 fn capture_when_ready<T>(
     ready: bool,
     state: &mut T,
@@ -1100,8 +1125,13 @@ mod tests {
         };
         assert!(requests.held());
         assert_eq!(requests.add(2).unwrap(), 2);
+        assert!(requests.check_command(&["look", "30", "0"]).is_err());
+        assert!(requests.check_command(&["export", "stop"]).is_ok());
+        assert!(requests.check_command(&["quit"]).is_ok());
+        assert!(requests.check_command(&["state"]).is_ok());
         requests.captured();
         assert!(!requests.held());
+        assert!(requests.check_command(&["tp", "0", "64", "0"]).is_err());
         requests.captured();
         assert!(requests.held());
         assert!(requests.add(0).is_err());
@@ -1287,6 +1317,7 @@ mod tests {
             settle: true,
             stall_since: None,
             real: Duration::ZERO,
+            visual_origin: 0,
             frame_elapsed: Duration::ZERO,
             replay: None,
             pending: None,
@@ -1300,6 +1331,30 @@ mod tests {
             cancel_encoder: None,
             progress: Arc::default(),
         }
+    }
+
+    #[test]
+    fn flight_across_a_chunk_boundary_waits_to_capture_the_same_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = test_session(root.path());
+        let settled = (0, 0);
+        assert!(terrain_ready(
+            Some(Vec3::new(15.5, 64.0, 0.0)),
+            settled,
+            false
+        ));
+        session.begin_capture();
+        let elapsed = session.elapsed();
+        let moved = Some(Vec3::new(16.5, 64.0, 0.0));
+
+        assert!(!terrain_ready(moved, settled, false));
+        assert!(!session.can_begin_frame());
+        assert_eq!(session.pending, Some(0));
+        assert!(!terrain_ready(moved, (1, 0), true));
+
+        assert!(terrain_ready(moved, (1, 0), false));
+        assert_eq!(session.elapsed(), elapsed);
+        assert_eq!(session.pending, Some(0));
     }
 
     #[test]

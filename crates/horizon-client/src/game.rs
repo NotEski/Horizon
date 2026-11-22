@@ -870,6 +870,10 @@ struct ResizeState {
     gui_size: [u32; 2],
 }
 
+fn player_chunk(at: Vec3) -> (i32, i32) {
+    ((at.x.floor() as i32) >> 4, (at.z.floor() as i32) >> 4)
+}
+
 impl ResizeState {
     /// Records `self` as the last report and says whether it differs from the previous one.
     fn differs_from(self, last: &mut Option<Self>) -> bool {
@@ -1646,6 +1650,7 @@ struct Game<'a> {
     /// `screenshot-sequence` while it runs.
     screenshot_sequence: Option<screenshot_sequence::Sequence>,
     export: Option<export::Session>,
+    visual_offset: i64,
     /// `render-capture DIR`: replied once the renderer wrote the scene.
     pending_render_capture: Option<std::sync::mpsc::Sender<String>>,
     pending_bench: Option<(Instant, std::sync::mpsc::Sender<String>, bool)>,
@@ -10915,6 +10920,7 @@ impl<'a> Game<'a> {
             pending_screenshot: None,
             screenshot_sequence: None,
             export: None,
+            visual_offset: 0,
             pending_render_capture: None,
             pending_bench: None,
             flight: None,
