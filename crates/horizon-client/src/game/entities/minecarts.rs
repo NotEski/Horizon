@@ -2953,7 +2953,7 @@ mod container_drop_tests {
     /// damage every tick (1 damage is 10 on the cart's counter, which decays
     /// by 1 a tick) and breaks past 40.
     #[test]
-    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    #[ignore = "daily"]
     fn a_cart_in_fire_takes_fire_damage_and_breaks() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let fire = game
@@ -2982,7 +2982,7 @@ mod container_drop_tests {
     /// `BaseFireBlock.fireIgnite` lights a cart for 8 seconds (160 ticks) and
     /// `Entity.isInvulnerable` only stops the `inFire` hurt, not the ignition.
     #[test]
-    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    #[ignore = "daily"]
     fn an_invulnerable_cart_in_fire_is_lit_but_not_hurt() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let fire = game
@@ -3014,7 +3014,7 @@ mod container_drop_tests {
     /// and ended clear of it is hurt only by the application right after its
     /// move (once), and one that never touched fire is not hurt at all.
     #[test]
-    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    #[ignore = "daily"]
     fn a_cart_is_hurt_by_fire_at_the_positions_the_effects_apply_at() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let fire = game
