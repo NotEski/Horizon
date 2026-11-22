@@ -3,9 +3,11 @@
 A harness supplies a Java oracle (compiled against the pinned client jar and its
 libraries), a Rust example probe, and a text input; both programs write one
 result line per input line and the outputs must be byte-identical."""
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 try:
     from . import lab, test_rust_parity as base, test_model_baking_parity as baking
@@ -16,10 +18,43 @@ except ImportError:
 
 
 def run_logged(command, build, name, timeout=900, **kwargs):
-    with (build / (name + '.log')).open('w') as log:
+    path = build / (name + '.log')
+    with path.open('w') as log:
         runner = run_game if Path(command[0]).name == 'horizon-client' else subprocess.run
-        runner([str(c) for c in command], cwd=lab.ROOT, check=True, timeout=timeout,
-                       stdout=log, stderr=subprocess.STDOUT, **kwargs)
+        try:
+            runner([str(c) for c in command], cwd=lab.ROOT, check=True, timeout=timeout,
+                   stdout=log, stderr=subprocess.STDOUT, **kwargs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            log.flush()
+            print_log_tail(path)
+            raise
+
+
+def print_log_tail(path, lines=40):
+    """The end of a failed command's log, on stderr: only the harness's own output reaches the parity run's
+    artifact, so a failed build otherwise shows just its exit code. Cargo's JSON messages print as the text it
+    would have shown (their `rendered` field), other JSON lines not at all."""
+    shown = []
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return
+    for line in text.splitlines():
+        if line.startswith('{'):
+            try:
+                message = json.loads(line)
+            except ValueError:
+                shown.append(line)
+                continue
+            rendered = (message.get('message') or {}).get('rendered') if isinstance(message, dict) else None
+            if rendered and message.get('message', {}).get('level') in ('error', 'error: internal compiler error'):
+                shown.extend(rendered.rstrip().splitlines())
+            continue
+        shown.append(line)
+    tail = shown[-lines:]
+    if tail:
+        print(f'--- last {len(tail)} lines of {path.name} ---', file=sys.stderr)
+        print('\n'.join(tail), file=sys.stderr, flush=True)
 
 
 def compile_oracle(build, oracle_name, jars, libraries, java_major):
