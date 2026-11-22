@@ -406,7 +406,8 @@ mod tests {
             StructureMobFinalizer::new(root.clone(), "minecraft:overworld", item_data.clone());
         let nether = StructureMobFinalizer::new(root.clone(), "minecraft:the_nether", item_data);
         assert!(Arc::ptr_eq(&overworld.data, &nether.data));
-        let other = StructureMobFinalizer::new(root.clone(), "minecraft:overworld", load().unwrap());
+        let other =
+            StructureMobFinalizer::new(root.clone(), "minecraft:overworld", load().unwrap());
         assert!(!Arc::ptr_eq(&overworld.data, &other.data));
         let read = Arc::downgrade(&overworld.data);
         drop((overworld, nether));
