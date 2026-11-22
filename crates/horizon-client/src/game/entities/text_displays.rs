@@ -56,7 +56,7 @@ pub(super) struct RemoteTextDisplay {
 }
 
 /// `Display.RENDER_STATE_IDS` and `TextDisplay.TEXT_RENDER_STATE_IDS`: the
-/// data a render state is built from (not the view range, size or glow).
+/// data that updates the interpolated render state. Culling and glow use live metadata.
 fn renders(id: u8) -> bool {
     matches!(id, 11..=16 | 18 | 19 | 23..=27)
 }
@@ -315,7 +315,7 @@ impl Game<'_> {
                 let d = display.shown.blend(&display.from, display.last_progress);
                 let position = display.previous.lerp(display.position, partial);
                 // An item display out of view has nothing of the ray scene's entity layer.
-                let sight = self.display_sight(camera, position, &d, scale);
+                let sight = self.display_sight(camera, position, &display.data, scale);
                 let Some(seen) = sight.filter(|s| s.camera || display.block.is_some()) else {
                     continue;
                 };
@@ -401,7 +401,7 @@ impl Game<'_> {
             display.last_progress = display.progress(partial as f32);
             let d = display.shown.blend(&display.from, display.last_progress);
             let position = display.previous.lerp(display.position, partial);
-            if d.text.is_empty() || !self.display_in_view(camera, position, &d, scale) {
+            if d.text.is_empty() || !self.display_in_view(camera, position, &display.data, scale) {
                 // Out of view: its glyphs stay cached for when it comes back.
                 continue;
             }
@@ -430,7 +430,7 @@ impl Game<'_> {
             if !matrix.is_finite() {
                 continue;
             }
-            if text_display::no_culling(d.width, d.height) {
+            if text_display::no_culling(display.data.width, display.data.height) {
                 let (lo, hi) = cached.transformed_bounds(matrix);
                 if cached.batch.vertices.is_empty()
                     || self

@@ -1343,6 +1343,7 @@ mod tests {
     #[ignore = "daily"]
     fn glowing_display_metadata_reaches_the_model_silhouettes() {
         use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_client::block_entity_render::{END_GATEWAY_LAYER, END_PORTAL_LAYER};
         use horizon_protocol::{
             item::Stack,
             packets::play::{self, Clientbound as C},
@@ -1366,16 +1367,28 @@ mod tests {
             let override_color = 0xff12_3456_u32 as i32;
             game.score.board.add_team(team).color = Some("red".into());
 
-            for (kind, contents) in [
+            for (kind, contents, end_cube) in [
                 (
                     "minecraft:item_display",
                     r#"item:{id:"minecraft:oak_planks",count:1}"#,
+                    None,
                 ),
                 (
                     "minecraft:block_display",
                     r#"block_state:{id:"minecraft:oak_planks"}"#,
+                    None,
                 ),
-                ("minecraft:text_display", r#"text:{text:"Glow"}"#),
+                (
+                    "minecraft:block_display",
+                    r#"block_state:{id:"minecraft:end_portal"}"#,
+                    Some((END_PORTAL_LAYER, [0.4375, 0.625])),
+                ),
+                (
+                    "minecraft:block_display",
+                    r#"block_state:{id:"minecraft:end_gateway"}"#,
+                    Some((END_GATEWAY_LAYER, [0.25, 0.75])),
+                ),
+                ("minecraft:text_display", r#"text:{text:"Glow"}"#, None),
             ] {
                 game.handle_packet(C::AddEntity(play::AddEntity {
                     id,
@@ -1394,8 +1407,13 @@ mod tests {
                     kind: kind.into(),
                     ..Default::default()
                 };
+                let transform = if end_cube.is_some() {
+                    ",transformation:{translation:[0.5f,0.25f,0.5f],scale:[2f,0.5f,1f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]}"
+                } else {
+                    ""
+                };
                 let tag = horizon_client::command::snbt::parse_fully(&format!(
-                    "{{Glowing:1b,glow_color_override:{override_color},{contents}}}"
+                    "{{Glowing:1b,glow_color_override:{override_color},{contents}{transform}}}"
                 ))
                 .unwrap();
                 let stack = game.lan_display_data_kept(id as u32, &tag, &mut tracked);
@@ -1408,12 +1426,27 @@ mod tests {
                     game.handle_packet(C::SetEntityData(play::SetEntityData { id, values }))
                         .unwrap();
                 };
-                let draw = |game: &mut Game<'_>, color: Option<u32>| {
+                let draw = |game: &mut Game<'_>, visible: bool, color: Option<u32>| {
                     game.glowing_vertices.borrow_mut().clear();
                     let mut model = Vec::new();
                     game.block_item_display_geometry(camera, 0.0, &mut model);
                     game.text_display_geometry(camera, 0.0, &mut model, &mut Vec::new());
-                    assert!(!model.is_empty(), "{kind} should draw");
+                    assert_eq!(model.is_empty(), !visible, "{contents}");
+                    if let Some((layer, y)) = end_cube.filter(|_| visible) {
+                        assert_eq!(model.len(), 24, "{contents} should draw six faces");
+                        assert!(model.iter().all(|v| v.layer == layer));
+                        for (axis, planes) in [[0.5, 2.5], y, [-3.5, -2.5]].into_iter().enumerate()
+                        {
+                            for coordinate in planes {
+                                assert!(
+                                    model
+                                        .chunks_exact(4)
+                                        .any(|face| face.iter().all(|v| v.pos[axis] == coordinate)),
+                                    "{contents} is missing its face at axis {axis}, {coordinate}"
+                                );
+                            }
+                        }
+                    }
                     let outline = game.glowing_vertices.borrow();
                     if let Some(color) = color.filter(|_| kind != "minecraft:text_display") {
                         assert_eq!(outline.len(), model.len(), "{kind}");
@@ -1433,12 +1466,18 @@ mod tests {
                 send(game, tracked.meta);
                 game.tick_text_displays();
                 assert!(game.tracked_entity_glowing(id as u32), "{kind}");
-                draw(game, Some(0xff56_3412_u32));
+                draw(game, true, Some(0xff56_3412));
                 // Resetting metadata takes effect before another display tick.
                 send(game, vec![(22, serializer::INT, Value::Int(-1))]);
-                draw(game, Some(0xff55_55ff));
+                draw(game, true, Some(0xff55_55ff));
                 game.score.board.remove_from_team(member);
-                draw(game, Some(0xffff_ffff));
+                draw(game, true, Some(0xffff_ffff));
+                send(game, vec![(22, serializer::INT, Value::Int(0))]);
+                draw(game, true, Some(0xff00_0000));
+                send(game, vec![(17, serializer::FLOAT, Value::Float(0.0))]);
+                draw(game, false, None);
+                send(game, vec![(17, serializer::FLOAT, Value::Float(1.0))]);
+                draw(game, true, Some(0xff00_0000));
                 send(
                     game,
                     vec![
@@ -1447,7 +1486,7 @@ mod tests {
                     ],
                 );
                 assert!(!game.tracked_entity_glowing(id as u32), "{kind}");
-                draw(game, None);
+                draw(game, true, None);
                 game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![id] }))
                     .unwrap();
             }
