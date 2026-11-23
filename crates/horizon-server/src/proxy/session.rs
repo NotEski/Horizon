@@ -511,11 +511,23 @@ impl Session {
             st.engine_generation = None;
             st.replay_play = false;
             st.last_keep_alive = Instant::now();
-            if st.phase == Phase::Play && Self::start_configuration(&mut st, &mut client).is_err() {
-                drop(st);
+            // The send happens without the state: a client that stalls on it must not block the
+            // keep-alive thread, which takes the state of every session. `pending_ack` is set first, as
+            // the client may answer as soon as the packet is out.
+            let send = st.phase == Phase::Play && !st.pending_ack;
+            if send {
+                st.pending_ack = true;
+            }
+            drop(st);
+            if send
+                && client
+                    .send(&body(ids::play::clientbound::START_CONFIGURATION, &[]))
+                    .is_err()
+            {
                 drop(client);
                 return self.end();
             }
+            let mut st = self.lock();
             st.game = None;
             st.game_closer.take()
         };
@@ -664,7 +676,7 @@ impl Session {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
-        let expired = {
+        let (expired, keep_alive) = {
             let mut st = self.lock();
             if !st.held || st.ended {
                 return;
@@ -672,7 +684,7 @@ impl Session {
             let expired = st
                 .held_since
                 .is_some_and(|since| now.duration_since(since) > hold);
-            if !expired
+            let keep_alive = if !expired
                 && st.phase == Phase::Config
                 && !st.pending_ack
                 && !st.finish_sent
@@ -681,19 +693,24 @@ impl Session {
                 st.last_keep_alive = now;
                 let id = NEXT_KEEP_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 st.keep_alive = Some((id, now));
-                let mut w = Writer::new();
-                w.i64(id);
-                if client
-                    .send(&body(ids::configuration::clientbound::KEEP_ALIVE, &w.data))
-                    .is_err()
-                {
-                    drop(st);
-                    drop(client);
-                    return self.end();
-                }
-            }
-            expired.then_some(st.generation)
+                Some(id)
+            } else {
+                None
+            };
+            (expired.then_some(st.generation), keep_alive)
         };
+        // Sent without the state, so a client that stalls on it cannot block the state's other users.
+        if let Some(id) = keep_alive {
+            let mut w = Writer::new();
+            w.i64(id);
+            if client
+                .send(&body(ids::configuration::clientbound::KEEP_ALIVE, &w.data))
+                .is_err()
+            {
+                drop(client);
+                return self.end();
+            }
+        }
         drop(client);
         if let Some(generation) = expired {
             let reason = translated(
@@ -714,9 +731,19 @@ impl Session {
 
     /// Ends the session if a send to the client has been under way for longer than `limit`: a client that
     /// takes a packet a few bytes at a time is not worth the writer lock the others wait for.
+    #[cfg(test)]
+    fn sending_longer_than(&self, limit: Duration) -> bool {
+        let since = *self.sending.lock().unwrap_or_else(|e| e.into_inner());
+        since.is_some_and(|since| since.elapsed() > limit)
+    }
+
     fn cut_slow_send(&self, now: Instant, limit: Duration) {
         let since = *self.sending.lock().unwrap_or_else(|e| e.into_inner());
         if since.is_some_and(|since| now.duration_since(since) > limit) {
+            // Close the socket first and on its own: the session may already be marked ended (a
+            // disconnect in progress), and `end` then returns before it closes anything. Closing
+            // frees the stalled write, and with it the locks the send holds.
+            self.client_closer.close();
             self.end();
         }
     }
@@ -924,9 +951,62 @@ mod tests {
         }
     }
 
+    /// Sends packets to `session` from another thread until one fails. A client that reads nothing
+    /// fills the socket's buffers, and the send under way then stalls. The packets stay well under the
+    /// frame limit, and are random bytes: the connection compresses, and a repetitive payload would
+    /// shrink to nothing.
+    fn send_until_stalled(
+        session: &Arc<Session>,
+    ) -> thread::JoinHandle<Result<(), super::super::wire::Error>> {
+        use super::super::join_tests::ECHOED;
+        let mut x = 1u32;
+        let payload: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let sender = session.clone();
+        thread::spawn(move || {
+            for _ in 0..2_000 {
+                sender.client().send(&body(ECHOED, &payload))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Cuts the stalled send of `sent` and returns how long it took to fail, given what the socket's own
+    /// write timeout (2 s) would take.
+    fn cut_and_time(
+        session: &Arc<Session>,
+        sent: thread::JoinHandle<Result<(), super::super::wire::Error>>,
+    ) -> Duration {
+        let started = Instant::now();
+        // The deadline is well under the socket's write timeout, so the cut comes first.
+        while !session.sending_longer_than(Duration::from_millis(200)) {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the send never stalled"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let cut = Instant::now();
+        session.cut_slow_send(Instant::now(), Duration::from_millis(200));
+        while !sent.is_finished() {
+            assert!(
+                cut.elapsed() < Duration::from_secs(10),
+                "the send was not cut"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let took = cut.elapsed();
+        assert!(sent.join().unwrap().is_err());
+        took
+    }
+
     #[test]
     fn a_send_the_client_does_not_take_is_cut_at_the_deadline() {
-        use super::super::join_tests::{ECHOED, FakeGame, join, proxy_for, temp_dir};
+        use super::super::join_tests::{FakeGame, join, proxy_for, temp_dir};
         let dir = temp_dir("slow-reader");
         let secret = super::super::secret(&dir).unwrap();
         let game = FakeGame::start(&secret);
@@ -937,27 +1017,28 @@ mod tests {
         // on the whole send ends either.
         let client = join(port, "Drip", &[]);
         let session = session_named(&proxy, "Drip");
-        let mut x = 1u32;
-        let payload: Vec<u8> = (0..8_000_000)
-            .map(|_| {
-                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (x >> 24) as u8
-            })
-            .collect();
-        let started = Instant::now();
-        let sender = session.clone();
-        let sent = thread::spawn(move || sender.client().send(&body(ECHOED, &payload)));
-        // The deadline is well under the socket's write timeout, so the cut comes first.
-        while !session.lock().ended {
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "the send was not cut"
-            );
-            session.cut_slow_send(Instant::now(), Duration::from_millis(200));
-            thread::sleep(Duration::from_millis(20));
-        }
-        let sent = sent.join().unwrap();
-        assert!(sent.is_err(), "{sent:?}");
+        let sent = send_until_stalled(&session);
+        let took = cut_and_time(&session, sent);
+        assert!(took < Duration::from_millis(1500), "cut after {took:?}");
+        assert!(session.lock().ended);
+        drop(client);
+    }
+
+    #[test]
+    fn a_stalled_disconnect_is_cut_though_the_session_is_already_marked_ended() {
+        use super::super::join_tests::{FakeGame, join, proxy_for, temp_dir};
+        let dir = temp_dir("slow-disconnect");
+        let secret = super::super::secret(&dir).unwrap();
+        let game = FakeGame::start(&secret);
+        let (proxy, port) = proxy_for(&game, &dir);
+        proxy.game_up();
+        let client = join(port, "Stall", &[]);
+        let session = session_named(&proxy, "Stall");
+        // `disconnect_if` marks the session ended before it sends the kick.
+        Session::mark_ended(&mut session.lock());
+        let sent = send_until_stalled(&session);
+        let took = cut_and_time(&session, sent);
+        assert!(took < Duration::from_millis(1500), "cut after {took:?}");
         drop(client);
     }
 
