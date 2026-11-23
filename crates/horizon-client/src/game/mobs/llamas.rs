@@ -139,20 +139,18 @@ impl Game<'_> {
         }
         let m = &self.mobs[index];
         let carpet = |i: &str| i.ends_with("_carpet") && i.starts_with("minecraft:");
-        if !item.is_empty() {
-            if carpet(item) && m.extra.body_id().is_none() {
-                let held = self.inventory[self.selected].clone().map(|mut stack| {
-                    stack.count = 1;
-                    stack
-                });
-                self.mobs[index].extra.set_body_stack(held);
-                self.llama_sound(index, "entity.llama.swag", 1.0);
-                self.consume_held();
-                let id = self.mobs[index].id;
-                let pos = self.mobs[index].position;
-                self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
-                return true;
-            }
+        if !item.is_empty() && carpet(item) && m.extra.body_id().is_none() {
+            let held = self.inventory[self.selected].clone().map(|mut stack| {
+                stack.count = 1;
+                stack
+            });
+            self.mobs[index].extra.set_body_stack(held);
+            self.llama_sound(index, "entity.llama.swag", 1.0);
+            self.consume_held();
+            let id = self.mobs[index].id;
+            let pos = self.mobs[index].position;
+            self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
+            return true;
         }
         // TraderLlama.doPlayerRide: not while a wandering trader leads it.
         if self.is_led_by_trader(index) {
