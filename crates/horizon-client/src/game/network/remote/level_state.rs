@@ -19,7 +19,7 @@ impl Game<'_> {
         let enchantments = match self
             .stations()
             .enchantments
-            .with_entries(entries.iter().map(|(n, v)| (*n, v)))
+            .with_synced_entries(entries.iter().map(|(n, v)| (*n, v)))
         {
             Ok(table) => table.map(Arc::new),
             Err(error) => {
