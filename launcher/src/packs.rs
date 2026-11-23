@@ -10,6 +10,7 @@
 //!   `pickedShaderPack` in `horizon-graphics.txt`.
 //!
 //! Every other line of both files is written back as it was.
+use crate::i18n::trf;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -306,9 +307,26 @@ fn read_text(path: impl AsRef<Path>) -> String {
 fn set_line(path: &Path, key: &str, value: &str) -> Result<(), String> {
     // Rewriting a file too large to read would replace it with one line.
     if fs::metadata(path).is_ok_and(|m| m.len() > crate::instances::MAX_TEXT_FILE) {
-        return Err(format!("{}: file too large", path.display()));
+        return Err(trf(
+            "{path}: file too large",
+            &[("path", &path.display().to_string())],
+        ));
     }
-    let text = read_text(path);
+    // Only a missing file is empty text: a read that fails otherwise (say, a file that grew past
+    // the cap since the check) must not end in rewriting the settings from nothing.
+    let text = match crate::instances::read_text_capped(path, crate::instances::MAX_TEXT_FILE) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(trf(
+                "{path}: {error}",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &e.to_string()),
+                ],
+            ));
+        }
+    };
     let mut found = false;
     let mut out: Vec<String> = text
         .lines()
