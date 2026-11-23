@@ -159,15 +159,19 @@ plan had nothing to run.
 - **Spacing.** A push runs in full only when main's last full push run started at least 3 hours ago, about 8 a day.
   Otherwise its first job, `hosted parity spacing`, ends it: `hosted parity (advisory)` passes with one line saying
   when the last full run started and after when the next push runs in full, and leaves no verdict. A full push run
-  uploads a `parity-hosted-full-start` artifact (kept a day). The spacing job reads the newest one from a run on
-  main of this repository through the artifacts API, with `actions: read`, the only permission any job has beyond
-  `contents: read`; it checks nothing out, restores nothing and holds no secret. What it cannot read skips the run.
-  A hand start (`-f full=true`, as the Nightly cut uses) is never spaced.
+  uploads a `parity-hosted-full-start` artifact (kept a day). The spacing job reads the newest one whose run the
+  runs API names as this workflow file's, on a push to main of this repository (another workflow's marker holds
+  nothing back), with `actions: read`, the only permission any job has beyond `contents: read`; it checks nothing
+  out, restores nothing and holds no secret. What it cannot read skips the run. A hand start (`-f full=true`, as the
+  Nightly cut uses) is never spaced.
 - **The verdict.** `hosted parity (advisory)` ends with the tested commit, the harnesses planned, passed and failed
-  (by name), those that passed only on retry, did not finish, or were left out (with why), and the known failing ones
-  that failed again or passed in every shard (those can come off `known_failing` once parity-main agrees). The same
-  is in the `parity-hosted-verdict` artifact (`verdict.json`, kept 30 days) and on one `parity-hosted-verdict {...}`
-  line of the job's log. Main's verdict is the run whose `event` is `push` and `selection` is `full`.
+  (by name), those that passed only on retry, did not finish, or were left out (with why, as one escaped line), and
+  the known failing ones that failed again, passed in every harness or shard they cover (those can come off
+  `known_failing` once parity-main agrees, shards left out of the plan included), or passed where run but not in all
+  of them. When shards ran, it passes only with every shard's results downloaded and a result for every planned
+  harness; otherwise it fails as incomplete, naming what is missing. The same is in the `parity-hosted-verdict`
+  artifact (`verdict.json`, kept 30 days) and on one `parity-hosted-verdict {...}` line of the job's log. Main's
+  verdict is the run whose `event` is `push` and `selection` is `full`.
 
 ```sh
 gh workflow run parity-hosted.yml --ref <branch> -f harnesses="food light spawn_loot"   # these, by name

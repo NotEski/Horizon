@@ -41,8 +41,10 @@ jobs:
   # A push runs in full only when main's last full push run started at least SPACING_HOURS ago (about 8 a day);
   # otherwise the run ends here, green, saying when the next is due. A hand start is never spaced. Main's full push
   # runs leave a marker artifact, read back through the artifacts API: the one job with `actions: read`, which checks
-  # nothing out, restores nothing and sees no secret. A marker counts only from a run on main of this repository (a
-  # fork's pull request can name its branch main). Anything it cannot read or parse skips the run, never runs one.
+  # nothing out, restores nothing and sees no secret. A marker counts only when the run it belongs to is this
+  # workflow file's, on a push to main of this repository (asked of the runs API for that run): another workflow, or
+  # a fork's pull request naming its branch main, cannot hold parity back. Anything it cannot read or parse skips
+  # the run, never runs one.
   spacing:
     name: hosted parity spacing
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -62,30 +64,59 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           SPACING_HOURS: "3"
           MARKER: parity-hosted-full-start
+          WORKFLOW: .github/workflows/parity-hosted.yml
         run: |
           set -uo pipefail
-          go=false marker=false
-          if [ "$EVENT" != push ]; then
-            go=true why="started by hand: never spaced"
-          elif ! [[ "$REPO_ID" =~ ^[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ && "$SPACING_HOURS" =~ ^[0-9]+$ ]]; then
-            why="skipped: no repository or run id to read the last full run with"
-          elif ! newest=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100&name=$MARKER" \
-              --jq "[.artifacts[] | select(.workflow_run.head_branch == \"main\" and
-                     .workflow_run.head_repository_id == $REPO_ID and .workflow_run.id != $RUN_ID) | .created_at]
-                    | max // \"\""); then
-            why="skipped: when the last full run on main started could not be read"
-          elif [ -z "$newest" ]; then
-            go=true marker=true why="no full run on main in the artifacts' retention"
-          elif ! [[ "$newest" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
-              ! last=$(date -u -d "$newest" +%s 2> /dev/null); then
-            why="skipped: the last full run's start could not be read"
-          elif [ $(( $(date -u +%s) - last )) -ge $(( SPACING_HOURS * 3600 )) ]; then
-            go=true marker=true why="the last full run on main started at $newest"
-          else
+          STAMP='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          # "<created_at> <run id>" for each marker from another run on main of this repository, newest first.
+          markers() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100&name=$MARKER" \
+              --jq ".artifacts[] | select(.workflow_run.head_branch == \"main\" and
+                    .workflow_run.head_repository_id == $REPO_ID and .workflow_run.id != $RUN_ID)
+                    | \"\(.created_at) \(.workflow_run.id)\""
+          }
+          # Prints ours when run $1 is this workflow file's, on a push to main of this repository.
+          ours() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" \
+              --jq "select(.path == \"$WORKFLOW\" and .event == \"push\" and .head_branch == \"main\" and
+                    .repository.id == $REPO_ID and .head_repository.id == $REPO_ID) | \"ours\""
+          }
+          decide() {
+            go=false marker=false
+            if [ "$EVENT" != push ]; then
+              go=true why="started by hand: never spaced"; return
+            fi
+            if ! [[ "$REPO_ID" =~ ^[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ && "$SPACING_HOURS" =~ ^[0-9]+$ ]]; then
+              why="skipped: no repository or run id to read the last full run with"; return
+            fi
+            local found created run answer newest="" last next
+            if ! found=$(markers); then
+              why="skipped: when the last full run on main started could not be read"; return
+            fi
+            while read -r created run; do
+              [ -n "$created" ] || continue
+              if ! [[ "$created" =~ $STAMP && "$run" =~ ^[0-9]+$ ]]; then
+                why="skipped: a full run's marker could not be read"; return
+              fi
+              if ! answer=$(ours "$run"); then
+                why="skipped: the run of a full run's marker could not be read"; return
+              fi
+              if [ "$answer" = ours ]; then newest=$created; break; fi
+            done < <(printf '%s\n' "$found" | sort -r)
+            if [ -z "$newest" ]; then
+              go=true marker=true why="no full run on main in the artifacts' retention"; return
+            fi
+            if ! last=$(date -u -d "$newest" +%s 2> /dev/null); then
+              why="skipped: the last full run's start could not be read"; return
+            fi
+            if [ $(( $(date -u +%s) - last )) -ge $(( SPACING_HOURS * 3600 )) ]; then
+              go=true marker=true why="the last full run on main started at $newest"; return
+            fi
             next=$(date -u -d "@$(( last + SPACING_HOURS * 3600 ))" +%Y-%m-%dT%H:%M:%SZ)
             why="skipped: the last full run on main started at $newest, less than $SPACING_HOURS h ago;"
             why+=" the first push after $next runs in full"
-          fi
+          }
+          decide
           { echo "go=$go"; echo "marker=$marker"; echo "why=$why"; } >> "$GITHUB_OUTPUT"
           echo "$why" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$marker" = true ]; then
@@ -270,8 +301,15 @@ jobs:
           python3 - <<'EOF'
           import json, os
           plan = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "plan.json")))
-          # For the verdict, which has no checkout: the known failing entries (a harness's or one shard's).
-          known = sorted(json.load(open("tools/parity_hosts.json")).get("known_failing", {}))
+          # For the verdict, which has no checkout: each known failing entry (a harness's or one shard's) with every
+          # harness or shard it covers, those left out of this plan included: it can come off only when all of them
+          # passed here.
+          import sys
+          sys.path.insert(0, "tools")
+          import parity
+          found = list(parity.harnesses())
+          known = {entry: [name for name in found if name == entry or parity.base_name(name) == entry]
+                   for entry in sorted(parity.known_failing(parity.host_config()))}
           shards = [shard for shard in plan["shards"] if shard["harnesses"]]
           # A group's first shard alone saves its build folders on main: one entry per group, not one per shard.
           first = {}
@@ -863,9 +901,15 @@ jobs:
               return name if NAME.fullmatch(name) else "(a name not shown)"
           def listed(names):
               return ", ".join(map(shown, names)) or "none"
+          def escaped(text):
+              # A reason from the tested tree, as one line of plain text: control characters and line breaks as
+              # JSON escapes, Markdown and HTML characters behind a backslash. The JSON keeps the original string.
+              return re.sub(r"([\\`*_{}\[\]()<>#+!|~&-])", r"\\\1", json.dumps(text)[1:-1])
           planned = [name for shard in parsed(env["MATRIX"], {}).get("include", []) if isinstance(shard, dict)
                      for name in str(shard.get("harnesses", "")).split()]
-          known = {name for name in parsed(env["KNOWN_FAILING"], []) if isinstance(name, str)}
+          # {entry: every harness or shard it covers}, from the plan job.
+          known = {str(entry): [str(name) for name in names]
+                   for entry, names in parsed(env["KNOWN_FAILING"], {}).items() if isinstance(names, list)}
           left = {str(name): str(why) for name, why in parsed(env["LEFT_OUT"], {}).items()}
           logs = Path(env["RUNNER_TEMP"]) / "logs"
           results = {}
@@ -884,9 +928,15 @@ jobs:
           blocking = [name for name in failed if entry(name) is None]
           again = [name for name in failed if entry(name) is not None]
           retried = [name for name in passed if results[name].get("retried")]
-          # As tools/parity.py's split_known_failing, and only for an entry all of whose shards finished here.
-          off = sorted({entry(name) for name in passed if entry(name)}
-                       - {entry(name) for name in again + unfinished if entry(name)})
+          # An entry can come off only when every harness or shard it covers passed here, those the plan left out
+          # included; one that passed wherever it ran, but not everywhere, is said so.
+          passing = set(passed)
+          ran = sorted({entry(name) for name in passed if entry(name)} - {entry(name) for name in again})
+          off = [name for name in ran if known[name] and all(shard in passing for shard in known[name])]
+          partly = [name for name in ran if name not in off]
+          def missing():
+              names = ", ".join(map(shown, unfinished[:20])) + (" …" if len(unfinished) > 20 else "")
+              return f"no result for {len(unfinished)} planned harnesses ({names})"
           if env["SPACING"] != "success":
               verdict, ok = f"FAILED: the spacing job ended {env['SPACING']}", False
           elif data != "true":
@@ -897,8 +947,12 @@ jobs:
               verdict, ok = "Hosted parity: nothing to run.", True
           elif run != "success":
               verdict, ok = f"FAILED: hosted parity's shards ended {run}: see their jobs", False
-          elif lists and (blocking or unfinished):
-              verdict, ok = "FAILED: harnesses failed or did not finish, though every shard passed", False
+          elif not lists:
+              verdict, ok = "FAILED: incomplete: the shards' results could not be downloaded", False
+          elif unfinished:
+              verdict, ok = f"FAILED: incomplete: {missing()}", False
+          elif blocking:
+              verdict, ok = f"FAILED: {len(blocking)} harnesses failed", False
           else:
               verdict, ok = f"Hosted parity passed: {shards} shards.", True
           head = env["HEAD_SHA"] if SHA.fullmatch(env["HEAD_SHA"]) else None
@@ -909,7 +963,8 @@ jobs:
                     "planned": len(planned), "harnesses_passed": len(passed) if lists else None,
                     **{key: value if lists else None for key, value in (
                         ("failed", blocking), ("passed_on_retry", retried), ("known_failing_failed", again),
-                        ("known_failing_passed", off), ("did_not_finish", unfinished))},
+                        ("known_failing_passed", off), ("known_failing_passed_where_run", partly),
+                        ("did_not_finish", unfinished))},
                     "left_out": left}
           tested = f"`{head}` merged into main `{main}`" if head and main else f"`{head}`" if head else "unknown"
           print(f"## {'Passed' if ok else 'FAILED'}: hosted parity, {selection} selection ({env['EVENT']})\n")
@@ -922,6 +977,7 @@ jobs:
               print(f"- known failing, failed again: {listed(again)}")
               print(f"- known failing, passed in every shard (can come off known_failing in tools/parity_hosts.json "
                     f"once parity-main agrees): {listed(off)}")
+              print(f"- known failing, passed where run, not all shards: {listed(partly)}")
               print(f"- did not finish: {listed(unfinished)}")
           elif data == "true" and plan == "success":
               print(f"{len(planned)} harnesses planned. The shards' results could not be downloaded: which passed, "
@@ -929,7 +985,7 @@ jobs:
           if left:
               print(f"\nNot run here ({len(left)}), so not passed here:\n")
               for name, why in left.items():
-                  print(f"- {shown(name)}: {why[:300]}")
+                  print(f"- {shown(name)}: {escaped(why[:300])}")
           print(f"\n{verdict}")
           folder = Path(env["RUNNER_TEMP"]) / "verdict"
           folder.mkdir(exist_ok=True)

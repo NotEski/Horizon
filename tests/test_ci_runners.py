@@ -569,6 +569,8 @@ class HostedParityTests(unittest.TestCase):
         return re.search(r"<<'EOF'.*?\n(.*)\nEOF", self.step("Passed or failed, and what was not run here", steps)["run"],
                          re.S).group(1)
 
+    KNOWN = {"datafix": ["datafix#1", "datafix#2"], "sculk": ["sculk"], "crafter": ["crafter"]}
+
     def verdict(self, results, **values):
         """The result job's program over results-<shard>.json files: (exit code, summary, verdict record)."""
         matrix = {"include": [{"shard": 1, "harnesses": "food light datafix#1"},
@@ -580,54 +582,88 @@ class HostedParityTests(unittest.TestCase):
             env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
                    "RUNNER_TEMP": folder, "GITHUB_RUN_ID": "7", "PLAN": "success", "DATA": "true", "RUN": "success",
                    "SHARDS": "2", "LEFT_OUT": json.dumps({"music": "needs the vanilla sounds"}),
-                   "MATRIX": json.dumps(matrix), "KNOWN_FAILING": json.dumps(["datafix", "sculk", "crafter"]),
+                   "MATRIX": json.dumps(matrix), "KNOWN_FAILING": json.dumps(self.KNOWN),
                    "FULL": "true", "HEAD_SHA": "a" * 40, "MAIN_SHA": "", "EVENT": "push", "REF": "refs/heads/main",
                    "LOGS": "success", "SPACING": "success", "DUE": "true", "WHY": "", **values}
             result = subprocess.run([sys.executable, "-c", self.result_program()], env=env, capture_output=True,
-                                    text=True)
+                                    text=True, encoding="utf-8")
             path = Path(folder) / "verdict" / "verdict.json"
-            record = json.loads(path.read_text()) if path.exists() else None
+            record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
         line = [line for line in result.stderr.splitlines() if line.startswith("parity-hosted-verdict ")]
         self.assertEqual([json.loads(line[0].split(" ", 1)[1])] if line else [None], [record])
         return result.returncode, result.stdout, record
 
+    PASS = {"status": "pass", "retried": False}
+
     def test_the_verdict_names_what_failed_retried_did_not_finish_and_can_come_off(self):
         code, summary, record = self.verdict({
             1: {"food": {"status": "pass", "retried": True}, "light": {"status": "fail", "retried": True},
-                "datafix#1": {"status": "pass", "retried": False}},
-            2: {"sculk": {"status": "pass", "retried": False}, "crafter": {"status": "fail", "retried": False},
-                "stray": {"status": "pass", "retried": False}}})
+                "datafix#1": self.PASS},
+            2: {"sculk": self.PASS, "crafter": {"status": "fail", "retried": False}, "stray": self.PASS}})
         self.assertEqual(code, 1)
         self.assertEqual({key: record[key] for key in ("run", "event", "commit", "merged_into_main", "selection",
                                                        "passed", "planned", "harnesses_passed", "failed",
                                                        "passed_on_retry", "known_failing_failed",
-                                                       "known_failing_passed", "did_not_finish", "left_out")},
+                                                       "known_failing_passed", "known_failing_passed_where_run",
+                                                       "did_not_finish", "left_out")},
                          {"run": "7", "event": "push", "commit": "a" * 40, "merged_into_main": None,
                           "selection": "full", "passed": False, "planned": 6, "harnesses_passed": 3,
                           "failed": ["light"], "passed_on_retry": ["food"], "known_failing_failed": ["crafter"],
                           # datafix#2 did not finish: datafix cannot come off on half its shards.
-                          "known_failing_passed": ["sculk"], "did_not_finish": ["datafix#2"],
-                          "left_out": {"music": "needs the vanilla sounds"}})
+                          "known_failing_passed": ["sculk"], "known_failing_passed_where_run": ["datafix"],
+                          "did_not_finish": ["datafix#2"], "left_out": {"music": "needs the vanilla sounds"}})
+        self.assertEqual(record["verdict"], "FAILED: incomplete: no result for 1 planned harnesses (datafix#2)")
         self.assertIn(f"Commit: `{'a' * 40}`", summary)
         self.assertIn("- failed: light\n", summary)
         self.assertIn("- music: needs the vanilla sounds\n", summary)
         self.assertNotIn("stray", summary)
 
+    def every(self):
+        return {1: {name: self.PASS for name in ("food", "light", "datafix#1")},
+                2: {name: self.PASS for name in ("sculk", "datafix#2", "crafter")}}
+
     def test_a_clean_full_run_passes_and_unknown_lists_are_never_empty_ones(self):
-        every = {1: {name: {"status": "pass", "retried": False} for name in ("food", "light", "datafix#1")},
-                 2: {name: {"status": "pass", "retried": False} for name in ("sculk", "datafix#2", "crafter")}}
-        code, summary, record = self.verdict(every)
+        code, summary, record = self.verdict(self.every())
         self.assertEqual((code, record["passed"], record["known_failing_passed"]), (0, True,
                                                                                   ["crafter", "datafix", "sculk"]))
         self.assertIn("Hosted parity passed: 2 shards.", summary)
-        code, summary, record = self.verdict({}, LOGS="failure")
-        self.assertEqual((code, record["failed"], record["did_not_finish"]), (0, None, None))
-        self.assertIn("could not be downloaded", summary)
         code, _, record = self.verdict({}, RUN="failure", LOGS="failure")
         self.assertEqual((code, record["passed"]), (1, False))
         code, summary, record = self.verdict({}, DATA="false", PLAN="success", MATRIX="")
         self.assertEqual((code, record["planned"]), (1, 0))
         self.assertIn("no access to the data", summary)
+
+    def test_every_shard_green_is_not_a_pass_without_every_planned_result(self):
+        # The shards' files did not download: nothing is known, so the verdict is incomplete, never a pass.
+        code, summary, record = self.verdict(self.every(), LOGS="failure")
+        self.assertEqual((code, record["passed"], record["failed"], record["did_not_finish"]), (1, False, None, None))
+        self.assertEqual(record["verdict"], "FAILED: incomplete: the shards' results could not be downloaded")
+        self.assertIn("could not be downloaded", summary)
+        # Downloaded, but one planned harness has no record: incomplete, naming it.
+        results = self.every()
+        del results[2]["crafter"]
+        code, summary, record = self.verdict(results)
+        self.assertEqual((code, record["passed"], record["did_not_finish"]), (1, False, ["crafter"]))
+        self.assertEqual(record["verdict"], "FAILED: incomplete: no result for 1 planned harnesses (crafter)")
+
+    def test_a_known_failing_row_comes_off_only_when_every_shard_it_covers_passed(self):
+        # datafix#3 was left out of the plan (as hosted excludes leave shards out): passing #1 and #2 is not enough.
+        known = {**self.KNOWN, "datafix": ["datafix#1", "datafix#2", "datafix#3"]}
+        code, summary, record = self.verdict(self.every(), KNOWN_FAILING=json.dumps(known))
+        self.assertEqual((code, record["known_failing_passed"], record["known_failing_passed_where_run"]),
+                         (0, ["crafter", "sculk"], ["datafix"]))
+        self.assertIn("- known failing, passed where run, not all shards: datafix\n", summary)
+
+    def test_left_out_reasons_are_one_escaped_line_in_the_summary_and_kept_in_the_json(self):
+        reason = "line one\n- **fake**: <b>x</b> `y` [z](https://example.invalid)"
+        code, summary, record = self.verdict(self.every(), LEFT_OUT=json.dumps({"music": reason}))
+        self.assertEqual(code, 0)
+        self.assertEqual(record["left_out"], {"music": reason})
+        lines = [line for line in summary.splitlines() if "fake" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("- music: line one\\\\n\\- \\*\\*fake\\*\\*: \\<b\\>x\\</b\\>"), lines[0])
+        for raw in ("<b>", "**fake**", "`y`", "[z]"):
+            self.assertNotIn(raw, summary)
 
     def test_a_shard_reports_only_the_records_its_own_run_finished(self):
         # The restored state holds main's earlier records: one finished before this run's harnesses started is not
@@ -684,39 +720,56 @@ class HostedParityTests(unittest.TestCase):
         step = self.step("Whether this run is due", self.workflow["jobs"]["spacing"]["steps"])
         run = step["run"]
         literal = {name: str(value) for name, value in step["env"].items() if "${{" not in str(value)}
-        self.assertEqual(literal, {"SPACING_HOURS": "3", "MARKER": "parity-hosted-full-start"})
-        self.assertIn('.workflow_run.head_branch == \\"main\\"', run)
-        self.assertIn(".workflow_run.head_repository_id == $REPO_ID", run)
+        self.assertEqual(literal, {"SPACING_HOURS": "3", "MARKER": "parity-hosted-full-start",
+                                   "WORKFLOW": ".github/workflows/parity-hosted.yml"})
+        # The marker's own run is asked for: this workflow file, a push, main, this repository.
+        for check in ('.workflow_run.head_branch == \\"main\\"', ".workflow_run.head_repository_id == $REPO_ID",
+                      '.path == \\"$WORKFLOW\\"', '.event == \\"push\\"', '.head_branch == \\"main\\"',
+                      ".repository.id == $REPO_ID", ".head_repository.id == $REPO_ID",
+                      'gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1"'):
+            self.assertIn(check, run)
         now = time.time()
         def stamp(offset):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + offset))
+        # `gh api` answering the artifact list with GH_LIST and a run with "ours" when its id is in GH_OURS; FAIL
+        # makes that call fail.
+        stub_text = ('#!/bin/sh\ncase "$2" in\n'
+                     '  *actions/artifacts*) [ "$GH_LIST" = FAIL ] && exit 1; printf \'%s\\n\' "$GH_LIST" ;;\n'
+                     '  *actions/runs/*) [ "$GH_OURS" = FAIL ] && exit 1\n'
+                     '    case " $GH_OURS " in *" ${2##*/} "*) echo ours ;; esac ;;\nesac\n')
         with tempfile.TemporaryDirectory() as folder:
-            def due(answer, **values):
-                """(go, marker, why) with `gh api` answering ANSWER (None: the call fails)."""
-                stub = Path(folder) / "gh"
-                stub.write_text("#!/bin/sh\nexit 1\n" if answer is None else
-                                f"#!/bin/sh\nprintf '%s\\n' '{answer}'\n")
-                stub.chmod(0o755)
+            stub = Path(folder) / "gh"
+            stub.write_text(stub_text)
+            stub.chmod(0o755)
+            def due(markers, ours="", **values):
+                """(go, marker, why) with these "<created> <run id>" markers, of which the runs OURS are this
+                workflow's pushes to main."""
                 output = Path(folder) / "output"
                 output.write_text("")
                 env = {**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": folder,
                        "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": f"{folder}/summary",
                        "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "a" * 40, "GH_TOKEN": "token",
-                       "EVENT": "push", "REPO_ID": "123", "RUN_ID": "456", **literal, **values}
+                       "EVENT": "push", "REPO_ID": "123", "RUN_ID": "456", **literal,
+                       "GH_LIST": markers if isinstance(markers, str) else "\n".join(markers), "GH_OURS": ours,
+                       **values}
                 subprocess.run([BASH, "-c", run], env=env, check=True, capture_output=True)
                 lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 return lines["go"], lines["marker"], lines["why"]
-            self.assertEqual(due(None, EVENT="workflow_dispatch")[:2], ("true", "false"))
+            self.assertEqual(due("FAIL", EVENT="workflow_dispatch")[:2], ("true", "false"))
             self.assertEqual(due("")[:2], ("true", "true"))
-            self.assertEqual(due(stamp(-4 * 3600))[:2], ("true", "true"))
-            go, marker, why = due(stamp(-3600))
+            self.assertEqual(due([f"{stamp(-4 * 3600)} 11"], "11")[:2], ("true", "true"))
+            go, marker, why = due([f"{stamp(-4 * 3600)} 11", f"{stamp(-3600)} 12"], "11 12")
             self.assertEqual((go, marker), ("false", "false"))
             self.assertIn(f"the first push after {stamp(2 * 3600)[:13]}", why)
+            # A newer marker from a run that is not this workflow's push to main (another workflow) holds nothing back.
+            self.assertEqual(due([f"{stamp(-3600)} 99", f"{stamp(-4 * 3600)} 11"], "11")[:2], ("true", "true"))
+            self.assertEqual(due([f"{stamp(-3600)} 99"], "")[:2], ("true", "true"))
             # Whatever cannot be read skips the run: never towards running.
-            for answer, values in ((None, {}), ("yesterday", {}), ("2026-11-23T10:00:00Z go=true", {}),
-                                   ("", {"REPO_ID": ""}), ("", {"RUN_ID": "1 or 1"})):
-                with self.subTest(answer=answer, **values):
-                    self.assertEqual(due(answer, **values)[:2], ("false", "false"))
+            for markers, ours, values in (("FAIL", "", {}), ([f"{stamp(-3600)} 12"], "FAIL", {}),
+                                          (["yesterday 11"], "11", {}), ([f"{stamp(-3600)} go=true"], "", {}),
+                                          ("", "", {"REPO_ID": ""}), ("", "", {"RUN_ID": "1 or 1"})):
+                with self.subTest(markers=markers, ours=ours, **values):
+                    self.assertEqual(due(markers, ours, **values)[:2], ("false", "false"))
 
     def test_no_required_check_waits_for_it(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
