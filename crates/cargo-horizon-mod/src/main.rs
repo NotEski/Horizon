@@ -323,10 +323,25 @@ fn stage(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("the path needs a folder name")?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    // The parents this call creates, shallowest first: a failure takes back these and no others.
+    let mut created: Vec<&Path> = parent.ancestors().take_while(|p| !p.exists()).collect();
+    created.reverse();
+    let undo_parents = || {
+        for made in created.iter().rev() {
+            // Only while empty: a folder that gained content meanwhile stays.
+            let _ = std::fs::remove_dir(made);
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        undo_parents();
+        return Err(format!("{}: {e}", parent.display()));
+    }
     let staging = parent.join(format!(".{base}.new-{}", std::process::id()));
     // `create_dir` fails when the name is taken, so this never removes a folder that was there.
-    std::fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    if let Err(e) = std::fs::create_dir(&staging) {
+        undo_parents();
+        return Err(format!("{}: {e}", staging.display()));
+    }
     let built = (|| {
         for (file, text) in files {
             let to = staging.join(file);
@@ -342,6 +357,7 @@ fn stage(
     })();
     if built.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
+        undo_parents();
     }
     built
 }
@@ -736,6 +752,21 @@ mod tests {
         }
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_failed_new_takes_back_the_parents_it_created_and_keeps_those_that_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("old")).unwrap();
+        // A parent name no filesystem accepts: `fresh` is made, then the next component fails.
+        let long = "x".repeat(300);
+        let path = dir.path().join("old/fresh").join(&long).join("mod");
+        assert!(new(&[path.display().to_string()]).is_err());
+        assert!(dir.path().join("old").is_dir());
+        assert!(!dir.path().join("old/fresh").exists());
+        let path = dir.path().join("new/parents").join(&long).join("mod");
+        assert!(new(&[path.display().to_string()]).is_err());
+        assert!(!dir.path().join("new").exists());
     }
 
     #[test]
