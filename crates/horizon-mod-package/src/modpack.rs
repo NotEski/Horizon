@@ -160,31 +160,45 @@ impl Modpack {
         let pack = Modpack::read(path)?;
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-        let mut written = Vec::new();
+        // Each override is staged next to its target and renamed into place
+        // only once every entry went through, so a failure leaves the
+        // player's existing files as they were.
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut total = 0u64;
         for name in &pack.overrides {
             // A zip's declared sizes are the pack's own claim, so the limits
             // are counted again on the bytes actually inflated.
-            let result = Self::extract_one(&mut zip, name, home, &mut total);
-            match result {
-                Ok(target) => written.push(target),
+            match Self::extract_one(&mut zip, name, home, &mut total) {
+                Ok(pair) => staged.push(pair),
                 Err(e) => {
-                    for target in &written {
-                        let _ = std::fs::remove_file(target);
+                    for (temp, _) in &staged {
+                        let _ = std::fs::remove_file(temp);
                     }
                     return Err(e);
                 }
             }
         }
+        let mut written = Vec::new();
+        for (i, (temp, target)) in staged.iter().enumerate() {
+            if let Err(e) = std::fs::rename(temp, target) {
+                for (temp, _) in &staged[i..] {
+                    let _ = std::fs::remove_file(temp);
+                }
+                return Err(format!("{}: {e}", target.display()));
+            }
+            written.push(target.clone());
+        }
         Ok(written)
     }
 
+    /// Inflates one override to a temporary file beside its target and returns
+    /// `(temporary, target)`.
     fn extract_one(
         zip: &mut zip::ZipArchive<std::fs::File>,
         name: &str,
         home: &Path,
         total: &mut u64,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(PathBuf, PathBuf), String> {
         let mut entry = zip
             .by_name(&format!("{OVERRIDES}{name}"))
             .map_err(|e| format!("{name}: {e}"))?;
@@ -192,20 +206,29 @@ impl Modpack {
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        // A leading dot is never a valid override part (`check_override`), so
+        // this name cannot be another override's.
+        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or(name);
+        let temp = target.with_file_name(format!(".{file_name}.hpack-new"));
         let mut out =
-            std::fs::File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-        let copied = std::io::copy(&mut (&mut entry).take(MAX_OVERRIDE + 1), &mut out)
-            .map_err(|e| format!("{}: {e}", target.display()))?;
+            std::fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+        let copied = match std::io::copy(&mut (&mut entry).take(MAX_OVERRIDE + 1), &mut out) {
+            Ok(copied) => copied,
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("{}: {e}", target.display()));
+            }
+        };
         *total += copied;
         if copied > MAX_OVERRIDE || *total > MAX_OVERRIDES {
-            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::remove_file(&temp);
             return Err(if copied > MAX_OVERRIDE {
                 format!("{name} is over {} MiB", MAX_OVERRIDE >> 20)
             } else {
                 format!("overrides are over {} MiB", MAX_OVERRIDES >> 20)
             });
         }
-        Ok(target)
+        Ok((temp, target))
     }
 }
 
@@ -300,6 +323,35 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         assert_eq!(options, "renderDistance:8\n");
         let corner = home.join(format!("horizon-mods/{STORAGE_DIR}/coords_hud/corner.txt"));
         assert!(corner.is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_extraction_keeps_the_players_files() {
+        let dir = scratch("rollback");
+        let path = write_pack(
+            &dir,
+            PACK,
+            &[
+                ("overrides/options.txt", b"renderDistance:8\n"),
+                ("overrides/resourcepacks/Cozy Look.zip", b"zip"),
+            ],
+        );
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("options.txt"), "renderDistance:16\n").unwrap();
+        // A file where the second entry needs a folder makes it fail after the
+        // first one was already staged.
+        std::fs::write(home.join("resourcepacks"), "not a folder").unwrap();
+        assert!(Modpack::extract_overrides(&path, &home).is_err());
+        let options = std::fs::read_to_string(home.join("options.txt")).unwrap();
+        assert_eq!(options, "renderDistance:16\n");
+        let mut left: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["options.txt", "resourcepacks"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
