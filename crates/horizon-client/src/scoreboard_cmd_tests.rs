@@ -116,6 +116,24 @@ fn objectives() {
 }
 
 #[test]
+fn displayname_compares_components_not_their_json_spelling() {
+    let mut m = mock();
+    run(&mut m, "scoreboard objectives add a dummy").unwrap();
+    let before = m.out.len();
+    run(&mut m, "scoreboard objectives modify a displayname \"New A\"").unwrap();
+    assert_eq!(m.out.len(), before + 1);
+    assert_eq!(m.sb.objective("a").unwrap().display_name, literal("New A"));
+    // The same component as a JSON text object: vanilla keeps the name as is.
+    run(&mut m, "scoreboard objectives modify a displayname {\"text\":\"New A\"}").unwrap();
+    assert_eq!(m.out.len(), before + 1);
+    assert_eq!(m.sb.objective("a").unwrap().display_name, literal("New A"));
+    // Different content is still a change.
+    run(&mut m, "scoreboard objectives modify a displayname {\"text\":\"New B\"}").unwrap();
+    assert_eq!(m.out.len(), before + 2);
+    assert_eq!(m.sb.objective("a").unwrap().formatted_display_name().plain(), "New B");
+}
+
+#[test]
 fn players() {
     let mut m = mock();
     run(&mut m, "scoreboard objectives add pts dummy").unwrap();

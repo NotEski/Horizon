@@ -298,7 +298,10 @@ fn scoreboard(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
             let name = objective_name(ctx, env, "objective")?;
             let display = component(ctx, "displayName", env)?;
             let o = env.sb_mut().objective_mut(&name).expect("checked");
-            if o.display_name != display {
+            // Vanilla compares components (`Component.equals`), not the JSON they
+            // were spelled with: `"New A"` and `{"text":"New A"}` are the same
+            // component, while a different text or style is still a change.
+            if comp_text(&o.display_name) != comp_text(&display) {
                 o.display_name = display;
                 let shown = o.formatted_display_name();
                 env.feedback(tr(
