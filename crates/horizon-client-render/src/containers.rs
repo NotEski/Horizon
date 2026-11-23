@@ -466,6 +466,22 @@ impl BlockEntity {
         Self::for_factory(factory)
     }
 
+    /// `BlockEntity.<init>(pos, state)`: applies block-state properties that a
+    /// block entity's constructor reads from the placed `BlockState` (such as
+    /// `StructureBlock.MODE`).
+    pub fn apply_state_properties(
+        &mut self,
+        properties: &std::collections::BTreeMap<String, String>,
+    ) {
+        if let Self::StructureBlock(b) = self
+            && let Some(mode) = properties
+                .get("mode")
+                .and_then(|m| crate::structure_block::StructureMode::of_serialized_name(m))
+        {
+            b.mode = mode;
+        }
+    }
+
     fn for_factory(name: &str) -> Option<Self> {
         if let Some(hanging) = crate::signs::sign_kind(name) {
             return Some(Self::Sign(crate::signs::SignData {
@@ -1109,18 +1125,29 @@ mod tests {
     }
 
     /// `StructureBlock.<init>` defaults `MODE` to `StructureMode.LOAD`, which
-    /// `StructureBlockEntity.<init>` copies into the block entity.
+    /// `StructureBlockEntity.<init>` copies into the block entity; explicit
+    /// block-state modes (`mode=save`, `mode=corner`) propagate as well.
     #[test]
     fn bare_structure_block_starts_in_load_mode() {
-        let Some(BlockEntity::StructureBlock(block)) =
-            BlockEntity::for_block("minecraft:structure_block")
-        else {
+        let mut entity =
+            BlockEntity::for_block("minecraft:structure_block").expect("structure block entity");
+        let BlockEntity::StructureBlock(block) = &entity else {
             panic!("expected structure block entity");
         };
         assert_eq!(block.mode, crate::structure_block::StructureMode::Load);
         let saved = block.save();
         let mode = saved.iter().find(|(k, _)| *k == "mode").map(|(_, v)| v);
         assert_eq!(mode, Some(&horizon_core::nbt::Tag::String("LOAD".into())));
+
+        let save_props = std::collections::BTreeMap::from([("mode".into(), "save".into())]);
+        entity.apply_state_properties(&save_props);
+        let BlockEntity::StructureBlock(block) = &entity else {
+            panic!("expected structure block entity");
+        };
+        assert_eq!(block.mode, crate::structure_block::StructureMode::Save);
+        let saved = block.save();
+        let mode = saved.iter().find(|(k, _)| *k == "mode").map(|(_, v)| v);
+        assert_eq!(mode, Some(&horizon_core::nbt::Tag::String("SAVE".into())));
     }
 }
 

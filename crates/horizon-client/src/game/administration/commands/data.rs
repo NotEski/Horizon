@@ -987,7 +987,15 @@ impl Game<'_> {
         if after == before && !rolled && !lock_changed && !name_changed && !cooldown_changed {
             return false;
         }
+        let structure_mode = match &new {
+            BlockEntity::StructureBlock(b) => Some(b.mode.serialized_name()),
+            _ => None,
+        };
         self.world.block_entities.insert(key, new);
+        if let Some(mode) = structure_mode {
+            // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`.
+            self.set_mode_property(key, "minecraft:structure_block", mode);
+        }
         self.world.set_block_lock(key, &tag);
         self.update_spawner_display(key);
         self.command_block_loaded(key, was_auto);
@@ -1303,6 +1311,10 @@ impl Game<'_> {
                     }
                     self.take_loot_table(key, &tag, &mut new);
                     self.load_block_name(key, &new, &tag);
+                    let structure_mode = match &new {
+                        BlockEntity::StructureBlock(b) => Some(b.mode.serialized_name()),
+                        _ => None,
+                    };
                     if let (Some(BlockEntity::Mod(current)), BlockEntity::Mod(loaded)) =
                         (self.world.block_entities.get_mut(&key), &mut new)
                         && current.id() == loaded.id()
@@ -1314,6 +1326,10 @@ impl Game<'_> {
                         current.items = std::mem::take(&mut loaded.items);
                     } else {
                         self.world.block_entities.insert(key, new);
+                    }
+                    if let Some(mode) = structure_mode {
+                        // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`.
+                        self.set_mode_property(key, "minecraft:structure_block", mode);
                     }
                     self.world.set_block_lock(key, &tag);
                     self.update_spawner_display(key);

@@ -307,7 +307,15 @@ fn carry_over(from: &Mob, to: &mut Mob) {
     }
 
     // VillagerData and the trades, experience and gossip.
-    to.extra.variant = from.extra.variant;
+    // `ZombieVillager.finishConversion` / `Zombie.killedEntity` copy
+    // `VillagerData` and `VillagerDataFinalized` before `finalizeSpawn`:
+    // a finalized source keeps its biome type, while an unfinalized source
+    // keeps the biome type `finalizeSpawn(Conversion)` just chose on `to`.
+    let from_finalized = villager::ext(from).is_some_and(|e| e.data_finalized);
+    if from_finalized {
+        to.extra.variant = from.extra.variant;
+        villager::ext_mut(to).data_finalized = true;
+    }
     to.extra.profession = from.extra.profession.clone();
     to.extra.villager_level = from.extra.villager_level.max(1);
     to.extra.trade = from.extra.trade.clone();
@@ -522,5 +530,25 @@ mod tests {
         let kept = &villager::ext(&bare).unwrap().inventory;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].item.as_ref(), "minecraft:iron_boots");
+
+        // Curing an unfinalized zombie villager keeps the curing biome's
+        // finalized villager type; a finalized source keeps its own type.
+        let unfinalized_zv = mob(6, Species::ZombieVillager, "minecraft:zombie_villager");
+        let mut desert_cured = mob(7, Species::Villager, "minecraft:villager");
+        desert_cured.extra.variant = 1; // desert, chosen by finalizeSpawn(Conversion)
+        villager::ext_mut(&mut desert_cured).data_finalized = true;
+        convert_to_villager(&unfinalized_zv, &mut desert_cured, true);
+        assert_eq!(desert_cured.extra.variant, 1);
+        assert!(villager::ext(&desert_cured).is_some_and(|e| e.data_finalized));
+
+        let mut finalized_zv = mob(8, Species::ZombieVillager, "minecraft:zombie_villager");
+        finalized_zv.extra.variant = 5; // swamp
+        villager::ext_mut(&mut finalized_zv).data_finalized = true;
+        let mut swamp_cured = mob(9, Species::Villager, "minecraft:villager");
+        swamp_cured.extra.variant = 1; // desert
+        villager::ext_mut(&mut swamp_cured).data_finalized = true;
+        convert_to_villager(&finalized_zv, &mut swamp_cured, true);
+        assert_eq!(swamp_cured.extra.variant, 5);
+        assert!(villager::ext(&swamp_cured).is_some_and(|e| e.data_finalized));
     }
 }
