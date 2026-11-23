@@ -1,6 +1,8 @@
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from tools.ci import claim_command as cc
 from tools.ci import nightly_set as ns
@@ -130,6 +132,25 @@ class ClaimTests(unittest.TestCase):
             do("/claim", api)
         self.assertEqual(api.calls, [])
         do("/claim", Fake(claims=cc.MAX_CLAIMS - 1))
+
+    def test_only_the_claimants_own_pull_request_lifts_an_issue_off_the_limit(self):
+        def node(*authors):
+            return {"closedByPullRequestsReferences": {"nodes": [{"author": {"login": a}} for a in authors]}}
+
+        nodes = [node(), node("someone-else"), node("Newcomer"), node("someone-else", "newcomer"), node(None)]
+        nodes[4]["closedByPullRequestsReferences"]["nodes"][0]["author"] = None  # a deleted account
+        pages = [{"pageInfo": {"hasNextPage": True, "endCursor": "c"}, "nodes": nodes[:2]},
+                 {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes[2:]}]
+        asked = []
+
+        def gh(*args, **kwargs):
+            asked.append(args)
+            return json.dumps({"data": {"repository": {"issues": pages[len(asked) - 1]}}})
+
+        with mock.patch.object(cc, "gh", gh):
+            # Not linked, linked by another account, a deleted account: counted. Linked by the claimant: not.
+            self.assertEqual(cc.Api("o/r").open_claims("newcomer"), 3)
+        self.assertEqual(len(asked), 2)
 
     def test_team_has_no_limit_unless_paused(self):
         do("/claim", Fake(claims=50), login="ludovic111")
