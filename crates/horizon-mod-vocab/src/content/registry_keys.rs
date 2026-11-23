@@ -628,8 +628,10 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// no wire: host-side RAII guard for thread-local active effect scoping; never crosses to a guest.
 /// RAII guard restoring the previous thread-local active effect list on drop.
 #[cfg(not(target_arch = "wasm32"))]
+#[non_exhaustive]
 pub struct ActiveTickEffectsGuard {
     previous: Vec<EffectKey>,
 }
