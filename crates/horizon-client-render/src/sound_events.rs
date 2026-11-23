@@ -36,6 +36,21 @@ impl Sampled {
             }
         }
     }
+    /// `MultipliedFloats(self, other)`, kept flat: a product of products lists their factors
+    /// in the same order instead of nesting, so a long chain of references neither clones,
+    /// samples nor drops through one stack frame per level. `sample` multiplies left to right
+    /// from 1, so the flat list gives the same result as the nested one, bit for bit.
+    fn times(self, other: &Sampled) -> Sampled {
+        let mut factors = match self {
+            Self::Product(values) => values,
+            single => vec![single],
+        };
+        match other {
+            Self::Product(values) => factors.extend(values.iter().cloned()),
+            single => factors.push(single.clone()),
+        }
+        Self::Product(factors)
+    }
 }
 /// `Sound`.
 #[derive(Clone, Debug, PartialEq)]
@@ -496,8 +511,8 @@ impl SoundRegistry {
         for sound in references.into_iter().rev() {
             picked = Sound {
                 location: picked.location,
-                volume: Sampled::Product(vec![picked.volume, sound.volume.clone()]),
-                pitch: Sampled::Product(vec![picked.pitch, sound.pitch.clone()]),
+                volume: picked.volume.times(&sound.volume),
+                pitch: picked.pitch.times(&sound.pitch),
                 weight: sound.weight,
                 event: false,
                 stream: picked.stream || sound.stream,
@@ -705,6 +720,37 @@ mod tests {
                 "minecraft:x"
             );
         }
+    }
+
+    #[test]
+    fn a_sound_reached_through_a_long_chain_clones_samples_and_drops() {
+        // 100 000 events, each naming the next with its own volume and pitch. Nested
+        // products would recurse once per level to clone, sample and drop the sound.
+        let levels = 100_000;
+        let mut json = serde_json::Map::new();
+        for k in 0..levels {
+            let next = serde_json::json!(
+                {"name": format!("c{}", k + 1), "type": "event", "volume": 1.0, "pitch": 1.0}
+            );
+            json.insert(format!("c{k}"), serde_json::json!({"sounds": [next]}));
+        }
+        json.insert(
+            format!("c{levels}"),
+            serde_json::json!({"sounds": [{"name": "x", "volume": 0.5, "pitch": 2.0}]}),
+        );
+        let mut r = SoundRegistry::default();
+        r.add_file(
+            "minecraft",
+            serde_json::Value::Object(json).to_string().as_bytes(),
+            &|_, _| true,
+        );
+        let mut random = LegacyRandom::new(1);
+        let sound = r.sound("minecraft:c0", &mut random).unwrap();
+        assert_eq!(sound.location, "minecraft:x");
+        let copy = sound.clone();
+        drop(sound);
+        assert_eq!(copy.volume.sample(&mut random), 0.5);
+        assert_eq!(copy.pitch.sample(&mut random), 2.0);
     }
 
     #[test]
