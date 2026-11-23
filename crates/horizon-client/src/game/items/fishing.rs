@@ -483,7 +483,7 @@ impl Game<'_> {
                 return true;
             }
         }
-        let Some(p) = self.player.as_ref() else {
+        let Some(p) = self.player.as_mut() else {
             return false;
         };
         let at = [p.position.x, p.position.y, p.position.z];
@@ -512,9 +512,32 @@ impl Game<'_> {
                 0.5,
                 pitch,
             );
-            // FishingHook(player, level, luck, lureSpeed)
-            let lure = stack.enchantment_level("minecraft:lure") as i32 * 5 * 20;
-            let luck = stack.enchantment_level("minecraft:luck_of_the_sea") as i32;
+            // FishingRodItem.use: the angler is THIS_ENTITY in both effects.
+            let ctx = horizon_items::enchant::EffectContext {
+                this: Some("minecraft:player"),
+                ..Default::default()
+            };
+            let enchantments = &world_stations!(self).enchantments;
+            let lure = (enchantments
+                .modify_entity_value(
+                    stack,
+                    "minecraft:fishing_time_reduction",
+                    &ctx,
+                    &mut self.world.random,
+                    &mut p.random,
+                    0.0,
+                )
+                .max(0.0)
+                * 20.0) as i32;
+            let luck = (enchantments.modify_entity_value(
+                stack,
+                "minecraft:fishing_luck_bonus",
+                &ctx,
+                &mut self.world.random,
+                &mut p.random,
+                0.0,
+            ) as i32)
+                .max(0);
             let (yaw, pitch) = (self.yaw, self.pitch);
             let (y_sin, y_cos, dir_y) = cast_direction(yaw, pitch);
             let eye_y = p.position.y + f64::from(p.dimensions.eye_height);
@@ -1502,6 +1525,11 @@ impl Game<'_> {
 }
 impl Game<'_> {
     /// The hooks drawn here, with their owners' ids (0 for this player's own).
+    /// FishingRodItem.use's inputs after the real cast, for command parity.
+    pub(super) fn fishing_cast_settings(&self) -> Option<(i32, i32)> {
+        self.hook.as_ref().map(|hook| (hook.lure, hook.luck))
+    }
+
     pub(super) fn hooks_status(&self) -> Vec<serde_json::Value> {
         let at = |p: Vec3| [p.x, p.y, p.z];
         let own = self.hook.iter().map(|h| (h.id, 0, h.position));
