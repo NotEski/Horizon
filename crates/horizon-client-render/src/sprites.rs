@@ -1291,7 +1291,7 @@ impl Sprites {
 
 /// Most frames one animated sprite may be cut into. Real sheets have a few hundred (the largest
 /// kept in tests has 16,448); the cap bounds the per-frame allocations, not the decoded pixels.
-const MAX_SPRITE_FRAMES: u32 = 1 << 17;
+pub(crate) const MAX_SPRITE_FRAMES: u32 = 1 << 17;
 
 /// Refuses `count` square frames of `side` before they are made: a frame of any shape becomes a
 /// square layer, so a 32768x1 image of a few hundred bytes squared at its own side would ask for
