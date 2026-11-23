@@ -3805,6 +3805,28 @@ impl Lod {
         }
         self.cutout = self.cutout_pending.take();
     }
+    /// Whether what the plan draws in place of a tile that left the selection
+    /// still waits for its samples: the planned children of one split since,
+    /// or the leaf that one merged away now lies in. Until they are in, no
+    /// active tile overlaps it, and released it faded out to the sky. Past
+    /// the range nothing is planned, so nothing is waited for.
+    fn replacement_unsampled(&self, key: TileKey) -> bool {
+        if self.plan.nodes.contains(&key) {
+            return self.plan.split.contains(&key)
+                && key.children().into_iter().any(|child| {
+                    self.plan.nodes.contains(&child)
+                        && !self.complete.get(&child).copied().unwrap_or(false)
+                });
+        }
+        let mut node = key;
+        while node.level < MAX_LEVEL {
+            node = node.parent();
+            if self.plan.nodes.contains(&node) {
+                return !self.plan.split.contains(&node) && !self.ready.contains_key(&node);
+            }
+        }
+        false
+    }
     /// Releases tiles whose every overlapping replacement already has a mesh.
     /// Quadtree tiles are nested or disjoint, so blocking is an ancestor test:
     /// O(pending + unm meshed active) tree walks, not pending x active.
@@ -3814,6 +3836,10 @@ impl Lod {
         }
         let mut blocked = FxHashSet::default();
         for &removed in &self.removed_pending {
+            if self.replacement_unsampled(removed) {
+                blocked.insert(removed);
+                continue;
+            }
             let mut node = removed;
             loop {
                 if self.active.contains(&node) && !self.meshed.contains(&node) {
@@ -5942,17 +5968,32 @@ mod tests {
     }
     #[test]
     fn the_ring_of_chunk_sized_tiles_is_round_as_the_near_chunks_are() {
-        for reduced in [false, true] {
-            for detail in [12, 32, 128] {
+        // From the ground, from high above (which only coarsens tiles past
+        // the ring), and after a plan a chunk to the west (whose split tiles
+        // are held a little longer).
+        let views = [(0, false), (2048, false), (0, true)];
+        for (reduced, (elevation, moved)) in [false, true]
+            .into_iter()
+            .flat_map(|reduced| views.map(|view| (reduced, view)))
+        {
+            for detail in [2, 4, 8, 12, 32, 128] {
                 for camera in [[0, 0], [15, 15], [-1, -17], [8, -9]] {
+                    let previous = if moved {
+                        let west = [camera[0] - 16, camera[1]];
+                        Plan::with_previous(
+                            west,
+                            detail,
+                            256,
+                            &Plan::default(),
+                            elevation,
+                            reduced,
+                            None,
+                        )
+                    } else {
+                        Plan::default()
+                    };
                     let plan = Plan::with_previous(
-                        camera,
-                        detail,
-                        256,
-                        &Plan::default(),
-                        0,
-                        reduced,
-                        None,
+                        camera, detail, 256, &previous, elevation, reduced, None,
                     );
                     // Every column the near chunks can cover keeps its own tile.
                     let center = (camera[0].div_euclid(16), camera[1].div_euclid(16));
@@ -5969,7 +6010,7 @@ mod tests {
                     }
                     // The square around render distance 128 held 66 564 of them;
                     // the round ring holds about 55 000.
-                    if detail == 128 {
+                    if detail == 128 && !moved {
                         let finest = plan.by_level[0].len();
                         assert!(finest < 60_000, "{finest} chunk-sized tiles");
                     }
@@ -6604,6 +6645,96 @@ mod tests {
         assert_eq!(lod.removed(), [gone]);
     }
 
+    /// Render distance 128, far terrain 256: a chunk's move east brings the
+    /// round ring over a drawn tile past the near chunks, which splits. Its
+    /// mesh stays until every tile planned in its place is sampled and meshed.
+    #[test]
+    fn a_tile_the_ring_splits_stays_drawn_until_its_children_are_in() {
+        for (reduced, level) in [(false, 3u8), (true, 4)] {
+            let mut lod = Lod::scheduler_for_test();
+            lod.reduced_detail = reduced;
+            let tile = TileKey {
+                x: 1536 >> (4 + level),
+                z: 1536 >> (4 + level),
+                level,
+            };
+            lod.replan([32, 64], 128, 256, 0, None);
+            assert!(lod.plan.nodes.contains(&tile) && !lod.plan.split.contains(&tile));
+            lod.finish_sample(tile, samples(70));
+            let mut meshes = Vec::new();
+            let version = lod.mesh_version[&tile];
+            lod.accept_mesh(tile, version, SectionMesh::default(), false, &mut meshes);
+            assert!(lod.active.contains(&tile) && lod.meshed.contains(&tile));
+
+            lod.replan([48, 64], 128, 256, 0, None);
+            assert!(lod.plan.split.contains(&tile), "reduced {reduced}");
+            assert!(!lod.active.contains(&tile));
+            lod.release_removed();
+            assert!(lod.removed().is_empty(), "faded out before its children");
+
+            let [ox, _, oz] = tile.origin();
+            let area = [ox, oz, ox + tile.size(), oz + tile.size()];
+            let mut leaves: Vec<_> = lod
+                .plan
+                .nodes
+                .iter()
+                .filter(|key| {
+                    key.level < level && key.overlaps(area) && !lod.plan.split.contains(key)
+                })
+                .copied()
+                .collect();
+            leaves.sort();
+            assert!(leaves.len() >= 4);
+            let last = leaves.pop().unwrap();
+            for &leaf in &leaves {
+                lod.finish_sample(leaf, samples(70));
+            }
+            lod.release_removed();
+            assert!(lod.removed().is_empty(), "one child still sampling");
+            lod.finish_sample(last, samples(70));
+            lod.release_removed();
+            assert!(lod.removed().is_empty(), "sampled, not meshed yet");
+            leaves.push(last);
+            for &leaf in &leaves {
+                let version = lod.mesh_version[&leaf];
+                lod.accept_mesh(leaf, version, SectionMesh::default(), false, &mut meshes);
+            }
+            lod.release_removed();
+            assert_eq!(lod.removed(), [tile], "reduced {reduced}");
+        }
+    }
+    /// Tiles merged into a coarser one stay drawn until it is sampled.
+    #[test]
+    fn merged_tiles_stay_drawn_until_the_coarser_one_is_sampled() {
+        let mut lod = Lod::scheduler_for_test();
+        let parent = TileKey {
+            x: 3,
+            z: 0,
+            level: 2,
+        };
+        let child = parent.children()[0];
+        lod.plan.roots.push(parent);
+        Arc::make_mut(&mut lod.plan.nodes).insert(parent);
+        lod.removed_pending.insert(child);
+        lod.release_removed();
+        assert!(
+            lod.removed().is_empty(),
+            "faded out before the coarser tile"
+        );
+        lod.finish_sample(parent, samples(70));
+        lod.release_removed();
+        assert!(lod.removed().is_empty(), "sampled, not meshed yet");
+        let version = lod.mesh_version[&parent];
+        lod.accept_mesh(
+            parent,
+            version,
+            SectionMesh::default(),
+            false,
+            &mut Vec::new(),
+        );
+        lod.release_removed();
+        assert_eq!(lod.removed(), [child]);
+    }
     #[test]
     fn incremental_selection_matches_plan_select_after_every_sample() {
         let mut lod = Lod::scheduler_for_test();
