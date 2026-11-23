@@ -62,7 +62,8 @@ pub fn split_address(address: &str) -> Option<(String, u16)> {
 
 /// Asks `address` for its status within `timeout`, the whole exchange together (connecting, the
 /// request and every read of the answer), and returns its player count. A server that sends its
-/// answer a byte at a time can't keep the call longer.
+/// answer a byte at a time can't keep the call longer. Resolving the name comes before and isn't
+/// counted: the system's resolver has its own timeout.
 pub fn players(address: &str, timeout: Duration) -> Result<Players, String> {
     let (host, port) = split_address(address).ok_or("not a server address")?;
     players_at(address, (&host, port), timeout)

@@ -109,7 +109,9 @@ fn official_server() -> String {
 }
 
 /// A server's players by its server-list status ping, as the game's Multiplayer list sends it
-/// (through the address's SRV record), within 3 seconds in all. None when it doesn't answer.
+/// (through the address's SRV record). Once the name is resolved, the exchange (connecting, the
+/// request and the answer) gets 3 seconds in all; the name lookups have their own timeouts. None
+/// when it doesn't answer.
 pub fn server_players(address: &str) -> Option<horizon_telemetry::server_status::Players> {
     let (host, port) = horizon_telemetry::server_status::split_address(address)?;
     let (host, port) = horizon_platform::protocol::server_redirect(&host, port);
