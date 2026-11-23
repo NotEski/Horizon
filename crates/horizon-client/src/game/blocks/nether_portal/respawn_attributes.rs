@@ -16,9 +16,14 @@ pub(in crate::game) struct RespawnAttributes {
     keep_modifiers: Option<bool>,
     carried: Option<Carried>,
     /// `UpdateAttributes` of the player's own entity that came while there was no player and no
-    /// respawn to carry from: a login's, whose `LocalPlayer` vanilla already has.
+    /// respawn to carry from: a login's, whose `LocalPlayer` vanilla already has. Kept until the
+    /// player is made or the next login; at most `LOGIN_EARLY_LIMIT`, the most recent ones, so a
+    /// server that withholds the first position cannot grow it without end.
     login_early: Vec<Vec<AttributeSnapshot>>,
 }
+
+/// How many of a login's early own-entity `UpdateAttributes` are kept (`login_early`).
+const LOGIN_EARLY_LIMIT: usize = 20;
 
 struct Carried {
     keep_modifiers: bool,
@@ -51,12 +56,14 @@ impl Game<'_> {
                     early: Vec::new(),
                 });
             }
-            // A second respawn before the position: the first one's attributes are still the
-            // ones to carry.
+            // A respawn before the position: a first respawn's attributes are still the ones to
+            // carry, and with none a login's early ones still reach the new player.
             (Some(_), None) => {}
-            (None, _) => respawn.carried = None,
+            (None, _) => {
+                respawn.carried = None;
+                respawn.login_early.clear();
+            }
         }
-        respawn.login_early.clear();
         self.remove_local_player_body();
     }
 
@@ -67,7 +74,11 @@ impl Game<'_> {
         } else if let Some(carried) = self.portals.respawn_attributes.carried.as_mut() {
             carried.early.push(values);
         } else {
-            self.portals.respawn_attributes.login_early.push(values);
+            let early = &mut self.portals.respawn_attributes.login_early;
+            if early.len() == LOGIN_EARLY_LIMIT {
+                early.remove(0);
+            }
+            early.push(values);
         }
     }
 
