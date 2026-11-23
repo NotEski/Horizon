@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -221,7 +222,10 @@ class HostedParityTests(unittest.TestCase):
         # Sealing comes after the harnesses: on main only, whose code it is.
         self.assertGreater(self.names.index("Seal for the caches"), self.names.index("The shard's harnesses"))
         self.assertIn("needs.plan.outputs.saves == 'true'", self.step("Seal for the caches")["if"])
-        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch"})
+        # Pushes to main and hand starts; never a pull request's event, which would run another's code beside the
+        # secrets (pull_request_target reports main's ref).
+        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch", "push"})
+        self.assertEqual(self.workflow[True]["push"], {"branches": ["main"]})
         # The default branch's commit, resolved in the plan job, where no cache entry is restored.
         trusted = self.step("The commit of the trusted scripts", self.plan)
         self.assertEqual(trusted["env"]["DEFAULT"], "${{ github.event.repository.default_branch }}")
@@ -518,6 +522,136 @@ class HostedParityTests(unittest.TestCase):
         for name in sorted(WORKFLOWS.glob("*.yml")):
             if name.name != "parity-hosted.yml":
                 self.assertNotIn("PARITY_REPAIR_ORACLE_HASHES", name.read_text(encoding="utf-8"), name.name)
+
+    def test_mains_runs_queue_one_at_a_time_and_hand_runs_stay_apart(self):
+        # GitHub keeps one run in progress and one waiting per group (the newest); cancelling a run in progress would
+        # leave main without a verdict while it merges every few minutes.
+        concurrency = self.workflow["concurrency"]
+        self.assertIs(concurrency["cancel-in-progress"], False)
+        self.assertEqual(concurrency["group"], "${{ github.event.inputs && format('parity-hosted-dispatch-{0}', "
+                                               "github.run_id) || 'parity-hosted-main' }}")
+        for name, job in self.workflow["jobs"].items():
+            self.assertNotIn("concurrency", job, name)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_a_push_plans_every_harness_and_tests_its_own_commit(self):
+        # The plan step's selection, with tools/parity_plan.py replaced by a stub that prints its arguments.
+        run = self.step("The harnesses, in shards by probe", self.plan)["run"].split("\npython3 - <<'EOF'", 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            stub = Path(folder) / "python3"
+            stub.write_text('#!/bin/sh\necho "$@"\n')
+            stub.chmod(0o755)
+            def plan(**values):
+                output = Path(folder) / "output"
+                output.write_text("")
+                env = {**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": folder,
+                       "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": f"{folder}/summary", "HARNESSES": "",
+                       "BASE_SHA": "", "FULL": "", "EVENT": "workflow_dispatch", **values}
+                result = subprocess.run([BASH, "-c", run], env=env, capture_output=True, text=True)
+                return result.returncode, result.stdout.strip(), output.read_text()
+            hosted = "tools/parity_plan.py --hosted"
+            self.assertEqual(plan(EVENT="push"),
+                             (0, f"{hosted} --known-failing --plan {folder}/plan.json -- --all", "full=true\n"))
+            self.assertEqual(plan(FULL="true")[1], f"{hosted} --known-failing --plan {folder}/plan.json -- --all")
+            self.assertEqual(plan(HARNESSES="food light", FULL="true"),
+                             (0, f"{hosted} --plan {folder}/plan.json -- food light", "full=false\n"))
+            self.assertEqual(plan(BASE_SHA="abc")[1], f"{hosted} --plan {folder}/plan.json -- --changed abc")
+            self.assertEqual(plan()[0], 1)
+        merge = self.step("The head merged into main (what merging it would land)", self.plan)
+        self.assertEqual(merge["env"]["EVENT"], "${{ github.event_name }}")
+        self.assertIn('if [ "$EVENT" = push ]; then\n  { echo "base="; echo "main="; }', merge["run"])
+
+    def result_program(self):
+        steps = self.workflow["jobs"]["result"]["steps"]
+        return re.search(r"<<'EOF'.*?\n(.*)\nEOF", self.step("Passed or failed, and what was not run here", steps)["run"],
+                         re.S).group(1)
+
+    def verdict(self, results, **values):
+        """The result job's program over results-<shard>.json files: (exit code, summary, verdict record)."""
+        matrix = {"include": [{"shard": 1, "harnesses": "food light datafix#1"},
+                              {"shard": 2, "harnesses": "sculk datafix#2 crafter"}]}
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "logs").mkdir()
+            for shard, records in results.items():
+                (Path(folder) / "logs" / f"results-{shard}.json").write_text(json.dumps(records))
+            env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                   "RUNNER_TEMP": folder, "GITHUB_RUN_ID": "7", "PLAN": "success", "DATA": "true", "RUN": "success",
+                   "SHARDS": "2", "LEFT_OUT": json.dumps({"music": "needs the vanilla sounds"}),
+                   "MATRIX": json.dumps(matrix), "KNOWN_FAILING": json.dumps(["datafix", "sculk", "crafter"]),
+                   "FULL": "true", "HEAD_SHA": "a" * 40, "MAIN_SHA": "", "EVENT": "push", "REF": "refs/heads/main",
+                   "LOGS": "success", **values}
+            result = subprocess.run([sys.executable, "-c", self.result_program()], env=env, capture_output=True,
+                                    text=True)
+            path = Path(folder) / "verdict" / "verdict.json"
+            record = json.loads(path.read_text()) if path.exists() else None
+        line = [line for line in result.stderr.splitlines() if line.startswith("parity-hosted-verdict ")]
+        self.assertEqual([json.loads(line[0].split(" ", 1)[1])] if line else [None], [record])
+        return result.returncode, result.stdout, record
+
+    def test_the_verdict_names_what_failed_retried_did_not_finish_and_can_come_off(self):
+        code, summary, record = self.verdict({
+            1: {"food": {"status": "pass", "retried": True}, "light": {"status": "fail", "retried": True},
+                "datafix#1": {"status": "pass", "retried": False}},
+            2: {"sculk": {"status": "pass", "retried": False}, "crafter": {"status": "fail", "retried": False},
+                "stray": {"status": "pass", "retried": False}}})
+        self.assertEqual(code, 1)
+        self.assertEqual({key: record[key] for key in ("run", "event", "commit", "merged_into_main", "selection",
+                                                       "passed", "planned", "harnesses_passed", "failed",
+                                                       "passed_on_retry", "known_failing_failed",
+                                                       "known_failing_passed", "did_not_finish", "left_out")},
+                         {"run": "7", "event": "push", "commit": "a" * 40, "merged_into_main": None,
+                          "selection": "full", "passed": False, "planned": 6, "harnesses_passed": 3,
+                          "failed": ["light"], "passed_on_retry": ["food"], "known_failing_failed": ["crafter"],
+                          # datafix#2 did not finish: datafix cannot come off on half its shards.
+                          "known_failing_passed": ["sculk"], "did_not_finish": ["datafix#2"],
+                          "left_out": {"music": "needs the vanilla sounds"}})
+        self.assertIn(f"Commit: `{'a' * 40}`", summary)
+        self.assertIn("- failed: light\n", summary)
+        self.assertIn("- music: needs the vanilla sounds\n", summary)
+        self.assertNotIn("stray", summary)
+
+    def test_a_clean_full_run_passes_and_unknown_lists_are_never_empty_ones(self):
+        every = {1: {name: {"status": "pass", "retried": False} for name in ("food", "light", "datafix#1")},
+                 2: {name: {"status": "pass", "retried": False} for name in ("sculk", "datafix#2", "crafter")}}
+        code, summary, record = self.verdict(every)
+        self.assertEqual((code, record["passed"], record["known_failing_passed"]), (0, True,
+                                                                                  ["crafter", "datafix", "sculk"]))
+        self.assertIn("Hosted parity passed: 2 shards.", summary)
+        code, summary, record = self.verdict({}, LOGS="failure")
+        self.assertEqual((code, record["failed"], record["did_not_finish"]), (0, None, None))
+        self.assertIn("could not be downloaded", summary)
+        code, _, record = self.verdict({}, RUN="failure", LOGS="failure")
+        self.assertEqual((code, record["passed"]), (1, False))
+        code, summary, record = self.verdict({}, DATA="false", PLAN="success", MATRIX="")
+        self.assertEqual((code, record["planned"]), (1, 0))
+        self.assertIn("no access to the data", summary)
+
+    def test_a_shard_reports_only_the_records_its_own_run_finished(self):
+        # The restored state holds main's earlier records: one finished before this run's harnesses started is not
+        # this run's, and a harness with none does not appear (the verdict says it did not finish).
+        program = re.search(r"<<'EOF'\n(.*)\nEOF", self.step("The logs to keep")["run"], re.S).group(1)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / ".local/parity-runner/logs").mkdir(parents=True)
+            marker = folder / "harnesses-started"
+            marker.touch()
+            started = marker.stat().st_mtime
+            def at(offset):
+                return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started + offset))
+            records = {"food": {"status": "pass", "finished": at(5), "retried": "known flaky"},
+                       "light": {"status": "fail", "finished": at(5)},
+                       "sculk": {"status": "pass", "finished": at(-3600)},
+                       "other": {"status": "pass", "finished": at(5)}}
+            (folder / ".local/parity-runner/state.json").write_text(json.dumps({"harnesses": records}))
+            env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                   "RUNNER_TEMP": str(folder), "HARNESSES": "food light sculk crafter", "SHARD": "3"}
+            subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
+            written = json.loads((folder / "parity-hosted-logs/results-3.json").read_text())
+            self.assertEqual(written, {"food": {"status": "pass", "retried": True},
+                                       "light": {"status": "fail", "retried": False}})
+            marker.unlink()
+            subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
+            self.assertEqual(json.loads((folder / "parity-hosted-logs/results-3.json").read_text()), {})
 
     def test_no_required_check_waits_for_it(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):

@@ -146,15 +146,27 @@ of the game, the server and the bots took 9 minutes on 2026-11-22, and comparing
 ## Hosted parity
 
 `.github/workflows/parity-hosted.yml` runs vanilla harnesses on Blacksmith's 16-vCPU runners, outside the Mac mini.
-For now a maintainer starts it by hand (`workflow_dispatch` only). It is advisory: no required check waits for it,
-and its jobs are named `hosted parity …` so nobody mistakes them for the Mac's `parity / parity`. The job to read is
+Every push to main starts it for every harness hosted runners can run, that commit alone (not merged with a newer
+main), and a maintainer can start it by hand. It is advisory: no required check waits for it, and its jobs are named
+`hosted parity …` so nobody mistakes them for the Mac's `parity / parity`. The job to read is
 `hosted parity (advisory)`: it fails when a shard failed, when the plan failed, and when the run had no access to
 the data ("hosted parity did not run: no access to the data"). It passes only when every shard passed, or when the
 plan had nothing to run.
 
+- **Main's runs, one at a time.** Pushes to main share one concurrency group that never cancels a run in progress.
+  Of the runs waiting, GitHub keeps only the newest, so each finished run is followed by one for the newest main.
+  A hand-started run has a group of its own. There is no schedule: a scheduled event carries no repository object,
+  which the cache gate and the trusted commit read.
+- **The verdict.** `hosted parity (advisory)` ends with the tested commit, the harnesses planned, passed and failed
+  (by name), those that passed only on retry, did not finish, or were left out (with why), and the known failing ones
+  that failed again or passed in every shard (those can come off `known_failing` once parity-main agrees). The same
+  is in the `parity-hosted-verdict` artifact (`verdict.json`, kept 30 days) and on one `parity-hosted-verdict {...}`
+  line of the job's log. Main's verdict is the run whose `event` is `push` and `selection` is `full`.
+
 ```sh
 gh workflow run parity-hosted.yml --ref <branch> -f harnesses="food light spawn_loot"   # these, by name
 gh workflow run parity-hosted.yml --ref <branch> -f base=<commit>                       # what the branch's changes reach
+gh workflow run parity-hosted.yml --ref <branch> -f full=true                           # everything, as main's pushes
 ```
 
 - **The game's data.** Horizon's code never downloads the game. The data comes from `horizon-rust/vanilla-data`, a
@@ -225,13 +237,17 @@ gh workflow run parity-hosted.yml --ref <branch> -f base=<commit>               
     compared with it, as in `parity.yml`.
   - Each shard runs on a `run` runner with Xvfb and Mesa's software Vulkan (lavapipe), as playhorizon has. The oracle
     cache is created before the harnesses start, since shims that create it at once can fail.
-  - `hosted parity (advisory)` states the result and lists what was not run. It lists a harness as passed on its
-    retry only when its saved record says so; a first log without one (a shard stopped mid-retry) is listed as a
-    retry not finished.
+  - Each shard uploads `results-<shard>.json`: whether each harness passed and whether it was retried, from the
+    records its own run finished (the restored state holds main's earlier ones). A harness without one, a shard
+    stopped mid-run or mid-retry included, is listed as not finished, never as passed.
 - **Not run on hosted runners.** These are listed with their reason, never counted as passed:
   - the harnesses the `hosted` entry of `tools/parity_hosts.json` excludes: sounds, other languages, sources, older
     servers' worlds, the network;
-  - `known_failing` and `named_only` ones.
+  - `named_only` and `local_only` ones, and `known_failing` ones except in a full run.
+- **A full run (main's pushes), 2026-11-23.** 659 harnesses (17 of them known failing; 42 left out), in 14 shards
+  of about 50, then about 20-30 min a shard (a 50-harness shard took 29 min on 2026-11-22): about 280-420 minutes
+  of 16-vCPU runner time and 30-35 min of wall time per run, so at most about 41 runs a day. Each saves one sealed
+  build entry (about 15 GB) and one oracle entry per shard.
 - **Cost, measured 2026-11-19 (cold).**
   - About a minute of setup and data per runner.
   - Cold probe builds: world 40 s; client 530 s (two profiles); the game 480 s.
