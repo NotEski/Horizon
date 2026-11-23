@@ -1,5 +1,5 @@
 use horizon_perf_format::v1::{Attachment, Capture, Side};
-use horizon_perf_format::{FORMAT, Field};
+use horizon_perf_format::{FORMAT, Field, MAX_PART_FIELD, MAX_PART_INFLATED};
 use prost::Message;
 
 use crate::error::Error;
@@ -51,12 +51,24 @@ impl Entry {
     }
 }
 
+/// The most one capture may inflate to: a client side and a server part, each held to
+/// `MAX_PART_INFLATED` (512 MiB, room for the 256 MiB timeline cap plus a 600 s session) by the merge.
+pub const MAX_INFLATED: u64 = 2 * MAX_PART_INFLATED;
+/// The longest top-level field: what the writer's merge accepts, and the most that waits half-arrived.
+pub const MAX_FIELD: u64 = MAX_PART_FIELD;
+
 /// The follow reader: inflates a growing capture incrementally and yields each whole top-level field once.
-#[derive(Default)]
 pub struct Follower {
     gz: GzipInflater,
     pending: Vec<u8>,
     sides: Vec<(Side, bool)>,
+    max_field: u64,
+}
+
+impl Default for Follower {
+    fn default() -> Self {
+        Self::with_limits(MAX_INFLATED, MAX_FIELD)
+    }
 }
 
 impl Follower {
@@ -64,12 +76,22 @@ impl Follower {
         Self::default()
     }
 
+    /// A reader that fails once the stream inflates past `max_inflated` bytes or announces a field longer than `max_field`.
+    pub fn with_limits(max_inflated: u64, max_field: u64) -> Self {
+        Self {
+            gz: GzipInflater::with_limit(max_inflated),
+            pending: Vec::new(),
+            sides: Vec::new(),
+            max_field,
+        }
+    }
+
     /// Feeds the next bytes of the file, in any split, and returns the fields that became whole.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Entry>, Error> {
         self.gz.push(bytes, &mut self.pending)?;
         let mut entries = Vec::new();
         let mut at = 0;
-        while let Some((number, len)) = next_field(&self.pending[at..])? {
+        while let Some((number, len)) = next_field(&self.pending[at..], self.max_field)? {
             let entry = decode_entry(number, &self.pending[at..at + len])?;
             at += len;
             self.note(&entry)?;
@@ -187,7 +209,7 @@ fn decode_entry(number: u32, bytes: &[u8]) -> Result<Entry, Error> {
 }
 
 /// The field number and byte length of the whole top-level field at the start of `buf`, if it has all arrived.
-fn next_field(buf: &[u8]) -> Result<Option<(u32, usize)>, Error> {
+fn next_field(buf: &[u8], max_field: u64) -> Result<Option<(u32, usize)>, Error> {
     let Some((key, key_len)) = varint(buf)? else {
         return Ok(None);
     };
@@ -204,8 +226,13 @@ fn next_field(buf: &[u8]) -> Result<Option<(u32, usize)>, Error> {
         1 => 8,
         5 => 4,
         2 => match varint(rest)? {
-            Some((len, n)) if len <= i32::MAX as u64 => n + len as usize,
-            Some(_) => return Err(Error::Corrupt("a field is larger than 2 GiB".into())),
+            Some((len, n)) if len <= max_field => n + len as usize,
+            Some(_) => {
+                return Err(Error::Corrupt(format!(
+                    "a field is larger than {} MiB",
+                    max_field >> 20
+                )));
+            }
             None => return Ok(None),
         },
         wire => return Err(Error::Corrupt(format!("unsupported wire type {wire}"))),

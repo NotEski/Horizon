@@ -15,6 +15,8 @@ enum State {
 pub struct GzipInflater {
     state: State,
     crc: Crc,
+    produced: u64,
+    limit: u64,
 }
 
 impl Default for GzipInflater {
@@ -22,11 +24,21 @@ impl Default for GzipInflater {
         Self {
             state: State::Header(Vec::new()),
             crc: Crc::new(),
+            produced: 0,
+            limit: crate::follow::MAX_INFLATED,
         }
     }
 }
 
 impl GzipInflater {
+    /// An inflater that fails once the stream has produced more than `limit` bytes.
+    pub fn with_limit(limit: u64) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
     /// True once the trailer has arrived and matched.
     pub fn is_done(&self) -> bool {
         matches!(self.state, State::Done)
@@ -55,6 +67,13 @@ impl GzipInflater {
                     let status = inflater
                         .decompress_vec(input, out, FlushDecompress::None)
                         .map_err(|e| Error::Corrupt(e.to_string()))?;
+                    self.produced += inflater.total_out() - before_out;
+                    if self.produced > self.limit {
+                        return Err(Error::Corrupt(format!(
+                            "the capture inflates to more than {} MiB",
+                            self.limit >> 20
+                        )));
+                    }
                     let used = (inflater.total_in() - before_in) as usize;
                     input = &input[used..];
                     if status == Status::StreamEnd {
