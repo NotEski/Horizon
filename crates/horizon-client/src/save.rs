@@ -514,6 +514,7 @@ pub struct SaveTables {
     air: u32,
     /// The POI type and its max tickets of each state (`PoiTypes`).
     poi: Vec<Option<(&'static str, i32)>>,
+    component_registry: Option<Arc<horizon_client_core::registries::Registries>>,
 }
 impl SaveTables {
     pub fn new(assets: &crate::assets::Assets) -> Self {
@@ -540,6 +541,7 @@ impl SaveTables {
             block_ids,
             default_state,
             block_entity: Vec::new(),
+            component_registry: None,
             heightmaps: assets.properties.clone(),
             air: registry.default_state("minecraft:air").map_or(0, |s| s.0),
             poi: (0..registry.len())
@@ -559,10 +561,18 @@ impl SaveTables {
             block_ids: HashMap::new(),
             default_state: Vec::new(),
             block_entity: Vec::new(),
+            component_registry: None,
             heightmaps,
             air: 0,
             poi: Vec::new(),
         }
+    }
+    pub fn with_component_registry(
+        mut self,
+        registry: Arc<horizon_client_core::registries::Registries>,
+    ) -> Self {
+        self.component_registry = Some(registry);
+        self
     }
     /// Which states carry a block entity (`BlockFacts`), to drop entries for
     /// unknown block entities whose block is gone.
@@ -691,6 +701,55 @@ pub fn block_entity_data(
     }
     tag
 }
+/// Decode command NBT with the live item and data-component registries.
+pub fn normalize_block_entity_components(
+    tag: &mut Tag,
+    registry: &horizon_client_core::registries::Registries,
+) {
+    normalize_block_entity_component_map(tag, &registry.persistent_components, |id, value| {
+        if !id.starts_with("minecraft:") {
+            return true;
+        }
+        if id == "minecraft:container"
+            && !registry.items.is_empty()
+            && let Tag::List(slots) = value
+        {
+            slots.retain(|slot| {
+                text(slot.get("item").and_then(|item| item.get("id")))
+                    .is_some_and(|id| registry.items.contains(&id))
+            });
+            return true;
+        }
+        match horizon_command::item::decoded_component_value(id, value, registry) {
+            Ok(decoded) => {
+                *value = decoded;
+                true
+            }
+            Err(_) => false,
+        }
+    });
+}
+
+fn normalize_block_entity_component_map(
+    tag: &mut Tag,
+    persistent: &[String],
+    mut decode_value: impl FnMut(&str, &mut Tag) -> bool,
+) {
+    let Tag::Compound(tag) = tag else { return };
+    let Some(input) = tag.get_mut(&"components".into()) else {
+        return;
+    };
+    let mut components = crate::block_entity_nbt::stored_components(Some(input));
+    components.retain(|key, value| {
+        let id = key.to_string_lossy();
+        (persistent.is_empty()
+            || persistent.contains(&id)
+            || horizon_protocol::item::custom::id(&id).is_some())
+            && decode_value(&id, value)
+    });
+    *input = Tag::Compound(components);
+}
+
 /// Add the explicit component map to a tag encoded from the live model.
 pub fn write_stored_block_entity_components(
     tag: &mut Tag,
@@ -1683,7 +1742,16 @@ fn decode_column(
         ..ChunkExtras::default()
     };
     if let Some(Tag::List(entities)) = tag.get("block_entities") {
-        for e in entities {
+        let persistent = tables
+            .and_then(|tables| tables.component_registry.as_deref())
+            .map_or(&[][..], |registry| &registry.persistent_components);
+        for mut entry in entities.iter().cloned() {
+            if crate::block_entity_nbt::id(&entry).is_some_and(|id| id.starts_with("minecraft:")) {
+                // The static export knows component types. Values that refer to
+                // world data packs have to survive the region reader.
+                normalize_block_entity_component_map(&mut entry, persistent, |_, _| true);
+            }
+            let e = &entry;
             if let Some(at) = block_entity_order::saved_at(e, [*x, *z]) {
                 extras.block_entity_order.push(at);
             }
@@ -1721,7 +1789,7 @@ fn decode_column(
                     if randomizable && let Some(pending) = PendingContainerLoot::from_tag(e) {
                         extras.pending_loot.insert(be.0, pending);
                     }
-                    let mut source = e.clone();
+                    let mut source = entry;
                     if randomizable && let Tag::Compound(map) = &mut source {
                         map.remove(&"LootTable".into());
                         map.remove(&"LootTableSeed".into());
@@ -1729,7 +1797,7 @@ fn decode_column(
                     extras.block_entity_sources.push((be.0, source));
                     chunk.block_entities.push(be);
                 }
-                None => extras.block_entities.push(e.clone()),
+                None => extras.block_entities.push(entry),
             }
         }
     }

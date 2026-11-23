@@ -940,6 +940,7 @@ impl Game<'_> {
         mut tag: horizon_core::nbt::Tag,
     ) -> bool {
         use horizon_core::nbt::Tag;
+        self.normalize_command_block_components(pos, &mut tag);
         if self.pot_data(pos).is_some() {
             return self.set_pot_data(pos, &tag).unwrap_or(false);
         }
@@ -987,6 +988,14 @@ impl Game<'_> {
         self.command_block_loaded(key, was_auto);
         self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
         true
+    }
+    fn normalize_command_block_components(&self, pos: [i32; 3], tag: &mut Tag) {
+        let key = (pos[0], pos[1], pos[2]);
+        if tag.get("components").is_some()
+            && !matches!(self.world.block_entities.get(&key), Some(BlockEntity::Mod(_)))
+        {
+            save::normalize_block_entity_components(tag, &self.ui.registries);
+        }
     }
     pub(in crate::game) fn data_block_name(&self, p: [i32; 3]) -> String {
         let state = self.world.block(p[0], p[1], p[2]);
@@ -1101,7 +1110,7 @@ impl Game<'_> {
     /// Load the comparator's live output and stored component map. The outer
     /// option identifies comparators and the inner one reports whether loading
     /// succeeded and changed the saved data.
-    fn load_comparator_data(&mut self, p: [i32; 3], tag: &Tag) -> Option<Option<bool>> {
+    pub(in crate::game) fn load_comparator_data(&mut self, p: [i32; 3], tag: &Tag) -> Option<Option<bool>> {
         let mut input = self.comparator_data(p)?;
         let before = input.clone();
         for field in ["OutputSignal", "components"] {
@@ -1130,7 +1139,7 @@ impl Game<'_> {
 
     /// `ComparatorBlockEntity.saveAdditional`: the circuit holds the live
     /// output, and the chunk's saved block entity holds its explicit components.
-    fn comparator_data(&self, p: [i32; 3]) -> Option<Tag> {
+    pub(in crate::game) fn comparator_data(&self, p: [i32; 3]) -> Option<Tag> {
         if self.data_block_name(p) != "minecraft:comparator" {
             return None;
         }
@@ -1286,10 +1295,11 @@ impl Game<'_> {
         Self::write_pending_loot(&self.world, key, &mut tag);
         Some(tag)
     }
-    pub(in crate::game) fn set_data_of(&mut self, r: &DataRef, tag: Tag) -> R<()> {
+    pub(in crate::game) fn set_data_of(&mut self, r: &DataRef, mut tag: Tag) -> R<()> {
         match r {
             DataRef::Entity(t) => self.apply_entity_nbt(*t, tag),
             DataRef::Block(p) => {
+                self.normalize_command_block_components(*p, &mut tag);
                 // This view is read-only: never decode a live piston into a
                 // second, detached entry in world.block_entities.
                 if self.moving_piston_data(*p).is_some() {
@@ -1349,6 +1359,14 @@ impl Game<'_> {
         key: (i32, i32, i32),
         tag: &Tag,
     ) -> bool {
+        let mut normalized;
+        let tag = if tag.get("components").is_some() {
+            normalized = tag.clone();
+            self.normalize_command_block_components([key.0, key.1, key.2], &mut normalized);
+            &normalized
+        } else {
+            tag
+        };
         let state = self.world.block(key.0, key.1, key.2);
         let name = &self.res.facts().get(state).name;
         let Some((_, mut new)) = save::decode_block_entity_for_block(tag, name) else {

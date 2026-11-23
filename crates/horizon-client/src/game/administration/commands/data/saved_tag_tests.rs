@@ -302,10 +302,26 @@ fn block_entity_components_survive_commands_and_chunk_reload() {
         );
         let comparator = [8, 200, 4];
         assert!(game.run_command(
-            r#"setblock 8 200 4 comparator{components:{"minecraft:rarity":"rare"}} strict"#
+            r#"setblock 8 200 4 comparator{components:{rarity:"rare",custom_data:7}} strict"#
         ));
         let rare = r#"{"minecraft:rarity":"rare"}"#;
         read(game, comparator, rare);
+
+        let pot = [10, 200, 4];
+        assert!(game.run_command("setblock 10 200 4 decorated_pot strict"));
+        let explicit_item_data = r#"{"minecraft:custom_data":{a:1b}}"#;
+        for (pos, id) in [(comparator, "comparator"), (pot, "decorated_pot")] {
+            let stack = save::item_from_nbt(
+                &parse_snbt(&format!(
+                    r#"{{id:"minecraft:{id}",count:1,components:{explicit_item_data}}}"#
+                ))
+                .unwrap()
+                .0,
+            )
+            .unwrap();
+            game.apply_placed_item(pos, &stack, false);
+            read(game, pos, explicit_item_data);
+        }
 
         let live = game.world.chunks.get(&(0, 0)).unwrap().clone();
         let chunk = game.with_entities([&live]).remove(0);
@@ -314,7 +330,12 @@ fn block_entity_components_survive_commands_and_chunk_reload() {
         let mut reloaded = save::decode(&encoded, registry, game.res.biomes()).unwrap();
         game.world.install_chunk_block_entities(&mut reloaded);
         game.world.chunks.insert((0, 0), Arc::new(reloaded));
-        for (pos, components) in [(hive, expected), (chest, explicit), (comparator, rare)] {
+        for (pos, components) in [
+            (hive, expected),
+            (chest, explicit),
+            (comparator, explicit_item_data),
+            (pot, explicit_item_data),
+        ] {
             read(game, pos, components);
         }
 

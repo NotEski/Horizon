@@ -489,10 +489,21 @@ fn block_entity_components_stay_with_the_model_through_chunk_nbt() {
     let mut world = crate::world::World::new(registry.default_state("minecraft:air").unwrap(), 0);
     world.chunks.insert((0, 0), Arc::new(chunk));
     let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
-    let raw = read(
-        r#"{id:"minecraft:chest",x:1,y:64,z:2,CustomName:"Implicit",components:{"minecraft:custom_name":"Explicit","minecraft:custom_data":{a:1b}}}"#,
+    let mut raw = read(
+        r#"{id:"minecraft:chest",x:1,y:64,z:2,CustomName:"Implicit",components:{custom_name:"Explicit",custom_data:{a:1b},rarity:"made_up",unregistered:{}}}"#,
     );
     let expected = read(r#"{"minecraft:custom_name":"Explicit","minecraft:custom_data":{a:1b}}"#);
+    let registry_for_components = horizon_client_core::registries::Registries {
+        persistent_components: [
+            "minecraft:custom_name",
+            "minecraft:custom_data",
+            "minecraft:rarity",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        ..Default::default()
+    };
+    normalize_block_entity_components(&mut raw, &registry_for_components);
     let (_, entity) = decode_block_entity(&raw).unwrap();
     world.block_entities.insert(pos, entity);
     world

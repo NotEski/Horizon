@@ -217,6 +217,88 @@ pub fn component(tag: &Tag) -> Option<Tag> {
     }
 }
 
+/// The persistent `DataComponentMap` in a block entity's NBT. A failed
+/// entry leaves the other entries intact.
+pub fn stored_components(tag: Option<&Tag>) -> Compound {
+    let Some(Tag::Compound(entries)) = tag else {
+        return Compound::new();
+    };
+    let decoded = entries.iter().filter_map(|(key, value)| {
+        let raw = key.to_string_lossy();
+        let id = crate::identifier::normalize_id(&raw)?;
+        let value = match id.as_str() {
+            "minecraft:rarity" => matches!(
+                text(Some(value)).as_deref(),
+                Some("common" | "uncommon" | "rare" | "epic")
+            )
+            .then(|| value.clone())?,
+            "minecraft:custom_name" | "minecraft:item_name" => component(value)?,
+            "minecraft:custom_data" | "minecraft:lock" => {
+                matches!(value, Tag::Compound(_)).then(|| value.clone())?
+            }
+            "minecraft:container" => stored_container(value)?,
+            _ => value.clone(),
+        };
+        let qualified = raw == id;
+        Some((id.as_str().into(), value, qualified))
+    });
+    let mut components = Compound::new();
+    for (key, value, qualified) in decoded {
+        if qualified {
+            components.insert(key, value);
+        } else {
+            components.entry(key).or_insert(value);
+        }
+    }
+    components
+}
+
+/// `ItemContainerContents.CODEC` reads slot/template records with partial
+/// list decoding and writes occupied slots in ascending order.
+fn stored_container(tag: &Tag) -> Option<Tag> {
+    let entries = match tag {
+        Tag::List(entries) => entries.as_slice(),
+        Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => &[],
+        _ => return None,
+    };
+    use horizon_world::datafix::dynamic::{Number, as_number};
+    let slots: std::collections::BTreeMap<_, _> = entries
+        .iter()
+        .filter_map(|entry| {
+            let slot = as_number(entry.get("slot")?)?.int_value();
+            if !(0..256).contains(&slot) {
+                return None;
+            }
+            let input = entry.get("item")?;
+            let Tag::Compound(mut item) = template(input)? else {
+                return None;
+            };
+            let id = crate::identifier::normalize_id(&text(item.get(&"id".into()))?)?;
+            if id == "minecraft:air" {
+                return None;
+            }
+            item.insert("id".into(), string(&id));
+            item.remove(&"count".into());
+            if let Some(count) = input
+                .get("count")
+                .and_then(as_number)
+                .map(Number::int_value)
+                .filter(|count| (2..=99).contains(count))
+            {
+                item.insert("count".into(), Tag::Int(count));
+            }
+            Some((slot, Tag::Compound(item)))
+        })
+        .take(256)
+        .collect();
+    Some(Tag::List(
+        slots
+            .into_iter()
+            .map(|(slot, item)| Tag::compound([("slot", Tag::Int(slot)), ("item", item)]))
+            .collect(),
+    ))
+}
+
 /// `ItemStack.CODEC`: `id`, `count` (1..=99, default 1) and a non-empty `components`
 /// patch kept as loaded. None for the empty stack and for invalid stacks.
 pub fn stack(tag: &Tag) -> Option<Tag> {
@@ -794,10 +876,7 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     out.insert("keepPacked".into(), Tag::Byte(0));
     out.insert(
         "components".into(),
-        match tag.get("components") {
-            Some(c @ Tag::Compound(_)) => c.clone(),
-            _ => Tag::Compound(Compound::new()),
-        },
+        Tag::Compound(stored_components(tag.get("components"))),
     );
     Some(Tag::Compound(out))
 }
@@ -878,6 +957,18 @@ fn keyed_by_slot(list: &[Tag]) -> bool {
 mod tests {
     use super::*;
     use horizon_core::nbt::parse_snbt;
+
+    #[test]
+    fn stored_block_entity_components_decode_entries_independently() {
+        let input = snbt(
+            r#"{id:"minecraft:beehive",x:0,y:64,z:0,components:{rarity:7,custom_data:{a:1b},custom_name:{text:"Nest"},container:[{slot:-1,item:{id:dirt}},{slot:-0.5f,item:{id:stone,count:100}},{slot:1,item:{id:air}}]}}"#,
+        );
+        let expected = snbt(
+            r#"{"minecraft:custom_data":{a:1b},"minecraft:custom_name":"Nest","minecraft:container":[{slot:0,item:{id:"minecraft:stone"}}]}"#,
+        );
+        let saved = canonical(&input).unwrap();
+        assert_eq!(saved.get("components"), Some(&expected));
+    }
 
     fn snbt(s: &str) -> Tag {
         parse_snbt(s).expect("snbt").0
