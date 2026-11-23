@@ -1549,10 +1549,13 @@ impl Plan {
         // its corners were chunk-sized tiles past the near chunks: at render
         // distance 128 some 13 000 of them, 2 to 3 km out, each sampled a
         // block a cell and asking for its chunk's generated detail.
-        let ring = hold(i64::from(state.detail + SEAM_CHUNKS) * 16);
+        // Round only for a tile not split yet: one split last plan stays
+        // split throughout the square, as it always has, so a drawn fine tile
+        // is not merged away before the coarser one in its place is sampled.
+        let ring = i64::from(state.detail + SEAM_CHUNKS) * 16;
         if key.level > 0
             && ((distance < hold(i64::from(state.detail) * 16 + 16)
-                && key.reach(state.camera) < ring * ring)
+                && (held || key.reach(state.camera) < ring * ring))
                 || distance.max(i64::from(self.elevation))
                     < if world { hold(threshold) } else { threshold })
         {
@@ -5989,6 +5992,48 @@ mod tests {
                         assert!(finest < 60_000, "{finest} chunk-sized tiles");
                     }
                 }
+            }
+        }
+    }
+    /// Render distance 128, far terrain 256: moving away from a tile the
+    /// round ring split leaves it and its finer tiles as they were while it
+    /// is inside the square, though a fresh plan from there would merge them.
+    #[test]
+    fn tiles_the_ring_split_stay_split_inside_the_square_as_the_view_moves_away() {
+        for (reduced, level) in [(false, 3u8), (true, 4)] {
+            let tile = TileKey {
+                x: 1536 >> (4 + level),
+                z: 1536 >> (4 + level),
+                level,
+            };
+            let plan = |camera, previous: &Plan| {
+                Plan::with_previous(camera, 128, 256, previous, 0, reduced, None)
+            };
+            let settled = plan([48, 64], &Plan::default());
+            assert!(settled.split.contains(&tile), "reduced {reduced}");
+            let moved = plan([-112, 64], &settled);
+            assert!(
+                !plan([-112, 64], &Plan::default()).split.contains(&tile),
+                "only the earlier split keeps it"
+            );
+            let [ox, _, oz] = tile.origin();
+            let area = [ox, oz, ox + tile.size(), oz + tile.size()];
+            let within = |plan: &Plan, split: bool| {
+                let mut keys: Vec<_> = (plan.nodes.iter())
+                    .filter(|key| key.level <= level && key.overlaps(area))
+                    .filter(|key| plan.split.contains(key) == split)
+                    .copied()
+                    .collect();
+                keys.sort();
+                keys
+            };
+            assert!(within(&settled, false).iter().any(|key| key.level == 0));
+            for split in [false, true] {
+                assert_eq!(
+                    within(&moved, split),
+                    within(&settled, split),
+                    "reduced {reduced}"
+                );
             }
         }
     }
