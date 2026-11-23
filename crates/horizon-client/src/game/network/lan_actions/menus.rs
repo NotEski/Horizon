@@ -603,7 +603,7 @@ impl Game<'_> {
     /// window with it, so the click lands on nothing
     /// (`ServerGamePacketListenerImpl.handleContainerClick` and the others
     /// ask `stillValid` first).
-    pub(super) fn guest_validate_menu(&mut self, conn: u32) {
+    pub(in crate::game) fn guest_validate_menu(&mut self, conn: u32) {
         if self.guest_menu_still_valid(conn) {
             return;
         }
@@ -638,6 +638,25 @@ impl Game<'_> {
             }
         }
         self.guest_close_all(conn);
+    }
+
+    /// Whether the guest's current menu (`Player.containerMenu`) is another window
+    /// than its inventory: a container, vehicle or mod menu, a trade, a crafting
+    /// table, a station, a lectern or a mount's inventory, the windows
+    /// `guest_close_menus_and_tell` closes. A packet naming window 0 meanwhile does
+    /// not name the current menu, and vanilla's handlers ignore it.
+    pub(in crate::game) fn guest_window_open(&self, conn: u32) -> bool {
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        if host.hub.guest(conn).is_some_and(|g| g.menu.is_some()) {
+            return true;
+        }
+        let menus = host.menus.get(&conn);
+        menus.is_some_and(|m| m.crafting.table.is_some() || m.station.is_some())
+            || host.play.get(&conn).is_some_and(|p| {
+                p.lectern.is_some() || p.merchant.is_some() || p.mount_window.is_some()
+            })
     }
 
     /// `ContainerEntity.isChestVehicleStillValid`: the chest minecart or chest

@@ -379,6 +379,11 @@ impl Game<'_> {
         if p.container != 0 {
             return false;
         }
+        // handleContainerClick: window 0 is the current menu only while no other
+        // window is open; a click on it behind a chest or a trade changes nothing.
+        if self.guest_window_open(conn) {
+            return true;
+        }
         let Some(host) = self.lan.as_mut() else {
             return true;
         };
@@ -697,7 +702,9 @@ impl Game<'_> {
             return;
         };
         let g = &host.hub.guests[gi];
-        if g.spectator() {
+        // handlePlaceRecipe acts on the current menu only: the 2x2 grid of window 0
+        // is not it while another window is open.
+        if g.spectator() || (p.container == 0 && self.guest_window_open(conn)) {
             return;
         }
         // The server menu uses the world's active data-pack tables, the same
@@ -861,7 +868,16 @@ impl Game<'_> {
         else {
             return;
         };
-        let blocked = container == 0 && (g.menu.is_some() || g.creative());
+        // A transfer moves items in a menu, so it asks `stillValid` first, as the
+        // vanilla menu packets do: a table walked away from or broken closes, and
+        // the transfer finds no window to fill.
+        self.guest_validate_menu(conn);
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let g = &host.hub.guests[gi];
+        // The 2x2 grid is the current menu only while no other window is open.
+        let blocked = container == 0 && (self.guest_window_open(conn) || g.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
         let answered = self.guest_menu_transfer(gi, container, &id, all, false);
         let result = if let Some(answer) = answered {
@@ -895,6 +911,7 @@ impl Game<'_> {
     /// (`GuestPlay::recipe_checks`); more go unanswered.
     pub(super) fn guest_recipe_check(&mut self, conn: u32, data: &[u8]) {
         use horizon_protocol::buf::{Reader, Writer};
+        let window_open = self.guest_window_open(conn);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -905,7 +922,7 @@ impl Game<'_> {
         if g.brand != "horizon" || g.spectator() {
             return;
         }
-        let unavailable = g.menu.is_some() || g.creative();
+        let unavailable = g.creative() || window_open;
         let mut reader = Reader::new(data);
         let (Ok(container), Ok(tag), Ok(id)) =
             (reader.varint(), reader.varint(), reader.string(512))

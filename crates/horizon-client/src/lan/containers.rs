@@ -724,11 +724,13 @@ impl Hub {
     ) -> Option<PreparedClick> {
         let i = self.guests.iter().position(|g| g.conn == conn)?;
         let in_menu = p.container != 0;
-        let window_ok = !in_menu
-            || self.guests[i]
-                .menu
-                .as_ref()
-                .is_some_and(|m| m.window == p.container);
+        // handleContainerClick acts only on the player's current menu: the open
+        // container's window, or the inventory (window 0) while none is open. A
+        // click on the inventory behind an open chest changes nothing.
+        let window_ok = match self.guests[i].menu.as_ref() {
+            Some(m) => m.window == p.container,
+            None => !in_menu,
+        };
         if !window_ok {
             return None;
         }
