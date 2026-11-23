@@ -360,7 +360,7 @@ impl Game<'_> {
         }
         if !self.world.block_entities.contains_key(&key) {
             if self.set_pot_data(pos, &placed).is_none()
-                && self.load_comparator_data(pos, &placed).flatten() == Some(true)
+                && self.load_comparator_output(pos, &placed).flatten() == Some(true)
             {
                 self.mark_block_entity_updated(key);
             }

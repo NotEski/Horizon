@@ -515,6 +515,7 @@ pub struct SaveTables {
     /// The POI type and its max tickets of each state (`PoiTypes`).
     poi: Vec<Option<(&'static str, i32)>>,
     component_registry: Option<Arc<horizon_client_core::registries::Registries>>,
+    component_items: HashSet<String>,
 }
 impl SaveTables {
     pub fn new(assets: &crate::assets::Assets) -> Self {
@@ -542,6 +543,7 @@ impl SaveTables {
             default_state,
             block_entity: Vec::new(),
             component_registry: None,
+            component_items: HashSet::new(),
             heightmaps: assets.properties.clone(),
             air: registry.default_state("minecraft:air").map_or(0, |s| s.0),
             poi: (0..registry.len())
@@ -562,6 +564,7 @@ impl SaveTables {
             default_state: Vec::new(),
             block_entity: Vec::new(),
             component_registry: None,
+            component_items: HashSet::new(),
             heightmaps,
             air: 0,
             poi: Vec::new(),
@@ -570,7 +573,14 @@ impl SaveTables {
     pub fn with_component_registry(
         mut self,
         registry: Arc<horizon_client_core::registries::Registries>,
+        pack_items: impl IntoIterator<Item = String>,
     ) -> Self {
+        self.component_items = registry
+            .ids("minecraft:item")
+            .iter()
+            .cloned()
+            .chain(pack_items)
+            .collect();
         self.component_registry = Some(registry);
         self
     }
@@ -706,40 +716,41 @@ pub fn normalize_block_entity_components(
     tag: &mut Tag,
     registry: &horizon_client_core::registries::Registries,
 ) {
-    normalize_block_entity_component_map(tag, &registry.persistent_components, |id, value| {
-        if !id.starts_with("minecraft:") {
-            return true;
-        }
-        if id == "minecraft:container"
-            && !registry.items.is_empty()
-            && let Tag::List(slots) = value
-        {
-            slots.retain(|slot| {
-                text(slot.get("item").and_then(|item| item.get("id")))
-                    .is_some_and(|id| registry.items.contains(&id))
-            });
-            return true;
-        }
-        match horizon_command::item::decoded_component_value(id, value, registry) {
-            Ok(decoded) => {
-                *value = decoded;
-                true
+    let items = if registry.items.is_empty() {
+        registry.ids("minecraft:item")
+    } else {
+        &registry.items
+    };
+    normalize_block_entity_component_map(
+        tag,
+        &registry.persistent_components,
+        &|id| items.is_empty() || items.iter().any(|item| item == id),
+        |id, value| {
+            if !id.starts_with("minecraft:") {
+                return true;
             }
-            Err(_) => false,
-        }
-    });
+            match horizon_command::item::decoded_component_value(id, value, registry) {
+                Ok(decoded) => {
+                    *value = decoded;
+                    true
+                }
+                Err(_) => false,
+            }
+        },
+    );
 }
 
 fn normalize_block_entity_component_map(
     tag: &mut Tag,
     persistent: &[String],
+    known_item: &dyn Fn(&str) -> bool,
     mut decode_value: impl FnMut(&str, &mut Tag) -> bool,
 ) {
     let Tag::Compound(tag) = tag else { return };
     let Some(input) = tag.get_mut(&"components".into()) else {
         return;
     };
-    let mut components = crate::block_entity_nbt::stored_components(Some(input));
+    let mut components = crate::block_entity_nbt::stored_components(Some(input), known_item);
     components.retain(|key, value| {
         let id = key.to_string_lossy();
         (persistent.is_empty()
@@ -1745,11 +1756,21 @@ fn decode_column(
         let persistent = tables
             .and_then(|tables| tables.component_registry.as_deref())
             .map_or(&[][..], |registry| &registry.persistent_components);
+        let known_item = |id: &str| {
+            tables.is_none_or(|tables| {
+                tables.component_items.is_empty() || tables.component_items.contains(id)
+            })
+        };
         for mut entry in entities.iter().cloned() {
             if crate::block_entity_nbt::id(&entry).is_some_and(|id| id.starts_with("minecraft:")) {
-                // The static export knows component types. Values that refer to
-                // world data packs have to survive the region reader.
-                normalize_block_entity_component_map(&mut entry, persistent, |_, _| true);
+                // Check stable registry ids here. Other codecs can require
+                // dynamic world data, which the region reader does not have.
+                normalize_block_entity_component_map(
+                    &mut entry,
+                    persistent,
+                    &known_item,
+                    |_, _| true,
+                );
             }
             let e = &entry;
             if let Some(at) = block_entity_order::saved_at(e, [*x, *z]) {

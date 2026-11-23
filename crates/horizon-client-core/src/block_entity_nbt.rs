@@ -219,7 +219,7 @@ pub fn component(tag: &Tag) -> Option<Tag> {
 
 /// The persistent `DataComponentMap` in a block entity's NBT. A failed
 /// entry leaves the other entries intact.
-pub fn stored_components(tag: Option<&Tag>) -> Compound {
+pub fn stored_components(tag: Option<&Tag>, known_item: &dyn Fn(&str) -> bool) -> Compound {
     let Some(Tag::Compound(entries)) = tag else {
         return Compound::new();
     };
@@ -233,10 +233,9 @@ pub fn stored_components(tag: Option<&Tag>) -> Compound {
             )
             .then(|| value.clone())?,
             "minecraft:custom_name" | "minecraft:item_name" => component(value)?,
-            "minecraft:custom_data" | "minecraft:lock" => {
-                matches!(value, Tag::Compound(_)).then(|| value.clone())?
-            }
-            "minecraft:container" => stored_container(value)?,
+            "minecraft:custom_data" => matches!(value, Tag::Compound(_)).then(|| value.clone())?,
+            "minecraft:lock" => stored_lock(value, known_item)?,
+            "minecraft:container" => stored_container(value, known_item)?,
             _ => value.clone(),
         };
         let qualified = raw == id;
@@ -253,9 +252,85 @@ pub fn stored_components(tag: Option<&Tag>) -> Compound {
     components
 }
 
+/// `LockCode.CODEC` wraps `ItemPredicate`. Its optional fields can fail
+/// independently, including when the result is the empty predicate.
+fn stored_lock(tag: &Tag, known_item: &dyn Fn(&str) -> bool) -> Option<Tag> {
+    let Tag::Compound(_) = tag else {
+        return None;
+    };
+    let mut lock = Compound::new();
+    if let Some(items) = tag
+        .get("items")
+        .and_then(|value| lock_items(value, known_item))
+    {
+        lock.insert("items".into(), items);
+    }
+    if let Some(count) = tag.get("count").and_then(lock_count) {
+        lock.insert("count".into(), count);
+    }
+    let components = stored_components(tag.get("components"), known_item);
+    if !components.is_empty() {
+        lock.insert("components".into(), Tag::Compound(components));
+    }
+    if let Some(predicates @ Tag::Compound(fields)) = tag.get("predicates")
+        && !fields.is_empty()
+    {
+        lock.insert("predicates".into(), predicates.clone());
+    }
+    Some(Tag::Compound(lock))
+}
+
+/// The predicate's item holder set writes a singleton as an identifier.
+fn lock_items(tag: &Tag, known_item: &dyn Fn(&str) -> bool) -> Option<Tag> {
+    let direct = |value: &Tag| {
+        let id = crate::identifier::normalize_id(&text(Some(value))?)?;
+        known_item(&id).then(|| string(&id))
+    };
+    match tag {
+        Tag::String(value) => {
+            let value = value.to_string_lossy();
+            if let Some(tag) = value.strip_prefix('#') {
+                let id = crate::identifier::normalize_id(tag)?;
+                Some(string(&format!("#{id}")))
+            } else {
+                direct(tag)
+            }
+        }
+        Tag::List(values) => {
+            let mut items: Vec<_> = values.iter().filter_map(direct).collect();
+            if items.len() == 1 {
+                items.pop()
+            } else {
+                Some(Tag::List(items))
+            }
+        }
+        Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => Some(Tag::List(Vec::new())),
+        _ => None,
+    }
+}
+
+/// `MinMaxBounds.Ints.CODEC` writes an exact bound as a number and omits
+/// the default, unbounded range.
+fn lock_count(tag: &Tag) -> Option<Tag> {
+    use horizon_world::datafix::dynamic::{Number, as_number};
+    let bound = |value: &Tag| as_number(value).map(Number::int_value);
+    let min = tag.get("min").and_then(bound);
+    let max = tag.get("max").and_then(bound);
+    match (min, max) {
+        (Some(min), Some(max)) if min == max => Some(Tag::Int(min)),
+        (Some(min), Some(max)) if min > max => None,
+        (None, None) => bound(tag).map(Tag::Int),
+        _ => Some(Tag::compound(
+            [("min", min), ("max", max)]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, Tag::Int(value?)))),
+        )),
+    }
+}
+
 /// `ItemContainerContents.CODEC` reads slot/template records with partial
 /// list decoding and writes occupied slots in ascending order.
-fn stored_container(tag: &Tag) -> Option<Tag> {
+fn stored_container(tag: &Tag, known_item: &dyn Fn(&str) -> bool) -> Option<Tag> {
     let entries = match tag {
         Tag::List(entries) => entries.as_slice(),
         Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => &[],
@@ -274,7 +349,7 @@ fn stored_container(tag: &Tag) -> Option<Tag> {
                 return None;
             };
             let id = crate::identifier::normalize_id(&text(item.get(&"id".into()))?)?;
-            if id == "minecraft:air" {
+            if id == "minecraft:air" || !known_item(&id) {
                 return None;
             }
             item.insert("id".into(), string(&id));
@@ -876,7 +951,7 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     out.insert("keepPacked".into(), Tag::Byte(0));
     out.insert(
         "components".into(),
-        Tag::Compound(stored_components(tag.get("components"))),
+        Tag::Compound(stored_components(tag.get("components"), &|_| true)),
     );
     Some(Tag::Compound(out))
 }
@@ -968,6 +1043,31 @@ mod tests {
         );
         let saved = canonical(&input).unwrap();
         assert_eq!(saved.get("components"), Some(&expected));
+    }
+
+    #[test]
+    fn stored_lock_decodes_optional_item_predicate_fields() {
+        for (raw, expected) in [
+            (r#"{items:2}"#, r#"{}"#),
+            (
+                r#"{items:"stone",garbage:1}"#,
+                r#"{items:"minecraft:stone"}"#,
+            ),
+            (
+                r#"{items:["stone"],count:{min:2,max:2},components:{custom_name:{text:"Key"}},garbage:1}"#,
+                r#"{items:"minecraft:stone",count:2,components:{"minecraft:custom_name":"Key"}}"#,
+            ),
+        ] {
+            let saved = canon(&format!(
+                r#"{{id:"minecraft:beehive",x:0,y:64,z:0,components:{{lock:{raw},custom_data:{{a:1b}}}}}}"#
+            ));
+            assert_eq!(
+                saved.get("components"),
+                Some(&snbt(&format!(
+                    r#"{{"minecraft:lock":{expected},"minecraft:custom_data":{{a:1b}}}}"#
+                )))
+            );
+        }
     }
 
     fn snbt(s: &str) -> Tag {

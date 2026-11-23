@@ -944,7 +944,7 @@ impl Game<'_> {
         if self.pot_data(pos).is_some() {
             return self.set_pot_data(pos, &tag).unwrap_or(false);
         }
-        if let Some(changed) = self.load_comparator_data(pos, &tag) {
+        if let Some(changed) = self.load_comparator_output(pos, &tag) {
             let changed = changed.unwrap_or(false);
             if changed {
                 self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
@@ -1110,7 +1110,11 @@ impl Game<'_> {
     /// Load the comparator's live output and stored component map. The outer
     /// option identifies comparators and the inner one reports whether loading
     /// succeeded and changed the saved data.
-    pub(in crate::game) fn load_comparator_data(&mut self, p: [i32; 3], tag: &Tag) -> Option<Option<bool>> {
+    pub(in crate::game) fn load_comparator_output(
+        &mut self,
+        p: [i32; 3],
+        tag: &Tag,
+    ) -> Option<Option<bool>> {
         let mut input = self.comparator_data(p)?;
         let before = input.clone();
         for field in ["OutputSignal", "components"] {
@@ -1309,7 +1313,7 @@ impl Game<'_> {
                     return Ok(());
                 }
                 let key = (p[0], p[1], p[2]);
-                if let Some(changed) = self.load_comparator_data(*p, &tag) {
+                if let Some(changed) = self.load_comparator_output(*p, &tag) {
                     changed.ok_or_else(|| err("commands.data.block.invalid", &[]))?;
                     self.mark_block_entity_updated(key);
                     return Ok(());
