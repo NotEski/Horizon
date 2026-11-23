@@ -3,9 +3,12 @@
 Small items Horizon players wear: a hat, something on the back, a shirt, a pet on the shoulder, a
 style for their name tag. They are drawn by Horizon clients only and change nothing in the game.
 **On by default** (Ludovic, 2026-11-04: on when the shop opens), your own shown. Other players'
-show by default only if your account owns a cosmetic: a player who owns none sees a vanilla game,
-and the game asks the service nothing about other players (CONTRIBUTING.md: Horizon-only features
-that change the look are off by default). The settings below change both.
+show by default only if your account owns a cosmetic: a player who owns none sees no cosmetics
+(CONTRIBUTING.md: Horizon-only features that change the look are off by default). The settings
+below change both. One thing is asked about other players either way: while *Horizon logos* is on,
+which it is by default, the game sends the UUIDs of the players it draws or lists to the cosmetics
+service to learn who plays Horizon ([Horizon players' mark](#horizon-players-mark)); with that
+setting off and no cosmetics shown, it asks the service nothing about other players.
 
 ## Rules
 
