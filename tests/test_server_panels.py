@@ -29,8 +29,8 @@ PANEL_OWNED = {"HORIZON_PORT"}
 
 
 def init_variables():
-    """The HORIZON_* names `Answers::from_env` reads."""
-    body = INIT_RS.split("pub fn from_env", 1)[1].split("\n    }\n", 1)[0]
+    """The HORIZON_* names `Answers::from_env` reads (through `from_lookup`)."""
+    body = INIT_RS.split("fn from_lookup", 1)[1].split("\n    }\n", 1)[0]
     return set(re.findall(r'(?:var|flag)\("(HORIZON_[A-Z]+)"\)', body))
 
 
