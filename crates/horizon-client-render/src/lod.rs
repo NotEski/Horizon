@@ -1544,8 +1544,15 @@ impl Plan {
             }
         };
         let distance = i64::from(key.distance(state.camera));
+        // The ring is round, as the near chunks' area is
+        // (`streaming::in_view_distance`), and ends with the seam. As a square
+        // its corners were chunk-sized tiles past the near chunks: at render
+        // distance 128 some 13 000 of them, 2 to 3 km out, each sampled a
+        // block a cell and asking for its chunk's generated detail.
+        let ring = hold(i64::from(state.detail + SEAM_CHUNKS) * 16);
         if key.level > 0
-            && (distance < hold(i64::from(state.detail) * 16 + 16)
+            && ((distance < hold(i64::from(state.detail) * 16 + 16)
+                && key.reach(state.camera) < ring * ring)
                 || distance.max(i64::from(self.elevation))
                     < if world { hold(threshold) } else { threshold })
         {
@@ -4531,11 +4538,11 @@ mod tests {
                 let reduced =
                     Plan::with_previous(camera, 12, distance, &Plan::default(), 0, true, None);
                 // Never finer than Full anywhere, and as fine next to the
-                // full-detail area, whose edge the finest tiles match.
+                // full-detail area, whose round edge the finest tiles match.
                 assert!(reduced.split.is_subset(&full.split));
                 assert_eq!(reduced.roots, full.roots);
                 for key in reduced.nodes.iter().filter(|k| !reduced.split.contains(k)) {
-                    if key.distance(camera) < 12 * 16 + 16 {
+                    if key.reach(camera) < i64::from(12 * 16 + 16).pow(2) {
                         assert_eq!(key.level, 0, "{key:?}");
                     }
                 }
@@ -5915,15 +5922,57 @@ mod tests {
     #[test]
     fn far_cells_past_render_distance_12_start_one_block_wide() {
         // Leaves' cells: 1 block to 256 blocks out, 2 to 512 (Full); Reduced
-        // keeps 1 to the near terrain's edge and 2 to 256.
+        // keeps 1 to the near terrain's edge, which is round, and 2 to 256.
         for (reduced, [one, two]) in [(false, [256, 512]), (true, [208, 256])] {
             let plan = Plan::with_previous([8, 8], 12, 128, &Plan::default(), 0, reduced, None);
             for key in plan.nodes.iter().filter(|key| !plan.split.contains(key)) {
                 let distance = key.distance([8, 8]);
-                if distance < one {
+                let finest = if reduced {
+                    key.reach([8, 8]) < i64::from(one).pow(2)
+                } else {
+                    distance < one
+                };
+                if finest {
                     assert_eq!(key.size() / 16, 1, "{key:?} reduced {reduced}");
                 } else if distance < two {
                     assert!(key.size() / 16 <= 2, "{key:?} reduced {reduced}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_ring_of_chunk_sized_tiles_is_round_as_the_near_chunks_are() {
+        for reduced in [false, true] {
+            for detail in [12, 32, 128] {
+                for camera in [[0, 0], [15, 15], [-1, -17], [8, -9]] {
+                    let plan = Plan::with_previous(
+                        camera,
+                        detail,
+                        256,
+                        &Plan::default(),
+                        0,
+                        reduced,
+                        None,
+                    );
+                    // Every column the near chunks can cover keeps its own tile.
+                    let center = (camera[0].div_euclid(16), camera[1].div_euclid(16));
+                    for dz in -detail - 1..=detail + 1 {
+                        for dx in -detail - 1..=detail + 1 {
+                            let (x, z) = (center.0 + dx, center.1 + dz);
+                            if crate::streaming::in_view_distance(center, detail, x, z) {
+                                assert!(
+                                    plan.nodes.contains(&TileKey { x, z, level: 0 }),
+                                    "column {x} {z} at detail {detail} from {camera:?}"
+                                );
+                            }
+                        }
+                    }
+                    // The square around render distance 128 held 66 564 of them;
+                    // the round ring holds about 55 000.
+                    if detail == 128 {
+                        let finest = plan.by_level[0].len();
+                        assert!(finest < 60_000, "{finest} chunk-sized tiles");
+                    }
                 }
             }
         }
