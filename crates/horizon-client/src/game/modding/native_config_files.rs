@@ -26,6 +26,9 @@ static DATA_FILES: GameConfigFiles = GameConfigFiles { bulk: true };
 struct FileRoot {
     path: PathBuf,
     bulk: bool,
+    /// `path` itself is opened from its parent without following a link: a
+    /// world's `serverconfig/` came with the world, not from the player.
+    unlinked: bool,
 }
 
 impl FileRoot {
@@ -96,8 +99,21 @@ fn resolve_for(
     if !root.bulk && !path.owned_by(mod_id) {
         return Err(ConfigFileError::NotOwned);
     }
-    let mut directory =
-        Dir::open_ambient_dir(&root.path, cap_std::ambient_authority()).map_err(io)?;
+    let mut directory = if root.unlinked {
+        let (Some(parent), Some(name)) = (root.path.parent(), root.path.file_name()) else {
+            return Err(ConfigFileError::NotFound);
+        };
+        let parent = Dir::open_ambient_dir(parent, cap_std::ambient_authority()).map_err(io)?;
+        match parent.symlink_metadata(name) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(ConfigFileError::Symlink),
+            Ok(meta) if !meta.is_dir() => return Err(ConfigFileError::NotAFile),
+            Ok(_) => {}
+            Err(e) => return Err(io(e)),
+        }
+        parent.open_dir_nofollow(name).map_err(io)?
+    } else {
+        Dir::open_ambient_dir(&root.path, cap_std::ambient_authority()).map_err(io)?
+    };
     let mut components = root
         .bulk
         .then_some("horizon-mod-data")
@@ -122,7 +138,14 @@ fn resolve_for(
                 Err(e) => return Err(io(e)),
             }
         }
-        directory = directory.open_dir_nofollow(part).map_err(io)?;
+        directory = directory.open_dir_nofollow(part).map_err(|e| {
+            // A file where a folder of the path should be: the path names no file.
+            if e.kind() == ErrorKind::NotADirectory {
+                ConfigFileError::NotAFile
+            } else {
+                io(e)
+            }
+        })?;
     }
     Err(ConfigFileError::NotOwned)
 }
@@ -311,6 +334,7 @@ impl GameConfigFiles {
                 Game::native_config_dir().map_err(io)?
             },
             bulk: self.bulk,
+            unlinked: false,
         })
     }
 }
@@ -322,6 +346,7 @@ fn world_root(game: &Game<'_>) -> Result<FileRoot, ConfigFileError> {
     Ok(FileRoot {
         path: game.world_root.clone(),
         bulk: true,
+        unlinked: false,
     })
 }
 
@@ -352,17 +377,21 @@ macro_rules! files {
 files!(GameConfigFiles, GameConfigFiles::root);
 files!(Game<'_>, world_root);
 
-/// A registered config's file in `dir` (the game's `config/` or a world's
-/// `serverconfig/`), read as `mod_id`'s own the way the service reads it:
-/// no symbolic link on the path, at most `CONFIG_FILE_MAX` bytes.
+/// A registered config's file in `dir` (the game's `config/` or, `in_world`,
+/// a world's `serverconfig/`), read as `mod_id`'s own the way the service
+/// reads it: no symbolic link on the path, at most `CONFIG_FILE_MAX` bytes.
+/// A world's `serverconfig/` may not be a link itself either; the player's
+/// own `config/` may.
 pub(super) fn read_config(
     dir: &std::path::Path,
+    in_world: bool,
     mod_id: &str,
     file: &ConfigPath,
 ) -> Result<Vec<u8>, ConfigFileError> {
     let root = FileRoot {
         path: dir.to_path_buf(),
         bulk: false,
+        unlinked: in_world,
     };
     read_for(&root, file, mod_id)
 }
@@ -378,6 +407,7 @@ pub(super) fn write_config(
     let root = FileRoot {
         path: dir.to_path_buf(),
         bulk: false,
+        unlinked: false,
     };
     write_for(&root, file, bytes, mod_id)
 }
@@ -399,6 +429,7 @@ mod tests {
             Self(FileRoot {
                 path: root,
                 bulk: false,
+                unlinked: false,
             })
         }
     }

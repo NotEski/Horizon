@@ -27,6 +27,8 @@ struct Tracked {
     config: ConfigFile,
     /// The folder it is read in: `config/` or a world's `serverconfig/`.
     dir: PathBuf,
+    /// `dir` is a world's `serverconfig/`.
+    in_world: bool,
     file: ConfigPath,
     path: PathBuf,
 }
@@ -41,39 +43,45 @@ pub(super) struct NativeConfigs {
 }
 
 /// `file`'s text in `dir`, read as `mod_id`'s own.
-fn read_text(dir: &Path, mod_id: &str, file: &ConfigPath) -> Result<String, ConfigFileError> {
-    String::from_utf8(read_config(dir, mod_id, file)?)
+fn read_text(
+    dir: &Path,
+    in_world: bool,
+    mod_id: &str,
+    file: &ConfigPath,
+) -> Result<String, ConfigFileError> {
+    String::from_utf8(read_config(dir, in_world, mod_id, file)?)
         .map_err(|_| ConfigFileError::Io("not UTF-8 text".into()))
 }
 
 /// The folder `config` is read from and its text: the world's
 /// `serverconfig/` copy of a server config when there is one, else
-/// `config_dir`'s, written from the default when missing.
+/// `config_dir`'s, written from the default when missing. The flag is set for
+/// the world's copy.
 fn locate(
     config: &mod_api::Config,
     file: &ConfigPath,
     config_dir: &Path,
     world: Option<&Path>,
-) -> Result<(PathBuf, String), ConfigFileError> {
+) -> Result<(PathBuf, bool, String), ConfigFileError> {
     if config.kind == mod_api::ConfigKind::Server
         && let Some(world) = world
     {
         let dir = world.join("serverconfig");
-        match read_text(&dir, &config.mod_id, file) {
-            Ok(text) => return Ok((dir, text)),
+        match read_text(&dir, true, &config.mod_id, file) {
+            Ok(text) => return Ok((dir, true, text)),
             Err(ConfigFileError::NotFound | ConfigFileError::NotAFile) => {}
             Err(e) => return Err(e),
         }
     }
-    let text = match read_text(config_dir, &config.mod_id, file) {
+    let text = match read_text(config_dir, false, &config.mod_id, file) {
         Err(ConfigFileError::NotFound) => {
             fs::create_dir_all(config_dir).map_err(|e| ConfigFileError::Io(e.to_string()))?;
             write_config(config_dir, &config.mod_id, file, config.default.as_bytes())?;
-            read_text(config_dir, &config.mod_id, file)
+            read_text(config_dir, false, &config.mod_id, file)
         }
         read => read,
     }?;
-    Ok((config_dir.to_path_buf(), text))
+    Ok((config_dir.to_path_buf(), false, text))
 }
 
 impl NativeConfigs {
@@ -103,7 +111,7 @@ impl NativeConfigs {
                 );
                 continue;
             };
-            let (dir, text) = match locate(&config, &file, config_dir, world) {
+            let (dir, in_world, text) = match locate(&config, &file, config_dir, world) {
                 Ok(found) => found,
                 Err(e) => {
                     log::warn!("Horizon: mod {} config {}: {e}", config.mod_id, config.file);
@@ -129,6 +137,7 @@ impl NativeConfigs {
             self.files.push(Tracked {
                 config: loaded_file,
                 dir,
+                in_world,
                 file,
                 path,
             });
@@ -145,7 +154,12 @@ impl NativeConfigs {
     fn changed(&mut self) -> Vec<ConfigFile> {
         let mut changed = Vec::new();
         for tracked in &mut self.files {
-            let Ok(text) = read_text(&tracked.dir, &tracked.config.mod_id, &tracked.file) else {
+            let Ok(text) = read_text(
+                &tracked.dir,
+                tracked.in_world,
+                &tracked.config.mod_id,
+                &tracked.file,
+            ) else {
                 continue;
             };
             if text != tracked.config.text {
@@ -456,6 +470,35 @@ mod tests {
         assert!(configs.files.is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_worlds_serverconfig_link_is_not_followed_and_a_file_in_its_path_falls_back() {
+        let root = Folder::new("world-link");
+        let config = root.0.join("config");
+        let (linked, blocked) = (root.0.join("saves/L"), root.0.join("saves/B"));
+        // L's `serverconfig/` is a link to a folder elsewhere holding the file.
+        fs::create_dir_all(root.0.join("elsewhere/gt")).unwrap();
+        fs::write(root.0.join("elsewhere/gt/ores.toml"), "veins = 9\n").unwrap();
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(root.0.join("elsewhere"), linked.join("serverconfig"))
+            .unwrap();
+        // B's `serverconfig/gt` is a file, so it holds no `gt/ores.toml`.
+        fs::create_dir_all(blocked.join("serverconfig")).unwrap();
+        fs::write(blocked.join("serverconfig/gt"), "").unwrap();
+        let ores = || mod_api::Config::new("gt", Server, "veins = 3\n").file("gt/ores.toml");
+        let mut configs = NativeConfigs::default();
+        assert!(
+            configs
+                .load(vec![ores()], &[Server], &config, Some(&linked))
+                .is_empty()
+        );
+        let mut configs = NativeConfigs::default();
+        let loaded = configs.load(vec![ores()], &[Server], &config, Some(&blocked));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(configs.files[0].path, config.join("gt/ores.toml"));
+        assert_eq!(configs.files[0].config.text, "veins = 3\n");
+    }
+
     #[test]
     fn a_file_not_the_mods_own_or_registered_twice_is_skipped() {
         let root = Folder::new("skip");
@@ -586,6 +629,7 @@ mod tests {
                 text: String::new(),
             }),
             dir: PathBuf::new(),
+            in_world: false,
             file: ConfigPath::new("gt-common.toml").unwrap(),
             path: PathBuf::new(),
         });
