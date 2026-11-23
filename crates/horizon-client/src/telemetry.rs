@@ -417,7 +417,10 @@ mod tests {
         report.stack = "horizon_client::net::join (Zed_Tester, Zq, Zqueue)\n".into();
         let json = serde_json::to_string(&crash_item(&report)).unwrap();
         assert!(!json.contains("Zed_Tester"), "{json}");
-        assert!(!json.contains("Zq quit") && !json.contains("(Zed_Tester, Zq,"), "{json}");
+        assert!(
+            !json.contains("Zq quit") && !json.contains("(Zed_Tester, Zq,"),
+            "{json}"
+        );
         assert!(
             json.contains("player <private> not found; <private> quit"),
             "{json}"
