@@ -2429,6 +2429,22 @@ impl Hub {
                         let guest = self.guests.remove(i);
                         events.push(self.leave_event(guest));
                     }
+                    // One session per profile: a join the login waiting for it has replaced, or that
+                    // finished configuring after another session of the profile (vanilla's
+                    // `handleConfigurationFinished`), is refused as a duplicate login and never
+                    // published. The connection's own close gives its place back.
+                    if self.lan.shared.conn_superseded(j.conn)
+                        || self
+                            .guests
+                            .iter()
+                            .any(|g| g.uuid == j.uuid && g.participates_online())
+                    {
+                        j.sender.disconnect(translatable(
+                            "multiplayer.disconnect.duplicate_login",
+                            &[],
+                        ));
+                        continue;
+                    }
                     let conn = self.admit(*j, ctx);
                     events.push(HostEvent::Joined(conn));
                 }

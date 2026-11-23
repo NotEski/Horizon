@@ -2313,11 +2313,6 @@ fn play(
         session.closed();
         return;
     }
-    // A newer login that came while this one was still in configuration asked for a kick that found
-    // no player to kick, or that the hub took before this join: ask again, now that it is in.
-    if shared.place_superseded(place) {
-        let _ = shared.events.send_over_budget(NetEvent::Duplicate(place));
-    }
     let (socket, reader, writer) = c.detach();
     io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
 }

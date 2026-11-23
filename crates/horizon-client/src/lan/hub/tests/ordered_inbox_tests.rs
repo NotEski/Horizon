@@ -573,3 +573,40 @@ fn busy_raw_root_keeps_the_head_and_yields_until_the_next_receiving_turn() {
         });
     });
 }
+
+/// `ServerConfigurationPacketListenerImpl.handleConfigurationFinished`: of two sessions of one
+/// profile, the one that finishes configuring second is refused as a duplicate login, and no join is
+/// published for it.
+#[test]
+fn the_session_that_finishes_configuring_second_is_refused() {
+    let (mut hub, _first) = hub_with_a_guest();
+    let uuid = hub.guests[0].uuid;
+    let (tx, second) = std::sync::mpsc::channel();
+    let joined = crate::lan::Joined {
+        conn: 77,
+        uuid,
+        name: "Again".into(),
+        properties: Vec::new(),
+        info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+        brand: "vanilla".into(),
+        sender: crate::lan::PlayerSender::new(tx, Arc::default()),
+        latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+        address: "127.0.0.1:25566".parse().unwrap(),
+        expected: false,
+    };
+    hub.lan
+        .shared
+        .events
+        .send(NetEvent::Joined(Box::new(joined)))
+        .unwrap();
+    with_input_context(|ctx| {
+        let events = hub.poll(ctx);
+        assert!(!events.iter().any(|e| matches!(e, HostEvent::Joined(_))));
+    });
+    assert_eq!(hub.guests.len(), 1);
+    assert!(hub.guests.iter().all(|g| g.conn != 77));
+    assert!(
+        second.try_recv().is_ok(),
+        "the refused session is sent away"
+    );
+}
