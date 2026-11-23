@@ -600,6 +600,41 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Which targets the commit refuses, on every platform: a read-only file is the attribute on
+    /// Windows and the missing write bits on Unix, and both are refused before anything moves.
+    #[test]
+    fn only_a_missing_or_writable_plain_target_is_replaceable() {
+        let dir = scratch("replaceable");
+        let (plain, folder, read_only) = (
+            dir.join("options.txt"),
+            dir.join("resourcepacks"),
+            dir.join("servers.dat"),
+        );
+        std::fs::write(&plain, "old").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&read_only, "old").unwrap();
+        let mut permissions = std::fs::metadata(&read_only).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions.clone()).unwrap();
+        assert_eq!(check_replaceable(&dir.join("missing.txt")), Ok(()));
+        assert_eq!(check_replaceable(&plain), Ok(()));
+        assert!(
+            check_replaceable(&folder)
+                .unwrap_err()
+                .contains("is a folder")
+        );
+        assert!(
+            check_replaceable(&read_only)
+                .unwrap_err()
+                .contains("is read-only")
+        );
+        // Writable again so the folder can be removed on Windows as well.
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&read_only, permissions).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn existing_targets_that_cannot_be_replaced_fail_before_anything_moves() {
