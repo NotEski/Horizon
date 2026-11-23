@@ -42,7 +42,7 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         // behavior when calling Win32 directly, including a destination
         // that does not exist yet.
         let from = fs::canonicalize(from)?;
-        let to = fs::canonicalize(to.parent().unwrap())?.join(to.file_name().unwrap());
+        let to = fs::canonicalize(parent_dir(to))?.join(to.file_name().unwrap());
         let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
         // Both paths are owned, nul-terminated buffers valid for this
@@ -60,43 +60,85 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     fs::rename(from, to)?;
-    sync_dir(to.parent().unwrap())
+    sync_dir(parent_dir(to))
+}
+
+/// The directory `path` is in: `.` for a bare file name, whose `parent` is empty (and an empty path
+/// opens and canonicalizes nowhere).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Writes `bytes` to `path` so that, once this returns, the file on disk
-/// holds exactly these bytes: a temporary sibling, `sync_all`, then a
-/// durable [`replace`]. A failed publication removes the temporary.
+/// holds exactly these bytes: a temporary sibling made for this call alone,
+/// `sync_all`, then a durable [`replace`]. A path that is a link is written
+/// through (the link stays, its target is replaced). A file that is replaced
+/// keeps its permissions and, on Unix, its owner and group; a file that
+/// cannot keep them is not replaced, and the error says so. A failed
+/// publication removes the temporary.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    // Through a link to the file it names, so the link is not replaced by a plain file. A link to
+    // nothing is replaced itself.
+    let resolved;
+    let path = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(target) => {
+                resolved = target;
+                resolved.as_path()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path,
+            Err(error) => return Err(error),
+        },
+        _ => path,
+    };
+    // A missing file is a new one; failing to look at one is an error, not a new file.
+    let old = match fs::metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
-    let temporary = path.with_file_name(format!(".{name}.durable-new"));
-    // A name left by a crash, or a link planted there, is removed (the link itself, not its
-    // target), and `create_new` refuses to follow one raced in after it.
-    let _ = fs::remove_file(&temporary);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     // With a file to keep the permissions of, the temporary one is owner-only until it has them, so it
     // is never more readable than what it replaces. A new file gets the default mode.
     #[cfg(unix)]
-    if fs::metadata(path).is_ok() {
+    if old.is_some() {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
-    let written = options.open(&temporary).and_then(|mut file| {
+    // A name of its own, made exclusively: another save of this file, or something left at a name, is
+    // never written to, published or removed by this one.
+    let mut tries = 0;
+    let (temporary, mut file) = loop {
+        let temporary = path.with_file_name(format!(
+            ".{name}.{}.{}.durable-new",
+            std::process::id(),
+            ATTEMPTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| {
         file.write_all(bytes)?;
-        // The file keeps the permissions it had, as an in-place write would.
-        if let Ok(old) = fs::metadata(path) {
+        if let Some(old) = &old {
+            keep_owner(&file, old, path)?;
+            // The file keeps the permissions it had, as an in-place write would.
             file.set_permissions(old.permissions())?;
         }
         file.sync_all()
-    });
-    match written {
-        Ok(()) => match replace(&temporary, path) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                Err(error)
-            }
-        },
+    })();
+    drop(file);
+    match written.and_then(|()| replace(&temporary, path)) {
+        Ok(()) => Ok(()),
         Err(error) => {
             let _ = fs::remove_file(&temporary);
             Err(error)
@@ -104,12 +146,38 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Gives `file`, the staged copy of `old`, the owner and group `old` has, when it has others than the
+/// staged file's. A process that may not do that (it is not root) cannot replace the file by renaming
+/// without handing it to another owner: that is an error, and the file is left as it is.
+#[cfg(unix)]
+fn keep_owner(file: &fs::File, old: &fs::Metadata, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let staged = file.metadata()?;
+    if (staged.uid(), staged.gid()) == (old.uid(), old.gid()) {
+        return Ok(());
+    }
+    std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid())).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{} is owned by another user or group, which a new file made here cannot take over: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn keep_owner(_: &fs::File, _: &fs::Metadata, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Removes `path`, then makes the directory entry's removal durable the
 /// same way [`write`] makes a replacement durable. A missing file is
 /// already gone.
 pub fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => sync_dir(path.parent().unwrap_or(path)),
+        Ok(()) => sync_dir(parent_dir(path)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -140,7 +208,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn keeps_the_old_permissions_and_ignores_a_link_at_the_temporary_name() {
+    fn keeps_the_old_permissions_and_writes_through_a_link() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "horizon-private-durable-mode-{}",
@@ -151,16 +219,74 @@ mod tests {
         let path = dir.join("ops.json");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let elsewhere = dir.join("elsewhere.txt");
-        std::fs::write(&elsewhere, "untouched").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, dir.join(".ops.json.durable-new")).unwrap();
         write(&path, b"new").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+        // A list reached through a link stays a link: the file it names is the one replaced.
+        let real = dir.join("real.json");
+        std::fs::write(&real, "old").unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write(&link, b"through").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "through");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_at_once_leave_one_whole_file_and_no_temporary() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-private-durable-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bans.json");
+        std::fs::write(&path, "old").unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for round in 0..25 {
+                        write(path, format!("writer {n} round {round}").as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("writer ") && text.contains(" round "),
+            "{text}"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A bare file name (the lists' defaults, in the working directory) has an empty parent.
+    #[test]
+    fn a_bare_file_name_is_written_and_replaced_in_the_working_directory() {
+        let name = format!("durable-bare-{}.json", std::process::id());
+        let path = Path::new(&name);
+        let _ = std::fs::remove_file(path);
+        struct Cleanup<'a>(&'a Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _cleanup = Cleanup(path);
+        write(path, b"one").unwrap();
+        write(path, b"two").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "two");
+        remove(path).unwrap();
+        assert!(!path.exists());
     }
 }
