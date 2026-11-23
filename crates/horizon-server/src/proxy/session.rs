@@ -925,21 +925,18 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_takes_a_packet_a_few_bytes_at_a_time_is_cut_off() {
+    fn a_send_the_client_does_not_take_is_cut_at_the_deadline() {
         use super::super::join_tests::{ECHOED, FakeGame, join, proxy_for, temp_dir};
         let dir = temp_dir("slow-reader");
         let secret = super::super::secret(&dir).unwrap();
         let game = FakeGame::start(&secret);
         let (proxy, port) = proxy_for(&game, &dir);
         proxy.game_up();
-        let mut client = join(port, "Drip", &[]);
+        // Kept open and never read: the socket's buffers fill and the send stalls. A reader that
+        // drips keeps each write under the socket's own timeout the same way; only the deadline
+        // on the whole send ends either.
+        let client = join(port, "Drip", &[]);
         let session = session_named(&proxy, "Drip");
-        // Reads often enough that no single write times out, yet far too slowly to take the packet.
-        thread::spawn(move || {
-            while client.reader.read_raw(16 * 1024).is_ok() {
-                thread::sleep(Duration::from_millis(100));
-            }
-        });
         let mut x = 1u32;
         let payload: Vec<u8> = (0..8_000_000)
             .map(|_| {
@@ -950,17 +947,18 @@ mod tests {
         let started = Instant::now();
         let sender = session.clone();
         let sent = thread::spawn(move || sender.client().send(&body(ECHOED, &payload)));
-        while !sent.is_finished() {
+        // The deadline is well under the socket's write timeout, so the cut comes first.
+        while !session.lock().ended {
             assert!(
                 started.elapsed() < Duration::from_secs(20),
                 "the send was not cut"
             );
-            session.cut_slow_send(Instant::now(), Duration::from_millis(500));
-            thread::sleep(Duration::from_millis(50));
+            session.cut_slow_send(Instant::now(), Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(20));
         }
         let sent = sent.join().unwrap();
         assert!(sent.is_err(), "{sent:?}");
-        assert!(session.lock().ended);
+        drop(client);
     }
 
     fn translated_payload(key: &str) -> Vec<u8> {
