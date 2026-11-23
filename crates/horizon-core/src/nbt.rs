@@ -239,6 +239,8 @@ pub struct NamedTag {
 /// [`Tag`] takes 32 bytes: without a cap, a 1 MiB chunk asked for 32 GiB and the process
 /// aborted. A file with this many tags is over 100 MiB of NBT, past anything a world holds.
 pub const MAX_SAVED_NODES: usize = 1 << 25;
+/// Most list slots reserved before the elements are read.
+const LIST_PREALLOCATION: usize = 1 << 12;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -513,7 +515,10 @@ impl<'a> Reader<'a, '_> {
     fn list_payload(&mut self, depth: usize) -> Result<Tag, Error> {
         let (element_id, len) = self.list_header()?;
         self.charge(4 * len as u64)?;
-        let mut values = Vec::with_capacity(len);
+        // The declared length is only checked against the budget, so nested lists could each
+        // reserve all of it before reading an element: reserve a bounded share and let the
+        // vector grow with the elements actually read.
+        let mut values = Vec::with_capacity(len.min(LIST_PREALLOCATION));
         for _ in 0..len {
             let mut value = self.payload(element_id, depth + 1)?;
             if let Tag::Compound(map) = &mut value
