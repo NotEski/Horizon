@@ -16,6 +16,11 @@ pub(super) struct Multiplayer {
     home: Option<PathBuf>,
     pub(super) list: Vec<(Server, Option<Arc<Image>>)>,
     fresh: bool,
+    /// Whether a read of `home` has arrived: until then the list is empty, not read.
+    arrived: bool,
+    /// The list's read on a thread: decoding and shrinking each server's picture is too slow
+    /// to do while drawing.
+    reads: modpacks_page::PackReads,
     pub(super) adding: bool,
     pub(super) confirm_remove: Option<usize>,
     pub(super) error: Option<String>,
@@ -35,6 +40,7 @@ impl Multiplayer {
     /// Read again on the next frame: the game may have changed its list.
     pub(super) fn stale(&mut self) {
         self.fresh = false;
+        self.reads.changed();
     }
 }
 
@@ -73,35 +79,56 @@ impl Launcher {
         }
     }
 
-    pub(super) fn load_servers(&mut self, home: PathBuf) {
+    /// Reads the server list of `home` in the background when it is missing, out of date or of
+    /// another instance: each server's picture is decoded and made small
+    /// (`pictures::list_picture`).
+    pub(super) fn load_servers(&mut self, home: PathBuf, cx: &mut Context<Self>) {
         if self.multiplayer.home.as_ref() != Some(&home) {
+            // The read numbers go on, so a read of the instance picked before never applies.
+            let mut reads = std::mem::take(&mut self.multiplayer.reads);
+            reads.changed();
             self.multiplayer = Multiplayer {
                 home: Some(home.clone()),
+                reads,
                 ..Multiplayer::default()
             };
         }
-        if self.multiplayer.fresh {
+        if self.multiplayer.fresh || self.multiplayer.reads.running() {
             return;
         }
-        // A list that can't be read is the game's to report: the page shows it empty.
+        // On this thread, as every other edit of the list: it reads no picture. A list that
+        // can't be read is the game's to report: the page shows it empty.
         let _ = server_list::add_official(
             &home,
             &self.links.official_server,
             &self.links.official_server_previous,
         );
-        // A few servers and their 64×64 pictures: small enough to read while drawing.
-        self.multiplayer.list = server_list::List::load(&home)
-            .servers()
-            .into_iter()
-            .map(|s| {
-                let icon = s
-                    .icon
-                    .clone()
-                    .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
-                (s, icon)
-            })
-            .collect();
-        self.multiplayer.fresh = true;
+        let read = self.multiplayer.reads.ask();
+        let task = cx.background_executor().spawn(async move {
+            server_list::List::load(&home)
+                .servers()
+                .into_iter()
+                .map(|s| {
+                    let icon = s
+                        .icon
+                        .clone()
+                        .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                    (s, icon)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let list = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.multiplayer.reads.arrived(read) {
+                    this.multiplayer.list = list;
+                    this.multiplayer.fresh = true;
+                    this.multiplayer.arrived = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn edit_servers(
@@ -129,13 +156,14 @@ impl Launcher {
         }
     }
 
-    /// How many servers the selected instance's list has.
-    pub(super) fn servers_count(&mut self) -> usize {
-        let Some(home) = self.selected_instance().map(|i| i.home.clone()) else {
-            return 0;
-        };
-        self.load_servers(home);
-        self.multiplayer.list.len()
+    /// How many servers the selected instance's list has; none until the first read of its list
+    /// has arrived.
+    pub(super) fn servers_count(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        let home = self.selected_instance()?.home.clone();
+        self.load_servers(home, cx);
+        self.multiplayer
+            .arrived
+            .then_some(self.multiplayer.list.len())
     }
 
     /// Home's Multiplayer tab, for the selected instance: its button (beside the tabs) and its
@@ -143,7 +171,7 @@ impl Launcher {
     pub(super) fn multiplayer_section(&mut self, cx: &mut Context<Self>) -> Option<(Div, Div)> {
         let t = self.theme;
         let home = self.selected_instance()?.home.clone();
-        self.load_servers(home);
+        self.load_servers(home, cx);
         let actions = div().child(tab_action("server-add", "Add server", &t).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.multiplayer.adding = !this.multiplayer.adding;

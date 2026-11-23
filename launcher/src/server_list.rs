@@ -119,14 +119,7 @@ impl List {
         self.entries
             .iter()
             .filter(|e| !hidden(e))
-            .map(|e| Server {
-                name: text(e, "name"),
-                ip: text(e, "ip"),
-                icon: Some(text(e, "icon"))
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-                    .and_then(crate::pictures::list_picture),
-            })
+            .map(server)
             .collect()
     }
 
@@ -160,15 +153,12 @@ impl List {
 
     /// Removes the `index`th shown server.
     pub fn remove(&mut self, index: usize) -> Result<Server, String> {
-        let server = self
-            .servers()
-            .into_iter()
-            .nth(index)
-            .ok_or_else(|| format!("There is no server {}.", index + 1))?;
+        // Only the removed server's picture is made, not every one's.
         let at = (0..self.entries.len())
             .filter(|&i| !hidden(&self.entries[i]))
             .nth(index)
-            .unwrap();
+            .ok_or_else(|| format!("There is no server {}.", index + 1))?;
+        let server = server(&self.entries[at]);
         self.entries.remove(at);
         Ok(server)
     }
@@ -271,6 +261,18 @@ pub fn add_official(home: &Path, address: &str, previous: &[String]) -> Result<(
         list.save(home)?;
     }
     fs::write(marker, format!("{address}\n")).map_err(|e| e.to_string())
+}
+
+/// A shown entry as a [`Server`], its picture made small.
+fn server(e: &Compound) -> Server {
+    Server {
+        name: text(e, "name"),
+        ip: text(e, "ip"),
+        icon: Some(text(e, "icon"))
+            .filter(|s| !s.is_empty())
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            .and_then(crate::pictures::list_picture),
+    }
 }
 
 /// The shown server a command names: its position from 1, its name (any case) or its address.
