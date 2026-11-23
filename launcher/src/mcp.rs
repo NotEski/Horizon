@@ -331,7 +331,10 @@ impl Session {
                 let mut result =
                     json!({ "content": [{ "type": "text", "text": text }], "isError": error });
                 // The server's console and its replies hold other people's chat and names.
-                if matches!(name, "server_log" | "server_command" | "mods_search" | "logs") {
+                if matches!(
+                    name,
+                    "server_log" | "server_command" | "mods_search" | "logs"
+                ) {
                     horizon_mcp::mark_untrusted(&mut result);
                 }
                 Ok(result)
@@ -362,14 +365,24 @@ mod tests {
 
     #[test]
     fn the_instructions_carry_the_untrusted_text_rule() {
-        assert!(server().instructions.contains(horizon_mcp::untrusted_rule!()));
+        assert!(server()
+            .instructions
+            .contains(horizon_mcp::untrusted_rule!()));
     }
 
     #[test]
     fn a_server_log_result_is_labelled_untrusted() {
-        let mut session = Session { server: None, client: None, sign_in: None, game: None };
+        let mut session = Session {
+            server: None,
+            client: None,
+            sign_in: None,
+            game: None,
+        };
         let reply = session
-            .handle("tools/call", &json!({ "name": "server_log", "arguments": {} }))
+            .handle(
+                "tools/call",
+                &json!({ "name": "server_log", "arguments": {} }),
+            )
             .unwrap();
         assert_eq!(reply["content"][1]["text"], horizon_mcp::UNTRUSTED_NOTICE);
     }

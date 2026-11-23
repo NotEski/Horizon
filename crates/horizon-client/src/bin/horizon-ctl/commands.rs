@@ -295,8 +295,18 @@ pub const DESTRUCTIVE: &[&str] = &["world-delete", "fill", "setblock"];
 /// MCP tools whose result can hold text other people wrote (chat, signs, books, names, MOTDs,
 /// log lines): the MCP server labels it untrusted data (docs/security.md).
 pub const UNTRUSTED: &[&str] = &[
-    "events", "messages", "narration", "screen", "ui", "entities", "wait-for", "logs", "servers",
-    "book", "friends", "lan",
+    "events",
+    "messages",
+    "narration",
+    "screen",
+    "ui",
+    "entities",
+    "wait-for",
+    "logs",
+    "servers",
+    "book",
+    "friends",
+    "lan",
 ];
 /// MCP tools that reach other players or the network (`openWorldHint`): only when the player asks.
 pub const OPEN_WORLD: &[&str] = &["connect", "lan", "friends", "chat", "command"];

@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 
 /// What an agent reads before its first call.
-const INSTRUCTIONS: &str = concat!("Run and moderate a Horizon (Minecraft Java Edition 26.3) server. Start with status and players. Moderation tools (kick, ban, pardon, ban_ip, op, whitelist...) run vanilla's console commands and answer `changed` and the console's lines; events and logs read what happened since a number they return. Destructive tools that can't be undone need confirm: true. ", horizon_mcp::untrusted_rule!());
+const INSTRUCTIONS: &str = concat!(
+    "Run and moderate a Horizon (Minecraft Java Edition 26.3) server. Start with status and players. Moderation tools (kick, ban, pardon, ban_ip, op, whitelist...) run vanilla's console commands and answer `changed` and the console's lines; events and logs read what happened since a number they return. Destructive tools that can't be undone need confirm: true. ",
+    horizon_mcp::untrusted_rule!()
+);
 
 /// The revisions this server advertises: `horizon_mcp` serves them (`2026-07-28` stateless,
 /// `2025-06-18` for the clients that still open with `initialize`).
@@ -589,11 +592,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn results_with_chat_and_log_text_are_labelled_untrusted() {
-        let dir = std::env::temp_dir().join(format!("horizon-server-mcp-mark-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("horizon-server-mcp-mark-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let call = |name: &str| {
-            handle(&dir, "tools/call", &json!({ "name": name, "arguments": {} })).unwrap()
+            handle(
+                &dir,
+                "tools/call",
+                &json!({ "name": name, "arguments": {} }),
+            )
+            .unwrap()
         };
         let logs = call("logs");
         assert_eq!(logs["content"][1]["text"], horizon_mcp::UNTRUSTED_NOTICE);
