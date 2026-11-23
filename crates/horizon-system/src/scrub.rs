@@ -38,11 +38,12 @@ impl Scrubber {
         self
     }
 
-    /// Hides `term` wherever it appears. Terms under 3 characters are ignored: they would
-    /// blank out ordinary words.
+    /// Hides `term` wherever it appears. A term of 1 or 2 characters (the game accepts such
+    /// player names) would blank out ordinary words, so it is hidden only as a whole word, in any
+    /// case: not inside a longer run of letters, digits and `_`, the characters of a player name.
     pub fn term(mut self, term: impl Into<String>) -> Self {
         let term = term.into();
-        if term.trim().len() >= 3 && !self.terms.contains(&term) {
+        if !term.trim().is_empty() && !self.terms.contains(&term) {
             self.terms.push(term);
             self.terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
         }
@@ -52,7 +53,11 @@ impl Scrubber {
     pub fn scrub(&self, text: &str) -> String {
         let mut out = text.to_owned();
         for term in &self.terms {
-            out = out.replace(term.as_str(), PRIVATE);
+            out = if term.trim().len() >= 3 {
+                out.replace(term.as_str(), PRIVATE)
+            } else {
+                replace_word(&out, term, PRIVATE)
+            };
         }
         out = user_folders(&out);
         out = replace_tokens(&out, email_at);
@@ -444,7 +449,18 @@ mod tests {
             .term("ab");
         assert_eq!(
             s.scrub("Saving My World; joined play.example.net:25565, ab"),
-            "Saving <private>; joined <private>:25565, ab"
+            "Saving <private>; joined <private>:25565, <private>"
         );
+    }
+
+    #[test]
+    fn a_short_term_is_hidden_only_as_a_whole_word() {
+        let s = Scrubber::bare().term("ab").term("Z");
+        assert_eq!(
+            s.scrub("about ab_c cab ab, (AB) z: Zed a_z 1ab ab1 ab"),
+            "about ab_c cab <private>, (<private>) <private>: Zed a_z 1ab ab1 <private>"
+        );
+        // Longer terms still match inside words.
+        assert_eq!(Scrubber::bare().term("abc").scrub("xabcx"), "x<private>x");
     }
 }

@@ -410,12 +410,20 @@ mod tests {
     #[test]
     fn the_players_name_is_scrubbed_from_a_crash() {
         note_player("Zed_Tester");
+        // The game accepts one- and two-character offline names.
+        note_player("Zq");
         let mut report = report();
-        report.error = "panicked at src/net.rs:1:1:\nplayer Zed_Tester not found".into();
-        report.stack = "horizon_client::net::join (Zed_Tester)\n".into();
+        report.error = "panicked at src/net.rs:1:1:\nplayer Zed_Tester not found; Zq quit".into();
+        report.stack = "horizon_client::net::join (Zed_Tester, Zq, Zqueue)\n".into();
         let json = serde_json::to_string(&crash_item(&report)).unwrap();
         assert!(!json.contains("Zed_Tester"), "{json}");
-        assert!(json.contains("player <private> not found"), "{json}");
+        assert!(!json.contains("Zq quit") && !json.contains("(Zed_Tester, Zq,"), "{json}");
+        assert!(
+            json.contains("player <private> not found; <private> quit"),
+            "{json}"
+        );
+        // A word that merely holds the short name stays.
+        assert!(json.contains("Zqueue"), "{json}");
     }
 
     #[test]
