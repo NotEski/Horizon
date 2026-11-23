@@ -315,6 +315,29 @@ fn a_sign_lets_its_editor_go_when_they_walk_away_or_leave() {
     assert!(w.opened(B), "the sign stayed A's after A left the world");
 }
 
+/// `SignBlockEntity.tick`: a dead editor whose body was removed
+/// (`LivingEntity.tickDeath`, its twentieth tick) is no player of the level
+/// (`Level.getPlayerByUUID`), so the sign lets them go though they lie beside it.
+#[test]
+#[ignore = "daily"]
+fn a_sign_lets_its_editor_go_once_their_dead_body_is_removed() {
+    let mut w = Edits::new(&[oak_sign()]);
+    w.click(A, SIGN);
+    assert!(w.opened(A));
+    w.host()
+        .hub
+        .guests
+        .update_connection(A, |guest| {
+            guest.health = 0.0;
+            guest.dead = true;
+            guest.death_time = 20;
+        })
+        .unwrap();
+    w.tick();
+    w.click(B, SIGN);
+    assert!(w.opened(B), "the sign stayed A's after A's body was removed");
+}
+
 /// `SignBlock.useItemOn`: `otherPlayerIsEditingSign` refuses a dye while
 /// somebody edits the sign, so nothing is coloured and no dye is used up.
 #[test]

@@ -465,7 +465,8 @@ impl Game<'_> {
         }
     }
     /// `SignBlockEntity.playerIsTooFarAwayToEdit`: a player who left is no
-    /// player at all (`Level.getPlayerByUUID` finds nobody).
+    /// player at all (`Level.getPlayerByUUID` finds nobody), and neither is a
+    /// dead one whose body was removed (`LivingEntity.tickDeath`).
     fn sign_editor_in_range(&self, who: u128, pos: (i32, i32, i32)) -> bool {
         let at = [pos.0, pos.1, pos.2];
         let me = self
@@ -481,7 +482,7 @@ impl Game<'_> {
             host.hub
                 .guests
                 .iter()
-                .any(|g| g.uuid == who && g.within_block_range(at, 4.0))
+                .any(|g| g.uuid == who && g.body_present() && g.within_block_range(at, 4.0))
         })
     }
     /// `SignBlock.openTextEdit` for the front side after placement.

@@ -1,0 +1,2 @@
+# A dead player's sign editor once its body is removed.
+horizon-client game::sign_edit::sign_edit_tests::a_sign_lets_its_editor_go_once_their_dead_body_is_removed lib daily resources

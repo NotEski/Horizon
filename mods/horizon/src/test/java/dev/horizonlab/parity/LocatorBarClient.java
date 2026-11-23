@@ -106,7 +106,10 @@ import net.minecraft.world.phys.Vec3;
  * {@code sounds on|off} records typed sound packets and their complete payloads;
  * {@code events on|off} records each level event: its id, block and data;
  * {@code spawns on|off} records each entity other than a player added to the
- * level, by type and position.
+ * level, by type and position. {@code say NAME TEXT} sends an unsigned chat message,
+ * {@code held NAME SLOT} a hotbar slot change, {@code sign NAME X Y Z TEXT} a sign's
+ * front text; {@code player-chat on|off} records each player chat message's sender,
+ * chat type and text.
  */
 public final class LocatorBarClient {
     private static volatile boolean tickSteps;
@@ -117,6 +120,7 @@ public final class LocatorBarClient {
     private static volatile String step = "start";
     private static volatile boolean players;
     private static volatile boolean chat;
+    private static volatile boolean playerChat;
     private static volatile boolean flatChat;
     private static volatile boolean advancements;
     private static volatile boolean listSyncs;
@@ -243,6 +247,20 @@ public final class LocatorBarClient {
                     }
                     case "close-menu" -> players.get(w[1]).send(
                         new net.minecraft.network.protocol.game.ServerboundContainerClosePacket(Integer.parseInt(w[2])));
+                    // An unsigned chat message (no chat session), as VanillaProtocolClient sends it.
+                    case "say" -> players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundChatPacket(
+                        w[2], java.time.Instant.now(), 0L, java.util.Optional.empty(),
+                        new net.minecraft.network.chat.LastSeenMessages.Update(0, new java.util.BitSet(), (byte) 0)));
+                    case "held" -> players.get(w[1]).send(
+                        new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(Integer.parseInt(w[2])));
+                    // The front text a sign editor sends when it closes: X Y Z, then the first line.
+                    case "sign" -> {
+                        String[] a = w[2].split(" ", 4);
+                        players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundSignUpdatePacket(
+                            new net.minecraft.core.BlockPos(Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2])),
+                            List.of(a[3], "", "", ""), net.minecraft.world.level.block.entity.SignTextSlot.FRONT));
+                    }
+                    case "player-chat" -> playerChat = w[1].equals("on");
                     case "menus" -> menus = w[1].equals("on");
                     case "components" -> components = w[1].equals("on");
                     case "dump" -> {
@@ -978,6 +996,9 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                             record("event " + e.getType() + " " + at.getX() + " " + at.getY() + " " + at.getZ()
                                 + " " + e.getData());
                         }
+                    } else if (playerChat && p instanceof net.minecraft.network.protocol.game.ClientboundPlayerChatPacket c) {
+                        record("player-chat " + NAMES.getOrDefault(c.sender(), "uuid?") + " "
+                            + c.chatType().chatType().getRegisteredName() + " " + c.body().content());
                     } else if (p instanceof ClientboundKeepAlivePacket k) {
                         send(new ServerboundKeepAlivePacket(k.getId()));
                     } else if (p instanceof ClientboundPingPacket k) {
