@@ -332,9 +332,7 @@ fn stage(
             let _ = std::fs::remove_dir(made);
         }
     };
-    let mut missing: Vec<&Path> = parent.ancestors().take_while(|p| !p.exists()).collect();
-    missing.reverse();
-    for next in missing {
+    for next in missing_parents(parent) {
         match std::fs::create_dir(next) {
             Ok(()) => created.push(next.to_path_buf()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && next.is_dir() => {}
@@ -385,12 +383,36 @@ fn stage(
     built
 }
 
-/// Moves the staged folder to `dir` without replacing anything that is there. On Unix a rename
-/// replaces an empty folder, so `dir` is claimed first with `create_dir` (which fails when the name
-/// is taken); the rename then only ever replaces that empty claim, and fails if anything was put in
-/// it meanwhile. Elsewhere a rename onto an existing folder already fails.
+/// The folders on the way to `parent` that do not exist yet, shallowest first. A relative path's
+/// walk ends at its first component, never at the empty path.
+fn missing_parents(parent: &Path) -> Vec<&Path> {
+    let mut missing: Vec<&Path> = parent
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+        .collect();
+    missing.reverse();
+    missing
+}
+
+/// Moves the staged folder to `dir` without replacing anything that is there. Where the system has
+/// a rename that refuses an existing name (Linux `renameat2`, macOS `renamex_np`) that is the
+/// publication. Elsewhere on Unix a rename replaces an empty folder, so `dir` is claimed first with
+/// `create_dir` (which fails when the name is taken) and the rename only replaces that claim, failing
+/// if anything was put in it meanwhile. On Windows a rename onto an existing folder already fails.
 fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match rename_no_replace(staging, dir) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(fail(e)),
+        // The file system or kernel has no such rename: the claim below does the job.
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) => {}
+        Err(e) => return Err(fail(e)),
+    }
     if cfg!(unix) {
         std::fs::create_dir(dir).map_err(fail)?;
         if let Err(e) = std::fs::rename(staging, dir) {
@@ -403,6 +425,38 @@ fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
             return Err(format!("{}: already exists", dir.display()));
         }
         std::fs::rename(staging, dir).map_err(fail)
+    }
+}
+
+/// `rename` that fails with `AlreadyExists` instead of replacing `to`, in one step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    let (from, to) = (c(from)?, c(to)?);
+    #[cfg(target_os = "linux")]
+    // SAFETY: both are valid NUL-terminated paths for the whole call.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: both are valid NUL-terminated paths for the whole call.
+    let done = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -832,6 +886,33 @@ mod tests {
         assert!(!dest.join("a.txt").exists());
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[test]
+    fn an_existing_empty_destination_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mine");
+        let error = stage(&dest, &[("a.txt".into(), "x".into())], &[], |_| {
+            std::fs::create_dir(&dest).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("mine"), "{error}");
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_relative_parents_walk_stops_before_the_empty_path() {
+        let missing = missing_parents(Path::new("zz-no-such-folder/inner"));
+        assert_eq!(
+            missing,
+            [
+                Path::new("zz-no-such-folder"),
+                Path::new("zz-no-such-folder/inner")
+            ]
+        );
+        assert!(missing_parents(Path::new("")).is_empty());
     }
 
     #[test]
