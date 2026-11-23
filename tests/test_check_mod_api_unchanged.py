@@ -292,7 +292,7 @@ class CompareTests(unittest.TestCase):
         new_hook = {"name": "can_place_item", "scope": "block_entity", "neoforge": "none"}
         old_arm = ('12 => { let receiver = super::hooks(); let p = crate::__wire_record_52(value);\n'
                    ' let answer = receiver.existing(&p); out.put_owned(answer); }\n')
-        new_arm = ('27 => { let receiver = crate::wire::guest::handler::<dyn crate::BlockEntityPart>(input.take()?)?;'
+        new_arm = ('27 => { let receiver = crate::wire::guest::handler::<dyn crate :: BlockEntityPart>(input.take()?)?;'
                    ' let p = crate::__wire_record_52(value);\n'
                    ' let answer = receiver.can_place_item(&mut p); out.put_owned(answer); }\n')
         old_name = 'crate::HookId::Existing => "existing",'

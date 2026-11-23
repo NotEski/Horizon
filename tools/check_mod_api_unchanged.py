@@ -79,7 +79,7 @@ GUEST_ARM = re.compile(r"^\d+ => \{.*?(?=^\d+ => \{|^_ =>)", re.MULTILINE | re.D
 GUEST_HOOK_ARM = re.compile(
     r"\d+ => \{ let receiver = (?:"
     r"super::hooks\(\)"
-    r"|crate::wire::guest::handler::<dyn crate::(?:Block|BlockEntity|Item|Menu|Fluid|Entity)Part>\(input\.take\(\)\?\)\?"
+    r"|crate::wire::guest::handler::<dyn crate\s*::\s*(?:Block|BlockEntity|Item|Menu|Fluid|Entity)Part>\(input\.take\(\)\?\)\?"
     r"); "
 )
 GUEST_HOOK_CALL = re.compile(r"\blet answer = receiver\.([a-zA-Z0-9_]+)\(")
