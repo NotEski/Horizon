@@ -1536,12 +1536,14 @@ impl Game<'_> {
         let mut keep = true;
         let mut changes = Vec::new();
         if apply {
-            let owner = mod_api::__private::effect_index(effect)
+            if let Some(owner) = mod_api::__private::effect_index(effect)
                 .and_then(horizon_client_core::potions::effect_by_index)
                 .and_then(|def| def.owner)
-                .unwrap_or("");
+            {
+                mod_api::__private::set_effect_owner(effect, owner);
+            }
+            let _active = mod_api::__private::scope_active_tick_effects(active_effects);
             self.native_apply_effect_tick(mod_api::__private::ApplyEffectTickCall {
-                owner,
                 effect,
                 dimension: self.dim.id(),
                 entity,
@@ -1550,7 +1552,6 @@ impl Game<'_> {
                 health,
                 max_health,
                 food,
-                effects: active_effects,
                 changes: &mut changes,
                 keep: &mut keep,
             });

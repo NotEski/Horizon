@@ -1074,6 +1074,13 @@ pub(super) fn content_root(
         |id| horizon_client_core::potions::effect(id).map(|def| def.index),
     )
     .map_err(|errors| errors.join("\n"))?;
+    for def in horizon_client_core::potions::mod_effects() {
+        if let Some(owner) = def.owner
+            && let Some(key) = mod_api::__private::effect_key_by_index(def.index)
+        {
+            mod_api::__private::set_effect_owner(key, owner);
+        }
+    }
     let behavior: serde_json::Value =
         horizon_world::json_file::read(&overlay.root.prepared().join("block-behaviours.json"))?;
     let fluids = behavior["fluids"]

@@ -23,11 +23,12 @@ pub use item::types::*;
 pub(crate) use runtime::TEST_MODS;
 pub use runtime::{Flow, ModEntry, Mods, subscribed_by};
 pub(crate) use runtime::{
-    entered, entered_owned, entered_parts, entered_with_id, install, listened, mark_mod, mod_index_on, mods,
+    entered, entered_parts, entered_with_id, install, listened, mark_mod, mod_index_on, mods,
     set_mod_enabled,
 };
 pub use world::types::*;
 #[doc(hidden)]
 pub(crate) mod built;
 
+pub(crate) use content::registry_keys::effect_owner;
 pub(crate) use runtime::{listening, receives_cancelled};

@@ -1351,7 +1351,7 @@ pub enum EffectTickChange {
 impl ApplyEffectTickEvent<'_> {
     /// Whether the holder currently has `effect` active during this tick.
     pub fn has_effect(&self, effect: EffectKey) -> bool {
-        self.effects.contains(&effect)
+        crate::content::registry_keys::active_tick_has_effect(effect)
     }
 
     /// Queue `LivingEntity.heal` on the holder.
@@ -1449,11 +1449,12 @@ mod apply_effect_tick_tests {
         let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
         let mut changes = Vec::new();
         let mut keep = true;
+        crate::content::registry_keys::set_effect_owner(present, "owner_mod");
+        let _active = crate::content::registry_keys::scope_active_tick_effects(&[present]);
         crate::testing::with_dispatch(mods, || {
             crate::dispatch_apply_effect_tick(
                 &World,
                 crate::__private::ApplyEffectTickCall {
-                    owner: "owner_mod",
                     effect: present,
                     dimension: "minecraft:overworld",
                     entity: Some(42),
@@ -1462,7 +1463,6 @@ mod apply_effect_tick_tests {
                     health: 20.0,
                     max_health: 20.0,
                     food: None,
-                    effects: &[present],
                     changes: &mut changes,
                     keep: &mut keep,
                 },
