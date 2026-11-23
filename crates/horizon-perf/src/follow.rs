@@ -56,6 +56,10 @@ impl Entry {
 pub const MAX_INFLATED: u64 = 2 * MAX_PART_INFLATED;
 /// The longest top-level field: what the writer's merge accepts, and the most that waits half-arrived.
 pub const MAX_FIELD: u64 = MAX_PART_FIELD;
+/// The most compressed bytes inflated before the fields are looked at again. Deflate expands at
+/// most about 1032 to 1, so a step adds at most about 1 MiB to what waits: a field announced
+/// past `max_field` is refused before more than that of it is buffered.
+const PUSH_STEP: usize = 1024;
 
 /// The follow reader: inflates a growing capture incrementally and yields each whole top-level field once.
 pub struct Follower {
@@ -88,16 +92,21 @@ impl Follower {
 
     /// Feeds the next bytes of the file, in any split, and returns the fields that became whole.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Entry>, Error> {
-        self.gz.push(bytes, &mut self.pending)?;
         let mut entries = Vec::new();
-        let mut at = 0;
-        while let Some((number, len)) = next_field(&self.pending[at..], self.max_field)? {
-            let entry = decode_entry(number, &self.pending[at..at + len])?;
-            at += len;
-            self.note(&entry)?;
-            entries.push(entry);
+        for step in bytes.chunks(PUSH_STEP) {
+            self.gz.push(step, &mut self.pending)?;
+            let mut at = 0;
+            while let Some((number, len)) = next_field(&self.pending[at..], self.max_field)? {
+                let entry = decode_entry(number, &self.pending[at..at + len])?;
+                at += len;
+                self.note(&entry)?;
+                entries.push(entry);
+            }
+            self.pending.drain(..at);
         }
-        self.pending.drain(..at);
+        if bytes.is_empty() {
+            self.gz.push(bytes, &mut self.pending)?;
+        }
         if self.gz.is_done() && !self.pending.is_empty() {
             return Err(Error::Corrupt("the capture ends inside a field".into()));
         }
@@ -254,4 +263,35 @@ fn varint(buf: &[u8]) -> Result<Option<(u64, usize)>, Error> {
         return Err(Error::Corrupt("a varint is longer than 10 bytes".into()));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_field_in_one_push_is_refused_before_it_is_buffered() {
+        use std::io::Write;
+        // Field 5 announcing 16 MiB, all of it present and compressed to a few KiB.
+        let len = 16u64 << 20;
+        let mut inflated = vec![5 << 3 | 2];
+        let mut n = len;
+        while n >= 0x80 {
+            inflated.push((n as u8 & 0x7f) | 0x80);
+            n >>= 7;
+        }
+        inflated.push(n as u8);
+        inflated.resize(inflated.len() + len as usize, 0);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&inflated).unwrap();
+        let file = gz.finish().unwrap();
+        let mut follower = Follower::with_limits(1 << 30, 1000);
+        assert!(follower.push(&file).is_err());
+        // At most one step of inflated bytes waited behind the header, not the field.
+        assert!(
+            follower.pending.len() < 2 << 20,
+            "{}",
+            follower.pending.len()
+        );
+    }
 }

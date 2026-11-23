@@ -17,6 +17,8 @@ pub struct GzipInflater {
     crc: Crc,
     produced: u64,
     limit: u64,
+    /// Where one inflate step writes before its bytes are counted and kept.
+    scratch: Vec<u8>,
 }
 
 impl Default for GzipInflater {
@@ -26,6 +28,7 @@ impl Default for GzipInflater {
             crc: Crc::new(),
             produced: 0,
             limit: crate::follow::MAX_INFLATED,
+            scratch: Vec::new(),
         }
     }
 }
@@ -61,19 +64,27 @@ impl GzipInflater {
                 let start = out.len();
                 let mut input = bytes;
                 let mut ended = false;
+                // One step writes into a scratch slice no longer than what the limit leaves, plus
+                // one byte to see it passed, and only then into `out`.
+                let scratch = &mut self.scratch;
+                scratch.resize(OUT_CHUNK, 0);
                 loop {
-                    out.reserve(OUT_CHUNK);
+                    let room = (self.limit - self.produced)
+                        .saturating_add(1)
+                        .min(OUT_CHUNK as u64) as usize;
                     let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
                     let status = inflater
-                        .decompress_vec(input, out, FlushDecompress::None)
+                        .decompress(input, &mut scratch[..room], FlushDecompress::None)
                         .map_err(|e| Error::Corrupt(e.to_string()))?;
-                    self.produced += inflater.total_out() - before_out;
+                    let made = (inflater.total_out() - before_out) as usize;
+                    self.produced += made as u64;
                     if self.produced > self.limit {
                         return Err(Error::Corrupt(format!(
                             "the capture inflates to more than {} MiB",
                             self.limit >> 20
                         )));
                     }
+                    out.extend_from_slice(&scratch[..made]);
                     let used = (inflater.total_in() - before_in) as usize;
                     input = &input[used..];
                     if status == Status::StreamEnd {
@@ -147,4 +158,28 @@ fn header_len(buf: &[u8]) -> Option<usize> {
         at += 2;
     }
     (buf.len() >= at).then_some(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_more_than_the_limit_is_kept_and_a_stream_ending_at_it_is_whole() {
+        use std::io::Write;
+        let gzip = |len: usize| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gz.write_all(&vec![0u8; len]).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut out = Vec::new();
+        let mut past = GzipInflater::with_limit(1000);
+        assert!(past.push(&gzip(1 << 20), &mut out).is_err());
+        assert!(out.len() <= 1000, "{}", out.len());
+        let mut out = Vec::new();
+        let mut exact = GzipInflater::with_limit(1000);
+        exact.push(&gzip(1000), &mut out).unwrap();
+        assert!(exact.is_done());
+        assert_eq!(out.len(), 1000);
+    }
 }
