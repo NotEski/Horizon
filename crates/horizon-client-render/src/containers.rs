@@ -553,10 +553,11 @@ impl BlockEntity {
         }
         if name == "minecraft:structure_block" {
             // The entity's mode is the state's (`StructureBlock.MODE`); the block's
-            // state is not known here, so a new one starts in its default, SAVE.
+            // state is not known here, so a new one starts in its default, LOAD
+            // (`StructureBlock.<init>`).
             return Some(Self::StructureBlock(Box::new(
                 crate::structure_block::StructureBlock::new(
-                    crate::structure_block::StructureMode::Save,
+                    crate::structure_block::StructureMode::Load,
                 ),
             )));
         }
@@ -1105,6 +1106,21 @@ mod tests {
         assert!(entity.fits("minecraft:end_portal"));
         // A stone block is not an end portal.
         assert!(BlockEntity::for_block("minecraft:stone").is_none());
+    }
+
+    /// `StructureBlock.<init>` defaults `MODE` to `StructureMode.LOAD`, which
+    /// `StructureBlockEntity.<init>` copies into the block entity.
+    #[test]
+    fn bare_structure_block_starts_in_load_mode() {
+        let Some(BlockEntity::StructureBlock(block)) =
+            BlockEntity::for_block("minecraft:structure_block")
+        else {
+            panic!("expected structure block entity");
+        };
+        assert_eq!(block.mode, crate::structure_block::StructureMode::Load);
+        let saved = block.save();
+        let mode = saved.iter().find(|(k, _)| *k == "mode").map(|(_, v)| v);
+        assert_eq!(mode, Some(&horizon_core::nbt::Tag::String("LOAD".into())));
     }
 }
 

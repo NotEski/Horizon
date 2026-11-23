@@ -1157,8 +1157,11 @@ pub fn mob_to_nbt(
         }
         "minecraft:villager" => {
             map.insert("VillagerData".into(), villager_data(m));
-            // A loaded villager with VillagerData is finalized.
-            map.insert("VillagerDataFinalized".into(), Tag::Byte(1));
+            let finalized = crate::mobs::villager::ext(m).is_some_and(|e| e.data_finalized);
+            map.insert(
+                "VillagerDataFinalized".into(),
+                Tag::Byte(i8::from(finalized)),
+            );
             let t = m.extra.trade.as_deref().cloned().unwrap_or_default();
             map.insert("Xp".into(), Tag::Int(t.xp));
             map.insert("LastRestock".into(), Tag::Long(t.last_restock));
