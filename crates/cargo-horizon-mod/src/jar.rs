@@ -138,8 +138,8 @@ fn use_jar_in(mod_dir: &Path, path: &Path, store: &Path) -> Result<(), String> {
         }
         listed = true;
     }
-    let staged = stage_jar(path, &jar, store)?;
     if listed {
+        let staged = stage_jar(path, &jar, store)?;
         println!(
             "Jar {} {} is already listed (staged at {})",
             jar.id(),
@@ -153,6 +153,7 @@ fn use_jar_in(mod_dir: &Path, path: &Path, store: &Path) -> Result<(), String> {
     Manifest::parse(&candidate).map_err(|e| format!(
         "{MANIFEST}: cannot append a jar entry; use [[jar]] tables rather than an inline jar array: {e}"
     ))?;
+    let staged = stage_jar(path, &jar, store)?;
     let partial = manifest_path.with_extension(format!("toml.{}.partial", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)

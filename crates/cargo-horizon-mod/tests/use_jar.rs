@@ -54,8 +54,10 @@ fn use_jar_records_exact_metadata_hash_and_order_without_copying_the_jar() {
             .unwrap();
         zip.finish().unwrap();
         let before = fs::read_to_string(&manifest).unwrap();
+        let home = root.join("home");
         let result = Command::new(binary)
             .current_dir(&project)
+            .env("HORIZON_HOME", &home)
             .arg("use-jar")
             .arg(&path)
             .output()
@@ -76,8 +78,10 @@ fn use_jar_records_exact_metadata_hash_and_order_without_copying_the_jar() {
                 jar.sha512(),
                 format!("{:x}", Sha512::digest(fs::read(&path).unwrap()))
             );
+            assert!(jar.cache_path(&home.join("jars")).is_file());
             let repeat = Command::new(binary)
                 .current_dir(&project)
+                .env("HORIZON_HOME", &home)
                 .arg("use-jar")
                 .arg(&path)
                 .output()
@@ -118,6 +122,7 @@ fn use_jar_records_exact_metadata_hash_and_order_without_copying_the_jar() {
         fs::write(&manifest, &input).unwrap();
         let result = Command::new(binary)
             .current_dir(&project)
+            .env("HORIZON_HOME", root.join("home"))
             .arg("use-jar")
             .arg(root.join(jar_name))
             .output()
