@@ -164,7 +164,7 @@ def retype(rng, seed):
     name = rng.choice(sorted(KNOWN[kind]))
     saved = KNOWN[kind][name]
     options = {}
-    for key, value in saved.items():
+    for key, value in sorted(saved.items()):  # vanilla's own key order changes run to run; the draws must not
         if key in FIXED:
             continue
         if isinstance(value, dict):

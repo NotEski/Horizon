@@ -199,6 +199,17 @@ def patch(rng, prototype):
     return out
 
 
+def stack_limit(prototype, patched):
+    """(how many of the prototype under this patch make one stack, whether vanilla takes such a stack at all): a patch
+    can lower the limit or remove it (then 1), and an item with a `max_damage` may not stack."""
+    def effective(key):
+        return patched[key] if key in patched else prototype.get(key)
+    size = effective('minecraft:max_stack_size')
+    number = re.match(r'-?\d+', str(size)) if size is not None else None
+    size = int(number[0]) if number else 1
+    return size, not (effective('minecraft:max_damage') is not None and size > 1)
+
+
 def predicate(rng, item, count, patched, prototype):
     """(kind, an item predicate for the stack): exact value, presence, absence, a sub-predicate, or the count."""
     kind = rng.choice(['exact', 'exact', 'exists', 'not', 'partial', 'count'])
@@ -234,8 +245,14 @@ def items(rng, seed):
         after = 'reload'
     # Within the prototype's stack limit, but for one stack in ten: a count vanilla refuses is a comparison too, and
     # a patch can raise the limit.
-    limit = 64 if EDGES and rng.random() < 0.1 else prototype.get('minecraft:max_stack_size', 64)
-    count = rng.choice([n for n in ([1, 2] if after == 'hopper' else [1, 1, 2, 16, 64]) if n <= limit])
+    limit, valid = stack_limit(prototype, patched)
+    if not EDGES and not valid:  # the prototype alone is a stack vanilla takes
+        patched.pop('minecraft:max_damage', None)
+        patched.pop('minecraft:max_stack_size', None)
+        limit = stack_limit(prototype, patched)[0]
+    if EDGES and rng.random() < 0.1:
+        limit = 64
+    count = rng.choice([n for n in ([1, 2] if after == 'hopper' else [1, 1, 2, 16, 64]) if n <= limit] or [1])
     a, hopper, b, c = [7, 2, 7], [7, 1, 7], [7, 0, 7], [9, 0, 7]
     stack = {'k': 'stack', 'how': route, 'at': a, 'item': name, 'count': count, 'nbt': patched, 'setup': True,
              'subject': f'build/{route}'}

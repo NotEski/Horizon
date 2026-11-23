@@ -1,5 +1,7 @@
+import json
 import random
 import unittest
+from pathlib import Path
 
 from tools import parity_fuzz as fuzz
 from tools import parity_fuzz_scenarios as families
@@ -208,6 +210,59 @@ class StackTests(unittest.TestCase):
         self.assertTrue(probe.cluster('items|with|live|x', where).endswith('|only horizon'))
 
 
+    def test_a_stack_count_stays_within_the_limit_its_patch_leaves(self):
+        from tools import parity_fuzz_data as data
+        slab = {'minecraft:max_stack_size': 64}
+        self.assertEqual(data.stack_limit(slab, {'minecraft:max_stack_size': '1'}), (1, True))
+        self.assertEqual(data.stack_limit(slab, {'minecraft:max_stack_size': None}), (1, True))
+        self.assertEqual(data.stack_limit(slab, {'minecraft:max_damage': '250'}), (64, False))
+        self.assertEqual(data.stack_limit({'minecraft:max_stack_size': 1, 'minecraft:max_damage': 250}, {}), (1, True))
+        old = dict(data.PROTOTYPES), dict(data.GAME)
+        data.PROTOTYPES.update({'minecraft:spruce_slab': slab, 'minecraft:iron_pickaxe': {
+            'minecraft:max_stack_size': 1, 'minecraft:max_damage': 250}})
+        data.GAME.update({'minecraft:max_stack_size': ['1', '16', '64'], 'minecraft:max_damage': ['250']})
+        data.EDGES = False
+        try:
+            for seed in range(400):
+                for step in data.items(random.Random(seed), seed)['steps']:
+                    if step['k'] == 'stack':
+                        limit, valid = data.stack_limit(data.PROTOTYPES.get(step['item'], {}), step['nbt'])
+                        self.assertTrue(valid and step['count'] <= limit, (seed, step))
+        finally:
+            data.EDGES = True
+            for store, kept in zip((data.PROTOTYPES, data.GAME), old):
+                store.clear()
+                store.update(kept)
+
+    def test_a_retried_shard_counts_once_in_a_merge(self):
+        import tempfile
+        from tools import parity_fuzz_probe as probe
+        found = {'scenarios': 50, 'invalid': [], 'refused': [], 'groups': [
+            {'signature': 'items|with|live|x', 'seeds': [3], 'where': [[3, '/data get', [['x', '1', '2']]]]}]}
+        with tempfile.TemporaryDirectory() as folder:
+            paths = []
+            for name in ('fuzz_probe#1.log', 'fuzz_probe#1.first-run.log', 'fuzz_probe#2.first-run.log'):
+                paths.append(Path(folder) / name)
+                paths[-1].write_text('=== found.json ===' + chr(10) + json.dumps(found) + chr(10), encoding='utf-8')
+            merged = probe.merge(paths)
+        self.assertEqual(merged['totals']['scenarios'], 100)
+        self.assertEqual(merged['groups']['items|with|live|x']['seeds'], [3, 3])
+
+    def test_retype_draws_the_same_whatever_order_vanilla_saved_the_fields_in(self):
+        from tools import parity_fuzz_scenarios as families
+        fields = {'Air': '300s', 'Fire': '-1s', 'PortalCooldown': '0', 'Motion': {'x': '0.0d'}, 'CustomName': '"a"'}
+        old = dict(families.KNOWN)
+        try:
+            made = []
+            for order in (list(fields), list(reversed(fields))):
+                families.KNOWN.update({'entity': {'pig': {key: fields[key] for key in order}}, 'block': {'barrel': {}}})
+                made.append([families.retype(random.Random(seed), seed) for seed in range(40)])
+            self.assertEqual(made[0], made[1])
+        finally:
+            families.KNOWN.clear()
+            families.KNOWN.update(old)
+
+
 class CommandTreeTests(unittest.TestCase):
     tree = {'type': 'root', 'children': {
         'kill': {'type': 'literal', 'executable': True, 'children': {
@@ -216,6 +271,27 @@ class CommandTreeTests(unittest.TestCase):
         'effect': {'type': 'literal', 'children': {'give': {'type': 'literal', 'children': {
             'targets': {'type': 'argument', 'parser': 'minecraft:entity',
                         'properties': {'type': 'players', 'amount': 'multiple'}}}}}}}}
+
+    def test_a_walk_never_reaches_command_storage(self):
+        from tools import parity_fuzz_commands as commands
+        nbt = {'type': 'argument', 'parser': 'minecraft:nbt_compound_tag', 'executable': True}
+        tree = {'type': 'root', 'children': {'data': {'type': 'literal', 'children': {'merge': {
+            'type': 'literal', 'children': {
+                'storage': {'type': 'literal', 'children': {'target': {
+                    'type': 'argument', 'parser': 'minecraft:resource_location', 'children': {'nbt': nbt}}}},
+                'entity': {'type': 'literal', 'children': {'target': {
+                    'type': 'argument', 'parser': 'minecraft:entity',
+                    'properties': {'type': 'entities', 'amount': 'single'}, 'children': {'nbt': nbt}}}}}}}}}}
+        old = dict(commands.TREE)
+        try:
+            commands.TREE.clear()
+            commands.TREE.update(tree)
+            made = [commands.command(random.Random(seed), 7) for seed in range(60)]
+            self.assertTrue(any(made))
+            self.assertFalse([m for m in made if m and 'storage' in m[0]])
+        finally:
+            commands.TREE.clear()
+            commands.TREE.update(old)
 
     def test_a_walk_names_its_own_entities_and_never_the_sender_or_a_player(self):
         from tools import parity_fuzz_commands as commands

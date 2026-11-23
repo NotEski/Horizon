@@ -7,7 +7,7 @@ stand, a pig and an item entity), names come from the prepared registries, stack
 family. A scenario runs a few such commands, compares each one's feedback and results, and then reads every fixture.
 
 Left out: roots that change the world beyond the scenario's chunk or the player (time, weather, game rules, bans,
-scores and teams, which every later scenario of the batch would see), arguments that name players, and parsers
+scores and teams, which every later scenario of the batch would see), command storage (the same), arguments that name players, and parsers
 with no generator yet (the walk gives up there and starts again).
 """
 import json
@@ -147,7 +147,9 @@ def command(rng, seed):
             return None
         node, words, literals, own = TREE['children'][root], [root], [root], False
         while True:
-            children = node.get('children') or {}
+            # Command storage outlives a scenario and is one for the whole batch: a write under a name the seed gives
+            # would reach the same seed's other shrink candidates.
+            children = {k: v for k, v in (node.get('children') or {}).items() if k != 'storage'}
             if root == 'execute' and len(words) == 1:  # the conditions run by themselves; the rest only redirects
                 children = {k: v for k, v in children.items() if k in ('if', 'unless')}
             # `own`: the command names one of the scenario's blocks or entities, so it cannot fall back on its
