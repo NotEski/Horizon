@@ -79,9 +79,10 @@ fn meshing_threads(cores: usize) -> usize {
 /// otherwise take the cores the near chunks and the frame need.
 const HELD_SAMPLE_STEP: std::time::Duration = std::time::Duration::from_millis(500);
 /// A world entry's first near load limits far work to about one thread
-/// (`Lod::limited`, [`FirstLoad`]). It counts as that only when the near terrain
-/// starts loading this soon after far terrain is made: made later (switched on,
-/// or made again after a shader pack change), the near terrain is in already.
+/// (`Lod::limited`, [`FirstLoad`]). The game arms it explicitly on world or
+/// dimension entry (`Lod::arm_first_load`), so rebuilding far terrain after a
+/// shader pack change or toggling it on in an already-loaded world does not
+/// arm it; if near loading does not start within this window, it expires.
 const FIRST_LOAD_START: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long the near terrain must stay in before the first load counts as
 /// over: it can stop and start loading again from one frame to the next.
@@ -114,13 +115,13 @@ enum FirstLoad {
 impl FirstLoad {
     fn step(self, loading: bool, now: std::time::Instant) -> Self {
         match self {
+            Self::Waiting(made) if now.saturating_duration_since(made) >= FIRST_LOAD_START => {
+                Self::Over
+            }
             Self::Waiting(_) if loading => Self::Loading {
                 since: now,
                 quiet: None,
             },
-            Self::Waiting(made) if now.saturating_duration_since(made) >= FIRST_LOAD_START => {
-                Self::Over
-            }
             Self::Loading { since, .. }
                 if now.saturating_duration_since(since) >= FIRST_LOAD_MAX =>
             {
@@ -2559,12 +2560,10 @@ impl Lod {
             small: cores <= 4,
             sample_jobs: sampling_threads(cores) * QUEUED_PER_SAMPLER,
             near_loading: false,
-            // A scheduler without threads (tests) has no world entry.
-            first_load: if workers {
-                FirstLoad::Waiting(std::time::Instant::now())
-            } else {
-                FirstLoad::Over
-            },
+            // Armed explicitly on world entry (`arm_first_load`), so rebuilds
+            // (shader pack changes, resource reloads, settings toggles) in an
+            // already-loaded world never start a new first-load hold.
+            first_load: FirstLoad::Over,
             mesh_turn: false,
             held_sample_at: std::time::Instant::now(),
             retry: FxHashMap::default(),
@@ -3346,6 +3345,13 @@ impl Lod {
         // `apply_detail` marks every tile whose columns it replaced, and their
         // neighbours. Coarser tiles do not read visited columns (stride > 16),
         // so re-meshing every tile touching the chunk was pure waste.
+    }
+    /// Arms the world-entry first-load hold (`FirstLoad::Waiting`) so far
+    /// terrain yields to the initial near load. Rebuilds in an already-loaded
+    /// world (shader pack changes, resource reloads, toggling far terrain on)
+    /// leave it unarmed.
+    pub fn arm_first_load(&mut self) {
+        self.first_load = FirstLoad::Waiting(std::time::Instant::now());
     }
     /// Whether the near terrain is still loading: far terrain then queues
     /// `SAMPLE_JOBS` at most, and on small machines holds back
@@ -6636,6 +6642,56 @@ mod tests {
         let max = FIRST_LOAD_MAX.as_millis() as u64;
         assert!(steps(&[(true, 0), (true, max - 1)]).holding());
         assert_eq!(steps(&[(true, 0), (true, max)]), FirstLoad::Over);
+    }
+    /// The two-second start deadline must expire before `Waiting -> Loading`,
+    /// regardless of which frame crosses `FIRST_LOAD_START`.
+    #[test]
+    fn waiting_deadline_expires_before_activating_on_late_loading() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let run = |states: &[(bool, u64)]| {
+            states
+                .iter()
+                .fold(FirstLoad::Waiting(t0), |state, &(loading, ms)| {
+                    state.step(loading, at(ms))
+                })
+        };
+        assert_eq!(run(&[(false, 1900), (true, 2100)]), FirstLoad::Over);
+        assert_eq!(run(&[(false, 1900), (true, 2000)]), FirstLoad::Over);
+        assert!(run(&[(false, 1900), (true, 1999)]).holding());
+    }
+    /// A rebuilt or newly-toggled `Lod` starts unarmed so near-section rebuilds
+    /// (e.g. shader pack changes) do not trigger a first-load hold; only
+    /// explicit world-entry arming activates it.
+    #[test]
+    fn unarmed_lod_does_not_hold_on_rebuild_until_armed() {
+        let mut lod = Lod::scheduler_for_test();
+        let keys = [0, 1].map(|x| TileKey { x, z: 0, level: 0 });
+        lod.small = false;
+        for key in keys {
+            lod.active.insert(key);
+            lod.ready.insert(key, TileColumns::empty());
+            lod.sync_sample(key);
+            lod.mark_mesh(key);
+        }
+        // Unarmed rebuild (shader pack change / LOD toggle): near loading does
+        // not limit far terrain, so all dirty tiles dispatch at once.
+        lod.set_near_loading(true);
+        assert!(!lod.limited());
+        lod.dispatch_meshes([0, 0]);
+        assert_eq!(lod.shared.mesh_jobs.lock().unwrap().len(), 2);
+
+        // Armed on world entry: near loading activates the one-at-a-time hold.
+        lod.shared.mesh_jobs.lock().unwrap().clear();
+        lod.outstanding_meshes = 0;
+        for key in keys {
+            lod.mark_mesh(key);
+        }
+        lod.arm_first_load();
+        lod.set_near_loading(true);
+        assert!(lod.limited());
+        lod.dispatch_meshes([0, 0]);
+        assert_eq!(lod.shared.mesh_jobs.lock().unwrap().len(), 1);
     }
     /// Through the first load a larger machine meshes one far tile at a
     /// time, the nearest first whatever its level, and none while a sample
