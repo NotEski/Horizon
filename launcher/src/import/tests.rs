@@ -436,3 +436,60 @@ fn a_mrpack_bomb_stops_at_the_limit_too() {
     assert!(!made.join("bomb").exists(), "the half-made instance goes");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The files a `.mrpack` lists count against the limit with its overrides, before any of them is
+/// downloaded: one large file listed under many paths can't get past it. The URLs are on no
+/// allowed host, so a download that was tried would fail with another error, without the network.
+#[test]
+fn a_mrpacks_listed_files_count_against_the_limit_before_any_download() {
+    let dir = scratch("mrpack-listed");
+    let made = dir.join("instances");
+    let listed = |name: &str, sizes: &[Option<u64>]| {
+        let files: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(n, size)| {
+                let mut f = serde_json::json!({
+                    "path": format!("mods/{n}.jar"),
+                    "hashes": {"sha1": "00", "sha512": "00"},
+                    "downloads": ["https://example.com/same.jar"],
+                });
+                if let Some(size) = size {
+                    f["fileSize"] = (*size).into();
+                }
+                f
+            })
+            .collect();
+        serde_json::json!({"name": name, "files": files, "dependencies": {"fabric-loader": "0.16"}})
+            .to_string()
+    };
+    let import = |name: &str, index: String, overrides: &[(&str, &[u8])]| {
+        let pack = dir.join(format!("{name}.mrpack"));
+        let mut entries: Vec<(&str, &[u8])> = vec![("modrinth.index.json", index.as_bytes())];
+        entries.extend_from_slice(overrides);
+        zip_file(&pack, &entries);
+        let refused = import_any(&pack, NONE, &maker(&made), true, 16 << 10).unwrap_err();
+        assert!(
+            !made.join(name).exists(),
+            "{name}: the half-made instance goes"
+        );
+        refused
+    };
+    // Two listed files of 10 KiB: 20 KiB, past the 16 KiB limit.
+    let two = import("two", listed("two", &[Some(10 << 10), Some(10 << 10)]), &[]);
+    assert!(two.contains("more than 16 KiB"), "{two}");
+    // A file without its size counts as the most one download takes.
+    let unsized_file = import("unsized", listed("unsized", &[None]), &[]);
+    assert!(unsized_file.contains("more than 16 KiB"), "{unsized_file}");
+    // 10 KiB listed and 8 KiB of overrides: together past the limit.
+    let both = import(
+        "both",
+        listed("both", &[Some(10 << 10)]),
+        &[("overrides/config/a.toml", &[1u8; 8 << 10])],
+    );
+    assert!(both.contains("more than 16 KiB"), "{both}");
+    // Within the limit, the download is tried (and refused for its host).
+    let fits = import("fits", listed("fits", &[Some(4 << 10), Some(4 << 10)]), &[]);
+    assert!(fits.contains("example.com"), "{fits}");
+    fs::remove_dir_all(&dir).unwrap();
+}

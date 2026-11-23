@@ -225,6 +225,10 @@ fn import_any(
         true => Some(read_index(&mut zip)?),
         false => None,
     };
+    // The files a pack lists count against the limit too, before anything is made or downloaded.
+    if index.as_ref().map_or(0, listed_size) > limit {
+        return Err(too_large(&name_of(file), limit));
+    }
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -250,6 +254,30 @@ fn import_any(
         return Err(e);
     }
     Ok(instance)
+}
+
+/// What the files a `.mrpack`'s index lists download to, all together, skipping the ones a client
+/// doesn't take ([`fill`] skips them too). Each download is held to the size the index gives it, and
+/// a file without a size (the format requires one) counts as the most one download takes.
+fn listed_size(index: &serde_json::Value) -> u64 {
+    index["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["env"]["client"] != "unsupported")
+        .map(|f| match f["fileSize"].as_u64() {
+            Some(size) if size > 0 => size,
+            _ => download::MAX,
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// The refusal of an import that would take more than `limit`.
+fn too_large(file: &str, limit: u64) -> String {
+    crate::i18n::trf(
+        "{file} unpacks to more than {limit}: it isn't imported.",
+        &[("file", file), ("limit", &size_text(limit))],
+    )
 }
 
 /// `limit` as people read it: GiB from 1 GiB up, else KiB.
@@ -280,7 +308,9 @@ fn fill(
                 .is_some_and(|name| name.starts_with(OVERRIDES[1]))
         });
     }
-    let mut total = 0u64;
+    // What the listed files will take is spoken for first, so overrides and downloads together
+    // stay within `limit`.
+    let mut total = index.map_or(0, listed_size);
     for (done, i) in order.into_iter().enumerate() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -302,10 +332,7 @@ fn fill(
             .map_err(|e| format!("{}: {e}", to.display()))?;
         total = total.saturating_add(written);
         if written > room {
-            return Err(crate::i18n::trf(
-                "{file} unpacks to more than {limit}: it isn't imported.",
-                &[("file", &name_of(&to)), ("limit", &size_text(limit))],
-            ));
+            return Err(too_large(&name_of(&to), limit));
         }
         progress(
             &format!("Copying {relative}"),

@@ -8,7 +8,7 @@
 //! takes the current one from `launcher/links.json`.
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Horizon's official survival server (SMP), from `horizon_addresses`. The launcher's server list
 /// offers the same entry (`launcher/src/server_list.rs`) until links.json names another; the
@@ -60,8 +60,9 @@ pub fn split_address(address: &str) -> Option<(String, u16)> {
     }
 }
 
-/// Asks `address` for its status within `timeout` (to connect, and again for each read and
-/// write), and returns its player count.
+/// Asks `address` for its status within `timeout`, the whole exchange together (connecting, the
+/// request and every read of the answer), and returns its player count. A server that sends its
+/// answer a byte at a time can't keep the call longer.
 pub fn players(address: &str, timeout: Duration) -> Result<Players, String> {
     let (host, port) = split_address(address).ok_or("not a server address")?;
     players_at(address, (&host, port), timeout)
@@ -80,16 +81,36 @@ pub fn players_at(
         .map_err(|e| e.to_string())?
         .next()
         .ok_or("the name has no address")?;
+    let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let left = left(deadline).map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .set_write_timeout(Some(left))
+        .and_then(|()| stream.write_all(&request(&host, port)))
         .map_err(|e| e.to_string())?;
-    stream
-        .write_all(&request(&host, port))
-        .map_err(|e| e.to_string())?;
-    let json = read_answer(&mut stream)?;
+    let json = read_answer(&mut DeadlineReader { stream, deadline })?;
     parse_players(&json)
+}
+
+/// The time left until `deadline`, or a timeout error once it has passed.
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time"))
+}
+
+/// A stream whose every read waits at most until `deadline`, not a fresh timeout per read.
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(left(self.deadline)?))?;
+        self.stream.read(buf)
+    }
 }
 
 /// The handshake (next state: status) and the status request, each framed with its length.
@@ -255,6 +276,41 @@ mod tests {
             parse_players(r#"{"players":{"online":3}}"#).unwrap(),
             Players { online: 3, max: 0 }
         );
+    }
+
+    /// A server that announces an answer and then sends it a byte at a time, each within the
+    /// read timeout: the call gives up at its deadline, long before the answer is complete.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trickling_answer_stops_at_the_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const LENGTH: usize = 100;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut length = Vec::new();
+            write_varint(&mut length, LENGTH as i32);
+            socket.write_all(&length).unwrap();
+            for _ in 0..LENGTH {
+                std::thread::sleep(Duration::from_millis(20));
+                if socket.write_all(&[0]).is_err() {
+                    return;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let answer = players(&format!("127.0.0.1:{port}"), Duration::from_millis(200));
+        let sent_by_then = sent.load(Ordering::SeqCst);
+        assert!(answer.is_err());
+        assert!(
+            sent_by_then < LENGTH / 2,
+            "the call waited for {sent_by_then} of {LENGTH} bytes"
+        );
+        server.join().unwrap();
     }
 
     #[test]
