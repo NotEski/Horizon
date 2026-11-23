@@ -22,6 +22,8 @@ pub(super) struct Multiplayer {
     /// to do while drawing.
     reads: modpacks_page::PackReads,
     pub(super) adding: bool,
+    /// The row whose Remove waits for its confirmation, by its place in `list`. Any change to
+    /// the list drops it (`stale`).
     pub(super) confirm_remove: Option<usize>,
     pub(super) error: Option<String>,
     /// What each address answered to the status ping, asked once per list.
@@ -40,7 +42,14 @@ impl Multiplayer {
     /// Read again on the next frame: the game may have changed its list.
     pub(super) fn stale(&mut self) {
         self.fresh = false;
+        self.confirm_remove = None;
         self.reads.changed();
+    }
+
+    /// Whether the rows show the file as it is: after a change, until the new read arrives,
+    /// their places may name other servers, so they offer no Remove.
+    pub(super) fn current(&self) -> bool {
+        self.fresh
     }
 }
 
@@ -131,24 +140,36 @@ impl Launcher {
         .detach();
     }
 
+    /// Edits the list as the file holds it now, and saves it when `edit` says it changed. Reads
+    /// no picture.
     pub(super) fn edit_servers(
         &mut self,
-        edit: impl FnOnce(&mut server_list::List) -> Result<(), String>,
+        edit: impl FnOnce(&mut server_list::List) -> Result<bool, String>,
     ) {
         let Some(home) = self.multiplayer.home.clone() else {
             return;
         };
         let mut list = server_list::List::load(&home);
-        self.multiplayer.error = edit(&mut list).and_then(|()| list.save(&home)).err();
-        self.multiplayer.confirm_remove = None;
+        self.multiplayer.error = edit(&mut list)
+            .and_then(|changed| match changed {
+                true => list.save(&home),
+                false => Ok(()),
+            })
+            .err();
         self.multiplayer.stale();
+    }
+
+    /// The confirmed Remove of the server a row showed at `index`: removed from the file as it
+    /// is now only when it is still there (`List::remove_confirmed`).
+    pub(super) fn remove_server(&mut self, index: usize, server: &Server) {
+        self.edit_servers(|list| Ok(list.remove_confirmed(index, &server.name, &server.ip)));
     }
 
     /// Enter in the address field, or Add.
     pub(super) fn add_server(&mut self) {
         let name = self.servers.value(Field::ServerName).to_string();
         let address = self.servers.value(Field::ServerAddress).to_string();
-        self.edit_servers(|list| list.add(&name, &address));
+        self.edit_servers(|list| list.add(&name, &address).map(|()| true));
         if self.multiplayer.error.is_none() {
             self.servers.text(Field::ServerName).set(String::new());
             self.servers.text(Field::ServerAddress).set(String::new());
@@ -238,7 +259,9 @@ impl Launcher {
             None => picture.child(blocks::icon("server", 22., t.muted)),
         };
         let mut actions = div().flex().items_center().gap(px(6.));
-        if self.multiplayer.confirm_remove == Some(i) {
+        let current = self.multiplayer.current();
+        if current && self.multiplayer.confirm_remove == Some(i) {
+            let gone = server.clone();
             actions = actions
                 .child(
                     text(theme::CAPTION)
@@ -266,7 +289,7 @@ impl Launcher {
                     )
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.edit_servers(|list| list.remove(i).map(|_| ()));
+                            this.remove_server(i, &gone);
                             cx.notify();
                         },
                     )),
@@ -281,6 +304,19 @@ impl Launcher {
                 &t,
             );
             let join = if busy { disabled(join) } else { join };
+            let delete = button(
+                SharedString::from(format!("server-delete-{i}")),
+                "Remove",
+                Kind::Ghost,
+                &t,
+            );
+            let delete = match current {
+                true => delete.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.multiplayer.confirm_remove = Some(i);
+                    cx.notify();
+                })),
+                false => disabled(delete),
+            };
             actions = actions
                 .child(
                     join.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -288,20 +324,7 @@ impl Launcher {
                         cx.notify();
                     })),
                 )
-                .child(
-                    button(
-                        SharedString::from(format!("server-delete-{i}")),
-                        "Remove",
-                        Kind::Ghost,
-                        &t,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.multiplayer.confirm_remove = Some(i);
-                            cx.notify();
-                        },
-                    )),
-                );
+                .child(delete);
         }
         plate(&t)
             .flex()

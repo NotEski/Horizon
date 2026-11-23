@@ -148,6 +148,20 @@ fn adding_and_removing_keeps_every_other_field_and_the_hidden_servers() {
 }
 
 #[test]
+fn a_confirmed_removal_never_removes_another_server() {
+    let mut list = List {
+        entries: vec![entry("A", "a.example"), entry("C", "c.example")],
+    };
+    // The row showed B second; B was removed since, and C is second now.
+    assert!(!list.remove_confirmed(1, "B", "b.example"));
+    let names = |l: &List| l.servers().into_iter().map(|s| s.name).collect::<Vec<_>>();
+    assert_eq!(names(&list), ["A", "C"]);
+    // C, confirmed third before a server above it went, is still removed.
+    assert!(list.remove_confirmed(2, "C", "c.example"));
+    assert_eq!(names(&list), ["A"]);
+}
+
+#[test]
 fn a_server_without_a_name_gets_the_games_default() {
     let home = scratch("default");
     let mut list = List::load(home.as_path());

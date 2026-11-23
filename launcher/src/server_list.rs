@@ -163,6 +163,23 @@ impl List {
         Ok(server)
     }
 
+    /// Removes the shown server named `name` at `ip`, the one a row showed at `index` when the
+    /// player confirmed. The list may have changed since that row was drawn (the game saved,
+    /// another removal), so the server is found by what it is, its position only choosing
+    /// between equal entries. Whether it was there: when it is gone nothing is removed, so a
+    /// row read before a change never removes another server. Makes no picture.
+    pub fn remove_confirmed(&mut self, index: usize, name: &str, ip: &str) -> bool {
+        let at = (0..self.entries.len())
+            .filter(|&i| !hidden(&self.entries[i]))
+            .enumerate()
+            .filter(|&(_, i)| {
+                text(&self.entries[i], "name") == name && text(&self.entries[i], "ip") == ip
+            })
+            .min_by_key(|&(shown, _)| shown.abs_diff(index))
+            .map(|(_, i)| i);
+        at.map(|i| self.entries.remove(i)).is_some()
+    }
+
     /// The list as a servers.dat holding only the shown entries, each with all its fields: what
     /// an export shares, without the addresses the player typed in Direct Connection.
     pub fn shown_file(&self) -> Result<Vec<u8>, String> {

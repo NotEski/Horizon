@@ -361,7 +361,9 @@ impl Launcher {
         let t = self.theme;
         let key = SharedString::from(format!("server-{i}"));
         let hovered = self.list_hover.as_ref() == Some(&key);
-        let confirming = self.multiplayer.confirm_remove == Some(i);
+        // After a change, until the list is read again, a row's place may name another server.
+        let current = self.multiplayer.current();
+        let confirming = current && self.multiplayer.confirm_remove == Some(i);
         let hover = self.list_hover_listener(key.clone(), cx);
         let ip = server.ip.clone();
         // The mockup's dot and "address · 3 of 10", or "Offline" with Join off.
@@ -418,14 +420,15 @@ impl Launcher {
                     "Wait for the game to finish starting or installing"
                 })))
         };
-        let remove = (hovered || confirming).then(|| {
+        let gone = server.clone();
+        let remove = (current && (hovered || confirming)).then(|| {
             if confirming {
                 danger_button(
                     SharedString::from(format!("{key}-remove")),
                     tr("Click again to remove").into(),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.edit_servers(|list| list.remove(i).map(|_| ()));
+                    this.remove_server(i, &gone);
                     cx.notify();
                 }))
                 .into_any_element()
