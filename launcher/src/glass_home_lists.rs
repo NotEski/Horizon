@@ -75,7 +75,7 @@ impl Launcher {
             );
         }
         // Pictures line up: a world without one gets a plain tile when another has one.
-        let pictures = list.iter().any(|w| w.icon.is_some());
+        let pictures = list.iter().any(|w| self.worlds.icons.contains_key(&w.path));
         // A long saves folder: only the rows near the view are built (`cull`). The world being
         // worked on and the one whose ⋯ menu is open stay built, wherever the page is scrolled.
         let kept: Vec<bool> = list
@@ -139,7 +139,11 @@ impl Launcher {
             }));
         if pictures {
             row = row.child(picture(
-                w.icon.clone().map(gpui::ImageSource::from),
+                self.worlds
+                    .icons
+                    .get(&w.path)
+                    .cloned()
+                    .map(gpui::ImageSource::from),
                 "earth",
             ));
         }

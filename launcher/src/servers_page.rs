@@ -150,6 +150,9 @@ pub(super) struct Create {
     /// The glass dialog's line under each world: its name and "Horizon · mode · size", read
     /// once when the dialog opens.
     details: HashMap<PathBuf, (String, String)>,
+    /// The glass dialog's world pictures by folder, made small when it opens
+    /// (`worlds_page::icons`).
+    icons: HashMap<PathBuf, std::sync::Arc<gpui::Image>>,
     mode: &'static str,
     difficulty: &'static str,
     max_players: u32,
@@ -940,6 +943,11 @@ impl Launcher {
         } else {
             Default::default()
         };
+        let icons = if glass {
+            worlds_page::icons(worlds.iter().map(|(_, path)| path.as_path()))
+        } else {
+            Default::default()
+        };
         self.servers.problem = None;
         self.servers.create_scroll = Scrollbar::default();
         self.servers.create = Some(Create {
@@ -955,6 +963,7 @@ impl Launcher {
             eula_missing: false,
             friends,
             details,
+            icons,
         });
     }
 

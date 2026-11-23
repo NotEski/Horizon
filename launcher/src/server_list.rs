@@ -25,7 +25,8 @@ const OFFICIAL_MARKER: &str = "horizon_official_server.txt";
 pub struct Server {
     pub name: String,
     pub ip: String,
-    /// The server's picture, as the game last saw it (PNG).
+    /// The server's picture, as the game last saw it, as PNG made small
+    /// ([`crate::pictures::list_picture`]).
     pub icon: Option<Vec<u8>>,
 }
 
@@ -123,9 +124,18 @@ impl List {
                 ip: text(e, "ip"),
                 icon: Some(text(e, "icon"))
                     .filter(|s| !s.is_empty())
-                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()),
+                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+                    .and_then(crate::pictures::list_picture),
             })
             .collect()
+    }
+
+    /// Whether a shown server has `address`; without making the pictures [`List::servers`] makes.
+    fn lists(&self, address: &str) -> bool {
+        self.entries
+            .iter()
+            .filter(|e| !hidden(e))
+            .any(|e| same_address(&text(e, "ip"), address))
     }
 
     /// Adds a server at the end of the shown ones, as the game's Add Server does.
@@ -199,7 +209,7 @@ impl List {
                     .iter()
                     .any(|p| !p.trim().is_empty() && same_address(ip, p))
         };
-        let mut shown = self.servers().iter().any(|s| same_address(&s.ip, address));
+        let mut shown = self.lists(address);
         let mut changed = false;
         self.entries.retain_mut(|e| {
             if !old(&text(e, "ip")) {
@@ -253,7 +263,7 @@ pub fn add_official(home: &Path, address: &str, previous: &[String]) -> Result<(
     }
     let mut list = List::read(home).ok_or("The server list can't be read.")?;
     let mut changed = list.move_official(address, previous);
-    if offered.is_none() && !list.servers().iter().any(|s| same_address(&s.ip, address)) {
+    if offered.is_none() && !list.lists(address) {
         list.entries.insert(0, entry(OFFICIAL_NAME, address));
         changed = true;
     }

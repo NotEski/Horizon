@@ -44,7 +44,7 @@ pub struct Pack {
     pub title: String,
     /// `pack.mcmeta`'s description as plain text; a shader pack's format.
     pub description: String,
-    /// `pack.png`, a resource pack's picture.
+    /// `pack.png`, a resource pack's picture, as PNG made small ([`crate::pictures::list_picture`]).
     pub icon: Option<Vec<u8>>,
     pub enabled: bool,
     /// Why the game can't run it: a Horizon shader pack made for another shader API.
@@ -196,7 +196,7 @@ fn read(path: &Path, kind: Kind, on: &[String]) -> Option<Pack> {
             (
                 file.clone(),
                 plain(&meta["pack"]["description"]),
-                entry(path, "pack.png"),
+                entry(path, "pack.png").and_then(crate::pictures::list_picture),
             )
         }
         Kind::Shader if path.join(SHADER_MANIFEST).is_file() || ext(SHADER_PACKAGE) => {
