@@ -1640,7 +1640,11 @@ impl Game<'_> {
     /// player's stacks drop where it is: its inventory was dropped or kept at its death,
     /// and nothing comes back into it through a menu.
     pub(super) fn lan_place_back(&mut self, gi: usize, stacks: Vec<ItemStack>) {
-        if self.lan.as_ref().is_some_and(|host| host.hub.guests[gi].dead) {
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.guests[gi].dead)
+        {
             self.drop_guest_items(gi, stacks);
             return;
         }

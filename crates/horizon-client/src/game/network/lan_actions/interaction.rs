@@ -39,7 +39,10 @@ impl Game<'_> {
             return;
         };
         let conn = host.hub.guests[gi].conn;
-        let stacks = host.hub.guests.update(gi, |g| g.take_inventory_menu_items());
+        let stacks = host
+            .hub
+            .guests
+            .update(gi, |g| g.take_inventory_menu_items());
         if let Some(menus) = host.menus.get_mut(&conn) {
             *menus.crafting.inventory = None;
         }

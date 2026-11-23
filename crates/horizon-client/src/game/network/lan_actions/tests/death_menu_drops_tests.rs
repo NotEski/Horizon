@@ -65,7 +65,12 @@ fn held(game: &Game<'_>) -> BTreeMap<String, u32> {
 fn ground(game: &Game<'_>, since: usize) -> BTreeMap<String, u32> {
     for e in game.dropped.iter().skip(since) {
         let (dx, dz) = (e.position.x - AT[0], e.position.z - AT[2]);
-        assert!(dx.hypot(dz) < 1.0, "{} left from {:?}", e.stack.item, e.position);
+        assert!(
+            dx.hypot(dz) < 1.0,
+            "{} left from {:?}",
+            e.stack.item,
+            e.position
+        );
     }
     tally(game.dropped.iter().skip(since).map(|e| &e.stack))
 }
@@ -145,13 +150,21 @@ fn a_dead_players_table_and_station_inputs_drop_where_it_died() {
                 None,
                 vec![("oak_planks", 1), ("stick", 2)],
             ),
-            ("stonecutter", Some(StationKind::Stonecutter), vec![("stone", 3)]),
+            (
+                "stonecutter",
+                Some(StationKind::Stonecutter),
+                vec![("stone", 3)],
+            ),
             (
                 "anvil",
                 Some(StationKind::Anvil),
                 vec![("iron_sword", 1), ("iron_ingot", 2)],
             ),
-            ("grindstone", Some(StationKind::Grindstone), vec![("iron_sword", 1)]),
+            (
+                "grindstone",
+                Some(StationKind::Grindstone),
+                vec![("iron_sword", 1)],
+            ),
             (
                 "loom",
                 Some(StationKind::Loom),
