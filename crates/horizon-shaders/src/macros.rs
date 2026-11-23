@@ -253,9 +253,15 @@ impl Macros {
 
     /// Whether upcoming source lines continue a call, including one whose expanded name
     /// ends `text` and whose opening parenthesis is on the next nonempty line.
-    pub(crate) fn unfinished_call(&self, text: &str, upcoming: &[&str]) -> bool {
-        let budget = Budget::new(MAX_LINE_TOKENS);
-        let (tokens, unfinished) = self.expand_tokens(expansion_tokens(text), &budget);
+    /// Its expansion is charged to `budget`, which the caller checks (`false` once over).
+    pub(crate) fn unfinished_call(&self, text: &str, upcoming: &[&str], budget: &Budget) -> bool {
+        let Some(start) = expansion_tokens_within(text, budget) else {
+            return false;
+        };
+        let (tokens, unfinished) = self.expand_tokens(start, budget);
+        if budget.over() {
+            return false;
+        }
         unfinished
             || (tokens.iter().rfind(|t| !t.blank()).is_some_and(|t| {
                 self.0.get_key_value(&t.text).is_some_and(|(name, m)| {
@@ -305,10 +311,9 @@ impl Macros {
             let mut hidden = tokens[i].hidden.clone();
             let (mut body, next) = match &m.params {
                 None => {
-                    let body = expansion_tokens(&m.body);
-                    if !budget.spend(body.len()) {
+                    let Some(body) = expansion_tokens_within(&m.body, budget) else {
                         break;
-                    }
+                    };
                     (body, i + 1)
                 }
                 Some(params) => {
@@ -394,25 +399,25 @@ impl Macros {
                             }
                             out.push(ExpansionToken::new(""));
                         } else {
-                            if !budget.spend(arg.len()) {
+                            if !budget.spend(weight_of(arg)) {
                                 return None;
                             }
                             out.extend_from_slice(arg);
                         }
                     } else {
                         // The copy to expand, then its expansion, are charged before they exist.
-                        if !budget.spend(arg.len()) {
+                        if !budget.spend(weight_of(arg)) {
                             return None;
                         }
                         let (expanded, _) = self.expand_tokens(arg.to_vec(), budget);
-                        if budget.over() || !budget.spend(expanded.len()) {
+                        if budget.over() || !budget.spend(weight_of(&expanded)) {
                             return None;
                         }
                         out.extend(expanded);
                     }
                 }
                 None => {
-                    if !budget.spend(1) {
+                    if !budget.spend(text_weight(token)) {
                         return None;
                     }
                     out.push(ExpansionToken::new(token));
@@ -436,6 +441,11 @@ impl Macros {
                     if left.text.is_empty() {
                         left = token;
                     } else if !token.text.is_empty() {
+                        // The joined text is charged before it is built: pasting can double a
+                        // token's length with every level and still be one token.
+                        if !budget.spend(text_weight_of_len(left.text.len() + token.text.len())) {
+                            return None;
+                        }
                         left.text.push_str(&token.text);
                         left.hidden.retain(|h| token.hidden.contains(h));
                     }
@@ -453,25 +463,47 @@ impl Macros {
         // `colors2_colorspaces_ ## a ## _to_ ## b ##(x)`) stays the tokens it is made of, as
         // GL drivers' preprocessors leave it: the name before the `(` is then rescanned and can
         // call a macro.
-        Some(
-            joined
-                .into_iter()
-                .flat_map(|token| {
-                    let parts = lex(&token.text);
-                    if parts.len() < 2 {
-                        return vec![token];
-                    }
-                    parts
-                        .into_iter()
-                        .map(|text| ExpansionToken {
-                            text: text.into(),
-                            hidden: token.hidden.clone(),
-                        })
-                        .collect()
-                })
-                .collect(),
-        )
+        let mut split = Vec::with_capacity(joined.len());
+        for token in joined {
+            let parts = lex(&token.text);
+            if parts.len() < 2 {
+                split.push(token);
+                continue;
+            }
+            // The parts are new strings.
+            if !budget.spend(parts.iter().map(|p| text_weight(p)).sum()) {
+                return None;
+            }
+            split.extend(parts.into_iter().map(|text| ExpansionToken {
+                text: text.into(),
+                hidden: token.hidden.clone(),
+            }));
+        }
+        Some(split)
     }
+}
+
+/// What one token spends: 1, and one more for each 32 bytes of text it owns, so that long
+/// strings (a pasted name that doubles per level) run the budget out as tokens do.
+fn text_weight(text: &str) -> usize {
+    text_weight_of_len(text.len())
+}
+
+fn text_weight_of_len(len: usize) -> usize {
+    1 + len / 32
+}
+
+fn weight_of(tokens: &[ExpansionToken]) -> usize {
+    tokens.iter().map(|t| text_weight(&t.text)).sum()
+}
+
+/// `text` as tokens, charged before the strings are made; `None` when `budget` is over.
+fn expansion_tokens_within<'a>(text: &'a str, budget: &Budget) -> Option<Vec<ExpansionToken<'a>>> {
+    let lexed = lex(text);
+    if !budget.spend(lexed.iter().map(|t| text_weight(t)).sum()) {
+        return None;
+    }
+    Some(lexed.into_iter().map(ExpansionToken::new).collect())
 }
 
 /// Most tokens the replacements of one line may add; a line of real code expands to a few
@@ -819,5 +851,31 @@ mod tests {
             .unwrap();
         assert!(over);
         assert_eq!(shallow, (false, "1".to_owned()));
+    }
+
+    /// Pasting keeps one token per level but doubles its text: the bytes are charged too.
+    #[test]
+    fn pasting_that_doubles_a_name_stops_at_the_budget() {
+        let mut m = Macros::standard();
+        m.define_function("D", vec!["x".into()], "x ## x");
+        // The argument beside `##` stays unexpanded, so `E` expands it first and hands `D` the result.
+        m.define_function("E", vec!["x".into()], "D(x)");
+        let depth = 40;
+        let call = format!("{}a{}", "E(".repeat(depth), ")".repeat(depth));
+        let budget = Budget::new(MAX_LINE_TOKENS);
+        let out = m.expand_within(&call, &budget);
+        assert!(budget.over());
+        assert_eq!(out, call);
+    }
+
+    /// A long object-like body is charged by its bytes, before it is copied.
+    #[test]
+    fn a_long_object_like_body_is_charged_by_its_bytes() {
+        let mut m = Macros::standard();
+        m.define("BIG", "x".repeat(1 << 20));
+        let budget = Budget::new(MAX_LINE_TOKENS);
+        let out = m.expand_within("BIG BIG BIG BIG", &budget);
+        assert!(budget.over());
+        assert!(out.len() < 3 << 20, "{} bytes", out.len());
     }
 }

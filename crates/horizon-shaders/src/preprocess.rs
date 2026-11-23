@@ -153,11 +153,24 @@ impl Run<'_> {
             n += 1;
             // A macro call's arguments may span lines: they join the line the call starts on.
             if !line.trim_start().starts_with('#') && self.conditionals.active() {
+                let probe_origin = Origin {
+                    file,
+                    line: first as u32 + 1,
+                };
                 while n < lines.len()
                     && n - first < MAX_CALL_LINES
                     && !lines[n].trim_start().starts_with('#')
-                    && self.macros.unfinished_call(&line, &lines[n..])
                 {
+                    // The probe expands the line so far: it spends the stage budget too.
+                    let allowed = self.tokens_left.min(MAX_LINE_TOKENS);
+                    let budget = Budget::new(allowed);
+                    let unfinished = self.macros.unfinished_call(&line, &lines[n..], &budget);
+                    if self.charge(&budget, allowed, probe_origin) {
+                        return;
+                    }
+                    if !unfinished {
+                        break;
+                    }
                     line.push(' ');
                     line.push_str(lines[n]);
                     n += 1;
@@ -646,5 +659,19 @@ mod tests {
         let p = run(&[("program/final.fsh", &src)]);
         assert_eq!(p.diagnostics.len(), 1, "{:?}", p.diagnostics);
         assert!(p.diagnostics[0].message.contains("lines"));
+    }
+
+    #[test]
+    fn a_continuation_probe_spends_the_stage_budget() {
+        // Each call opens `F(` after a 30,001-token expansion and never closes it: the probe
+        // expands the growing line up to 64 times, 1.9 million tokens a call.
+        let mut src = format!("#define SUM ({}1)\n#define F(x) x\n", "1+".repeat(15_000));
+        for _ in 0..12 {
+            src += "SUM F(\n";
+            src += &"\n".repeat(64);
+        }
+        let p = run(&[("program/final.fsh", &src)]);
+        assert_eq!(p.diagnostics.len(), 1, "{:?}", p.diagnostics.first());
+        assert!(p.diagnostics[0].message.contains("macro expansion"));
     }
 }
