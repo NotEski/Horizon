@@ -494,8 +494,14 @@ impl ApplicationHandler for App {
         }
     }
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        if let App::Ready(game) = self {
-            game.exiting(event_loop);
+        match self {
+            App::Ready(game) => game.exiting(event_loop),
+            // The player closed the loading window: a start that tried the Graphics API
+            // setting again has learnt nothing (`gfx::api_hold`).
+            App::Loading(loading) if loading.error.is_none() => {
+                horizon_client::gfx::safe_start::closed_early();
+            }
+            App::Loading(_) => {}
         }
     }
 }

@@ -398,14 +398,16 @@ pub fn launcher_crash(
         return Ok(None);
     };
     let held = hold.held;
-    if api != held {
+    // The held API itself crashed and nothing is left: only the failed APIs are recorded.
+    let rewrite = api != held && held != crashed;
+    if rewrite {
         hold.wrote = Some(held);
     }
-    let switched = api != held || before.runs(api) != held;
+    let switched = held != crashed && (api != held || before.runs(api) != held);
     if state != before {
         write(home, &state).map_err(|e| format!("{}: {e}", home.join(FILE).display()))?;
     }
-    if api != held {
+    if rewrite {
         atomic_write(&path, &with_api(&text, held))
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -447,7 +449,15 @@ pub fn game_start(dir: &Path, build: Option<&str>, os: &str, hung: Option<Api>) 
         .and_then(Api::from_name)
         .filter(|held| *held != Api::Auto);
     if let (Some(held), None) = (earlier, &state.hold) {
-        state.hold = Some(Hold::new(held, Source::Watchdog, api));
+        // Those builds stepped down from Vulkan to DirectX 12 (OpenGL off Windows), then to
+        // OpenGL: what hung before the held API has failed.
+        let mut hold = Hold::new(held, Source::Watchdog, api);
+        hold.failed = match (held, os) {
+            (Api::OpenGl, "windows") if api == Api::Dx12 => vec![Api::Dx12],
+            (Api::OpenGl, "windows") => vec![Api::Vulkan, Api::Dx12],
+            _ => vec![Api::Vulkan],
+        };
+        state.hold = Some(hold);
     }
     if os == "windows" && !state.migrated {
         state.migrated = true;
@@ -507,12 +517,18 @@ pub fn game_start(dir: &Path, build: Option<&str>, os: &str, hung: Option<Api>) 
             _ => {}
         }
     }
-    if state != before && write(dir, &state).is_err() {
-        // Nothing was settled: the settings stay as they are, and so does this start.
-        return Start::default();
+    // The settings get the player's API back first. Where they can't be written, the hold
+    // goes on saying which API in them is its own, not the player's.
+    let written = settings_api(&text);
+    let rewritten = !(legacy || api != written)
+        || atomic_write(&dir.join(SETTINGS), &with_api(&text, api)).is_ok();
+    let stale = |hold: &&mut Hold| !rewritten && hold.over != written;
+    if let Some(hold) = state.hold.as_mut().filter(stale) {
+        hold.wrote = Some(written);
     }
-    if legacy || api != settings_api(&text) {
-        let _ = atomic_write(&dir.join(SETTINGS), &with_api(&text, api));
+    if state != before && write(dir, &state).is_err() {
+        // Nothing was settled: this start runs as the settings and the old record say.
+        return Start::default();
     }
     if let Some(hold) = &state.hold {
         start.pending = matches!(hold.retry, Retry::Pending(_));
@@ -912,6 +928,30 @@ mod tests {
         assert_eq!(
             launcher_crash(&dir, Api::Vulkan, "windows", false),
             Ok(None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The last API left crashes too: the launcher records it and shows the crash, with the
+        // settings left alone, instead of saying it switched.
+        let dir = scratch("alternate-crash");
+        let machine = Machine::windows(Gpu::Crash, Gpu::Hang, Gpu::Crash);
+        assert_eq!(
+            plays(&dir, &machine, &["a", "a", "a", "a"]),
+            [
+                Failed(Api::Vulkan),
+                Failed(Api::Dx12),
+                Failed(Api::OpenGl),
+                Failed(Api::OpenGl)
+            ]
+        );
+        let settled = read(&dir);
+        assert_eq!(
+            launcher_crash(&dir, Api::OpenGl, "windows", false),
+            Ok(None)
+        );
+        assert_eq!(
+            (read(&dir), settings(&dir).as_str()),
+            (settled, "graphicsApi:auto\n")
         );
         let _ = std::fs::remove_dir_all(&dir);
 
