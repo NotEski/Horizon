@@ -534,8 +534,8 @@ pub fn read_locked(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// `durable::lock`. A file that is a JSON array is read, and copies left by earlier saves are removed.
 /// Otherwise the copy of the save that cut this file off (`durable::cut_off_copy`: the file is the
 /// start of its bytes, and `valid` takes it whole, every entry included; every copy is looked at,
-/// newest first) is read, and that save is finished (the file gets the copy, the copy goes). Anything
-/// else reads the file as it is.
+/// newest first) is read, and that save is finished (the file gets the copy, the copy goes). A folder
+/// or copy that cannot be read is an error. Anything else reads the file as it is.
 pub(crate) fn read_saved(
     file: &std::path::Path,
     valid: impl Fn(&[u8]) -> bool,
@@ -547,14 +547,17 @@ pub(crate) fn read_saved(
     if !lock.held() {
         return Ok((text, None));
     }
-    let copies = crate::durable::kept_copies(file);
     if matches!(json::parse(&text, false), Ok(Json::Array(_))) {
-        for copy in copies {
+        // The file is whole, so no copy holds anything to recover: a copy left in place (the folder
+        // or a copy could not be listed or removed) is only ever read against a cut-off file.
+        for copy in crate::durable::kept_copies(file).unwrap_or_default() {
             let _ = crate::durable::remove(&copy);
         }
         return Ok((text, None));
     }
-    let Some((copy, saved)) = crate::durable::cut_off_copy(&raw, &copies, valid) else {
+    // A folder or copy that cannot be read is an error, never "no copy": the list stays as it is.
+    let copies = crate::durable::kept_copies(file)?;
+    let Some((copy, saved)) = crate::durable::cut_off_copy(&raw, &copies, valid)? else {
         return Ok((text, None));
     };
     if let Err(e) = crate::durable::finish_cut_off_save(file, &copy, &saved) {
@@ -574,9 +577,7 @@ mod tests {
     #[test]
     fn a_failed_save_leaves_the_previous_list() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("horizon-lists-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-save");
         let file = dir.join("ops.json");
         let old = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":3}]"#;
         std::fs::write(&file, old).unwrap();
@@ -601,10 +602,7 @@ mod tests {
     #[test]
     fn a_write_only_list_is_saved() {
         use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("horizon-lists-writeonly-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-writeonly");
         let file = dir.join("ops.json");
         std::fs::write(&file, "[]").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
@@ -627,9 +625,7 @@ mod tests {
     #[test]
     fn a_list_in_a_folder_closed_to_new_files_is_still_saved() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("horizon-lists-closed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-closed");
         let file = dir.join("ops.json");
         std::fs::write(&file, "[]").unwrap();
         let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
@@ -653,9 +649,7 @@ mod tests {
     /// that save made first and finishes the save, so the list is whole and the copy gone.
     #[test]
     fn an_interrupted_save_is_loaded_from_its_complete_copy() {
-        let dir = std::env::temp_dir().join(format!("horizon-lists-cut-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-cut");
         let file = dir.join("ops.json");
         let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
         let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
@@ -673,9 +667,7 @@ mod tests {
     /// save's copy nor reads the list before the save is done.
     #[test]
     fn a_load_waits_for_a_save_in_progress_and_leaves_its_copy() {
-        let dir = std::env::temp_dir().join(format!("horizon-lists-locked-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-locked");
         let file = dir.join("ops.json");
         let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
         // A save that has written its copy and not yet touched the list, which is whole.
@@ -705,9 +697,7 @@ mod tests {
     /// removes it before it touches the list.
     #[test]
     fn an_older_saves_copy_is_never_loaded() {
-        let dir = std::env::temp_dir().join(format!("horizon-lists-older-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-older");
         let file = dir.join("ops.json");
         let mut older = OpList::new(&file);
         older.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
@@ -730,9 +720,7 @@ mod tests {
     /// copy the list was cut from, not the newer one.
     #[test]
     fn a_cut_off_list_is_recovered_past_a_later_saves_copy() {
-        let dir = std::env::temp_dir().join(format!("horizon-lists-two-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-two");
         let file = dir.join("ops.json");
         let mut first = OpList::new(&file);
         first.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
@@ -756,13 +744,68 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// In a folder whose files cannot be listed (write and search, no read), the copies beside a
+    /// cut-off list cannot be told: a save fails and leaves the list and its copy as they are, rather
+    /// than staging a copy of its own and removing nothing, or the wrong thing.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_in_a_folder_that_cannot_be_listed_leaves_the_list_and_its_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-unlisted");
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let mut ops = OpList::new(&file);
+        ops.load_str("[]").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // Root lists anything, so the folder can't be produced.
+        let unlisted = std::fs::read_dir(&dir).is_err();
+        let result = ops.save();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unlisted {
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                &saved.as_bytes()[..saved.len() / 2]
+            );
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), saved);
+            // The list, its lock file and the one copy: none staged.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy that cannot be read beside a list cut off to nothing may be the one it was cut from:
+    /// the load is an error rather than an empty list, and the save that follows a failed load (as a
+    /// dedicated server's start does) fails too, so the copy stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_copy_is_an_error_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-unreadable-copy");
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything, so the copy can't be made unreadable.
+        let unreadable = std::fs::read(&copy).is_err();
+        let mut ops = OpList::new(&file);
+        let loaded = ops.load();
+        let saved_after = ops.save();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if unreadable {
+            assert!(loaded.is_err());
+            assert!(saved_after.is_err());
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), saved);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A copy holding an entry the list would skip is not loaded.
     #[test]
     fn a_copy_with_an_invalid_entry_is_not_loaded() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-lists-invalid-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("lists-invalid");
         let file = dir.join("ops.json");
         let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"not a uuid","name":"jeb_","level":4,"bypassesPlayerLimit":false}]"#;
         let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
@@ -777,7 +820,7 @@ mod tests {
     /// rewrites it, and it loads back.
     #[test]
     fn a_list_at_a_bare_file_name_saves_and_loads() {
-        let name = format!("lists-bare-{}.json", std::process::id());
+        let name = crate::durable::claim_bare_name("lists-bare");
         struct Cleanup<'a>(&'a str);
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {

@@ -329,10 +329,7 @@ mod tests {
     /// A cache save cut off while the file was rewritten: the load takes the complete copy and says so.
     #[test]
     fn an_interrupted_save_is_loaded_from_its_complete_copy() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-usercache-cut-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("usercache-cut");
         let file = dir.join("usercache.json");
         let saved = r#"[{"name":"Notch","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","expiresOn":"2099-01-01 00:00:00 +0000"}]"#;
         let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());

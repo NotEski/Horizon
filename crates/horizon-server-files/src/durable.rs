@@ -163,8 +163,13 @@ fn create_sibling(path: &Path, kind: &str, private: bool) -> io::Result<(PathBuf
 /// Held while a list or cache file is saved or loaded: an exclusive lock on its sibling
 /// `.NAME.lock` (an advisory `flock` on Unix, `LockFileEx` on Windows), so the server and the
 /// `horizon-server` CLI never read a file another of them is rewriting, nor remove the copy of a save
-/// in progress. Released when dropped. A folder where the lock file can neither be made nor opened
-/// (closed to new files), or a file system that cannot lock it, is not locked, as before.
+/// in progress. Released when dropped.
+///
+/// Unlocked, as before, only where no copy can have been made: a copy is only ever made under the
+/// lock, after the lock file was made, and the lock file is never removed, so a folder where it does
+/// not exist and cannot be made (closed to new files, a read-only file system), or a platform without
+/// file locks, holds none. A lock file that exists but cannot be opened or locked is an error: a save
+/// of another user or process may have left a copy there that an unlocked save would misread.
 pub(crate) struct ListLock {
     held: Option<fs::File>,
 }
@@ -197,7 +202,7 @@ pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
         // A lock file this process may not write (another user's) still takes a lock read-only.
         Err(error) if closed(&error) => match fs::File::open(&at) {
             Ok(file) => file,
-            Err(error) if closed(&error) || error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(ListLock { held: None });
             }
             Err(error) => return Err(error),
@@ -206,11 +211,11 @@ pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
     };
     match file.lock() {
         Ok(()) => Ok(ListLock { held: Some(file) }),
-        // A file system without locks (some network shares) saves and loads unlocked, as before.
-        Err(error) => {
-            log::warn!("{} could not be locked: {error}", at.display());
-            Ok(ListLock { held: None })
-        }
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(ListLock { held: None }),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("{} could not be locked: {error}", at.display()),
+        )),
     }
 }
 
@@ -235,20 +240,21 @@ pub fn write_in_place(path: &Path, bytes: &[u8], valid: impl Fn(&[u8]) -> bool) 
     };
     let copy = if lock.held() {
         // The file is only read when there is a copy to compare it with, so a list the server may
-        // write but not read is saved as on main. With a copy beside it, a file that cannot be read
-        // fails the save: whether that copy is the only complete list cannot be told, and staging
-        // this save would remove it.
-        let copies = kept_copies(path);
+        // write but not read is saved as on main. A folder whose copies cannot be listed, a copy that
+        // cannot be read, or, with a copy beside it, a file that cannot be read fails the save, with
+        // the file and the copies untouched: whether a copy is the only complete list cannot be
+        // told, and staging this save would remove it.
+        let copies = kept_copies(path)?;
         if !copies.is_empty() {
             let raw = fs::read(path)?;
             // A file that already holds all of a copy's bytes needs nothing finished.
-            let cut = cut_off_copy(&raw, &copies, valid)
+            let cut = cut_off_copy(&raw, &copies, valid)?
                 .filter(|(_, saved)| trimmed(&raw) != saved.as_slice());
             if let Some((cut, saved)) = cut {
                 finish_cut_off_save(path, &cut, &saved)?;
             }
         }
-        stage_copy(path, bytes)?
+        stage_copy(path, bytes, copies)?
     } else {
         None
     };
@@ -262,13 +268,12 @@ pub fn write_in_place(path: &Path, bytes: &[u8], valid: impl Fn(&[u8]) -> bool) 
 }
 
 /// The durable, owner-only copy of `bytes` [`write_in_place`] writes before it touches `path`, with
-/// every older copy removed; when they cannot be removed, the error, and `path` is not touched.
+/// every `older` copy (all of them, listed under the same lock) removed; when they cannot be removed, the error, and `path` is not touched.
 /// `None` in a folder closed to new files that holds no older copy, and on Windows, where a new file
 /// takes the folder's inherited access list, which may be wider than the list's own: there older
 /// copies are only removed, and a cut-off save is not recovered.
-fn stage_copy(path: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
+fn stage_copy(path: &Path, bytes: &[u8], older: Vec<PathBuf>) -> io::Result<Option<PathBuf>> {
     use std::io::Write;
-    let older = kept_copies(path);
     if !cfg!(unix) {
         older.iter().try_for_each(|older| remove(older))?;
         return Ok(None);
@@ -312,16 +317,22 @@ fn trimmed(raw: &[u8]) -> &[u8] {
 /// first), the first whose bytes start with the file's and that `valid` takes whole, every entry
 /// included. Every copy is looked at, so a copy a later save made before it could remove this one
 /// does not hide it.
+/// A copy that cannot be read is an error, not a copy that does not fit: it may be the one.
 pub(crate) fn cut_off_copy(
     raw: &[u8],
     copies: &[PathBuf],
     valid: impl Fn(&[u8]) -> bool,
-) -> Option<(PathBuf, Vec<u8>)> {
+) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
     let start = trimmed(raw);
-    copies.iter().find_map(|copy| {
-        let saved = fs::read(copy).ok()?;
-        (saved.starts_with(start) && valid(&saved)).then(|| (copy.clone(), saved))
-    })
+    for copy in copies {
+        // Not `NotFound` itself, which a load takes for a missing list.
+        let saved = fs::read(copy)
+            .map_err(|error| io::Error::other(format!("{}: {error}", copy.display())))?;
+        if saved.starts_with(start) && valid(&saved) {
+            return Ok(Some((copy.clone(), saved)));
+        }
+    }
+    Ok(None)
 }
 
 /// Finishes the save that `copy` was written for and that was cut off while it rewrote `path`: the
@@ -343,41 +354,89 @@ pub(crate) fn cut_off_write_in_place(path: &Path, bytes: &[u8]) -> PathBuf {
 }
 
 /// The complete copies [`write_in_place`] left beside `path` when a save of it was cut off, newest
-/// first.
-pub(crate) fn kept_copies(path: &Path) -> Vec<PathBuf> {
+/// first. A folder or an entry that cannot be read, or a copy whose time cannot, is an error, never
+/// "no copy": the caller then leaves the file and the copies as they are. So is a file name that is
+/// not UTF-8, whose copies [`create_sibling`] would name after `data`.
+pub(crate) fn kept_copies(path: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return Vec::new();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no UTF-8 file name", path.display()),
+        ));
     };
     let (prefix, suffix) = (format!(".{name}."), format!(".{KEPT}"));
-    let Ok(entries) = fs::read_dir(parent_dir(path)) else {
-        return Vec::new();
-    };
-    let mut copies: Vec<_> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // `.NAME.PID.COUNTER.durable-kept`: the middle is two numbers, so `NAME.bak`'s copies are not
-            // taken for `NAME`'s.
-            let Some(middle) = name
-                .strip_prefix(prefix.as_str())
-                .and_then(|rest| rest.strip_suffix(suffix.as_str()))
-            else {
-                return false;
-            };
-            let mut parts = middle.split('.');
-            let number = |part: Option<&str>| {
-                part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            };
-            number(parts.next()) && number(parts.next()) && parts.next().is_none()
-        })
-        .map(|entry| {
-            let modified = entry.metadata().and_then(|m| m.modified()).ok();
-            (modified, path.with_file_name(entry.file_name()))
-        })
-        .collect();
+    // Not `NotFound` itself, which a load takes for a missing list.
+    let failed =
+        |error: io::Error| io::Error::other(format!("{}: {error}", parent_dir(path).display()));
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(parent_dir(path)).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // `.NAME.PID.COUNTER.durable-kept`: the middle is two numbers, so `NAME.bak`'s copies are not
+        // taken for `NAME`'s.
+        let Some(middle) = name
+            .strip_prefix(prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(suffix.as_str()))
+        else {
+            continue;
+        };
+        let mut parts = middle.split('.');
+        let number = |part: Option<&str>| {
+            part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if number(parts.next()) && number(parts.next()) && parts.next().is_none() {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map_err(failed)?;
+            copies.push((modified, path.with_file_name(entry.file_name())));
+        }
+    }
     copies.sort_by_key(|copy| std::cmp::Reverse(copy.0));
-    copies.into_iter().map(|(_, copy)| copy).collect()
+    Ok(copies.into_iter().map(|(_, copy)| copy).collect())
+}
+
+/// A new, empty scratch folder for a test, made exclusively under a name of its own: nothing that
+/// was already there is used or removed.
+#[cfg(test)]
+pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("{}: {error}", dir.display()),
+        }
+    }
+}
+
+/// A bare file name in the working directory that nothing else holds: made exclusively, then removed
+/// by the test that made it, so the test starts from a missing file it owns the name of.
+#[cfg(test)]
+pub(crate) fn claim_bare_name(tag: &str) -> String {
+    let mut n = 0u32;
+    loop {
+        let name = format!("{tag}-{}-{n}.json", std::process::id());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&name)
+        {
+            Ok(_) => {
+                fs::remove_file(&name).unwrap();
+                return name;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(error) => panic!("{name}: {error}"),
+        }
+    }
 }
 
 /// Gives `file`, the staged copy of `old`, the owner and group `old` has, when it has others than the
@@ -444,12 +503,7 @@ mod tests {
     #[test]
     fn keeps_the_old_permissions_and_writes_through_a_link() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-private-durable-mode-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("private-durable-mode");
         let path = dir.join("ops.json");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -478,12 +532,7 @@ mod tests {
     #[test]
     fn an_existing_file_written_in_place_keeps_its_inode_and_a_new_one_is_created() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-private-durable-inplace-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("private-durable-inplace");
         let path = dir.join("ops.json");
         std::fs::write(&path, "old and longer").unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
@@ -500,12 +549,7 @@ mod tests {
 
     #[test]
     fn saves_at_once_leave_one_whole_file_and_no_temporary() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-private-durable-race-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::durable::scratch_dir("private-durable-race");
         let path = dir.join("bans.json");
         std::fs::write(&path, "old").unwrap();
         std::thread::scope(|scope| {
@@ -530,9 +574,8 @@ mod tests {
     /// A bare file name (the lists' defaults, in the working directory) has an empty parent.
     #[test]
     fn a_bare_file_name_is_written_and_replaced_in_the_working_directory() {
-        let name = format!("durable-bare-{}.json", std::process::id());
+        let name = claim_bare_name("durable-bare");
         let path = Path::new(&name);
-        let _ = std::fs::remove_file(path);
         struct Cleanup<'a>(&'a Path);
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {
