@@ -772,6 +772,12 @@ impl Game<'_> {
         }
         self.using = None;
         self.armor = Default::default();
+        // The used and broken statistics of the held item, as the oracle's
+        // player records every statistic it is awarded.
+        let item = stack.as_ref().map(|s| s.item.clone());
+        let stats_before = item.as_ref().map_or((0, 0), |i| {
+            (self.stats.get("used", i), self.stats.get("broken", i))
+        });
         self.inventory[self.selected] = stack;
         self.offhand = None;
         let Some(&Target::Mob(id)) = targets.first() else {
@@ -784,15 +790,31 @@ impl Game<'_> {
                 location: [0.0; 3],
             },
         ));
+        // The click is a server player's turn: a broken item's sound and crumbs
+        // are its client's (`LivingEntity.breakItem` from the entity event).
+        let acting = self.lan_acting.replace(0);
         let used = self.use_item_as_player();
+        self.lan_acting = acting;
+        self.guest_equipment_breaks.clear();
         self.guest_use = None;
         let consumed = used?.is_some();
         self.process_level_events()?;
-        let out = vec![format!(
+        let mut out = Vec::new();
+        if let Some(item) = &item {
+            let used = self.stats.get("used", item) - stats_before.0;
+            if used != 0 {
+                out.push(format!("stat {item} minecraft:used {used}"));
+            }
+            let broken = self.stats.get("broken", item) - stats_before.1;
+            if broken != 0 {
+                out.push(format!("stat {item} minecraft:broken {broken}"));
+            }
+        }
+        out.push(format!(
             "use_entity {} held {}",
             if consumed { "consumed" } else { "pass" },
             canon_stack(self.inventory[self.selected].as_ref())
-        )];
+        ));
         self.player = None;
         self.riding = None;
         Ok(out)

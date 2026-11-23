@@ -82,9 +82,8 @@ pub fn average_attachment(v: &Mob) -> [f64; 3] {
     let s = scale(v);
     let mut sum = [0.0; 3];
     for i in 0..count {
-        let point = base_attachment_at(v, i);
-        for k in 0..3 {
-            sum[k] += point[k] * s;
+        for (total, c) in sum.iter_mut().zip(base_attachment_at(v, i)) {
+            *total += c * s;
         }
     }
     // `Vec3.scale(1.0F / points.size())`: the float's widening.

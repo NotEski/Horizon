@@ -996,10 +996,13 @@ def forced_respawn_cases(facts):
 # nautilus's armor goes before its saddle; a sneaking player shears nothing.
 CURSED_HORSE_ARMOR = ('{id:"minecraft:iron_horse_armor",count:1,components:'
                       '{"minecraft:enchantments":{"minecraft:binding_curse":1}}}')
+# Shears at their last point of durability: they break on the armor.
+WORN_SHEARS = '{id:"minecraft:shears",count:1,components:{"minecraft:damage":237}}'
 SHEARED_EQUIPMENT = [
     ('minecraft:horse', True, {'saddle': 'saddle'}, False),
     ('minecraft:horse', True, {'body': 'iron_horse_armor', 'saddle': 'saddle'}, False),
     ('minecraft:horse', False, {'body': 'diamond_horse_armor'}, False),
+    ('minecraft:horse', False, {'body': 'iron_horse_armor'}, False, WORN_SHEARS),
     ('minecraft:horse', True, {'body': CURSED_HORSE_ARMOR, 'saddle': 'saddle'}, False),
     ('minecraft:nautilus', False, {'body': 'golden_nautilus_armor'}, True),
     ('minecraft:nautilus', True, {'body': 'iron_nautilus_armor', 'saddle': 'saddle'}, False),
@@ -1015,7 +1018,7 @@ SHEARED_EQUIPMENT = [
 def shear_equipment_cases(facts):
     """A survival player two blocks south right-clicks a mob holding shears."""
     states = d.States(facts)
-    for index, (mob, tame, equip, sneaking) in enumerate(SHEARED_EQUIPMENT):
+    for index, (mob, tame, equip, sneaking, *shears) in enumerate(SHEARED_EQUIPMENT):
         target = {'type': mob, 'pos': [0.5, 1.0, 0.5], 'ground': True,
                   'equip': {slot: item if item.startswith('{') else d.plain(item, 1) for slot, item in equip.items()}}
         if tame:
@@ -1023,7 +1026,7 @@ def shear_equipment_cases(facts):
         yield {**h.environment(random.Random(20000 + index)), 'pos': [0, 0, 0],
                'cells': [[0, 0, 0, states.get('stone')]], 'items': [], 'mode': 'dispense',
                'entities': [target], 'pickup_delay': True,
-               'use_entity': {'item': d.plain('shears', 1), 'creative': False, 'sneaking': sneaking,
+               'use_entity': {'item': shears[0] if shears else d.plain('shears', 1), 'creative': False, 'sneaking': sneaking,
                               'fall_flying': False, 'flying': False, 'fall': 0.0, 'player': [0.5, 1.0, 2.5],
                               'motion': [0.0, 0.0, 0.0]}}
 
