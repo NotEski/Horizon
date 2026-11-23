@@ -164,6 +164,10 @@ impl LineReader<'_> {
         let mut skip_white = true;
         let mut appended = false;
         let mut backslash = false;
+        // Java's `isNewLine`: only the first character of a logical line can start a comment, so a `#` after a
+        // continuation that left the line empty (`\\` then newline) is part of the key. It is set again when an
+        // empty line ends.
+        let mut new_line = true;
         let chars = self.chars;
         loop {
             if self.pos >= chars.len() {
@@ -187,7 +191,8 @@ impl LineReader<'_> {
                 skip_white = false;
                 appended = false;
             }
-            if line.is_empty() && (c == '#' || c == '!') {
+            let first = std::mem::take(&mut new_line);
+            if first && (c == '#' || c == '!') {
                 loop {
                     let &d = chars.get(self.pos)?;
                     self.pos += 1;
@@ -196,6 +201,7 @@ impl LineReader<'_> {
                     }
                 }
                 skip_white = true;
+                new_line = true;
                 continue;
             }
             if c != '\n' && c != '\r' {
@@ -205,6 +211,7 @@ impl LineReader<'_> {
             }
             if line.is_empty() {
                 skip_white = true;
+                new_line = true;
                 continue;
             }
             if self.pos >= chars.len() {
@@ -435,6 +442,22 @@ mod tests {
         assert_eq!(p.get("cr"), Some("1"));
         assert_eq!(p.get("next"), Some("2"));
     }
+
+    /// `LineReader.readLine` decides on a comment only at the first character of a logical line, so after a
+    /// continuation the `#` is a key character, while a blank line ends the logical line and re-arms it.
+    #[test]
+    fn a_hash_after_a_continuation_is_not_a_comment() {
+        let p = load("\\\n#x=1\n");
+        assert_eq!(p.get("#x"), Some("1"));
+        let p = load("  \\\r\n  !y=2\nz=3\n");
+        assert_eq!(p.get("!y"), Some("2"));
+        assert_eq!(p.get("z"), Some("3"));
+        // The continuation ends at the empty line, so the next line starts a new logical line.
+        let p = load("\\\n\n#c=1\nk=v\n");
+        assert_eq!(p.get("#c"), None);
+        assert_eq!(p.get("k"), Some("v"));
+    }
+
     #[test]
     fn stores_sorted_and_escaped() {
         let mut p = Properties::default();
