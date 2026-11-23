@@ -3378,6 +3378,10 @@ mod bundle_slot_tests;
 mod crack_feedback_tests;
 
 #[cfg(test)]
+#[path = "tests/death_menu_drops_tests.rs"]
+mod death_menu_drops_tests;
+
+#[cfg(test)]
 #[path = "tests/menu_still_valid_tests.rs"]
 mod menu_still_valid_tests;
 

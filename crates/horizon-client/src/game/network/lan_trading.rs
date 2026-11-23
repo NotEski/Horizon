@@ -1231,4 +1231,55 @@ mod tests {
             });
         });
     }
+
+    /// `MerchantMenu.removed` for a player who is not alive: the cursor stack and both
+    /// payment slots drop where it died, none goes back into its inventory.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dead_traders_payment_and_cursor_drop_where_it_died() {
+        with_game(|game| {
+            let _ = open_trade(game, 1);
+            let gm = game
+                .lan
+                .as_mut()
+                .unwrap()
+                .play
+                .get_mut(&12)
+                .unwrap()
+                .merchant
+                .as_mut()
+                .unwrap();
+            gm.slots[0] = Some(ItemStack::new("minecraft:wheat", 20));
+            gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
+            let dimension = game.dim.id().to_owned();
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.dimension = dimension.into();
+                g.carried = Some(ItemStack::new("minecraft:apple", 3));
+                g.health = 0.0;
+                g.dead = true;
+            });
+            let since = game.dropped.len();
+            // The close a dead player's menu gets (the tick after its death, or its respawn).
+            game.guest_close_menus_and_tell(12);
+            assert!(game.lan.as_ref().unwrap().play[&12].merchant.is_none());
+            let g = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert!(g.carried.is_none());
+            assert!(g.inventory.iter().all(Option::is_none), "{:?}", g.inventory);
+            let mut ground: Vec<(String, u32)> = game
+                .dropped
+                .iter()
+                .skip(since)
+                .map(|e| (e.stack.item.to_string(), e.stack.count))
+                .collect();
+            ground.sort();
+            assert_eq!(
+                ground,
+                [
+                    ("minecraft:apple".to_owned(), 3),
+                    ("minecraft:coal".to_owned(), 2),
+                    ("minecraft:wheat".to_owned(), 20),
+                ]
+            );
+        });
+    }
 }
