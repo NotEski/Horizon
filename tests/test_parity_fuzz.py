@@ -257,7 +257,9 @@ class StackTests(unittest.TestCase):
                     'fuzz_probe#1.log': '=== found.json ===' + chr(10) + found,
                     'fuzz_probe#2.first-run.log': '=== found.json ===' + chr(10) + found,
                     'fuzz_probe#2.log': 'parity_fuzz stopped after 1800 s',
-                    'fuzz_probe#3.first-run.log': 'batch 1', 'fuzz_probe#3.log': 'batch 1'}
+                    'fuzz_probe#3.first-run.log': 'batch 1', 'fuzz_probe#3.log': 'batch 1',
+                    'fuzz_probe#4.first-run.log': 'parity_fuzz stopped after 1800 s',
+                    'fuzz_probe#4.log': '6 scenarios: 0 diverge (--smoke)' + chr(10) + 'parity_fuzz exited 0'}
             for name, text in logs.items():
                 (Path(folder) / name).write_text(text + chr(10), encoding='utf-8')
             merged = probe.merge(sorted(Path(folder).iterdir()))
