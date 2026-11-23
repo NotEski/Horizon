@@ -333,7 +333,13 @@ impl Session {
                 // The server's console and its replies hold other people's chat and names.
                 if matches!(
                     name,
-                    "server_log" | "server_command" | "mods_search" | "logs"
+                    "server"
+                        | "server_stop"
+                        | "play"
+                        | "server_log"
+                        | "server_command"
+                        | "mods_search"
+                        | "logs"
                 ) {
                     horizon_mcp::mark_untrusted(&mut result);
                 }
@@ -378,13 +384,17 @@ mod tests {
             sign_in: None,
             game: None,
         };
-        let reply = session
-            .handle(
-                "tools/call",
-                &json!({ "name": "server_log", "arguments": {} }),
-            )
-            .unwrap();
-        assert_eq!(reply["content"][1]["text"], horizon_mcp::UNTRUSTED_NOTICE);
+        // The tools that return a console's tail carry the notice too, whether or not they succeed.
+        for name in ["server_log", "server_stop"] {
+            let reply = session
+                .handle("tools/call", &json!({ "name": name, "arguments": {} }))
+                .unwrap();
+            assert_eq!(
+                reply["content"][1]["text"],
+                horizon_mcp::UNTRUSTED_NOTICE,
+                "{name}"
+            );
+        }
     }
 
     #[test]
