@@ -76,7 +76,7 @@ def run(label, server_command, client_command, build, world):
                 recipe = display_id(out.read_text(encoding='utf-8'))
                 client.tell('step death')
                 client.tell('cmd Alice kill @s')
-                client.wait(server, ['Alice'], 2)
+                client.sync(['Alice'])
                 client.tell('step dead')
                 for action in [f'sign Alice {SIGN} dead', 'say Alice still here', 'held Alice 4', 'click Alice 0 36']:
                     client.tell(action)

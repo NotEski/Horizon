@@ -1340,9 +1340,10 @@ enum DeadPacket {
 /// the handlers behind `hasClientLoaded` ignore the player until the respawn;
 /// `handleContainerClick` answers `isDeadOrDying` with a resync. Every other
 /// handler runs for a dead player as for a living one: chat and commands, the
-/// held slot, a recipe placed or a button pressed in the open menu, closing it,
-/// a sign's text (the editor the death screen replaced sends it), books, game
-/// master blocks, difficulty, game rules, game mode, tag queries, picked items.
+/// held slot, a recipe placed or a button pressed in the open menu, a sign's
+/// text (the editor the death screen replaced sends it), books, game master
+/// blocks, difficulty, game rules, game mode, tag queries, picked items; the
+/// few left out here are named below.
 /// The hub handles moves, chat, abilities, client settings and the like itself
 /// (`Hub::process_inbox`, the same rules) and never forwards them here.
 fn dead_player_packet(packet: &S) -> DeadPacket {
@@ -1357,7 +1358,6 @@ fn dead_player_packet(packet: &S) -> DeadPacket {
         | S::PlaceRecipe(_)
         | S::ContainerButtonClick(_)
         | S::ContainerSlotStateChanged(_)
-        | S::ContainerClose(_)
         | S::RenameItem(_)
         | S::SetBeacon(_)
         | S::SelectTrade(_)
@@ -1390,7 +1390,10 @@ fn dead_player_packet(packet: &S) -> DeadPacket {
         // Interact, SpectatorAction and MoveVehicle. Not modelled for a dead guest:
         // a swing (handlePunch), a spectator's teleport and a boat's paddles.
         // CustomPayload: vanilla's handler does nothing; Horizon's own channels
-        // wait for the respawn.
+        // wait for the respawn. ContainerClose: vanilla's doCloseContainer puts the
+        // cursor stack back into the dead inventory, which the respawn here would
+        // keep (vanilla's new player starts empty without keep_inventory), where
+        // the body's removal now drops it.
         _ => DeadPacket::Ignore,
     }
 }
