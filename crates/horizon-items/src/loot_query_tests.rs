@@ -369,6 +369,15 @@ fn set_count_truncates_a_fractional_constant() {
     let data = data(vec![]);
     for (modifier, expected) in [
         (json!({"type":"minecraft:set_count","count":2.5}), 2),
+        // Beyond the int range Number.intValue keeps the low 32 bits.
+        (
+            json!({"type":"minecraft:set_count","count":4294967298u64}),
+            2,
+        ),
+        (
+            json!({"type":"minecraft:set_count","count":9223372036854775809u64}),
+            1,
+        ),
         (
             json!({"type":"minecraft:set_count","count":{"type":"minecraft:constant","value":2.7}}),
             2,

@@ -2227,9 +2227,13 @@ impl<R: RandomSource> LootContext<'_, R> {
             _ => v,
         };
         if let Value::Number(n) = constant {
-            return n
-                .as_i64()
-                .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64) as i32;
+            // `intValue` keeps the low 32 bits of the integer (a decimal is
+            // cut toward zero first); f64 holds that integer exactly up to 2^53.
+            return match (n.as_i64(), n.as_u64()) {
+                (Some(i), _) => i as i32,
+                (_, Some(u)) => u as i32,
+                _ => (n.as_f64().unwrap_or(0.0).trunc() as i128) as i32,
+            };
         }
         Self::number(v, random).round() as i32
     }

@@ -52,6 +52,12 @@ pub fn is_blank(text: &str) -> bool {
     text.encode_utf16().all(is_whitespace_or_space)
 }
 
+/// Java's `String.trim`: drops the chars up to U+0020 at both ends, and no
+/// other whitespace (NEXT LINE and the no-break spaces stay).
+pub fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c <= ' ')
+}
+
 const LETTER_OR_DIGIT: &[(u16, u16)] = &[
     (0x0030, 0x0039),
     (0x0041, 0x005A),
@@ -531,6 +537,14 @@ mod tests {
         assert!(!is_blank("\u{85}"));
         assert!(!is_blank("\u{200B}"));
         assert!(!is_blank(" a "));
+    }
+
+    /// JDK 25's `String.trim` on the same edges.
+    #[test]
+    fn trim_follows_string_trim() {
+        assert_eq!(trim("\u{85}x\u{1F} "), "\u{85}x");
+        assert_eq!(trim("\u{85}"), "\u{85}");
+        assert_eq!(trim(" \u{1F}a\u{A0}"), "a\u{A0}");
     }
 
     /// Compares every unit and radix with `tools/JavaCharacterTables.java dump`, which asks the JDK.

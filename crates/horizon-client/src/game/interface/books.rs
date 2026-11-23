@@ -499,7 +499,8 @@ impl Game<'_> {
         while pages.len() > 1 && pages.last().is_some_and(String::is_empty) {
             pages.pop();
         }
-        let title = sign.then(|| title.trim().to_owned());
+        // BookSignScreen sends `getValue().trim()`: Java's trim, not Unicode's.
+        let title = sign.then(|| horizon_core::java_character::trim(&title).to_owned());
         if self.remote.is_some() {
             self.send(S::EditBook(play::EditBook {
                 slot: slot as i32,
