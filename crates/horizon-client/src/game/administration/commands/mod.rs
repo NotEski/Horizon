@@ -605,7 +605,7 @@ impl Game<'_> {
         }
         if let Some(uuid) = s.uuid {
             // `Level.getEntity`: a dead player's removed body is in no level.
-            // (A UUID is no players-only argument: EntityArgument.parse refuses it.)
+            // (EntityArgument.parse refuses a UUID in a players-only argument.)
             return self
                 .target_by_uuid(uuid)
                 .filter(|&t| !self.player_body_removed(t))

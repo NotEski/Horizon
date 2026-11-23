@@ -47,8 +47,8 @@ PROBES = ([f'cmd Alice execute if entity {test}' for test, _ in FORMS]
           + [f'cmd Alice experience query {who} levels' for who in ('@s', '@p', '@r', 'Alice')]
           # The dead sender's own source: where it runs.
           + ['cmd Alice data get entity @s Pos', 'cmd Alice data get entity @s Dimension'])
-# While the body lies there, only the forms whose answer changes with its removal are asked: Horizon runs a guest's
-# commands about one a tick, so more of them would reach past the twentieth tick.
+# While the body lies there, only the forms whose answer changes with its removal are asked: in one run Horizon took
+# about a tick for each of a batch of commands, so more of them could reach past the twentieth tick.
 BODY_PROBES = ['cmd Alice execute if entity @a[distance=..5]', f'cmd Alice execute if entity {ALICE}',
                'cmd Alice data get entity @s Health', 'cmd Alice data get entity Alice Health']
 # A step lasts one tick of the server's clock, plus the client's round trips: the body is still there one step after
