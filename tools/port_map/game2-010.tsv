@@ -47,7 +47,7 @@ EnchantmentHelper.getFishingLuckBonus	port	crates/horizon-client/src/game/items/
 EnchantmentHelper.getFishingTimeReduction	port	crates/horizon-client/src/game/items/fishing.rs::Game::use_fishing_rod	Lure ticks read at cast; used by catching_fish
 EnchantmentHelper.getTridentReturnToOwnerAcceleration	port	crates/horizon-client/src/game/items/trident.rs::ThrownTrident::loyalty_pull	Loyalty level pull and acceleration
 EnchantmentHelper.modifyCrossbowChargingTime	port	crates/horizon-client/src/game/items/crossbow.rs::Game::charge_ticks	Quick Charge: 1.25 s minus 0.25 s per level
-EnchantmentHelper.getTridentSpinAttackStrength	inline	crates/horizon-client/src/game/items/trident.rs::Game::release_trident	Riptide's strength 1.5 + 0.75 per level above the first, folded into the release
+EnchantmentHelper.getTridentSpinAttackStrength	port	crates/horizon-gameplay/src/trident.rs::spin_attack_strength	trident_spin_attack_strength from the equipped stack, with the holder random
 EnchantmentHelper.hasTag	port	crates/horizon-items/src/enchant.rs::Enchantments::in_tag	per enchantment id; callers loop over the stack
 EnchantmentHelper.has	port	crates/horizon-items/src/enchant.rs::Enchantments::has_component	any enchantment on the stack with the component
 EnchantmentHelper.pickHighestLevel	port	crates/horizon-client/src/game/items/crossbow.rs::Game::charging_sounds	gap: minor: Quick Charge sounds only; the trident sound is hard-coded in release_trident (riptide_N)

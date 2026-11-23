@@ -629,7 +629,13 @@ impl Game<'_> {
             }
             "trident" => {
                 // TridentItem.use: not about to break, and Riptide needs water or rain.
-                let riptide = stack.enchantment_level("minecraft:riptide") > 0;
+                let riptide = self.player.as_ref().is_some_and(|p| {
+                    horizon_gameplay::trident::spin_attack_strength(
+                        self.item_enchantments(),
+                        &stack,
+                        &mut p.random.clone(),
+                    ) > 0.0
+                });
                 if stack.damage >= self.trident_max_damage(&stack).saturating_sub(1)
                     || (riptide && !self.in_water_or_rain())
                 {

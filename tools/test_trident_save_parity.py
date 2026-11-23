@@ -3,7 +3,6 @@
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 
@@ -13,6 +12,31 @@ def command(text, record=True):
 
 def fields(entity, keys):
     return [command(f'/data get entity {entity} {key}') for key in keys]
+
+
+def spin_cases():
+    return [
+        command('/gamemode survival @s', False),
+        command('/fill 7 229 7 9 229 9 stone', False),
+        command('/tp @s 8.5 230 8.5 0 0', False),
+        command('/item replace entity @s weapon.mainhand with minecraft:trident'
+                '[enchantments={"trident_test:spin":1}]', False),
+        {'op': 'use_item'},
+        {'op': 'player_loop', 'n': 12, 'label': 'hold trident dry'},
+        {'op': 'release_item'},
+        command('/execute unless entity @e[type=trident]'),
+        command('/kill @e[type=trident]', False),
+        command('/fill 7 230 7 9 232 9 water', False),
+        {'op': 'player_loop', 'n': 2, 'label': 'enter water'},
+        {'op': 'use_item'},
+        {'op': 'player_loop', 'n': 12, 'label': 'hold trident wet'},
+        {'op': 'release_item'},
+        command('/execute unless entity @e[type=trident]'),
+        {'op': 'cmd', 'cmd': '/data get entity @s Motion[2] 100', 'expect_result': 237},
+        command('/fill 7 230 7 9 232 9 air', False),
+        command('/gamemode creative @s', False),
+        command('/clear @s', False),
+    ]
 
 
 def groups():
@@ -112,12 +136,13 @@ def groups():
     loyalty.append(command('/kill @e[type=trident]', False))
     return [('trident saved flags', saves), ('trident flight and owner', lifecycle),
             ('trident pickup modes', pickup), ('trident loyalty from its item', loyalty),
-            ('projectile chunk reload', reloads)]
+            ('projectile chunk reload', reloads), ('trident spin from its item', spin_cases())]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path)
+    parser.add_argument('--spin-only', action='store_true')
     parser.add_argument('--prepare', action='store_true')
     parser.add_argument('--reference-only', action='store_true')
     parser.add_argument('--work-dir', type=Path)
@@ -126,16 +151,34 @@ def main():
     work = (args.work_dir or root / '.local' / 'trident-save-parity').resolve()
     work.mkdir(parents=True, exist_ok=True)
     cases = work / 'groups.json'
-    cases.write_text(json.dumps(groups()), encoding='utf-8')
-    run = [sys.executable, str(root / 'tools/test_command_exec_parity.py'),
-           '--groups-file', str(cases), '--work-dir', str(work)]
+    groups_to_run = [('trident spin from its item', spin_cases())] if args.spin_only else groups()
+    cases.write_text(json.dumps(groups_to_run), encoding='utf-8')
+    run = [sys.argv[0], '--groups-file', str(cases), '--work-dir', str(work)]
     if args.binary:
         run.extend(['--binary', str(args.binary.resolve())])
     if args.prepare:
         run.append('--prepare')
     if args.reference_only:
         run.append('--reference-only')
-    return subprocess.run(run, cwd=root).returncode
+    import test_command_exec_parity as driver
+    install = driver.install_datapack_fixtures
+
+    def with_spin(world, predicates, functions, *args, **kwargs):
+        install(world, predicates, {**functions, 'trident_test:ready': 'return 1\n'}, *args, **kwargs)
+        path = world / 'datapacks/command-selector-fixture/data/trident_test/enchantment/spin.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cost = {'base': 1, 'per_level_above_first': 0}
+        definition = {'description': 'Spin probe', 'supported_items': 'minecraft:trident',
+                      'weight': 1, 'max_level': 1, 'min_cost': cost, 'max_cost': cost,
+                      'anvil_cost': 1, 'slots': ['hand'], 'effects': {
+                          'minecraft:trident_spin_attack_strength': {'type': 'minecraft:set', 'value': 2.375},
+                          'minecraft:trident_sound': ['minecraft:item.trident.riptide_3'],
+                      }}
+        path.write_text(json.dumps(definition), encoding='utf-8')
+
+    driver.install_datapack_fixtures = with_spin
+    sys.argv = run
+    return driver.main()
 
 
 if __name__ == '__main__':

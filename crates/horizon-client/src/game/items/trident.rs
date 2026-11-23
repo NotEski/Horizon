@@ -4,7 +4,7 @@
 //! return to the owner, pickup) with `ThrownTridentRenderer`, and Channeling's
 //! lightning on a hit (`channeling.json`).
 use super::level_sounds::LevelSound;
-use super::{Game, commands::Target, minecarts::CartHit, view_vector};
+use super::{Game, commands::Target, minecarts::CartHit};
 use horizon_client::{
     arrows::{Pickup, back_off, clip_block_hit},
     collisions::SceneCollisions,
@@ -21,7 +21,9 @@ use horizon_core::{
 use mod_api::SoundSource;
 
 pub(super) use horizon_gameplay::trident::ThrownTrident;
-use horizon_gameplay::trident::{HALF, breeze_deflect, loyalty_from_item, segment_box};
+use horizon_gameplay::trident::{
+    HALF, breeze_deflect, loyalty_from_item, segment_box, spin_attack_push, spin_attack_strength,
+};
 
 /// A player a trident can return to (its owner) or that can pick it up: this
 /// game's own, or a server's guest in this level, which is all a server has.
@@ -48,6 +50,13 @@ impl Game<'_> {
             })
             .unwrap_or_else(|| self.items().get(&stack.item).map_or(250, |i| i.max_damage))
     }
+    fn trident_spin_strength(&mut self, stack: &ItemStack) -> f32 {
+        let enchantments = self.item_enchantments().clone();
+        self.player.as_mut().map_or(0.0, |p| {
+            spin_attack_strength(&enchantments, stack, &mut p.random)
+        })
+    }
+
     /// `TridentItem.use`: start the throw unless one more use would break it.
     /// Returns false for `InteractionResult.FAIL` (about to break, or Riptide
     /// while dry) so callers neither dip the hand nor consume the click.
@@ -56,8 +65,9 @@ impl Game<'_> {
             return false;
         }
         let max = self.trident_max_damage(stack);
-        let riptide = stack.enchantment_level("minecraft:riptide") > 0;
-        if stack.damage >= max.saturating_sub(1) || (riptide && !self.in_water_or_rain()) {
+        if stack.damage >= max.saturating_sub(1)
+            || (self.trident_spin_strength(stack) > 0.0 && !self.in_water_or_rain())
+        {
             return false;
         }
         self.start_using_item();
@@ -152,9 +162,9 @@ impl Game<'_> {
         let Some(eye) = self.eye_position() else {
             return;
         };
-        let riptide = stack.enchantment_level("minecraft:riptide");
+        let strength = self.trident_spin_strength(&stack);
         // `releaseUsing` checks the wet/passenger conditions, then nextDamageWillBreak again.
-        if riptide > 0 && (!self.in_water_or_rain() || self.riding.is_some()) {
+        if strength > 0.0 && (!self.in_water_or_rain() || self.riding.is_some()) {
             return;
         }
         if stack.damage >= self.trident_max_damage(&stack).saturating_sub(1) {
@@ -164,27 +174,28 @@ impl Game<'_> {
             .player
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z]);
+        let server_client = self.remote.is_some();
+        let enchantments = self.item_enchantments().clone();
+        let sound = enchantments
+            .pick_highest_level(&stack, "minecraft:trident_sound")
+            .and_then(|event| event.as_str().or_else(|| event["sound_id"].as_str()))
+            .unwrap_or("minecraft:item.trident.throw");
         // Counted (on the server) before the throw or the spin.
-        if self.remote.is_none() {
+        if !server_client {
             self.award_stat("used", "minecraft:trident", 1);
+            self.hurt_held_without_breaking(1);
         }
-        if riptide > 0 {
-            // `hurtWithoutBreaking` and the sound belong to the server; a server's
-            // client only launches.
-            let server_client = self.remote.is_some();
-            if !server_client {
-                self.hurt_held_without_breaking(1);
-            }
-            // trident_spin_attack_strength: 1.5 + 0.75 per level above the first.
+        if strength > 0.0 {
             let spin_stack = self.held().cloned();
-            let strength = 1.5 + 0.75 * (riptide as f32 - 1.0);
-            let d = view_vector(self.yaw, self.pitch);
+            let push = spin_attack_push(self.yaw, self.pitch, strength);
             if let Some(p) = self.player.as_mut() {
-                p.velocity = Vec3::new(
-                    p.velocity.x + d[0] * f64::from(strength),
-                    p.velocity.y + d[1] * f64::from(strength),
-                    p.velocity.z + d[2] * f64::from(strength),
-                );
+                if push.is_finite() {
+                    p.velocity = Vec3::new(
+                        p.velocity.x + push.x,
+                        p.velocity.y + push.y,
+                        p.velocity.z + push.z,
+                    );
+                }
                 // Player.startAutoSpinAttack(20, 8, stack).
                 p.auto_spin_attack_ticks = 20;
                 p.auto_spin_attack_dmg = 8.0;
@@ -230,15 +241,14 @@ impl Game<'_> {
                 }
             }
             if !server_client {
-                let sound = format!("minecraft:item.trident.riptide_{}", riptide.min(3));
                 // level.playSound(null, player, sound, PLAYERS, 1, 1).
                 match (self.lan_acting_entity, at) {
                     (Some(player), Some(at)) => {
                         let sound =
-                            LevelSound::new(&sound, at, 1.0, 1.0).in_source(SoundSource::Players);
+                            LevelSound::new(sound, at, 1.0, 1.0).in_source(SoundSource::Players);
                         self.play_bound_sound(sound, player, None);
                     }
-                    _ => self.audio.play(&sound, at, 1.0, 1.0),
+                    _ => self.audio.play(sound, at, 1.0, 1.0),
                 }
                 if let (Some(player), Some(name)) =
                     (self.lan_acting_uuid, self.lan_acting_name.clone())
@@ -249,11 +259,10 @@ impl Game<'_> {
             return;
         }
         // The server throws the trident.
-        if self.remote.is_some() {
+        if server_client || strength != 0.0 {
             return;
         }
-        // hurtWithoutBreaking (Unbreaking applies), then the thrown copy.
-        self.hurt_held_without_breaking(1);
+        // The thrown copy carries the damage just applied.
         let thrown = self.held().cloned().unwrap_or(stack);
         if !self.creative {
             *self.held_mut() = None;
@@ -323,7 +332,7 @@ impl Game<'_> {
         self.player_projectile_shot();
         // level.playSound(null, trident, sound, PLAYERS, 1, 1).
         let throw = LevelSound::new(
-            "minecraft:item.trident.throw",
+            sound,
             [start.x, start.y, start.z],
             1.0,
             1.0,

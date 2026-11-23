@@ -399,6 +399,39 @@ pub fn loyalty_from_item(
     // `MutableFloat.intValue()` truncates like `as i32` (NaN to 0).
     (acceleration as i32).clamp(0, 127) as u32
 }
+/// `EnchantmentHelper.getTridentSpinAttackStrength`: the holder's own
+/// random and the trident's unfiltered value effects, starting at zero.
+pub fn spin_attack_strength(
+    enchantments: &horizon_client::enchant::Enchantments,
+    stack: &ItemStack,
+    random: &mut EntityRandom,
+) -> f32 {
+    enchantments.modify_unfiltered_value(
+        stack,
+        "minecraft:trident_spin_attack_strength",
+        random,
+        0.0,
+    )
+}
+
+/// `TridentItem.releaseUsing`: Mth lookup and float normalization before
+/// widening the three components for `Entity.push`.
+pub fn spin_attack_push(yaw: f32, pitch: f32, strength: f32) -> Vec3 {
+    use horizon_core::geometry::trig::{DEG_TO_RAD, cos, sin};
+
+    let yaw = f64::from(yaw * DEG_TO_RAD);
+    let pitch = f64::from(pitch * DEG_TO_RAD);
+    let x = -sin(yaw) * cos(pitch);
+    let y = -sin(pitch);
+    let z = cos(yaw) * cos(pitch);
+    let scale = strength / (x * x + y * y + z * z).sqrt();
+    Vec3::new(
+        f64::from(x * scale),
+        f64::from(y * scale),
+        f64::from(z * scale),
+    )
+}
+
 pub const HALF: f64 = 0.25;
 /// `Breeze.PROJECTILE_DEFLECTION`: `ProjectileDeflection.REVERSE` at power
 /// `(1, 1, 1)`. Each axis is multiplied by `-0.5`, the yaw turns by
