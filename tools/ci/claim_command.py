@@ -156,17 +156,33 @@ query($owner: String!, $name: String!, $login: String!, $cursor: String) {
     issues(first: 100, states: OPEN, filterBy: {assignee: $login}, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        closedByPullRequestsReferences(first: 10, includeClosedPrs: false) { nodes { author { login } } }
+        number
+        closedByPullRequestsReferences(first: 10, includeClosedPrs: false) {
+          pageInfo { hasNextPage endCursor }
+          nodes { author { login } }
+        }
+      }
+    }
+  }
+}"""
+
+# The rest of one issue's closing pull requests, when the first ten are not all of them.
+CLOSING_PRS = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      closedByPullRequestsReferences(first: 50, includeClosedPrs: false, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { author { login } }
       }
     }
   }
 }"""
 
 
-def fixed_by(issue: dict, login: str) -> bool:
-    """Whether an open pull request of `login` fixes the issue (GraphQL node of CLAIMED_ISSUES)."""
-    return any((pr.get("author") or {}).get("login", "").lower() == login.lower()
-               for pr in issue["closedByPullRequestsReferences"]["nodes"])
+def authored_by(connection: dict, login: str) -> bool:
+    """Whether one of the connection's pull requests is `login`'s (a deleted account has no author)."""
+    return any((pr.get("author") or {}).get("login", "").lower() == login.lower() for pr in connection["nodes"])
 
 
 class Api:
@@ -199,10 +215,24 @@ class Api:
             if cursor:
                 args += ["-F", f"cursor={cursor}"]
             page = json.loads(gh(*args))["data"]["repository"]["issues"]
-            held += sum(not fixed_by(node, login) for node in page["nodes"])
+            held += sum(not self.fixed_by(node, login) for node in page["nodes"])
             if not page["pageInfo"]["hasNextPage"]:
                 return held
             cursor = page["pageInfo"]["endCursor"]
+
+    def fixed_by(self, issue: dict, login: str) -> bool:
+        """Whether an open pull request of `login` fixes the issue (a node of CLAIMED_ISSUES), reading on
+        through the closing pull requests while the claimant's is not among those seen."""
+        owner, name = self.repo.split("/")
+        connection = issue["closedByPullRequestsReferences"]
+        while True:
+            if authored_by(connection, login):
+                return True
+            if not connection["pageInfo"]["hasNextPage"]:
+                return False
+            raw = gh("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={issue['number']}",
+                     "-F", f"cursor={connection['pageInfo']['endCursor']}", "-f", f"query={CLOSING_PRS}")
+            connection = json.loads(raw)["data"]["repository"]["issue"]["closedByPullRequestsReferences"]
 
     def react(self, comment_id: int) -> None:
         gh("api", f"repos/{self.repo}/issues/comments/{comment_id}/reactions", "-f", "content=+1")
