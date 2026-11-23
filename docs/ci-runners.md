@@ -146,17 +146,23 @@ of the game, the server and the bots took 9 minutes on 2026-11-22, and comparing
 ## Hosted parity
 
 `.github/workflows/parity-hosted.yml` runs vanilla harnesses on Blacksmith's 16-vCPU runners, outside the Mac mini.
-Every push to main starts it for every harness hosted runners can run, that commit alone (not merged with a newer
-main), and a maintainer can start it by hand. It is advisory: no required check waits for it, and its jobs are named
-`hosted parity …` so nobody mistakes them for the Mac's `parity / parity`. The job to read is
+A push to main starts it for every harness hosted runners can run, that commit alone (not merged with a newer
+main), at most every 3 hours, and a maintainer can start it by hand. It is advisory: no required check waits for
+it, and its jobs are named `hosted parity …` so nobody mistakes them for the Mac's `parity / parity`. The job to read is
 `hosted parity (advisory)`: it fails when a shard failed, when the plan failed, and when the run had no access to
 the data ("hosted parity did not run: no access to the data"). It passes only when every shard passed, or when the
 plan had nothing to run.
 
 - **Main's runs, one at a time.** Pushes to main share one concurrency group that never cancels a run in progress.
-  Of the runs waiting, GitHub keeps only the newest, so each finished run is followed by one for the newest main.
-  A hand-started run has a group of its own. There is no schedule: a scheduled event carries no repository object,
-  which the cache gate and the trusted commit read.
+  Of the runs waiting, GitHub keeps only the newest. A hand-started run has a group of its own. There is no
+  schedule: a scheduled event carries no repository object, which the cache gate and the trusted commit read.
+- **Spacing.** A push runs in full only when main's last full push run started at least 3 hours ago, about 8 a day.
+  Otherwise its first job, `hosted parity spacing`, ends it: `hosted parity (advisory)` passes with one line saying
+  when the last full run started and after when the next push runs in full, and leaves no verdict. A full push run
+  uploads a `parity-hosted-full-start` artifact (kept a day). The spacing job reads the newest one from a run on
+  main of this repository through the artifacts API, with `actions: read`, the only permission any job has beyond
+  `contents: read`; it checks nothing out, restores nothing and holds no secret. What it cannot read skips the run.
+  A hand start (`-f full=true`, as the Nightly cut uses) is never spaced.
 - **The verdict.** `hosted parity (advisory)` ends with the tested commit, the harnesses planned, passed and failed
   (by name), those that passed only on retry, did not finish, or were left out (with why), and the known failing ones
   that failed again or passed in every shard (those can come off `known_failing` once parity-main agrees). The same
@@ -202,7 +208,7 @@ gh workflow run parity-hosted.yml --ref <branch> -f full=true                   
   - The dataset's encrypted chunks, as they are. The fetch script takes them only when they are plain files that
     match the MANIFEST it reads from `horizon-rust/vanilla-data` each run, and downloads the dataset otherwise.
   - Sealed by `tools/ci/sealed-cache.sh`: the build folders (`.local/parity-target`, `target/`, one entry per probe
-    group, keyed by the toolchain and `Cargo.lock`), the prepared resources, and the oracle results with the
+    group, keyed by the toolchain and the UTC week), the prepared resources, and the oracle results with the
     parity state. Sealing is tar, zstd, the dataset's own encryption (AES-256-CBC, PBKDF2), then HMAC-SHA256 with
     a second key derived from the passphrase, over the entry's kind, its full cache key and the ciphertext.
     Sealing takes folders and regular files only: symbolic links stay out (each run makes its own again: the
@@ -246,8 +252,14 @@ gh workflow run parity-hosted.yml --ref <branch> -f full=true                   
   - `named_only` and `local_only` ones, and `known_failing` ones except in a full run.
 - **A full run (main's pushes), 2026-11-23.** 659 harnesses (17 of them known failing; 42 left out), in 14 shards
   of about 50, then about 20-30 min a shard (a 50-harness shard took 29 min on 2026-11-22): about 280-420 minutes
-  of 16-vCPU runner time and 30-35 min of wall time per run, so at most about 41 runs a day. Each saves one sealed
-  build entry (about 15 GB) and one oracle entry per shard.
+  of 16-vCPU runner time and 30-35 min of wall time per run. With the spacing, about 8 a day: about 2,200-3,400
+  16-vCPU minutes a day, plus a minute or two of 2-vCPU time for each push that is skipped.
+- **Cache entries by the week.** A key is never overwritten, and the runners' cache can be pruned only from its
+  dashboard or with an account token no workflow holds. So the build and oracle keys name the UTC week instead of
+  the commit: main's first full run of a week saves the build (about 15 GB) and one oracle entry per shard (about
+  0.2 GB each); later runs that week restore them and save nothing. Last week's entries go unused and are evicted 7
+  days after their last use: about 18 GB current, up to about 36 GB in the week after a change of week. During a
+  week, a run rebuilds what changed since the week's first run (Cargo's fingerprints, with the sources' dates).
 - **Cost, measured 2026-11-19 (cold).**
   - About a minute of setup and data per runner.
   - Cold probe builds: world 40 s; client 530 s (two profiles); the game 480 s.

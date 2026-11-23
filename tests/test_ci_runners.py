@@ -384,8 +384,8 @@ class HostedParityTests(unittest.TestCase):
     def test_the_plans_key_values_are_checked_before_they_name_anything(self):
         # They come from the tested tree (the plan job): the step's own check, run with good and bad values.
         script = self.step("Cache keys")["run"].split("\nh() {", 1)[0]
-        good = {"GROUP": "game+client", "JAVA_MAJOR": "25", "LOCK": "0123456789ab", "PREPARE": "0123456789abcdef"}
-        bad = [("GROUP", "game/../x"), ("GROUP", ""), ("JAVA_MAJOR", "25 x"), ("LOCK", "0123456789aB"),
+        good = {"GROUP": "game+client", "JAVA_MAJOR": "25", "PREPARE": "0123456789abcdef"}
+        bad = [("GROUP", "game/../x"), ("GROUP", ""), ("JAVA_MAJOR", "25 x"),
                ("PREPARE", "0123456789abcdef0"), ("PREPARE", "../../etc")]
         def run(values):
             return subprocess.run([BASH, "-c", script], env={**os.environ, **values}, capture_output=True).returncode
@@ -421,12 +421,15 @@ class HostedParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "output"
             env = {**os.environ, "DIGEST": "0123456789abcdef", "BUILD": "parity-build-v2-other-r-l-",
-                   "ORACLE": "j-r-f-other-", "PREPARE": "fedcba9876543210", "COMMIT": "c" * 40, "SHARD": "2",
+                   "ORACLE": "j-r-f-other-", "PREPARE": "fedcba9876543210", "SHARD": "2",
                    "GITHUB_OUTPUT": str(output)}
             subprocess.run([BASH, "-c", self.step("Keys of the sealed entries")["run"]], env=env, check=True)
             keys = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        self.assertEqual(keys["oracle"], keys["oracle_prefix"] + "c" * 40 + "-2")
-        self.assertEqual(keys["build"], keys["build_prefix"] + "c" * 40)
+        # The week, not the commit: one entry per week, never one per commit (a key is never overwritten).
+        self.assertRegex(keys["oracle"], "^" + re.escape(keys["oracle_prefix"]) + r"\d{4}-w\d{2}-2$")
+        self.assertRegex(keys["build"], "^" + re.escape(keys["build_prefix"]) + r"\d{4}-w\d{2}$")
+        self.assertEqual(keys["build"].rsplit("-", 1)[1], keys["oracle"].rsplit("-", 2)[1])
+        self.assertNotIn("github.sha", repr(self.step("Keys of the sealed entries")))
 
     @unittest.skipUnless(BASH, "needs bash")
     def test_only_mains_runs_save(self):
@@ -579,7 +582,7 @@ class HostedParityTests(unittest.TestCase):
                    "SHARDS": "2", "LEFT_OUT": json.dumps({"music": "needs the vanilla sounds"}),
                    "MATRIX": json.dumps(matrix), "KNOWN_FAILING": json.dumps(["datafix", "sculk", "crafter"]),
                    "FULL": "true", "HEAD_SHA": "a" * 40, "MAIN_SHA": "", "EVENT": "push", "REF": "refs/heads/main",
-                   "LOGS": "success", **values}
+                   "LOGS": "success", "SPACING": "success", "DUE": "true", "WHY": "", **values}
             result = subprocess.run([sys.executable, "-c", self.result_program()], env=env, capture_output=True,
                                     text=True)
             path = Path(folder) / "verdict" / "verdict.json"
@@ -652,6 +655,68 @@ class HostedParityTests(unittest.TestCase):
             marker.unlink()
             subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
             self.assertEqual(json.loads((folder / "parity-hosted-logs/results-3.json").read_text()), {})
+
+    def test_a_run_the_spacing_job_skips_passes_with_one_line_and_leaves_no_verdict(self):
+        why = "skipped: the last full run on main started at 2026-11-23T10:00:00Z, less than 3 h ago"
+        code, summary, record = self.verdict({}, DUE="false", WHY=why, PLAN="skipped", RUN="skipped", DATA="")
+        self.assertEqual((code, record, summary.strip()), (0, None, f"Hosted parity not run: {why}"))
+        code, summary, record = self.verdict({}, SPACING="failure", DUE="", PLAN="skipped", RUN="skipped", DATA="")
+        self.assertEqual((code, record["passed"]), (1, False))
+        self.assertIn("the spacing job ended failure", summary)
+
+    def test_the_spacing_job_holds_no_secret_and_reads_only_the_run_list(self):
+        job = self.workflow["jobs"]["spacing"]
+        self.assertEqual(job["permissions"], {"actions": "read"})
+        self.assertNotIn("secrets.", repr(job))
+        for step in job["steps"]:
+            self.assertFalse(re.match(r"actions/(checkout|cache)", step.get("uses", "")), step)
+        self.assertEqual(self.workflow["jobs"]["plan"]["needs"], "spacing")
+        self.assertEqual(self.workflow["jobs"]["plan"]["if"], "needs.spacing.outputs.go == 'true'")
+        # The other jobs keep the workflow's contents: read alone.
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual([name for name, body in self.workflow["jobs"].items() if "permissions" in body], ["spacing"])
+        marker = self.step("Mark this full run's start", job["steps"])
+        self.assertEqual(marker["with"]["name"], "parity-hosted-full-start")
+        self.assertEqual(marker["if"], "steps.spacing.outputs.marker == 'true'")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_a_push_runs_in_full_only_three_hours_after_the_last_full_push(self):
+        step = self.step("Whether this run is due", self.workflow["jobs"]["spacing"]["steps"])
+        run = step["run"]
+        literal = {name: str(value) for name, value in step["env"].items() if "${{" not in str(value)}
+        self.assertEqual(literal, {"SPACING_HOURS": "3", "MARKER": "parity-hosted-full-start"})
+        self.assertIn('.workflow_run.head_branch == \\"main\\"', run)
+        self.assertIn(".workflow_run.head_repository_id == $REPO_ID", run)
+        now = time.time()
+        def stamp(offset):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + offset))
+        with tempfile.TemporaryDirectory() as folder:
+            def due(answer, **values):
+                """(go, marker, why) with `gh api` answering ANSWER (None: the call fails)."""
+                stub = Path(folder) / "gh"
+                stub.write_text("#!/bin/sh\nexit 1\n" if answer is None else
+                                f"#!/bin/sh\nprintf '%s\\n' '{answer}'\n")
+                stub.chmod(0o755)
+                output = Path(folder) / "output"
+                output.write_text("")
+                env = {**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": folder,
+                       "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": f"{folder}/summary",
+                       "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "a" * 40, "GH_TOKEN": "token",
+                       "EVENT": "push", "REPO_ID": "123", "RUN_ID": "456", **literal, **values}
+                subprocess.run([BASH, "-c", run], env=env, check=True, capture_output=True)
+                lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                return lines["go"], lines["marker"], lines["why"]
+            self.assertEqual(due(None, EVENT="workflow_dispatch")[:2], ("true", "false"))
+            self.assertEqual(due("")[:2], ("true", "true"))
+            self.assertEqual(due(stamp(-4 * 3600))[:2], ("true", "true"))
+            go, marker, why = due(stamp(-3600))
+            self.assertEqual((go, marker), ("false", "false"))
+            self.assertIn(f"the first push after {stamp(2 * 3600)[:13]}", why)
+            # Whatever cannot be read skips the run: never towards running.
+            for answer, values in ((None, {}), ("yesterday", {}), ("2026-11-23T10:00:00Z go=true", {}),
+                                   ("", {"REPO_ID": ""}), ("", {"RUN_ID": "1 or 1"})):
+                with self.subTest(answer=answer, **values):
+                    self.assertEqual(due(answer, **values)[:2], ("false", "false"))
 
     def test_no_required_check_waits_for_it(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):

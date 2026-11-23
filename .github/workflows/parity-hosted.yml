@@ -3,7 +3,8 @@ name: parity-hosted
 # data comes encrypted from the maintainers' private repository horizon-rust/vanilla-data; Horizon's code still never
 # downloads the game. Advisory for now: nothing waits for it, and its result is not the Mac's `parity / parity`. Runs
 # start from caches that only runs of main write; what is made from the data is sealed in them (see the run job).
-# Every push to main runs every harness hosted runners can run, for that commit alone (one run at a time, below).
+# A push to main runs every harness hosted runners can run, for that commit alone, at most every 3 hours (the spacing
+# job) and one run at a time (below).
 # Started by hand: gh workflow run parity-hosted.yml --ref <branch> -f harnesses="food light" (or -f base=<commit>,
 # or -f full=true).
 on:
@@ -37,9 +38,73 @@ env:
   HORIZON_TELEMETRY_URL: "off"
 
 jobs:
+  # A push runs in full only when main's last full push run started at least SPACING_HOURS ago (about 8 a day);
+  # otherwise the run ends here, green, saying when the next is due. A hand start is never spaced. Main's full push
+  # runs leave a marker artifact, read back through the artifacts API: the one job with `actions: read`, which checks
+  # nothing out, restores nothing and sees no secret. A marker counts only from a run on main of this repository (a
+  # fork's pull request can name its branch main). Anything it cannot read or parse skips the run, never runs one.
+  spacing:
+    name: hosted parity spacing
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      go: ${{ steps.spacing.outputs.go }}
+      why: ${{ steps.spacing.outputs.why }}
+    steps:
+      - name: Whether this run is due
+        id: spacing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO_ID: ${{ github.repository_id }}
+          RUN_ID: ${{ github.run_id }}
+          SPACING_HOURS: "3"
+          MARKER: parity-hosted-full-start
+        run: |
+          set -uo pipefail
+          go=false marker=false
+          if [ "$EVENT" != push ]; then
+            go=true why="started by hand: never spaced"
+          elif ! [[ "$REPO_ID" =~ ^[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ && "$SPACING_HOURS" =~ ^[0-9]+$ ]]; then
+            why="skipped: no repository or run id to read the last full run with"
+          elif ! newest=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100&name=$MARKER" \
+              --jq "[.artifacts[] | select(.workflow_run.head_branch == \"main\" and
+                     .workflow_run.head_repository_id == $REPO_ID and .workflow_run.id != $RUN_ID) | .created_at]
+                    | max // \"\""); then
+            why="skipped: when the last full run on main started could not be read"
+          elif [ -z "$newest" ]; then
+            go=true marker=true why="no full run on main in the artifacts' retention"
+          elif ! [[ "$newest" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+              ! last=$(date -u -d "$newest" +%s 2> /dev/null); then
+            why="skipped: the last full run's start could not be read"
+          elif [ $(( $(date -u +%s) - last )) -ge $(( SPACING_HOURS * 3600 )) ]; then
+            go=true marker=true why="the last full run on main started at $newest"
+          else
+            next=$(date -u -d "@$(( last + SPACING_HOURS * 3600 ))" +%Y-%m-%dT%H:%M:%SZ)
+            why="skipped: the last full run on main started at $newest, less than $SPACING_HOURS h ago;"
+            why+=" the first push after $next runs in full"
+          fi
+          { echo "go=$go"; echo "marker=$marker"; echo "why=$why"; } >> "$GITHUB_OUTPUT"
+          echo "$why" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$marker" = true ]; then
+            mkdir -p "$RUNNER_TEMP/full-start"
+            echo "$GITHUB_SHA $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/full-start/started.txt"
+          fi
+      - name: Mark this full run's start
+        if: steps.spacing.outputs.marker == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-hosted-full-start
+          path: ${{ runner.temp }}/full-start/started.txt
+          retention-days: 1
+
   # Which harnesses, on how many runners: no secret and no game data here.
   plan:
     name: hosted parity plan
+    needs: spacing
+    if: needs.spacing.outputs.go == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     outputs:
@@ -52,7 +117,6 @@ jobs:
       known_failing: ${{ steps.plan.outputs.known_failing }}
       full: ${{ steps.plan.outputs.full }}
       java: ${{ steps.keys.outputs.java }}
-      lock: ${{ steps.keys.outputs.lock }}
       prepare: ${{ steps.keys.outputs.prepare }}
       saves: ${{ steps.gate.outputs.saves }}
       trusted: ${{ steps.trusted.outputs.sha }}
@@ -159,14 +223,13 @@ jobs:
           fi
       # What the run jobs need from the tested tree before they check it out: they fetch and unseal first (no code of
       # the tested commit may run beside the passphrase), and validate these. The preparer's key is vanilla-data.sh's.
-      - name: The JDK, Cargo.lock and the preparer's key, for the run jobs
+      - name: The JDK and the preparer's key, for the run jobs
         id: keys
         if: steps.access.outputs.data == 'true'
         run: |
           set -euo pipefail
           {
             echo "java=$(sed -n 's/.*"java_major": *\([0-9]*\).*/\1/p' research-lock.json | head -1)"
-            echo "lock=$(sha256sum < Cargo.lock | cut -c1-12)"
             echo "prepare=$(git ls-files -s crates/horizon-prepare mods/horizon/src/test/java research-lock.json tools/ci/vanilla-data.sh tools/ci/seed_prepared_extras.py tools/prepare_output.py | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -285,10 +348,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: stable
-      # Keys, before any cache entry is restored. The build folders: the shard's probe group, the toolchain and
-      # Cargo.lock, then the commit (restored from the newest of the same group, toolchain and lock). The oracle
-      # results and parity state: their format, the dataset, the JDK, the toolchain and the runner's folders (the
-      # oracle shim keys on absolute paths), then the group, the commit and the shard. The prepared resources: the
+      # Keys, before any cache entry is restored. The build folders: the shard's probe group and the toolchain, then
+      # the week (restored from the newest of the same group and toolchain; Cargo fingerprints what changed since). The
+      # oracle results and parity state: their format, the dataset, the JDK, the toolchain and the runner's folders
+      # (the oracle shim keys on absolute paths), then the group, the week and the shard. The prepared resources: the
       # preparer's key and the dataset. The plan job's values come from the tested tree: checked before they name
       # anything. v3/v2: sealed entries name their key since 2026-11-20 (tools/ci/sealed-cache.sh).
       - name: Cache keys
@@ -296,18 +359,17 @@ jobs:
         env:
           GROUP: ${{ matrix.group }}
           JAVA_MAJOR: ${{ needs.plan.outputs.java }}
-          LOCK: ${{ needs.plan.outputs.lock }}
           PREPARE: ${{ needs.plan.outputs.prepare }}
         run: |
           set -euo pipefail
-          [[ "$GROUP" =~ ^[a-z+]+$ && "$JAVA_MAJOR" =~ ^[0-9]+$ && "$LOCK" =~ ^[0-9a-f]{12}$ && "$PREPARE" =~ ^[0-9a-f]{16}$ ]] ||
+          [[ "$GROUP" =~ ^[a-z+]+$ && "$JAVA_MAJOR" =~ ^[0-9]+$ && "$PREPARE" =~ ^[0-9a-f]{16}$ ]] ||
             { echo "::error::the plan's keys are not what it computes"; exit 1; }
           h() { sha256sum | cut -c1-12; }
           rust=$(rustc -vV | h)
           java=$(java -version 2>&1 | h)
           folders=$(echo "$GITHUB_WORKSPACE $RUNNER_TEMP" | h)
           {
-            echo "build=parity-build-v2-$GROUP-$rust-$LOCK-"
+            echo "build=parity-build-v2-$GROUP-$rust-"
             echo "oracle=$java-$rust-$folders-$GROUP-"
             echo "prepare=$PREPARE"
           } >> "$GITHUB_OUTPUT"
@@ -377,7 +439,11 @@ jobs:
           isolated "VANILLA_DATA_DEPLOY_KEY VANILLA_DATA_PASSPHRASE" VANILLA_DATA_CACHE="$VANILLA_DATA_CACHE" -- \
             "$private/fetch-vanilla-data.sh" "$HORIZON_SHARED_SOURCE" "$DATASET"
       # The keys of this shard's sealed entries, from the parts above and the dataset's digest: the same strings name
-      # an entry when it is restored, sealed (which authenticates it) and saved.
+      # an entry when it is restored, sealed (which authenticates it) and saved. A key names the UTC week, not the
+      # commit: a key is never overwritten and the runners' cache has no delete a workflow can reach without a new
+      # secret, so main's first full run of a week saves the build (about 15 GB) and each shard's oracle entry, and
+      # later runs that week restore them and save nothing (an exact key's hit). A week's entries go unused the next
+      # week and are evicted 7 days after their last use.
       - name: Keys of the sealed entries
         id: entries
         if: needs.plan.outputs.sealed == 'true' && steps.fetch.outputs.digest != ''
@@ -386,17 +452,17 @@ jobs:
           BUILD: ${{ steps.keys.outputs.build }}
           ORACLE: ${{ steps.keys.outputs.oracle }}
           PREPARE: ${{ steps.keys.outputs.prepare }}
-          COMMIT: ${{ github.sha }}
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^[0-9a-f]{16}$ && "$SHARD" =~ ^[0-9]+$ ]] || { echo "::error::bad digest or shard"; exit 1; }
+          week=$(date -u +%G-w%V)
           {
             echo "prepared=parity-prepared-v2-$PREPARE-$DIGEST"
             echo "oracle_prefix=parity-oracle-v3-$DIGEST-$ORACLE"
-            echo "oracle=parity-oracle-v3-$DIGEST-$ORACLE$COMMIT-$SHARD"
+            echo "oracle=parity-oracle-v3-$DIGEST-$ORACLE$week-$SHARD"
             echo "build_prefix=$BUILD"
-            echo "build=$BUILD$COMMIT"
+            echo "build=$BUILD$week"
           } >> "$GITHUB_OUTPUT"
       - name: Restore the prepared resources (sealed)
         id: prepared
@@ -738,10 +804,11 @@ jobs:
   # The job to read: it fails when hosted parity failed or did not run at all. Its summary is the verdict: the tested
   # commit, how many harnesses were planned and passed, which failed, passed only on retry or did not finish, which
   # known failing ones passed, and what was left out and why. The same as JSON in the parity-hosted-verdict artifact
-  # and on one `parity-hosted-verdict {...}` line of this job's log. Main's verdict is a run whose event is push.
+  # and on one `parity-hosted-verdict {...}` line of this job's log. Main's verdict is a run whose event is push. A
+  # push run the spacing job skipped passes with its one line, and leaves no verdict: the newest verdict is a real one.
   result:
     name: hosted parity (advisory)
-    needs: [plan, run]
+    needs: [spacing, plan, run]
     if: always()
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -757,6 +824,9 @@ jobs:
           merge-multiple: true
       - name: Passed or failed, and what was not run here
         env:
+          SPACING: ${{ needs.spacing.result }}
+          DUE: ${{ needs.spacing.outputs.go }}
+          WHY: ${{ needs.spacing.outputs.why }}
           PLAN: ${{ needs.plan.result }}
           DATA: ${{ needs.plan.outputs.data }}
           RUN: ${{ needs.run.result }}
@@ -777,6 +847,9 @@ jobs:
           from pathlib import Path
           env = os.environ
           plan, data, run, shards = (env[key] for key in ("PLAN", "DATA", "RUN", "SHARDS"))
+          if env["SPACING"] == "success" and env["DUE"] != "true":
+              print(f"Hosted parity not run: {env['WHY'][:300]}")
+              sys.exit(0)
           # Names come from the tested tree and its runners: shown only in a harness name's shape.
           NAME = re.compile(r"[A-Za-z0-9_.-]+(#[0-9]+)?")
           SHA = re.compile(r"[0-9a-f]{40}")
@@ -814,7 +887,9 @@ jobs:
           # As tools/parity.py's split_known_failing, and only for an entry all of whose shards finished here.
           off = sorted({entry(name) for name in passed if entry(name)}
                        - {entry(name) for name in again + unfinished if entry(name)})
-          if data != "true":
+          if env["SPACING"] != "success":
+              verdict, ok = f"FAILED: the spacing job ended {env['SPACING']}", False
+          elif data != "true":
               verdict, ok = "FAILED: hosted parity did not run: no access to the data", False
           elif plan != "success":
               verdict, ok = f"FAILED: the plan job ended {plan}", False
