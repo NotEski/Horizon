@@ -3,6 +3,10 @@ use flate2::{Crc, Decompress, FlushDecompress, Status};
 use crate::error::Error;
 
 const OUT_CHUNK: usize = 64 * 1024;
+/// The longest gzip header accepted. The capture writer's header is 10 bytes; the optional extra
+/// field, name and comment of a longer one are scanned again for each slice that arrives, so this
+/// cap also bounds that work.
+const MAX_HEADER: usize = 64 * 1024;
 
 enum State {
     Header(Vec<u8>),
@@ -53,7 +57,14 @@ impl GzipInflater {
             State::Header(buf) => {
                 buf.extend_from_slice(bytes);
                 check_magic(buf)?;
-                let Some(len) = header_len(buf) else {
+                let len = header_len(buf);
+                if len.unwrap_or(buf.len()) > MAX_HEADER {
+                    return Err(Error::Corrupt(format!(
+                        "the gzip header is longer than {} KiB",
+                        MAX_HEADER >> 10
+                    )));
+                }
+                let Some(len) = len else {
                     return Ok(());
                 };
                 let rest = buf.split_off(len);
@@ -181,5 +192,20 @@ mod tests {
         exact.push(&gzip(1000), &mut out).unwrap();
         assert!(exact.is_done());
         assert_eq!(out.len(), 1000);
+    }
+
+    #[test]
+    fn a_gzip_header_past_the_cap_is_refused_while_it_arrives() {
+        // A header announcing a file name (FNAME) that never ends.
+        let mut inflater = GzipInflater::default();
+        let mut out = Vec::new();
+        inflater
+            .push(&[0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 0xff], &mut out)
+            .unwrap();
+        let slice = [b'a'; 1024];
+        let refused = (0..=MAX_HEADER / slice.len())
+            .map(|_| inflater.push(&slice, &mut out))
+            .any(|r| r.is_err());
+        assert!(refused);
     }
 }

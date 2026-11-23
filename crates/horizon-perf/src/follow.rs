@@ -235,11 +235,12 @@ fn next_field(buf: &[u8], max_field: u64) -> Result<Option<(u32, usize)>, Error>
         1 => 8,
         5 => 4,
         2 => match varint(rest)? {
-            Some((len, n)) if len <= max_field => n + len as usize,
+            // Whatever limit is asked for, a length stays below 2 GiB so the sums below cannot overflow.
+            Some((len, n)) if len <= max_field.min(i32::MAX as u64) => n + len as usize,
             Some(_) => {
                 return Err(Error::Corrupt(format!(
                     "a field is larger than {} MiB",
-                    max_field >> 20
+                    max_field.min(i32::MAX as u64) >> 20
                 )));
             }
             None => return Ok(None),
@@ -293,5 +294,12 @@ mod tests {
             "{}",
             follower.pending.len()
         );
+    }
+
+    #[test]
+    fn a_field_past_2_gib_is_refused_under_any_field_limit() {
+        // Field 5 announcing 4 GiB: a length varint of 2^32.
+        let header = [5 << 3 | 2, 0x80, 0x80, 0x80, 0x80, 0x10];
+        assert!(next_field(&header, u64::MAX).is_err());
     }
 }
