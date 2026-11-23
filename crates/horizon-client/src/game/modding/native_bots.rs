@@ -378,6 +378,14 @@ mod tests {
                 guest.motion = Some(Box::new(motion));
                 guest.on_ground = true;
             });
+            let other_position = Vec3::new(11.0, 64.0, 13.0);
+            let mut other_motion = PlayerMotion::new(game.motion, other_position).unwrap();
+            other_motion.ground.on_ground = true;
+            edit_guest(game, 13, |guest| {
+                guest.position = other_position.components();
+                guest.motion = Some(Box::new(other_motion));
+                guest.on_ground = true;
+            });
 
             let before = {
                 let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
@@ -392,7 +400,9 @@ mod tests {
                     motion.velocity,
                 )
             };
-            let result = game.player_simulate_move(player, input(0.25, 0.0)).unwrap();
+            let result = game.player_simulate_move(player, input(0.0, 0.0)).unwrap();
+            assert_eq!(result.position[0], 3.0);
+            assert_eq!(result.position[2], 5.0);
             assert!(result
                 .position
                 .iter()
