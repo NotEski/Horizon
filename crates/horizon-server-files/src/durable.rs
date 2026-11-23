@@ -166,7 +166,14 @@ fn create_sibling(path: &Path, kind: &str, private: bool) -> io::Result<(PathBuf
 /// in progress. Released when dropped. A folder where the lock file can neither be made nor opened
 /// (closed to new files), or a file system that cannot lock it, is not locked, as before.
 pub(crate) struct ListLock {
-    _held: Option<fs::File>,
+    held: Option<fs::File>,
+}
+
+impl ListLock {
+    /// Whether this process holds the lock; without it, a save or load touches no copy.
+    pub(crate) fn held(&self) -> bool {
+        self.held.is_some()
+    }
 }
 
 /// [`ListLock`] on `path`, waiting for whoever holds it.
@@ -191,18 +198,18 @@ pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
         Err(error) if closed(&error) => match fs::File::open(&at) {
             Ok(file) => file,
             Err(error) if closed(&error) || error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ListLock { _held: None });
+                return Ok(ListLock { held: None });
             }
             Err(error) => return Err(error),
         },
         Err(error) => return Err(error),
     };
     match file.lock() {
-        Ok(()) => Ok(ListLock { _held: Some(file) }),
+        Ok(()) => Ok(ListLock { held: Some(file) }),
         // A file system without locks (some network shares) saves and loads unlocked, as before.
         Err(error) => {
             log::warn!("{} could not be locked: {error}", at.display());
-            Ok(ListLock { _held: None })
+            Ok(ListLock { held: None })
         }
     }
 }
@@ -212,25 +219,24 @@ pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
 /// Unix access list and any link to it are untouched, as `fs::write` would leave them; only a file
 /// that does not exist yet is created whole through [`write`].
 ///
-/// On Unix, before the file is touched, `bytes` are written to an owner-only sibling of their own and
-/// made durable, and the copies of earlier saves are removed (a save that cannot remove them leaves
-/// the file as it was); the copy is removed once the file holds the bytes. A save cut off while the
-/// file is rewritten so leaves exactly one copy, its own, for [`kept_copies`]. A copy that cannot be
-/// written leaves the file as it was, except in a folder where no file may be created and no earlier
-/// copy is left, where the file is rewritten without one. On Windows no copy is written: a new file
-/// there would take the folder's inherited access list, which may be wider than the list's own.
+/// With the lock held, the file is only touched once [`stage_copy`] has made the save's copy and
+/// removed the copies of earlier saves; the copy is removed once the file holds the bytes. A save cut
+/// off while the file is rewritten so leaves exactly one copy, its own, for [`kept_copies`]. Without
+/// the lock (see [`ListLock`]) the file is rewritten as before, and no copy is made or removed.
 pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let _lock = lock(path)?;
+    let lock = lock(path)?;
     let file = match fs::OpenOptions::new().write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return write(path, bytes),
         Err(error) => return Err(error),
     };
-    #[cfg(unix)]
-    let copy = stage_copy(path, bytes)?;
+    let copy = if lock.held() {
+        stage_copy(path, bytes)?
+    } else {
+        None
+    };
     // From here a failure keeps the copy: the file may be cut short.
     rewrite(file, bytes)?;
-    #[cfg(unix)]
     if let Some(copy) = copy {
         // The file is whole; a copy that stays holds the same bytes and goes at the next load or save.
         let _ = remove(&copy);
@@ -238,12 +244,18 @@ pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The durable copy of `bytes` [`write_in_place`] writes before it touches `path`, with every older
-/// copy removed; `None` in a folder closed to new files that holds no older copy.
-#[cfg(unix)]
+/// The durable, owner-only copy of `bytes` [`write_in_place`] writes before it touches `path`, with
+/// every older copy removed; when they cannot be removed, the error, and `path` is not touched.
+/// `None` in a folder closed to new files that holds no older copy, and on Windows, where a new file
+/// takes the folder's inherited access list, which may be wider than the list's own: there older
+/// copies are only removed, and a cut-off save is not recovered.
 fn stage_copy(path: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
     use std::io::Write;
     let older = kept_copies(path);
+    if !cfg!(unix) {
+        older.iter().try_for_each(|older| remove(older))?;
+        return Ok(None);
+    }
     let (copy, mut kept) = match create_sibling(path, KEPT, true) {
         Ok(made) => made,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied && older.is_empty() => {

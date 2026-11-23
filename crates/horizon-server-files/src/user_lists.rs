@@ -521,6 +521,13 @@ fn read_utf8(bytes: &[u8]) -> String {
     horizon_protocol::buf::java_utf8(bytes)
 }
 
+/// A list or cache file's bytes, read under its lock (`durable::lock`), so a save of it under way
+/// is waited for and never seen half written.
+pub fn read_locked(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let _lock = crate::durable::lock(file)?;
+    std::fs::read(file)
+}
+
 /// A list or cache file's text to load ([`read_utf8`]), and the copy it was read from instead, under
 /// `durable::lock`. A file that is a JSON array is read, and copies left by earlier saves are removed.
 /// Otherwise the newest copy `durable::write_in_place` left is read only when it is the save that cut
@@ -531,9 +538,13 @@ pub(crate) fn read_saved(
     file: &std::path::Path,
     valid: impl Fn(&str) -> bool,
 ) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
-    let _lock = crate::durable::lock(file)?;
+    let lock = crate::durable::lock(file)?;
     let raw = std::fs::read(file)?;
     let text = read_utf8(&raw);
+    // Unlocked, another save may be under way: its copy is neither read nor removed.
+    if !lock.held() {
+        return Ok((text, None));
+    }
     let copies = crate::durable::kept_copies(file);
     if matches!(json::parse(&text, false), Ok(Json::Array(_))) {
         for copy in copies {
