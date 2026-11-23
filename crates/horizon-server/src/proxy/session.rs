@@ -74,6 +74,8 @@ pub struct Session {
     sending: Arc<Mutex<Option<Instant>>>,
     state: Mutex<State>,
     wake: Condvar,
+    /// A write to the client is under way on a thread of its own ([`Session::off_the_loop`]).
+    working: std::sync::atomic::AtomicBool,
 }
 
 struct State {
@@ -178,6 +180,7 @@ pub(super) fn run(
             ended: false,
         }),
         wake: Condvar::new(),
+        working: std::sync::atomic::AtomicBool::new(false),
     });
     inner
         .sessions
@@ -431,8 +434,8 @@ impl Session {
     /// The client's packets: noted for a later replay, then to the game, or swallowed while held.
     fn read_client(self: &Arc<Self>, mut reader: ConnReader) {
         while let Ok((id, payload)) = reader.recv() {
-            let game = {
-                let mut client = self.client();
+            let (game, start) = {
+                let client = self.client();
                 let mut st = self.lock();
                 if st.ended {
                     return;
@@ -449,6 +452,9 @@ impl Session {
                     st.keep_alive = None;
                     continue;
                 }
+                // StartConfiguration for a held client, sent below with the state released and the
+                // writer still held: `pending_ack` is set first, as the client may answer at once.
+                let mut start = false;
                 if before == Phase::Config
                     && id == ids::configuration::serverbound::FINISH_CONFIGURATION
                 {
@@ -456,10 +462,9 @@ impl Session {
                         continue;
                     }
                     st.finish_sent = false;
-                    if st.held && Self::start_configuration(&mut st, &mut client).is_err() {
-                        drop(st);
-                        drop(client);
-                        return self.end();
+                    if st.held && !st.pending_ack {
+                        st.pending_ack = true;
+                        start = true;
                     }
                     self.wake.notify_all();
                 }
@@ -471,11 +476,17 @@ impl Session {
                     st.pending_ack = false;
                     self.wake.notify_all();
                 }
-                if st.held {
-                    continue;
-                }
-                st.game.clone()
+                let game = if st.held { None } else { st.game.clone() };
+                (game, start.then_some(client))
             };
+            if let Some(mut client) = start
+                && client
+                    .send(&body(ids::play::clientbound::START_CONFIGURATION, &[]))
+                    .is_err()
+            {
+                drop(client);
+                return self.end();
+            }
             if let Some(game) = game {
                 // A failure is the game going away; its reader hears of it.
                 let _ = game
@@ -511,6 +522,13 @@ impl Session {
             st.engine_generation = None;
             st.replay_play = false;
             st.last_keep_alive = Instant::now();
+            // The old backend leaves in the same transition that holds the session, and its socket
+            // is closed after the state is released: a backend attached meanwhile is never the one
+            // closed.
+            let old = {
+                st.game = None;
+                st.game_closer.take()
+            };
             // The send happens without the state: a client that stalls on it must not block the
             // keep-alive thread, which takes the state of every session. `pending_ack` is set first, as
             // the client may answer as soon as the packet is out.
@@ -525,11 +543,12 @@ impl Session {
                     .is_err()
             {
                 drop(client);
+                if let Some(game) = old {
+                    game.close();
+                }
                 return self.end();
             }
-            let mut st = self.lock();
-            st.game = None;
-            st.game_closer.take()
+            old
         };
         if let Some(game) = old {
             game.close();
@@ -538,17 +557,6 @@ impl Session {
             "INFO",
             &format!("Holding {} while the game restarts", self.name),
         );
-    }
-
-    fn start_configuration(
-        st: &mut State,
-        client: &mut ClientWriter,
-    ) -> Result<(), super::wire::Error> {
-        if !st.pending_ack {
-            client.send(&body(ids::play::clientbound::START_CONFIGURATION, &[]))?;
-            st.pending_ack = true;
-        }
-        Ok(())
     }
 
     fn same_hold(st: &State, hold: u64) -> bool {
@@ -658,75 +666,103 @@ impl Session {
         Ok(())
     }
 
-    /// Keeps a held client alive and gives up on one held too long. Every second.
+    /// Keeps a held client alive and gives up on one held too long. Every second. The writes to the
+    /// client are made on a thread of their own, never here: this is the one thread that looks after
+    /// every session, and a client that stops reading must not stall the others.
     pub fn tick(self: &Arc<Self>, now: Instant, hold: Duration) {
+        // Cuts a send that has run past its deadline: it only closes the socket, and waits for nothing.
         self.cut_slow_send(now, SEND_DEADLINE);
-        // This runs on the one thread that looks after every session: it must not wait for a session's writer
-        // (one that is being written to is busy, and a send that stalls is cut above), nor for one that
-        // has nothing to be kept alive.
-        let idle = {
+        let (expired, keep_alive_due) = {
             let st = self.lock();
-            !st.held || st.ended
-        };
-        if idle {
-            return;
-        }
-        let mut client = match self.client.try_lock() {
-            Ok(client) => client,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
-        let (expired, keep_alive) = {
-            let mut st = self.lock();
             if !st.held || st.ended {
                 return;
             }
             let expired = st
                 .held_since
                 .is_some_and(|since| now.duration_since(since) > hold);
-            let keep_alive = if !expired
-                && st.phase == Phase::Config
-                && !st.pending_ack
-                && !st.finish_sent
-                && now.duration_since(st.last_keep_alive) >= KEEP_ALIVE
-            {
-                st.last_keep_alive = now;
-                let id = NEXT_KEEP_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                st.keep_alive = Some((id, now));
-                Some(id)
-            } else {
-                None
-            };
-            (expired.then_some(st.generation), keep_alive)
+            let due = !expired && Self::keep_alive_due(&st, now);
+            (expired.then_some(st.generation), due)
         };
-        // Sent without the state, so a client that stalls on it cannot block the state's other users.
-        if let Some(id) = keep_alive {
-            let mut w = Writer::new();
-            w.i64(id);
-            if client
-                .send(&body(ids::configuration::clientbound::KEEP_ALIVE, &w.data))
-                .is_err()
-            {
-                drop(client);
-                return self.end();
-            }
-        }
-        drop(client);
         if let Some(generation) = expired {
-            let reason = translated(
-                "horizon.proxy.restart_timed_out",
-                "The server did not come back in time",
-            );
-            if self.disconnect_if(&reason, None, |st| Self::same_hold(st, generation)) {
-                self.inner.note(
-                    "WARN",
-                    &format!("The game did not come back for {}", self.name),
+            self.off_the_loop(move |session| {
+                let reason = translated(
+                    "horizon.proxy.restart_timed_out",
+                    "The server did not come back in time",
                 );
-            }
-        } else {
-            // Also retries if a resume thread could not be started on the previous tick.
-            self.resume();
+                if session.disconnect_if(&reason, None, |st| Self::same_hold(st, generation)) {
+                    session.inner.note(
+                        "WARN",
+                        &format!("The game did not come back for {}", session.name),
+                    );
+                }
+            });
+            return;
         }
+        if keep_alive_due {
+            self.off_the_loop(move |session| session.send_keep_alive(now));
+        }
+        // Also retries if a resume thread could not be started on the previous tick.
+        self.resume();
+    }
+
+    fn keep_alive_due(st: &State, now: Instant) -> bool {
+        st.held
+            && !st.ended
+            && st.phase == Phase::Config
+            && !st.pending_ack
+            && !st.finish_sent
+            && now.duration_since(st.last_keep_alive) >= KEEP_ALIVE
+    }
+
+    /// The held client's keep-alive, if it is still due once the writer is this thread's. Waits for the
+    /// writer, as it runs off the keep-alive thread; the state is not held while it writes.
+    fn send_keep_alive(&self, now: Instant) {
+        let mut client = self.client();
+        let id = {
+            let mut st = self.lock();
+            if !Self::keep_alive_due(&st, now) {
+                return;
+            }
+            st.last_keep_alive = now;
+            let id = NEXT_KEEP_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            st.keep_alive = Some((id, now));
+            id
+        };
+        let mut w = Writer::new();
+        w.i64(id);
+        if client
+            .send(&body(ids::configuration::clientbound::KEEP_ALIVE, &w.data))
+            .is_err()
+        {
+            drop(client);
+            self.end();
+        }
+    }
+
+    /// Runs `work` on a thread of its own, one at a time per session: a tick that finds the last one
+    /// still running does nothing, and the next tick asks again. A stalled write ends at its deadline
+    /// ([`Self::cut_slow_send`]), which lets the thread go.
+    fn off_the_loop(self: &Arc<Self>, work: impl FnOnce(&Arc<Self>) + Send + 'static) {
+        use std::sync::atomic::Ordering;
+        if self.working.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Clears the flag however the work ends, a panic included.
+        struct Done(Arc<Session>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.working.store(false, Ordering::Release);
+            }
+        }
+        let done = Done(self.clone());
+        let session = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("proxy-client-send".into())
+            .spawn(move || {
+                let _done = done;
+                work(&session);
+            });
+        // A thread that could not be started drops `done` with the closure, which clears the flag.
     }
 
     /// Ends the session if a send to the client has been under way for longer than `limit`: a client that
@@ -902,7 +938,7 @@ mod tests {
         let game = FakeGame::start(&secret);
         let (proxy, port) = proxy_for(&game, &dir);
         proxy.game_up();
-        let _first = join(port, "Slow", &[]);
+        let mut first = join(port, "Slow", &[]);
         let mut second = join(port, "Other", &[]);
         let (slow, other) = (
             session_named(&proxy, "Slow"),
@@ -914,20 +950,22 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        // The second player answers StartConfiguration, so that it is kept alive.
-        second
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        while second.recv().unwrap().0 != ids::play::clientbound::START_CONFIGURATION {}
-        second
-            .send(&body(
-                ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
-                &[],
-            ))
-            .unwrap();
-        while other.lock().pending_ack {
-            thread::sleep(Duration::from_millis(10));
+        // Both players answer StartConfiguration, so that they are kept alive.
+        for (client, session) in [(&mut first, &slow), (&mut second, &other)] {
+            client
+                .reader
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            while client.recv().unwrap().0 != ids::play::clientbound::START_CONFIGURATION {}
+            client
+                .send(&body(
+                    ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
+                    &[],
+                ))
+                .unwrap();
+            while session.lock().pending_ack {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         // A send to the first player is under way.
         let busy = slow.client();
@@ -940,11 +978,18 @@ mod tests {
             let _ = done.send(());
         });
         let ticked = finished.recv_timeout(Duration::from_secs(2));
-        drop(busy);
         assert!(ticked.is_ok(), "tick waited for a writer that is busy");
-        // The other player still hears the keep-alive.
+        // The other player still hears the keep-alive, though the first one's writer is held.
         loop {
             let (id, _) = second.recv().unwrap();
+            if id == ids::configuration::clientbound::KEEP_ALIVE {
+                break;
+            }
+        }
+        // The first player's keep-alive waits on its own thread and goes out once the writer is free.
+        drop(busy);
+        loop {
+            let (id, _) = first.recv().unwrap();
             if id == ids::configuration::clientbound::KEEP_ALIVE {
                 break;
             }
