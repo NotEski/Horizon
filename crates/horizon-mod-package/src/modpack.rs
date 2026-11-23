@@ -181,19 +181,21 @@ impl Modpack {
         Self::commit(&staged)
     }
 
-    /// Moves the staged files into place. A target that exists is set aside, not overwritten, until
-    /// every file is in: a failure puts the earlier ones back and removes the files it created.
+    /// Moves the staged files into place. Every existing target is checked before anything moves
+    /// (a folder, a symlink, a read-only file or unreadable metadata fails the whole call). A target
+    /// that exists is then set aside, not overwritten, until every file is in: a failure puts the
+    /// earlier ones back and removes the files it created. When a restore itself fails, the error
+    /// names the backup that still holds the original so a retry or the player can recover it.
     fn commit(staged: &[(PathBuf, PathBuf)]) -> Result<Vec<PathBuf>, String> {
         let drop_staged = |from: usize| {
             for (temp, _) in &staged[from..] {
                 let _ = std::fs::remove_file(temp);
             }
         };
-        // Only a file can be replaced by a file: a folder there is refused before anything moves.
         for (_, target) in staged {
-            if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
+            if let Err(e) = check_replaceable(target) {
                 drop_staged(0);
-                return Err(format!("{}: is a folder", target.display()));
+                return Err(e);
             }
         }
         // For each committed file: where its original went, `None` when there was none.
@@ -202,9 +204,11 @@ impl Modpack {
         for (i, (temp, target)) in staged.iter().enumerate() {
             let step = (|| {
                 let kept = if std::fs::symlink_metadata(target).is_ok() {
-                    let old = free_sibling(target, "hpack-old")?;
-                    std::fs::rename(target, &old)
-                        .map_err(|e| format!("{}: {e}", target.display()))?;
+                    let old = reserve_sibling(target, "hpack-old")?;
+                    if let Err(e) = std::fs::rename(target, &old) {
+                        let _ = std::fs::remove_file(&old);
+                        return Err(format!("{}: {e}", target.display()));
+                    }
                     Some(old)
                 } else {
                     None
@@ -215,10 +219,16 @@ impl Modpack {
                         Ok(())
                     }
                     Err(e) => {
-                        if let Some(old) = &kept {
-                            let _ = std::fs::rename(old, target);
+                        let mut msg = format!("{}: {e}", target.display());
+                        if let Some(old) = &kept
+                            && let Err(r) = std::fs::rename(old, target)
+                        {
+                            msg.push_str(&format!(
+                                "; its original is kept at {} ({r})",
+                                old.display()
+                            ));
                         }
-                        Err(format!("{}: {e}", target.display()))
+                        Err(msg)
                     }
                 }
             })();
@@ -228,14 +238,25 @@ impl Modpack {
                 break;
             }
         }
-        if let Some(e) = failure {
+        if let Some(mut e) = failure {
             for (target, kept) in done.iter().rev() {
                 match kept {
                     Some(old) => {
-                        let _ = std::fs::rename(old, target);
+                        if let Err(r) = std::fs::rename(old, target) {
+                            e.push_str(&format!(
+                                "; could not restore {}: its original is kept at {} ({r})",
+                                target.display(),
+                                old.display()
+                            ));
+                        }
                     }
                     None => {
-                        let _ = std::fs::remove_file(target);
+                        if let Err(r) = std::fs::remove_file(target) {
+                            e.push_str(&format!(
+                                "; could not remove the new {} ({r})",
+                                target.display()
+                            ));
+                        }
                     }
                 }
             }
@@ -291,39 +312,28 @@ impl Modpack {
     }
 }
 
-/// The first of `.<name>.<suffix>`, `.<name>.<suffix>-1`, … beside `target` that does not exist.
-fn free_sibling(target: &Path, suffix: &str) -> Result<PathBuf, String> {
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    for n in 0..1000 {
-        let tail = if n == 0 {
-            String::new()
-        } else {
-            format!("-{n}")
-        };
-        let path = target.with_file_name(format!(".{name}.{suffix}{tail}"));
-        if std::fs::symlink_metadata(&path).is_err() {
-            return Ok(path);
+/// A target that may be replaced: absent, or a plain writable file. A folder, a symlink, a
+/// read-only file or a metadata error is refused, so nothing is replaced on a path the commit
+/// could not put back.
+fn check_replaceable(target: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_dir() => Err(format!("{}: is a folder", target.display())),
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("{}: is a symbolic link", target.display()))
         }
+        Ok(m) if m.permissions().readonly() => Err(format!("{}: is read-only", target.display())),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", target.display())),
     }
-    Err(format!("{}: no free name beside it", target.display()))
 }
 
-/// Creates a new, empty file beside `target` under a name that was free, and returns it open.
+/// Creates a new, empty file `.<suffix>-<n>` in the folder of `target` under the first free
+/// number, and returns its path and handle. The name does not depend on the target's own name, so
+/// it stays short, and `create_new` means no file that was already there is ever touched.
 fn create_sibling(target: &Path, suffix: &str) -> Result<(PathBuf, std::fs::File), String> {
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    for n in 0..1000 {
-        let tail = if n == 0 {
-            String::new()
-        } else {
-            format!("-{n}")
-        };
-        let path = target.with_file_name(format!(".{name}.{suffix}{tail}"));
+    for n in 0..10_000 {
+        let path = target.with_file_name(format!(".{suffix}-{n}"));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -338,6 +348,12 @@ fn create_sibling(target: &Path, suffix: &str) -> Result<(PathBuf, std::fs::File
         "{}: no free staging name beside it",
         target.display()
     ))
+}
+
+/// Like [`create_sibling`], keeping only the reserved path (the empty file is replaced by the
+/// rename that fills it).
+fn reserve_sibling(target: &Path, suffix: &str) -> Result<PathBuf, String> {
+    create_sibling(target, suffix).map(|(path, _)| path)
 }
 
 /// An override's path under `overrides/`: a settings file, a resource pack
@@ -493,6 +509,70 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     }
 
     #[test]
+    fn a_late_commit_failure_restores_the_replaced_and_removes_the_new_file() {
+        let dir = scratch("late");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (opts, fresh, never) = (
+            home.join("options.txt"),
+            home.join("new.txt"),
+            home.join("never.txt"),
+        );
+        std::fs::write(&opts, "old").unwrap();
+        let temps: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|n| home.join(format!(".hpack-new-{n}")))
+            .collect();
+        std::fs::write(&temps[0], "replacement").unwrap();
+        std::fs::write(&temps[1], "created").unwrap();
+        // The third staged file does not exist, so its rename fails after the other two landed.
+        let staged = vec![
+            (temps[0].clone(), opts.clone()),
+            (temps[1].clone(), fresh.clone()),
+            (home.join(".hpack-new-missing"), never.clone()),
+        ];
+        assert!(Modpack::commit(&staged).is_err());
+        assert_eq!(std::fs::read_to_string(&opts).unwrap(), "old");
+        assert!(!fresh.exists() && !never.exists());
+        let mut left: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["options.txt"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_targets_that_cannot_be_replaced_fail_before_anything_moves() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = scratch("preflight");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ok = home.join("options.txt");
+        std::fs::write(&ok, "old").unwrap();
+        let t = home.join(".hpack-new-0");
+        std::fs::write(&t, "new").unwrap();
+        let t2 = home.join(".hpack-new-1");
+        for (label, bad) in [("link", home.join("link.txt")), ("ro", home.join("ro.txt"))] {
+            std::fs::write(&t2, "new2").unwrap();
+            if label == "link" {
+                symlink(&ok, &bad).unwrap();
+            } else {
+                std::fs::write(&bad, "ro").unwrap();
+                std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            let staged = vec![(t.clone(), ok.clone()), (t2.clone(), bad.clone())];
+            assert!(Modpack::commit(&staged).is_err(), "{label}");
+            assert_eq!(std::fs::read_to_string(&ok).unwrap(), "old", "{label}");
+            assert!(!t.exists() && !t2.exists(), "{label}");
+            std::fs::write(&t, "new").unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn staging_never_empties_a_file_that_has_its_name() {
         let dir = scratch("staging");
         let path = write_pack(
@@ -502,10 +582,10 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         );
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join(".options.txt.hpack-new"), "mine").unwrap();
+        std::fs::write(home.join(".hpack-new-0"), "mine").unwrap();
         Modpack::extract_overrides(&path, &home).unwrap();
         assert_eq!(
-            std::fs::read_to_string(home.join(".options.txt.hpack-new")).unwrap(),
+            std::fs::read_to_string(home.join(".hpack-new-0")).unwrap(),
             "mine"
         );
         assert_eq!(
