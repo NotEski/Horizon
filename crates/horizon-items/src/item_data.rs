@@ -2235,52 +2235,41 @@ pub fn drop_prototype_values(stack: &mut ItemStack, prototype: &horizon_core::nb
 }
 
 /// Whether two values of component `key` are equal as its codec reads them.
-/// A loaded prototype keeps JSON's narrowest number tag (`0` is a byte, a
-/// float `1.0` an integer), so a typed component's numbers compare by value.
-/// Components that carry raw NBT (`CustomData` and the entity data ones)
-/// keep tag types, so they compare exactly.
+/// The scalar number components decode with `Codec.INT` / `Codec.FLOAT`
+/// (`Number.intValue`, `floatValue`): a loaded prototype keeps JSON's
+/// narrowest tag (`250` is a short) and `250.5f` decodes to 250. Every other
+/// component compares its NBT exactly, so raw NBT keeps its tag types, also
+/// inside the item patches a container or bundle carries.
 pub fn same_component_value(key: &str, a: &Tag, b: &Tag) -> bool {
-    if matches!(
-        key,
-        "minecraft:custom_data"
-            | "minecraft:entity_data"
-            | "minecraft:bucket_entity_data"
-            | "minecraft:block_entity_data"
-    ) {
-        return a == b;
-    }
-    same_typed_value(a, b)
-}
-
-fn same_typed_value(a: &Tag, b: &Tag) -> bool {
-    let integer = |tag: &Tag| match tag {
-        Tag::Byte(v) => Some(i64::from(*v)),
-        Tag::Short(v) => Some(i64::from(*v)),
-        Tag::Int(v) => Some(i64::from(*v)),
-        Tag::Long(v) => Some(*v),
+    let int = |tag: &Tag| match tag {
+        Tag::Byte(v) => Some(i32::from(*v)),
+        Tag::Short(v) => Some(i32::from(*v)),
+        Tag::Int(v) => Some(*v),
+        // Java's `long.intValue` wraps; `(int)` of a float or double saturates.
+        Tag::Long(v) => Some(*v as i32),
+        Tag::Float(bits) => Some(f32::from_bits(*bits) as i32),
+        Tag::Double(bits) => Some(f64::from_bits(*bits) as i32),
         _ => None,
     };
-    let real = |tag: &Tag| match tag {
-        Tag::Float(bits) => Some(f64::from(f32::from_bits(*bits))),
-        Tag::Double(bits) => Some(f64::from_bits(*bits)),
-        _ => integer(tag).map(|v| v as f64),
+    let float = |tag: &Tag| match tag {
+        Tag::Float(bits) => Some(f32::from_bits(*bits)),
+        Tag::Double(bits) => Some(f64::from_bits(*bits) as f32),
+        Tag::Long(v) => Some(*v as f32),
+        _ => int(tag).map(|v| v as f32),
     };
-    match (a, b) {
-        (Tag::Compound(a), Tag::Compound(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(key, v)| b.get(key).is_some_and(|w| same_typed_value(v, w)))
+    match key {
+        "minecraft:damage"
+        | "minecraft:max_damage"
+        | "minecraft:max_stack_size"
+        | "minecraft:repair_cost"
+        | "minecraft:map_id"
+        | "minecraft:ominous_bottle_amplifier" => {
+            matches!((int(a), int(b)), (Some(a), Some(b)) if a == b)
         }
-        (Tag::List(a), Tag::List(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_typed_value(v, w))
+        "minecraft:minimum_attack_charge" => {
+            matches!((float(a), float(b)), (Some(a), Some(b)) if a == b)
         }
-        _ => match (integer(a), integer(b)) {
-            (Some(a), Some(b)) => a == b,
-            _ => match (real(a), real(b)) {
-                (Some(a), Some(b)) => a == b,
-                _ => a == b,
-            },
-        },
+        _ => a == b,
     }
 }
 
@@ -2450,6 +2439,36 @@ mod tests {
             &Tag::compound([("k", Tag::Int(1))]),
             &Tag::compound([("k", Tag::Byte(1))])
         ));
+        // A nested stack's raw NBT stays exact inside an item-carrying component.
+        let bundle = |k: Tag| {
+            Tag::List(vec![Tag::compound([
+                ("id", Tag::String("minecraft:stone".into())),
+                ("count", Tag::Int(1)),
+                (
+                    "components",
+                    Tag::compound([("minecraft:custom_data", Tag::compound([("k", k)]))]),
+                ),
+            ])])
+        };
+        assert!(!same_component_value(
+            "minecraft:bundle_contents",
+            &bundle(Tag::Byte(1)),
+            &bundle(Tag::Int(1))
+        ));
+        // `Codec.INT` reads 250.5f as 250: the prototype's value, so it leaves the patch.
+        assert!(same_component_value(
+            "minecraft:max_damage",
+            &Tag::Float(250.5f32.to_bits()),
+            &Tag::Short(250)
+        ));
+        assert_eq!(
+            built(iron, r#"{"minecraft:max_damage":250.5f}"#, &pickaxe),
+            None
+        );
+        assert_eq!(
+            built(iron, r#"{"minecraft:max_damage":251.5f}"#, &pickaxe),
+            snbt(r#"{"minecraft:max_damage":251.5f}"#)
+        );
 
         // The effective components: the prototype under the patch, removals out.
         let mut removed = ItemStack::new(iron, 1);
