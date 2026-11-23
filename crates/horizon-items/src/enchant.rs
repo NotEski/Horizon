@@ -901,6 +901,41 @@ impl Enchantments {
         }
         value
     }
+    /// `Enchantment.modifyUnfilteredValue`: the component itself is a value
+    /// effect, with no requirements or loot context.
+    pub fn modify_unfiltered_value(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        random: &mut horizon_core::random::EntityRandom,
+        mut value: f32,
+    ) -> f32 {
+        for (id, level) in stack.all_enchantments().iter() {
+            if let Some(effect) = self.get(id).and_then(|e| e.effects.get(component)) {
+                value = apply_value_effect(effect, *level, random, value);
+            }
+        }
+        value
+    }
+
+    /// `EnchantmentHelper.pickHighestLevel`: choose the highest-level
+    /// enchantment providing the component, then clamp the level to its list.
+    pub fn pick_highest_level(&self, stack: &ItemStack, component: &str) -> Option<&Value> {
+        let mut highest = None;
+        for (id, level) in stack.enchantments() {
+            if highest.is_none_or(|(_, best)| *level > best)
+                && let Some(list) = self
+                    .get(id)
+                    .and_then(|e| e.effects[component].as_array())
+                    .filter(|list| !list.is_empty())
+            {
+                highest = Some((list, *level));
+            }
+        }
+        let (list, level) = highest?;
+        list.get((level as usize).min(list.len()).checked_sub(1)?)
+    }
+
     /// Evaluate damage with a gameplay-owned callback for resolved custom nodes.
     pub fn modify_damage(
         &self,
@@ -1238,6 +1273,50 @@ pub fn apply_value_effect(
 pub mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[test]
+    fn unfiltered_value_effects_use_the_level_on_the_stack() {
+        let component = "minecraft:trident_spin_attack_strength";
+        let definition = json!({"effects":{component:{
+            "type":"minecraft:add","value":{"type":"minecraft:linear","base":1.5,"per_level_above_first":0.75}
+        }}});
+        let id = "test:spin";
+        let enchantments = Enchantments::default()
+            .with_entries([(id, &definition)])
+            .unwrap()
+            .unwrap();
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack.data_mut().enchantments.push((id.into(), 4));
+        let mut random = horizon_core::random::EntityRandom::own(LegacyRandom::new(17));
+        assert_eq!(
+            enchantments.modify_unfiltered_value(&stack, component, &mut random, 0.0),
+            3.75
+        );
+    }
+
+    #[test]
+    fn level_indexed_components_use_the_highest_provider_and_clamp_to_its_last_entry() {
+        let component = "minecraft:trident_sound";
+        let lower = json!({"effects":{component:["minecraft:item.trident.throw"]}});
+        let higher = json!({"effects":{component:["minecraft:item.trident.riptide_1","minecraft:item.trident.riptide_2"]}});
+        let enchantments = Enchantments::default()
+            .with_entries([("test:lower", &lower), ("test:higher", &higher)])
+            .unwrap()
+            .unwrap();
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack.data_mut().enchantments.extend([
+            ("minecraft:unrelated".into(), 255),
+            ("test:lower".into(), 2),
+            ("test:higher".into(), 3),
+        ]);
+        assert_eq!(
+            enchantments
+                .pick_highest_level(&stack, component)
+                .and_then(Value::as_str),
+            Some("minecraft:item.trident.riptide_2")
+        );
+    }
 
     #[test]
     fn custom_damage_output_is_bounded_before_builtin_nodes() {
