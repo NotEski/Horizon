@@ -315,6 +315,9 @@ class RefusalTests(unittest.TestCase):
                 candidate = ns.lookup("owner/repo")(123)
             self.assertIn("can't be checked", ns.check(candidate, 123, PATTERNS), changed)
         items[:] = items[:5]
+        # Below the cap too: five listed of six changed is an incomplete listing, whatever the cap.
+        with mock.patch.object(ns, "gh", gh_for(6)):
+            self.assertIn("can't be checked", ns.check(ns.lookup("owner/repo")(123), 123, PATTERNS))
         with mock.patch.object(ns, "gh", gh_for(5)):
             self.assertIsNone(ns.check(ns.lookup("owner/repo")(123), 123, PATTERNS))
 
