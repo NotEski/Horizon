@@ -23,6 +23,7 @@ fn candidates(game: &mut Game<'_>, seed: i64, suggestion: [i32; 3]) -> Vec<(i32,
 }
 
 #[test]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_spawn_search_follows_the_level_seed() {
     native_entity_refs::tests::with_game(|game| {
         assert!(game.ui.rules.set_string("respawn_radius", "10"));
