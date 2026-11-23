@@ -724,7 +724,10 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("mine.txt"), "keep").unwrap();
         assert!(new(&[path.display().to_string()]).is_err());
-        assert_eq!(std::fs::read_to_string(path.join("mine.txt")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(path.join("mine.txt")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]
