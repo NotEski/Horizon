@@ -69,7 +69,7 @@ impl GzipInflater {
                 let scratch = &mut self.scratch;
                 scratch.resize(OUT_CHUNK, 0);
                 loop {
-                    let room = (self.limit - self.produced)
+                    let room = (self.limit.saturating_sub(self.produced))
                         .saturating_add(1)
                         .min(OUT_CHUNK as u64) as usize;
                     let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
