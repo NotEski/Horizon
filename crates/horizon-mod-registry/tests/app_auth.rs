@@ -32,6 +32,12 @@ struct Mock {
     expires_at: String,
     /// How many API calls to refuse with a 401 before answering.
     refuse: usize,
+    /// Exchanges asked for, failed ones too.
+    attempts: usize,
+    /// Every exchange fails (a 500, after a moment).
+    fail: bool,
+    /// The token handed out instead of `ghs_test<n>`.
+    token: Option<String>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -51,6 +57,9 @@ async fn mock() -> (String, Shared) {
         used: Vec::new(),
         expires_at: "2099-01-01T00:00:00Z".into(),
         refuse: 0,
+        attempts: 0,
+        fail: false,
+        token: None,
     }));
     let app = Router::new()
         .route(
@@ -60,9 +69,18 @@ async fn mock() -> (String, Shared) {
                     if id != INSTALLATION {
                         return Err((StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))));
                     }
+                    let fail = {
+                        let mut s = s.lock().unwrap();
+                        s.attempts += 1;
+                        s.fail
+                    };
+                    if fail {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"message": "ghs_test_in_error"}))));
+                    }
                     let mut s = s.lock().unwrap();
                     s.jwts.push(bearer(&headers));
-                    let token = format!("ghs_test{}", s.jwts.len());
+                    let token = s.token.clone().unwrap_or_else(|| format!("ghs_test{}", s.jwts.len()));
                     Ok((
                         StatusCode::CREATED,
                         Json(json!({"token": token, "expires_at": s.expires_at})),
@@ -226,12 +244,76 @@ async fn a_refused_token_is_replaced_once() {
     let failure = blob(&gh).await.unwrap_err();
     assert_eq!(failure.status, 401);
     assert_no_secret(&failure.message);
+    {
+        let mock = mock.lock().unwrap();
+        assert_eq!(
+            mock.used,
+            ["ghs_test1", "ghs_test2", "ghs_test2", "ghs_test3"]
+        );
+        assert_eq!(mock.jwts.len(), 3);
+    }
+    // The token refused the second time is dropped too: the next call starts with a new one.
+    blob(&gh).await.unwrap();
+    assert_eq!(mock.lock().unwrap().used.last().unwrap(), "ghs_test4");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_refresh_keeps_the_old_token_while_it_lasts() {
+    let (base, mock) = mock().await;
+    // Eight minutes left: due for a refresh, still good for any call.
+    mock.lock().unwrap().expires_at = iso(now() + 8 * 60);
+    let gh = client(&base, INSTALLATION);
+    blob(&gh).await.unwrap();
+    mock.lock().unwrap().fail = true;
+    assert_eq!(blob(&gh).await.unwrap().as_deref(), Some("blob1"));
+    // Within the cooldown the old token serves without another exchange.
+    blob(&gh).await.unwrap();
     let mock = mock.lock().unwrap();
-    assert_eq!(
-        mock.used,
-        ["ghs_test1", "ghs_test2", "ghs_test2", "ghs_test3"]
-    );
-    assert_eq!(mock.jwts.len(), 3);
+    assert_eq!(mock.used, ["ghs_test1"; 3]);
+    assert_eq!(mock.attempts, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_exchange_answers_every_waiting_call() {
+    let (base, mock) = mock().await;
+    mock.lock().unwrap().fail = true;
+    let gh = client(&base, INSTALLATION);
+    let calls: Vec<_> = (0..4)
+        .map(|_| tokio::spawn(blob_owned(gh.clone())))
+        .collect();
+    for call in calls {
+        let failure = call.await.unwrap().unwrap_err();
+        assert_eq!(failure.status, 0);
+        assert!(failure.message.contains("500"), "{}", failure.message);
+        assert_no_secret(&failure.message);
+    }
+    // And a call right after it, without trying again.
+    assert!(blob(&gh).await.is_err());
+    let mock = mock.lock().unwrap();
+    assert_eq!(mock.attempts, 1);
+    assert!(mock.used.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_isnt_one_is_refused_unseen() {
+    let (base, mock) = mock().await;
+    mock.lock().unwrap().token = Some("ghs_test_bad\u{7}\r\nX-Other: 1".into());
+    let gh = client(&base, INSTALLATION);
+    let failure = blob(&gh).await.unwrap_err();
+    assert_eq!(failure.status, 0);
+    assert_no_secret(&failure.message);
+    assert!(mock.lock().unwrap().used.is_empty());
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+async fn blob_owned(gh: GitHub) -> Result<Option<String>, github::Failure> {
+    blob(&gh).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

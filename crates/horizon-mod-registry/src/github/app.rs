@@ -13,8 +13,8 @@ use ring::{
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::{Mutex, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// The environment's names for the App, all three or none.
@@ -24,6 +24,10 @@ pub const KEY_FILE: &str = "REGISTRY_APP_KEY_FILE";
 
 /// A token is replaced this long before GitHub ends it: longer than a file's upload may take.
 const REFRESH_BEFORE: u64 = 10 * 60;
+/// After a failed refresh the old token still serves while it lasts this long: past a file's upload.
+const USABLE_FOR: u64 = 6 * 60;
+/// A failed exchange answers every call this long, instead of each call trying again.
+const COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Who the service is to GitHub when it writes to the registry: the App, on one installation.
 pub struct AppCredentials {
@@ -150,18 +154,56 @@ struct Cached {
     expires: u64,
 }
 
+struct State {
+    cached: Option<Cached>,
+    /// The last failed exchange: when, and what it answered (a message without secrets, timed out).
+    failed: Option<(Instant, String, bool)>,
+}
+
+impl State {
+    /// The kept token when it lasts more than `left` seconds past `now`.
+    fn usable(&self, now: u64, left: u64) -> Option<String> {
+        self.cached
+            .as_ref()
+            .filter(|c| c.expires > now + left)
+            .map(|c| c.token.clone())
+    }
+
+    /// The answer that needs no exchange: a token that isn't due, or during a cooldown the old token while it
+    /// lasts, else the failure. None: an exchange is due.
+    fn settled(&self, now: u64) -> Option<Result<String>> {
+        if let Some(token) = self.usable(now, REFRESH_BEFORE) {
+            return Some(Ok(token));
+        }
+        let (_, message, timed_out) = self
+            .failed
+            .as_ref()
+            .filter(|(at, ..)| at.elapsed() < COOLDOWN)?;
+        Some(self.usable(now, USABLE_FOR).ok_or_else(|| Failure {
+            status: 0,
+            message: message.clone(),
+            timed_out: *timed_out,
+        }))
+    }
+}
+
 /// The App and its current installation token, shared by every clone of the client.
 pub(super) struct Installation {
     credentials: AppCredentials,
-    /// Held while a new token is fetched, so concurrent calls wait for one exchange.
-    cached: Mutex<Option<Cached>>,
+    state: Mutex<State>,
+    /// Held during an exchange, so concurrent calls make one. Never held with `state`'s lock across the call.
+    refreshing: Mutex<()>,
 }
 
 impl Installation {
     pub(super) fn new(credentials: AppCredentials) -> Installation {
         Installation {
             credentials,
-            cached: Mutex::default(),
+            state: Mutex::new(State {
+                cached: None,
+                failed: None,
+            }),
+            refreshing: Mutex::default(),
         }
     }
 
@@ -169,30 +211,64 @@ impl Installation {
         self.credentials.id()
     }
 
-    /// The installation token: the kept one, or a new one when it ends within `REFRESH_BEFORE`.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The installation token: the kept one, or a new one when it ends within `REFRESH_BEFORE`. While one
+    /// call fetches it, the others use the old token while it lasts `USABLE_FOR`, else wait for that call; a
+    /// failed exchange answers every call for `COOLDOWN` (with the old token while it lasts).
     pub(super) fn token(
         &self,
         agent: &ureq::Agent,
         api: &str,
         timeout: Duration,
     ) -> Result<String> {
-        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
         let now = unix_now();
-        if let Some(c) = cached.as_ref().filter(|c| c.expires > now + REFRESH_BEFORE) {
-            return Ok(c.token.clone());
+        let old = {
+            let state = self.state();
+            if let Some(answer) = state.settled(now) {
+                return answer;
+            }
+            state.usable(now, USABLE_FOR)
+        };
+        let _refreshing = match self.refreshing.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => match old {
+                Some(token) => return Ok(token),
+                None => self
+                    .refreshing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            },
+        };
+        // What the exchange this call waited for left.
+        let now = unix_now();
+        if let Some(answer) = self.state().settled(now) {
+            return answer;
         }
-        *cached = None;
-        let fresh = self.exchange(agent, api, timeout, now)?;
-        let token = fresh.token.clone();
-        *cached = Some(fresh);
-        Ok(token)
+        match self.exchange(agent, api, timeout, now) {
+            Ok(fresh) => {
+                let token = fresh.token.clone();
+                let mut state = self.state();
+                state.cached = Some(fresh);
+                state.failed = None;
+                Ok(token)
+            }
+            Err(e) => {
+                let mut state = self.state();
+                state.failed = Some((Instant::now(), e.message.clone(), e.timed_out));
+                state.usable(now, USABLE_FOR).ok_or(e)
+            }
+        }
     }
 
     /// Drops `token` after GitHub refused it, unless another call already replaced it.
     pub(super) fn forget(&self, token: &str) {
-        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        if cached.as_ref().is_some_and(|c| c.token == token) {
-            *cached = None;
+        let mut state = self.state();
+        if state.cached.as_ref().is_some_and(|c| c.token == token) {
+            state.cached = None;
         }
     }
 
@@ -229,38 +305,37 @@ impl Installation {
             answer["token"].as_str(),
             answer["expires_at"].as_str().and_then(unix_time),
         ) {
-            (Some(token), Some(expires)) if !token.is_empty() => Ok(Cached {
-                token: token.to_owned(),
-                expires,
-            }),
+            // Only a token's own characters: anything else would make the HTTP client refuse the header and
+            // print it in its error.
+            (Some(token), Some(expires))
+                if !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) =>
+            {
+                Ok(Cached {
+                    token: token.to_owned(),
+                    expires,
+                })
+            }
             _ => Err(unreadable(false)),
         }
     }
 }
 
-/// A failed exchange: GitHub's status and its error message (an error's answer holds no token), or the
-/// transport's error.
+/// A failed exchange: GitHub's status, or the kind of the transport's error. Never their text, which may
+/// repeat what was sent.
 fn refused(e: ureq::Error) -> Failure {
     match e {
-        ureq::Error::Status(status, response) => {
-            let said = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|v| v["message"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-            Failure {
-                status: 0,
-                message: format!(
-                    "the App's token: GitHub {status}: {}",
-                    said.chars().take(200).collect::<String>()
-                ),
-                timed_out: false,
-            }
-        }
+        ureq::Error::Status(status, _) => Failure {
+            status: 0,
+            message: format!("the App's token: GitHub answered {status}"),
+            timed_out: false,
+        },
         other => Failure {
             status: 0,
             timed_out: timed_out(&other),
-            message: format!("the App's token: {other}"),
+            message: format!("the App's token: {}", other.kind()),
         },
     }
 }

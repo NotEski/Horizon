@@ -35,26 +35,29 @@ is a pull request by hand.
 
 ## Owner updates
 
-Only for projects with no `repo` (a project listed by its repository has no update to send). A reviewer's approval is not needed for an *owner update*: the submitter's login is in the entry's `owners` on the
-registry's `main`, and the only change to the entry is one new version (key, owners, icon, kind, id, name, summary,
-description, authors, licence and source as they were; a signature when the entry has a key). Then, and only when
-`REGISTRY_UPDATE_KEY` is set, the pull request's body ends with a trailer and it gets the label `owner-update`:
+Only for projects with no `repo` (a project listed by its repository has no update to send). An *owner update*: the
+submitter's GitHub ID is in the entry's `owner_ids` on the registry's `main`, and the only change to the entry is one
+new version (key, owners, icon, kind, id, name, summary, description, authors, licence and source as they were; a
+signature when the entry has a key). Then, and only when `REGISTRY_UPDATE_KEY` is set, the pull request's body ends
+with a trailer and it gets the label `owner-update`:
 
 ```
 <!-- owner-update
+format: v2
 id: coords_hud
 version: 0.1.0
 sha256: <hex>
 file: coords_hud-0.1.0.hmod
 submitter: alice
-hmac: <hex HMAC-SHA256 with REGISTRY_UPDATE_KEY of "owner-update-v1\n<id>\n<version>\n<sha256>\n<file>\n<submitter>">
+submitter_id: 7
+hmac: <hex HMAC-SHA256 with REGISTRY_UPDATE_KEY of "owner-update-v2\n<id>\n<version>\n<sha256>\n<file>\n<submitter>\n<submitter_id>">
 -->
 ```
 
-Everything else (a new project, a changed page or key, no secret) opens the pull request as before, for a reviewer.
-The trailer is the only thing that marks an update as the form's own: the horizon-mods repository's `owner-update`
-workflow verifies it with the same secret, re-checks the diff, waits for the checks and merges with `REGISTRY_MERGE_TOKEN`
-(its README says how). Without the secret on both sides, nothing is merged by itself.
+horizon-mods' `owner-update` workflow doesn't read the trailer: it merges an owner's update without a reviewer only
+when the pull request was opened by an account in the entry's `owner_ids` (its README says which kinds). The form's
+pull requests are opened by the bot, so every one of them, owner update or not, waits for a reviewer; the trailer and
+the label tell the reviewer what the form checked.
 
 A refused submission is always `{error}` JSON, sent once the upload is over (a browser still sending when the answer
 comes reports a network error instead): 413 for a file over 64 MiB, 504 when GitHub doesn't answer in time (30 s a

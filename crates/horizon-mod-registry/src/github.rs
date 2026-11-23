@@ -265,7 +265,12 @@ impl GitHub {
                     Err(e) if e.status == 401 => {
                         app.forget(&token);
                         let token = app.token(&self.agent, &self.at.api, self.call_timeout)?;
-                        attempt(&token)
+                        let again = attempt(&token);
+                        // Refused again: the next call starts with another token, still one retry each.
+                        if again.as_ref().is_err_and(|e| e.status == 401) {
+                            app.forget(&token);
+                        }
+                        again
                     }
                     other => other,
                 }
