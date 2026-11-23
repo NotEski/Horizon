@@ -2447,15 +2447,16 @@ impl Hub {
                         }
                     });
                 }
-                NetEvent::Duplicate(uuid) => {
+                NetEvent::Duplicate(place) => {
                     credits.push(credit);
-                    let conns: Vec<u32> = self
-                        .guests
-                        .iter()
-                        .filter(|g| g.uuid == uuid && g.participates_online())
-                        .map(|g| g.conn)
-                        .collect();
-                    for conn in conns {
+                    // The session that held `place`, and no other of the profile: a newer one
+                    // that has joined since is the one the login is waiting for.
+                    if let Some(conn) = self.lan.shared.place_conn(place)
+                        && self
+                            .guests
+                            .iter()
+                            .any(|g| g.conn == conn && g.participates_online())
+                    {
                         self.kick(
                             conn,
                             translatable("multiplayer.disconnect.duplicate_login", &[]),

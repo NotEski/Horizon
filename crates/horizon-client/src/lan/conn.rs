@@ -1173,15 +1173,15 @@ pub fn native_player_login_profile(
 /// the uuid, including while a panic unwinds.
 struct Admission<'a> {
     shared: &'a Shared,
-    uuid: u128,
+    place: u64,
     armed: bool,
 }
 
 impl<'a> Admission<'a> {
-    fn new(shared: &'a Shared, uuid: u128) -> Self {
+    fn new(shared: &'a Shared, place: u64) -> Self {
         Self {
             shared,
-            uuid,
+            place,
             armed: true,
         }
     }
@@ -1195,7 +1195,7 @@ impl<'a> Admission<'a> {
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.shared.release(self.uuid);
+            self.shared.release_place(self.place);
         }
     }
 }
@@ -1319,14 +1319,17 @@ fn serve_login(
     };
     // verifyLoginAndFinishConnectionSetup: PlayerList.canPlayerLogin, then
     // duplicates and a full server.
-    if let Some(reason) = shared.try_admit(address, uuid, &name) {
-        let text = refuse(&mut c, shared, "Server thread", &user, &reason);
-        lost(shared, &user, &text);
-        return Ok(());
-    }
-    // Holds the admitted uuid until the login reaches play. A panic in a mod listener or in a
-    // later login step drops it, which releases the uuid.
-    let mut admitted = Admission::new(shared.as_ref(), uuid);
+    let place = match shared.admit(address, uuid, &name) {
+        Ok(place) => place,
+        Err(reason) => {
+            let text = refuse(&mut c, shared, "Server thread", &user, &reason);
+            lost(shared, &user, &text);
+            return Ok(());
+        }
+    };
+    // Holds the admitted place until the login reaches play. A panic in a mod listener or in a
+    // later login step drops it, which releases the place.
+    let mut admitted = Admission::new(shared.as_ref(), place);
     // The mods may change the profile the login success carries, before it is sent: a skin mod
     // replaces the `textures` property here. A list past the profile limits keeps the login's own.
     if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
@@ -1372,6 +1375,7 @@ fn serve_login(
                 typed,
                 counted,
                 expected.is_some(),
+                place,
             );
             Ok(())
         }
@@ -2222,18 +2226,21 @@ fn play(
     typed: Option<(Arc<str>, u16)>,
     counted: Option<super::Counted>,
     expected: bool,
+    place: u64,
 ) {
     let Some(conn) = shared.next_id() else {
-        shared.release(parts.uuid);
+        shared.release_place(place);
         return;
     };
+    // A kick of this session (a newer login of the profile) finds the connection by its place.
+    shared.bind_place(place, conn);
     shared.entered_play();
     let pending = Arc::new(AtomicUsize::new(0));
     let outbox = match io_pool::Outbox::new(pending.clone(), !c.is_memory()) {
         Ok(outbox) => outbox,
         Err(e) => {
             log::warn!("[lan] {e}");
-            shared.release(parts.uuid);
+            shared.release_place(place);
             return;
         }
     };
@@ -2269,7 +2276,7 @@ fn play(
         payload_transport: parts.payload_transport,
         conn,
         shared: shared.clone(),
-        uuid: parts.uuid,
+        place,
         name: parts.name.clone(),
         required_pack,
         rate: PacketRate::new(shared.config.rate_limit, Instant::now()),
@@ -2306,6 +2313,11 @@ fn play(
         session.closed();
         return;
     }
+    // A newer login that came while this one was still in configuration asked for a kick that found
+    // no player to kick, or that the hub took before this join: ask again, now that it is in.
+    if shared.place_superseded(place) {
+        let _ = shared.events.send_over_budget(NetEvent::Duplicate(place));
+    }
     let (socket, reader, writer) = c.detach();
     io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
 }
@@ -2316,7 +2328,8 @@ struct PlayConn {
     payload_transport: Arc<Transport>,
     conn: u32,
     shared: Arc<Shared>,
-    uuid: u128,
+    /// The place the login took (`Shared::admit`), given back when the connection closes.
+    place: u64,
     name: String,
     required_pack: bool,
     rate: Option<PacketRate>,
@@ -2551,7 +2564,7 @@ impl io_pool::Session for PlayConn {
     fn closed(&mut self) {
         self.payload_transport.close();
         self.shared.closing.fetch_sub(1, Ordering::AcqRel);
-        self.shared.release(self.uuid);
+        self.shared.release_place(self.place);
         self.counted = None;
     }
 }
@@ -4034,7 +4047,7 @@ mod tests {
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
-            uuid: 2,
+            place: 0,
             name: "p".to_owned(),
             required_pack: false,
             rate: None,
@@ -4174,7 +4187,7 @@ mod tests {
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
-            uuid,
+            place: 0,
             name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
             required_pack: false,
             rate: None,
@@ -4229,7 +4242,7 @@ mod tests {
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
-            uuid,
+            place: 0,
             name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
             required_pack: false,
             rate: None,
@@ -4560,7 +4573,7 @@ mod handshake_hook_tests {
             payload_transport: Transport::empty(),
             conn: 7,
             shared: lan.shared.clone(),
-            uuid: 7,
+            place: 0,
             name: "p".to_owned(),
             required_pack: false,
             rate: None,
@@ -4618,7 +4631,7 @@ mod handshake_hook_tests {
             payload_transport: Transport::empty(),
             conn: 8,
             shared: lan.shared.clone(),
-            uuid: 8,
+            place: 0,
             name: "p".to_owned(),
             required_pack: false,
             rate: None,
