@@ -245,10 +245,19 @@ impl Game<'_> {
                 for chunk in &unloaded {
                     lod.observe(chunk.clone(), self.res.facts());
                 }
-                for key in lod.take_summary_asks() {
-                    if let Some(chunk) = self.world.chunks.get(&key) {
-                        self.lod_observe.remove(&key);
-                        lod.observe(chunk.clone(), self.res.facts());
+                let mut remaining =
+                    horizon_client::lod::OBSERVE_AHEAD.saturating_sub(lod.observing());
+                while remaining > 0 {
+                    let asks = lod.take_summary_asks(remaining);
+                    if asks.is_empty() {
+                        break;
+                    }
+                    for key in asks {
+                        if let Some(chunk) = self.world.chunks.get(&key) {
+                            self.lod_observe.remove(&key);
+                            lod.observe(chunk.clone(), self.res.facts());
+                            remaining -= 1;
+                        }
                     }
                 }
                 while lod.observing() < horizon_client::lod::OBSERVE_AHEAD
