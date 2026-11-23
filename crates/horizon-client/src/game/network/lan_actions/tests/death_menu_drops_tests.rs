@@ -8,7 +8,7 @@ use crate::game::{
     Game, native_entity_refs::tests::with_game, native_player_death::tests::add_guest,
     stations::Kind as StationKind,
 };
-use horizon_client::{chunk::Chunk, items::ItemStack};
+use horizon_client::{chunk::Chunk, gamerules::Value, items::ItemStack};
 use std::{collections::BTreeMap, sync::Arc};
 
 const CONN: u32 = 1;
@@ -102,7 +102,7 @@ fn a_dead_players_crafting_grid_and_cursor_drop_where_it_died() {
         world(game);
         // keepInventory, and how long the body stays: removed at 20, or a respawn before it.
         for (keep, ticks) in [(false, 20), (false, 3), (true, 20), (true, 3)] {
-            assert!(game.run_command(&format!("gamerule keep_inventory {keep}")));
+            assert!(game.ui.rules.set("keep_inventory", Value::Bool(keep)));
             game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
                 g.inventory[0] = Some(stack("stone", 5));
                 g.craft_grid = std::array::from_fn(|_| Some(stack("oak_planks", 1)));
