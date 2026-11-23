@@ -784,8 +784,9 @@ fn silent_connections_are_closed_past_the_most_the_proxy_holds_before_login() {
     let dir = temp_dir("flood");
     let secret = super::secret(&dir).unwrap();
     let game = FakeGame::start(&secret);
-    let (proxy, port) = proxy_for(&game, &dir);
-    let most = proxy.inner.admission.most;
+    let (_proxy, port) = proxy_for(&game, &dir);
+    // The player limit plus the 64 spare places, worked out here and not read back from the proxy.
+    let most = Config::default().server.max_players as usize + 64;
     let mut silent: Vec<TcpStream> = (0..most + 100)
         .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
         .collect();

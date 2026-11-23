@@ -385,8 +385,10 @@ impl Admission {
 
     /// A place for a connection from `ip`, or None when its source or the proxy has its most.
     fn take(&self, ip: IpAddr) -> Option<Place> {
+        // Judge the address itself: grouping an IPv6 address into its /64 turns `::1` into `::`,
+        // which is no longer loopback.
+        let exempt = shared_address(ip.to_canonical());
         let key = source(ip);
-        let exempt = shared_address(key);
         let mut by = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
         if !exempt && by.get(&key).copied().unwrap_or(0) >= PER_SOURCE {
             return None;
@@ -652,9 +654,12 @@ mod tests {
             .collect();
         assert!(admission.take(ip("2001:db8:1:2:ffff::1")).is_none());
         assert!(admission.take(ip("2001:db8:1:3::1")).is_some());
+        let loopback6: Vec<Place> = (0..PER_SOURCE + 5)
+            .map(|_| admission.take(ip("::1")).unwrap())
+            .collect();
         held.pop();
         assert!(admission.take(ip("203.0.113.7")).is_some());
-        drop((held, local, v6));
+        drop((held, local, v6, loopback6));
         assert_eq!(admission.open.load(Ordering::SeqCst), 0);
         assert!(admission.by_source.lock().unwrap().is_empty());
     }
