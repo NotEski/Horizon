@@ -310,7 +310,12 @@ impl SoundRegistry {
     }
     /// `Weighted.getWeight` of one entry, with the sounds `refused` names left
     /// out of every pool (the Music page's off tracks).
-    fn entry_weight(&self, sound: &Sound, depth: u32, refused: &dyn Fn(&str) -> bool) -> i32 {
+    fn entry_weight<'a>(
+        &'a self,
+        sound: &'a Sound,
+        lookup: &mut Lookup<'a>,
+        refused: &dyn Fn(&str) -> bool,
+    ) -> i32 {
         if !sound.event {
             return if refused(&sound.location) {
                 0
@@ -318,23 +323,41 @@ impl SoundRegistry {
                 sound.weight
             };
         }
-        if depth > 64 {
+        self.event_weight(&sound.location, lookup, refused)
+    }
+    /// `WeighedSoundEvents.getWeight` of a registered event, worked out once per lookup. An event
+    /// that is reached again through its own references (a cycle, on which vanilla overflows its
+    /// stack) weighs nothing there, as does one nested more than 65 below the event asked for.
+    fn event_weight<'a>(
+        &'a self,
+        location: &str,
+        lookup: &mut Lookup<'a>,
+        refused: &dyn Fn(&str) -> bool,
+    ) -> i32 {
+        let Some((location, event)) = self.events.get_key_value(location) else {
+            return 0;
+        };
+        if let Some(&weight) = lookup.weights.get(location.as_str()) {
+            return weight;
+        }
+        let location_str = location.as_str();
+        if lookup.open.len() > 65
+            || lookup.open.contains(&location_str)
+            || lookup.picked.contains(&location_str)
+        {
             return 0;
         }
-        self.events
-            .get(&sound.location)
-            .map_or(0, |e| self.total(e, depth + 1, refused))
-    }
-    fn total(&self, event: &WeighedSoundEvents, depth: u32, refused: &dyn Fn(&str) -> bool) -> i32 {
-        event.sounds.iter().fold(0i32, |sum, s| {
-            sum.wrapping_add(self.entry_weight(s, depth, refused))
-        })
+        lookup.open.push(location);
+        let weight = event.sounds.iter().fold(0i32, |sum, s| {
+            sum.wrapping_add(self.entry_weight(s, lookup, refused))
+        });
+        lookup.open.pop();
+        lookup.weights.insert(location, weight);
+        weight
     }
     /// `WeighedSoundEvents.getWeight`.
     pub fn weight(&self, event: &str) -> i32 {
-        self.events
-            .get(event)
-            .map_or(0, |e| self.total(e, 0, &|_| false))
+        self.event_weight(event, &mut Lookup::default(), &|_| false)
     }
     /// `WeighedSoundEvents.getSound`: None when the event is not registered.
     pub fn sound(&self, event: &str, random: &mut impl RandomSource) -> Option<Sound> {
@@ -349,8 +372,10 @@ impl SoundRegistry {
         random: &mut impl RandomSource,
         refused: &dyn Fn(&str) -> bool,
     ) -> Option<Sound> {
-        let e = self.events.get(event)?;
-        Some(self.pick(e, random, 0, refused))
+        let (location, e) = self.events.get_key_value(event)?;
+        let mut lookup = Lookup::default();
+        lookup.picked.push(location);
+        Some(self.pick(e, random, &mut lookup, refused))
     }
     /// The sound files an event names itself, in `sounds.json` order: the
     /// rows of the Music page. A `"type": "event"` reference is not followed
@@ -367,35 +392,49 @@ impl SoundRegistry {
         }
         tracks
     }
-    fn pick(
-        &self,
-        event: &WeighedSoundEvents,
+    /// `WeighedSoundEvents.getSound` of `event`, the last of `lookup.picked`. A reference back
+    /// to an event being picked from weighs nothing here.
+    fn pick<'a>(
+        &'a self,
+        event: &'a WeighedSoundEvents,
         random: &mut impl RandomSource,
-        depth: u32,
+        lookup: &mut Lookup<'a>,
         refused: &dyn Fn(&str) -> bool,
     ) -> Sound {
-        let weight = self.total(event, depth, refused);
+        let weights: Vec<i32> = event
+            .sounds
+            .iter()
+            .map(|s| {
+                if s.event && lookup.picked.contains(&s.location.as_str()) {
+                    0
+                } else {
+                    self.entry_weight(s, lookup, refused)
+                }
+            })
+            .collect();
+        let weight = weights.iter().fold(0i32, |sum, w| sum.wrapping_add(*w));
         if event.sounds.is_empty() || weight == 0 {
             return Sound::empty();
         }
         let Ok(mut index) = random.next_int_bound(weight) else {
             return Sound::empty();
         };
-        for sound in &event.sounds {
-            index -= self.entry_weight(sound, depth, refused);
+        for (sound, entry_weight) in event.sounds.iter().zip(weights) {
+            index -= entry_weight;
             if index < 0 {
                 if !sound.event {
                     return sound.clone();
                 }
                 // The anonymous reference Weighted: the referenced event's
                 // sound with this entry's volume, pitch and stream folded in.
-                let Some(inner) = self.events.get(&sound.location) else {
+                let Some((location, inner)) = self.events.get_key_value(&sound.location) else {
                     return Sound::empty();
                 };
-                if depth > 64 {
+                if lookup.picked.len() > 65 {
                     return Sound::empty();
                 }
-                let wrapped = self.pick(inner, random, depth + 1, refused);
+                lookup.picked.push(location);
+                let wrapped = self.pick(inner, random, lookup, refused);
                 return Sound {
                     location: wrapped.location,
                     volume: Sampled::Product(vec![wrapped.volume, sound.volume.clone()]),
@@ -411,6 +450,15 @@ impl SoundRegistry {
         }
         Sound::empty()
     }
+}
+
+/// One sound lookup's memory: the weight of each event worked out so far, the events whose
+/// weight is being worked out, and the events picked from, outermost first.
+#[derive(Default)]
+struct Lookup<'a> {
+    weights: HashMap<&'a str, i32>,
+    open: Vec<&'a str>,
+    picked: Vec<&'a str>,
 }
 
 #[cfg(test)]
@@ -481,6 +529,63 @@ mod tests {
             r.get("minecraft:b").unwrap().subtitle.as_deref(),
             Some("s.b")
         );
+    }
+
+    #[test]
+    fn a_nested_event_is_weighed_once_however_often_it_is_named() {
+        // Level k names level k + 1 three times; the last level holds one file.
+        let lookups = |levels: usize| {
+            let mut json = serde_json::Map::new();
+            for k in 0..levels {
+                let next = serde_json::json!({"name": format!("l{}", k + 1), "type": "event"});
+                json.insert(
+                    format!("l{k}"),
+                    serde_json::json!({"sounds": [next, next, next]}),
+                );
+            }
+            json.insert(format!("l{levels}"), serde_json::json!({"sounds": ["x"]}));
+            let mut r = SoundRegistry::default();
+            r.add_file(
+                "minecraft",
+                serde_json::Value::Object(json).to_string().as_bytes(),
+                &|_, _| true,
+            );
+            let asked = std::cell::Cell::new(0);
+            let sound = r.sound_except("minecraft:l0", &mut LegacyRandom::new(1), &|_| {
+                asked.set(asked.get() + 1);
+                false
+            });
+            (
+                r.weight("minecraft:l0"),
+                sound.unwrap().location,
+                asked.get(),
+            )
+        };
+        let (weight, location, three) = lookups(3);
+        assert_eq!((weight, location.as_str()), (27, "minecraft:x"));
+        let (weight, _, four) = lookups(4);
+        assert_eq!(weight, 81);
+        // The file is looked at once per pass over its event, not once per path to it.
+        assert_eq!(three, four);
+        assert!(four <= 2, "{four}");
+    }
+
+    #[test]
+    fn an_event_that_names_itself_weighs_only_its_other_entries() {
+        let mut r = SoundRegistry::default();
+        let json = br#"{
+            "a": {"sounds": [{"name": "a", "type": "event"}, {"name": "a", "type": "event"}, "x", {"name": "b", "type": "event"}]},
+            "b": {"sounds": [{"name": "a", "type": "event"}, "y"]}
+        }"#;
+        r.add_file("minecraft", json, &|_, _| true);
+        assert_eq!(r.weight("minecraft:a"), 2);
+        let mut random = LegacyRandom::new(1);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            seen.insert(r.sound("minecraft:a", &mut random).unwrap().location);
+        }
+        let seen: Vec<&str> = seen.iter().map(String::as_str).collect();
+        assert_eq!(seen, ["minecraft:x", "minecraft:y"]);
     }
 
     #[test]
