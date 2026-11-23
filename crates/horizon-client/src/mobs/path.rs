@@ -82,9 +82,15 @@ impl MobWorld<'_> {
                     if let Some(adjacent) = adjacent {
                         return adjacent;
                     }
-                    // A declined block answer keeps this neighbour's fluid
-                    // contribution before the vanilla type mappings.
-                    if matches!(facts.fluid, Fluid::Water | Fluid::Modded) {
+                    // Vanilla uses the neighbour's path type, not raw water:
+                    // waterlogged solids with a non-Water type do not make a border.
+                    // Keep the fluid fallback for modded fluids and for water
+                    // whose normally Water classification a positional hook replaced.
+                    if facts.fluid == Fluid::Modded
+                        || (facts.fluid == Fluid::Water
+                            && own != PathType::Water
+                            && self.data.path_type(state) == PathType::Water)
+                    {
                         return PathType::WaterBorder;
                     }
                     if let Some(adjacent) = data::vanilla_adjacent(own) {
