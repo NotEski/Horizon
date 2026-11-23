@@ -3805,28 +3805,6 @@ impl Lod {
         }
         self.cutout = self.cutout_pending.take();
     }
-    /// Whether what the plan draws in place of a tile that left the selection
-    /// still waits for its samples: the planned children of one split since,
-    /// or the leaf that one merged away now lies in. Until they are in, no
-    /// active tile overlaps it, and released it faded out to the sky. Past
-    /// the range nothing is planned, so nothing is waited for.
-    fn replacement_unsampled(&self, key: TileKey) -> bool {
-        if self.plan.nodes.contains(&key) {
-            return self.plan.split.contains(&key)
-                && key.children().into_iter().any(|child| {
-                    self.plan.nodes.contains(&child)
-                        && !self.complete.get(&child).copied().unwrap_or(false)
-                });
-        }
-        let mut node = key;
-        while node.level < MAX_LEVEL {
-            node = node.parent();
-            if self.plan.nodes.contains(&node) {
-                return !self.plan.split.contains(&node) && !self.ready.contains_key(&node);
-            }
-        }
-        false
-    }
     /// Releases tiles whose every overlapping replacement already has a mesh.
     /// Quadtree tiles are nested or disjoint, so blocking is an ancestor test:
     /// O(pending + unm meshed active) tree walks, not pending x active.
@@ -3836,10 +3814,6 @@ impl Lod {
         }
         let mut blocked = FxHashSet::default();
         for &removed in &self.removed_pending {
-            if self.replacement_unsampled(removed) {
-                blocked.insert(removed);
-                continue;
-            }
             let mut node = removed;
             loop {
                 if self.active.contains(&node) && !self.meshed.contains(&node) {
@@ -6645,95 +6619,39 @@ mod tests {
         assert_eq!(lod.removed(), [gone]);
     }
 
-    /// Render distance 128, far terrain 256: a chunk's move east brings the
-    /// round ring over a drawn tile past the near chunks, which splits. Its
-    /// mesh stays until every tile planned in its place is sampled and meshed.
+    /// A teleport leaves the old view's tiles past the range: none stays
+    /// drawn, whether or not the new view's tiles are sampled yet.
     #[test]
-    fn a_tile_the_ring_splits_stays_drawn_until_its_children_are_in() {
-        for (reduced, level) in [(false, 3u8), (true, 4)] {
-            let mut lod = Lod::scheduler_for_test();
-            lod.reduced_detail = reduced;
-            let tile = TileKey {
-                x: 1536 >> (4 + level),
-                z: 1536 >> (4 + level),
-                level,
-            };
-            lod.replan([32, 64], 128, 256, 0, None);
-            assert!(lod.plan.nodes.contains(&tile) && !lod.plan.split.contains(&tile));
-            lod.finish_sample(tile, samples(70));
-            let mut meshes = Vec::new();
-            let version = lod.mesh_version[&tile];
-            lod.accept_mesh(tile, version, SectionMesh::default(), false, &mut meshes);
-            assert!(lod.active.contains(&tile) && lod.meshed.contains(&tile));
-
-            lod.replan([48, 64], 128, 256, 0, None);
-            assert!(lod.plan.split.contains(&tile), "reduced {reduced}");
-            assert!(!lod.active.contains(&tile));
-            lod.release_removed();
-            assert!(lod.removed().is_empty(), "faded out before its children");
-
-            let [ox, _, oz] = tile.origin();
-            let area = [ox, oz, ox + tile.size(), oz + tile.size()];
-            let mut leaves: Vec<_> = lod
-                .plan
-                .nodes
-                .iter()
-                .filter(|key| {
-                    key.level < level && key.overlaps(area) && !lod.plan.split.contains(key)
-                })
-                .copied()
-                .collect();
-            leaves.sort();
-            assert!(leaves.len() >= 4);
-            let last = leaves.pop().unwrap();
-            for &leaf in &leaves {
-                lod.finish_sample(leaf, samples(70));
-            }
-            lod.release_removed();
-            assert!(lod.removed().is_empty(), "one child still sampling");
-            lod.finish_sample(last, samples(70));
-            lod.release_removed();
-            assert!(lod.removed().is_empty(), "sampled, not meshed yet");
-            leaves.push(last);
-            for &leaf in &leaves {
-                let version = lod.mesh_version[&leaf];
-                lod.accept_mesh(leaf, version, SectionMesh::default(), false, &mut meshes);
-            }
-            lod.release_removed();
-            assert_eq!(lod.removed(), [tile], "reduced {reduced}");
-        }
-    }
-    /// Tiles merged into a coarser one stay drawn until it is sampled.
-    #[test]
-    fn merged_tiles_stay_drawn_until_the_coarser_one_is_sampled() {
+    fn tiles_left_past_the_range_by_a_teleport_are_released_at_once() {
         let mut lod = Lod::scheduler_for_test();
-        let parent = TileKey {
-            x: 3,
-            z: 0,
-            level: 2,
-        };
-        let child = parent.children()[0];
-        lod.plan.roots.push(parent);
-        Arc::make_mut(&mut lod.plan.nodes).insert(parent);
-        lod.removed_pending.insert(child);
+        lod.replan([0, 0], 8, 64, 0, None);
+        let mut drawn: Vec<_> = lod
+            .plan
+            .nodes
+            .iter()
+            .filter(|key| !lod.plan.split.contains(key) && key.origin()[0] + key.size() < 900)
+            .copied()
+            .collect();
+        drawn.sort();
+        drawn.truncate(64);
+        assert_eq!(drawn.len(), 64);
+        let mut meshes = Vec::new();
+        for &key in &drawn {
+            lod.finish_sample(key, samples(70));
+        }
+        for &key in &drawn {
+            let version = lod.mesh_version[&key];
+            lod.accept_mesh(key, version, SectionMesh::default(), false, &mut meshes);
+        }
+        assert!(drawn.iter().all(|key| lod.active.contains(key)));
+        // From high above, where unsplit roots still reach the new range.
+        lod.replan([2032, 0], 8, 64, 16_384, None);
+        let range = i64::from(64 * 16).pow(2);
+        assert!(drawn.iter().all(|key| key.reach([2032, 0]) > range));
         lod.release_removed();
-        assert!(
-            lod.removed().is_empty(),
-            "faded out before the coarser tile"
-        );
-        lod.finish_sample(parent, samples(70));
-        lod.release_removed();
-        assert!(lod.removed().is_empty(), "sampled, not meshed yet");
-        let version = lod.mesh_version[&parent];
-        lod.accept_mesh(
-            parent,
-            version,
-            SectionMesh::default(),
-            false,
-            &mut Vec::new(),
-        );
-        lod.release_removed();
-        assert_eq!(lod.removed(), [child]);
+        let mut removed = lod.removed();
+        removed.sort();
+        assert_eq!(removed, drawn);
     }
     #[test]
     fn incremental_selection_matches_plan_select_after_every_sample() {
