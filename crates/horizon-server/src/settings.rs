@@ -263,7 +263,10 @@ pub fn changeable_remotely(key: &str) -> bool {
     // " engine.path" for one, would pass here as another section and be written as itself.
     // A `=` is refused too: "{key}={value}" is split at the first one, so "anticheat.strikes="
     // would be judged as the field `strikes=` and applied as the refused `anticheat.strikes`.
-    if key.chars().any(|c| c.is_whitespace() || c.is_control() || c == '=') {
+    if key
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '=')
+    {
         return false;
     }
     let (section, field) = key.split_once('.').unwrap_or((key, ""));
