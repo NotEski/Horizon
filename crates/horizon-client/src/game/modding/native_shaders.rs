@@ -131,6 +131,12 @@ impl NativeShaders {
         self.looked = None;
     }
 
+    /// Forces the next `tick_native_shader_pack` to check the pack's files immediately instead of
+    /// waiting for `LOOK_EVERY` (used after explicit option Apply/save).
+    pub fn check_now(&mut self) {
+        self.looked = None;
+    }
+
     pub fn picking(name: &str) -> Self {
         Self {
             picked: name.to_owned(),
@@ -196,12 +202,44 @@ impl Game<'_> {
         self.lit_posed_entity(start..out.len(), posed);
     }
 
-    /// Builds the pack at `path` when its files changed since it was last read.
+    /// Polls any completed background native shader pack build and installs/reports its outcome.
+    pub(in crate::game) fn poll_native_shader_pack(&mut self) {
+        if self.screenshot_sequence.is_some() {
+            return;
+        }
+        let outcome = self
+            .renderer
+            .as_mut()
+            .and_then(|r| r.poll_native_shader_pack::<NativePackJobContext, NativePackBuiltMeta>());
+        if let Some(outcome) = outcome {
+            self.apply_native_pack_outcome(outcome);
+        }
+    }
+
+    /// Blocks until any in-flight background native shader pack build completes and applies its
+    /// outcome. Used by deterministic capture paths (`HORIZON_STILL`, `screenshot-sequence`,
+    /// `horizon-ctl screenshot`) and tests.
+    pub(in crate::game) fn wait_native_shader_pack(&mut self) {
+        let outcome = self
+            .renderer
+            .as_mut()
+            .and_then(|r| r.wait_native_shader_pack::<NativePackJobContext, NativePackBuiltMeta>());
+        if let Some(outcome) = outcome {
+            self.apply_native_pack_outcome(outcome);
+        }
+    }
+
+    /// Builds the pack at `path` on a background worker thread when its files changed since it was
+    /// last read, while the currently running pack keeps drawing. Under `HORIZON_STILL`, waits for
+    /// the build synchronously so every frame stays deterministic.
     pub(in crate::game) fn tick_native_shader_pack(&mut self, path: &Path) {
         // A reload would replace the pack a `screenshot-sequence` draws: it waits for the reply.
         if self.screenshot_sequence.is_some() {
             return;
         }
+        // Always drain a finished background build on the next frame without waiting for
+        // `LOOK_EVERY`.
+        self.poll_native_shader_pack();
         let now = Instant::now();
         let state = &mut self.native_shaders;
         if state.looked.is_some_and(|t| now - t < LOOK_EVERY) {
@@ -214,6 +252,7 @@ impl Game<'_> {
             // nothing (`release_world`, which leaves a running pack's alone).
             if stamp.is_none()
                 && let Some(renderer) = &mut self.renderer
+                && !renderer.native_pack_loading()
             {
                 renderer.release_world();
             }
@@ -221,121 +260,222 @@ impl Game<'_> {
         }
         if refused(path, stamp) {
             // A renderer made again for this pack holds the world for it (`release_world`).
-            if let Some(renderer) = &mut self.renderer {
+            if let Some(renderer) = &mut self.renderer
+                && !renderer.native_pack_loading()
+            {
                 renderer.release_world();
             }
             return;
         }
         let reload = state.stamp.is_some();
         state.stamp = stamp;
-        let Some(renderer) = &mut self.renderer else {
+        if self.renderer.is_none() {
             return;
-        };
-        let manifest_refused = manifest_refused(path);
-        let running = renderer.shader_pack_kind() == Some("native");
-        let read = match &manifest_refused {
-            Some(why) => Err(vec![why.clone()]),
-            None => Pack::read(path).map_err(|e| vec![e]),
-        };
-        let result = read.and_then(|pack| {
-            let report = check(&pack)
-                .map_err(|p| p.iter().map(ToString::to_string).collect::<Vec<String>>())?;
-            // The player's values (the pack's Shader Options page), else the defaults.
-            let options = &pack.manifest.options;
-            let values_pack =
-                horizon_client::shader_pack_list::native_values_pack(path, &pack.manifest.id);
-            let values = horizon_client::shader_pack_list::load_values(&values_pack, options);
-            let constants = options.iter().map(|o| o.id.clone()).zip(values).collect();
-            let sprites = || {
-                let layers = self.pack.render.sprite_layers.iter();
-                layers.map(|(name, layer)| (name.as_str(), *layer))
-            };
-            let tags = pack.manifest.sprite_tags(sprites());
-            let mut materials = pack.manifest.sprite_materials(sprites());
-            // `blocks` lists: the sprites their models draw with, where no pattern named them.
-            let listed = pack.manifest.material_blocks();
-            if !listed.is_empty() {
-                let macros = horizon_shaders::Macros::standard();
-                let properties = horizon_shaders::Properties::parse(&listed, &macros);
-                let ids = horizon_shaders::BlockIds::parse(&properties);
-                let table = super::shader_packs::block_id_table(&self.pack, &ids);
-                for (layer, id) in table.iter().step_by(2).enumerate() {
-                    let layer = layer as u32;
-                    if *id > 0 && !materials.iter().any(|m| m.0 == layer) {
-                        materials.push((layer, *id as u32));
-                    }
-                }
-                materials.sort_unstable();
-            }
-            let layers = sprites().map(|(_, l)| l as usize + 1).max().unwrap_or(0);
-            let translucent = pack.manifest.translucent_layers(&materials, layers);
-            // Each light-giving block state's `[[lights]]` colour, with its level.
-            let mut lights = horizon_client::gfx::block_light::LightTable::default();
-            if !pack.manifest.lights.is_empty() {
-                for (id, state) in self.res.facts().states.iter().enumerate() {
-                    if state.emission == 0 {
-                        continue;
-                    }
-                    if let Some(color) = pack.manifest.light_of(&state.name) {
-                        lights.insert(id as u32, (color, state.emission));
-                    }
-                }
-            }
-            // Each light source a `[ray_tracing] lights = true` pack's rays read: its
-            // `[[lights]]` colour, its level and its model's `[[materials]]` id (lava left out),
-            // where a stage reads them and the device traces.
-            let mut sources = horizon_client::gfx::ray_lights::Sources::default();
-            let traces_lights = report.stages.iter().any(|s| s.traces_lights());
-            if traces_lights && renderer.ray_queries() {
-                let catalog = &self.pack.render.model_catalog;
-                let origin = horizon_core::position::BlockPos::new(0, 0, 0);
-                for (id, state) in self.res.facts().states.iter().enumerate() {
-                    if state.emission == 0 {
-                        continue;
-                    }
-                    let state_id = horizon_world::registry::BlockStateId(id as u32);
-                    let models = catalog.collect(state_id, origin).unwrap_or_default();
-                    let layers = models
-                        .iter()
-                        .flat_map(|(_, m)| m.faces.iter().map(|f| f.layer));
-                    let color = pack.manifest.light_of(&state.name);
-                    let light = (state.emission, state.fluid);
-                    let source = horizon_client::gfx::ray_lights::source;
-                    if let Some(s) = source(light, color, layers, &materials) {
-                        sources.insert(id as u32, s);
-                    }
-                }
-            }
-            let labels = renderer
-                .set_native_shader_pack(Some((
-                    report,
-                    constants,
-                    tags,
-                    materials,
-                    (lights, sources),
-                )))
-                .map_err(|e| vec![e])?;
-            Ok((pack.manifest, labels, translucent))
-        });
-        remember_look(
-            path,
+        }
+        let context = NativePackJobContext {
+            path: path.to_path_buf(),
             stamp,
-            result.is_ok(),
-            manifest_refused.is_some(),
-            running,
-        );
+            reload,
+            started: now,
+        };
+        if let Some(why) = manifest_refused(path) {
+            self.apply_native_pack_refusal(context, vec![why], true);
+            return;
+        }
+        let path_owned = path.to_path_buf();
+        let render = self.pack.render.clone();
+        let assets = self.pack.assets.clone();
+        let layer_names = self.pack.layer_names.clone();
+        let res = self.res.clone();
+        let ray_queries = self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.ray_queries());
+        let submit = self
+            .renderer
+            .as_mut()
+            .expect("renderer checked above")
+            .load_native_shader_pack(context, move |cancel| {
+                use std::sync::atomic::Ordering;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Vec::new());
+                }
+                let pack = Pack::read(&path_owned).map_err(|e| vec![e])?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Vec::new());
+                }
+                let report = check(&pack)
+                    .map_err(|p| p.iter().map(ToString::to_string).collect::<Vec<String>>())?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Vec::new());
+                }
+                // The player's values (the pack's Shader Options page), else the defaults.
+                let options = &pack.manifest.options;
+                let values_pack = horizon_client::shader_pack_list::native_values_pack(
+                    &path_owned,
+                    &pack.manifest.id,
+                );
+                let values = horizon_client::shader_pack_list::load_values(&values_pack, options);
+                let constants = options.iter().map(|o| o.id.clone()).zip(values).collect();
+                let sprites = || {
+                    let layers = render.sprite_layers.iter();
+                    layers.map(|(name, layer)| (name.as_str(), *layer))
+                };
+                let tags = pack.manifest.sprite_tags(sprites());
+                let mut materials = pack.manifest.sprite_materials(sprites());
+                // `blocks` lists: the sprites their models draw with, where no pattern named them.
+                let listed = pack.manifest.material_blocks();
+                if !listed.is_empty() {
+                    let macros = horizon_shaders::Macros::standard();
+                    let properties = horizon_shaders::Properties::parse(&listed, &macros);
+                    let ids = horizon_shaders::BlockIds::parse(&properties);
+                    let table = super::shader_packs::block_id_table_from(
+                        &render,
+                        &assets,
+                        &layer_names,
+                        &ids,
+                    );
+                    for (layer, id) in table.iter().step_by(2).enumerate() {
+                        let layer = layer as u32;
+                        if *id > 0 && !materials.iter().any(|m| m.0 == layer) {
+                            materials.push((layer, *id as u32));
+                        }
+                    }
+                    materials.sort_unstable();
+                }
+                let layers = sprites().map(|(_, l)| l as usize + 1).max().unwrap_or(0);
+                let translucent = pack.manifest.translucent_layers(&materials, layers);
+                // Each light-giving block state's `[[lights]]` colour, with its level.
+                let mut lights = horizon_client::gfx::block_light::LightTable::default();
+                if !pack.manifest.lights.is_empty() {
+                    for (id, state) in res.facts().states.iter().enumerate() {
+                        if state.emission == 0 {
+                            continue;
+                        }
+                        if let Some(color) = pack.manifest.light_of(&state.name) {
+                            lights.insert(id as u32, (color, state.emission));
+                        }
+                    }
+                }
+                // Each light source a `[ray_tracing] lights = true` pack's rays read: its
+                // `[[lights]]` colour, its level and its model's `[[materials]]` id (lava left
+                // out), where a stage reads them and the device traces.
+                let mut sources = horizon_client::gfx::ray_lights::Sources::default();
+                let traces_lights = report.stages.iter().any(|s| s.traces_lights());
+                if traces_lights && ray_queries {
+                    let catalog = &render.model_catalog;
+                    let origin = horizon_core::position::BlockPos::new(0, 0, 0);
+                    for (id, state) in res.facts().states.iter().enumerate() {
+                        if state.emission == 0 {
+                            continue;
+                        }
+                        let state_id = horizon_world::registry::BlockStateId(id as u32);
+                        let models = catalog.collect(state_id, origin).unwrap_or_default();
+                        let layers = models
+                            .iter()
+                            .flat_map(|(_, m)| m.faces.iter().map(|f| f.layer));
+                        let color = pack.manifest.light_of(&state.name);
+                        let light = (state.emission, state.fluid);
+                        let source = horizon_client::gfx::ray_lights::source;
+                        if let Some(s) = source(light, color, layers, &materials) {
+                            sources.insert(id as u32, s);
+                        }
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Vec::new());
+                }
+                Ok((
+                    (report, constants, tags, materials, (lights, sources)),
+                    NativePackBuiltMeta {
+                        manifest: pack.manifest,
+                        translucent,
+                    },
+                ))
+            });
+        if let Err((context, why)) = submit {
+            self.apply_native_pack_refusal(context, vec![why], false);
+            return;
+        }
+        if self.clock.still() {
+            self.wait_native_shader_pack();
+        }
+    }
+
+    fn apply_native_pack_outcome(
+        &mut self,
+        outcome: horizon_client::gfx::NativePackOutcome<NativePackJobContext, NativePackBuiltMeta>,
+    ) {
+        match outcome {
+            horizon_client::gfx::NativePackOutcome::Cancelled => {}
+            horizon_client::gfx::NativePackOutcome::Installed {
+                context,
+                labels,
+                meta,
+            } => {
+                remember_look(&context.path, context.stamp, true, false, true);
+                self.sync_native_material_maps(meta.manifest.material.is_some());
+                self.set_translucent_layers(meta.translucent);
+                log::info!(
+                    "shader pack {} {}: {} in {} ms",
+                    meta.manifest.id,
+                    meta.manifest.version,
+                    labels.join(", "),
+                    context.started.elapsed().as_millis()
+                );
+                if context.reload {
+                    self.system_message(Text::literal(format!(
+                        "Shader pack {} reloaded",
+                        meta.manifest.name
+                    )));
+                }
+            }
+            horizon_client::gfx::NativePackOutcome::Refused { context, problems } => {
+                self.apply_native_pack_refusal(context, problems, false);
+            }
+        }
+    }
+
+    fn apply_native_pack_refusal(
+        &mut self,
+        context: NativePackJobContext,
+        problems: Vec<String>,
+        manifest_refused: bool,
+    ) {
+        let running = self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.shader_pack_kind() == Some("native"));
+        remember_look(&context.path, context.stamp, false, manifest_refused, running);
         // A refused manifest stops its preceding pack; other failed hot reloads keep it.
         // Only a pack that still runs can retain its preceding material-map demand.
-        let material_maps = match &result {
-            Ok((manifest, _, _)) => manifest.material.is_some(),
-            Err(_) => {
-                manifest_refused.is_none()
-                    && renderer.shader_pack_kind() == Some("native")
-                    && horizon_client::sprites::labpbr_maps()
+        let material_maps = !manifest_refused && running && horizon_client::sprites::labpbr_maps();
+        if manifest_refused {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.drop_shader_packs();
             }
-        };
+            self.set_translucent_layers(Vec::new());
+        } else if let Some(renderer) = &mut self.renderer {
+            renderer.release_world();
+        }
+        self.sync_native_material_maps(material_maps);
+        let name = context
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        log::warn!("shader pack {name} refused: {}", problems.join("; "));
+        self.system_message(Text::colored(format!("Shader pack {name} refused:"), RED));
+        for p in problems {
+            self.system_message(Text::colored(p, RED));
+        }
+    }
+
+    fn sync_native_material_maps(&mut self, material_maps: bool) {
         if material_maps != horizon_client::sprites::labpbr_maps() {
-            renderer.drop_shader_packs();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.drop_shader_packs();
+            }
             // An existing resource load resets this pack's stamp when it applies. Let it
             // finish before changing what its workers read; the next build rechecks demand.
             if self.rest_loader.is_none() && self.pack_reload.is_none() && !self.pending_pack_reload
@@ -345,38 +485,19 @@ impl Game<'_> {
                 self.reload_packs();
             }
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        match result {
-            Ok((m, labels, translucent)) => {
-                self.set_translucent_layers(translucent);
-                log::info!(
-                    "shader pack {} {}: {} in {} ms",
-                    m.id,
-                    m.version,
-                    labels.join(", "),
-                    now.elapsed().as_millis()
-                );
-                if reload {
-                    self.system_message(Text::literal(format!("Shader pack {} reloaded", m.name)));
-                }
-            }
-            Err(problems) => {
-                if manifest_refused.is_some() {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.drop_shader_packs();
-                    }
-                    self.set_translucent_layers(Vec::new());
-                } else if let Some(renderer) = &mut self.renderer {
-                    renderer.release_world();
-                }
-                log::warn!("shader pack {name} refused: {}", problems.join("; "));
-                self.system_message(Text::colored(format!("Shader pack {name} refused:"), RED));
-                for p in problems {
-                    self.system_message(Text::colored(p, RED));
-                }
-            }
-        }
     }
+}
+
+struct NativePackJobContext {
+    path: PathBuf,
+    stamp: Option<u64>,
+    reload: bool,
+    started: Instant,
+}
+
+struct NativePackBuiltMeta {
+    manifest: Manifest,
+    translucent: Vec<bool>,
 }
 
 /// Why the manifest of the pack at `path` is refused, if it is: it doesn't read (a shader API

@@ -112,6 +112,10 @@ impl Game<'_> {
             || self.remote_backlog_delays_frame()
             || !self.world.dirty_light.is_empty()
             || !self.world.dirty_sections.is_empty()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.native_pack_loading())
     }
 
     /// Why a sequence can't start (or go on) now, if it can't.
@@ -196,6 +200,15 @@ impl Game<'_> {
         let (frames, step_ms, path) = parse(args)?;
         if self.screenshot_sequence.is_some() || self.export.is_some() {
             return Err("a capture is already running".into());
+        }
+        // Finish any in-flight async native shader-pack compile before snapshotting the scene so
+        // the sequence never captures a stale or half-applied pack.
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_loading())
+        {
+            self.wait_native_shader_pack();
         }
         let renderer = self.renderer.as_ref().ok_or("no renderer yet")?;
         if self.pending_screenshot.is_some() || renderer.screenshot.is_some() {
