@@ -6516,6 +6516,7 @@ mod burn_and_rose_tests {
     /// `LavaCauldronBlock.entityInside` ignites and hurts a mob standing in a
     /// lava cauldron as lava does (#13100: a chicken farm's cauldron).
     #[test]
+    #[ignore = "daily"]
     fn a_lava_cauldron_burns_the_mob_inside_it() {
         let build = build_with("minecraft:lava_cauldron");
         let mut test_level = crate::health::TestLevel::new(0);
