@@ -1228,21 +1228,25 @@ mod tests {
         p
     }
 
-    #[cfg(unix)]
+    /// The replacement itself runs everywhere; the mode it keeps is a Unix check.
     #[test]
     fn replace_keeps_the_mode_of_the_file_it_replaces() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("horizon-replace-mode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("server.properties");
         std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o640))
+            .unwrap();
         replace(&path, "new").unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
         assert_eq!(
-            (std::fs::read_to_string(&path).unwrap(), mode(&path)),
-            ("new".into(), 0o640)
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o640
         );
         // A new file is made too, and no temporary file stays.
         replace(&dir.join("fresh.properties"), "x").unwrap();
