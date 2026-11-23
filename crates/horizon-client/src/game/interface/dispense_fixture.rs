@@ -363,6 +363,8 @@ impl Game<'_> {
             });
         } else if let Some(op) = case.get("wake") {
             used.push(self.fixture_wake(origin, op)?);
+        } else if let Some(op) = case.get("use_entity") {
+            used = self.fixture_use_entity(op, &targets)?;
         } else if let Some(op) = case.get("attack") {
             used = self.fixture_attack(op, &targets)?;
         } else if case.get("hopper").is_some() {
@@ -742,6 +744,57 @@ impl Game<'_> {
         self.player = None;
         self.using = None;
         self.offhand = None;
+        Ok(out)
+    }
+
+    /// A player at the case's `player` position right-clicks the first target
+    /// holding the case's item, sneaking or not, as a guest's interact packet
+    /// reaches `Player.interactOn`: whether the click was taken and the held
+    /// stack, as `VanillaDispenserOracle.useEntity` prints them.
+    fn fixture_use_entity(&mut self, op: &Value, targets: &[Target]) -> Result<Vec<String>> {
+        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
+        self.mode = if op["creative"].as_bool().unwrap_or(false) {
+            GameMode::Creative
+        } else {
+            GameMode::Survival
+        };
+        self.creative = self.mode == GameMode::Creative;
+        let p = &op["player"];
+        let at = horizon_core::geometry::Vec3::new(
+            p[0].as_f64().unwrap_or(0.0),
+            p[1].as_f64().unwrap_or(0.0),
+            p[2].as_f64().unwrap_or(0.0),
+        );
+        self.player = Some(PlayerMotion::new(self.motion, at)?);
+        self.keys.clear();
+        if op["sneaking"].as_bool().unwrap_or(false) {
+            self.keys.insert(KeyCode::ShiftLeft);
+        }
+        self.using = None;
+        self.armor = Default::default();
+        self.inventory[self.selected] = stack;
+        self.offhand = None;
+        let Some(&Target::Mob(id)) = targets.first() else {
+            return Err("a use_entity case has a mob target".into());
+        };
+        self.guest_use = Some(super::GuestUse::Entity(
+            super::Hand::Main,
+            super::InteractTarget {
+                id: id as i32,
+                location: [0.0; 3],
+            },
+        ));
+        let used = self.use_item_as_player();
+        self.guest_use = None;
+        let consumed = used?.is_some();
+        self.process_level_events()?;
+        let out = vec![format!(
+            "use_entity {} held {}",
+            if consumed { "consumed" } else { "pass" },
+            canon_stack(self.inventory[self.selected].as_ref())
+        )];
+        self.player = None;
+        self.riding = None;
         Ok(out)
     }
 
