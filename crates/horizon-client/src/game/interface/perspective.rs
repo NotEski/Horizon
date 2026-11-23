@@ -533,7 +533,7 @@ impl Game<'_> {
             .is_some_and(|s| s.data().is_some_and(|d| !d.charged.is_empty()));
         let charge_duration = self.inventory[self.selected]
             .as_ref()
-            .map_or(25, |s| Self::charge_ticks(s).max(1)) as i32;
+            .map_or(25, |s| self.crossbow_charge_preview(s, &p.random));
         let attack = (self.swing.old_animation, self.swing.animation);
         let swinging = self.swing.swinging();
         // currentSwing.hand().asArm(mainArm).

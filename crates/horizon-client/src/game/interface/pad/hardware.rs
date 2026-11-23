@@ -848,7 +848,8 @@ impl Game<'_> {
                     TriggerFeel::Draw(ticks as f32 / 10.0)
                 }
                 Some(s) if &*s.item == "minecraft:crossbow" => {
-                    TriggerFeel::Draw(ticks as f32 / Self::charge_ticks(s).max(1) as f32)
+                    let duration = self.player.as_ref().map_or(25, |p| self.crossbow_charge_preview(s, &p.random));
+                    TriggerFeel::Draw(ticks as f32 / duration as f32)
                 }
                 Some(s) if self.blocks_attacks(s).is_some() => TriggerFeel::Brace,
                 _ => TriggerFeel::Free,
