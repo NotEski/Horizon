@@ -3,8 +3,10 @@
 //! uses the control API's routes with a browser session instead of the token.
 //!
 //! - **Login.** `horizon-server panel` asks the API for a link with a one-time code, good for 10 minutes;
-//!   opening it swaps the code for an `HttpOnly; SameSite=Strict` session cookie. Anyone who can read the
-//!   server folder's token can make a link, and no one else can. Sessions end when the supervisor does.
+//!   opening it swaps the code for a session the page keeps for its tab (`sessionStorage`, which a browser
+//!   keeps per origin, port included) and sends in the `X-Horizon-Session` header. There is no cookie, so only
+//!   the panel's own page ever holds or sends the session. Anyone who can read the server
+//!   folder's token can make a link, and no one else can. Sessions end on sign-out or when the supervisor does.
 //! - **Rebinding and CSRF.** The `Host` header must name the panel's own address (`localhost` too on
 //!   loopback, a MagicDNS name on a tailnet, any IP address when bound to every interface). Every POST needs the `X-Horizon: 1` header, which a page from
 //!   another site can't send without the browser asking first.
@@ -21,7 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const COOKIE: &str = "horizon_panel";
+/// The header that carries the session on every request the page makes.
+const SESSION_HEADER: &str = "x-horizon-session";
 /// How long a login link works.
 const LINK_LIFE: Duration = Duration::from_secs(600);
 /// Failed logins allowed per minute before the panel refuses them for a while.
@@ -131,12 +134,12 @@ impl Auth {
 
     fn signed_in(&self, request: &Request) -> bool {
         request
-            .cookie(COOKIE)
+            .header(SESSION_HEADER)
             .is_some_and(|s| self.sessions.iter().any(|t| api::same_token(t, s)))
     }
 
     fn sign_out(&mut self, request: &Request) {
-        if let Some(s) = request.cookie(COOKIE) {
+        if let Some(s) = request.header(SESSION_HEADER) {
             self.sessions.retain(|t| !api::same_token(t, s));
         }
     }
@@ -250,12 +253,16 @@ fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Respo
         ("GET", "/login") => {
             let code = request.param("code").unwrap_or_default();
             return match shared.panel.lock().unwrap().redeem(code) {
-                Ok(session) => Response::text(303, "text/plain", "")
-                    .with("Location", "/")
-                    .with(
-                        "Set-Cookie",
-                        format!("{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"),
+                // The page itself, carrying the new session for panel.js to keep (never cached).
+                Ok(session) => Response::text(
+                    200,
+                    "text/html; charset=utf-8",
+                    PAGE.replacen(
+                        "<head>",
+                        &format!("<head>\n<meta name=\"horizon-session\" content=\"{session}\">"),
+                        1,
                     ),
+                ),
                 Err(response) => response,
             };
         }
@@ -266,10 +273,7 @@ fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Respo
     }
     if (method, path) == ("POST", "/logout") {
         shared.panel.lock().unwrap().sign_out(request);
-        return Response::json(200, &serde_json::json!({ "ok": true })).with(
-            "Set-Cookie",
-            format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
-        );
+        return Response::json(200, &serde_json::json!({ "ok": true }));
     }
     if !path.starts_with("/api/v1/") {
         return Response::error(404, "no such page");
@@ -393,6 +397,14 @@ mod tests {
         (head.to_owned(), body.to_owned())
     }
 
+    /// The session a login page hands to panel.js.
+    fn handed_session(body: &str) -> Option<String> {
+        let rest = body
+            .split_once("<meta name=\"horizon-session\" content=\"")?
+            .1;
+        Some(rest.split_once('"')?.0.to_owned())
+    }
+
     #[test]
     #[ignore = "daily"]
     fn sign_in_with_a_link() {
@@ -415,6 +427,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("Content-Security-Policy"));
         assert!(body.contains("panel.js"));
+        assert_eq!(handed_session(&body), None);
         assert!(get("/api/v1/status", "").0.starts_with("HTTP/1.1 401"));
         let rebound = send(
             address,
@@ -424,17 +437,12 @@ mod tests {
         // A link works once.
         let url = shared.panel.lock().unwrap().login_link().unwrap();
         let path = url.split_once(&address.to_string()).unwrap().1.to_owned();
-        let (head, _) = get(&path, "");
-        assert!(head.starts_with("HTTP/1.1 303"), "{head}");
-        let cookie = head
-            .lines()
-            .find_map(|l| l.strip_prefix("Set-Cookie: "))
-            .unwrap();
-        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-        let session = cookie.split(';').next().unwrap().to_owned();
+        let (head, body) = get(&path, "");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let session = handed_session(&body).unwrap();
         assert!(get(&path, "").0.starts_with("HTTP/1.1 403"));
-        let with_cookie = format!("Cookie: other=1; {session}\r\n");
-        let (head, body) = get("/api/v1/status", &with_cookie);
+        let with_session = format!("X-Horizon-Session: {session}\r\n");
+        let (head, body) = get("/api/v1/status", &with_session);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(body.contains("\"phase\":\"starting\""));
         // Changes need the header a foreign page can't send.
@@ -442,7 +450,7 @@ mod tests {
             send(
                 address,
                 &format!(
-                    "POST /api/v1/restart HTTP/1.1\r\n{host}{with_cookie}{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    "POST /api/v1/restart HTTP/1.1\r\n{host}{with_session}{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
                 ),
             )
             .0
@@ -456,7 +464,7 @@ mod tests {
             send(
                 address,
                 &format!(
-                    "POST /api/v1/panel/login HTTP/1.1\r\n{host}{with_cookie}X-Horizon: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "POST /api/v1/panel/login HTTP/1.1\r\n{host}{with_session}X-Horizon: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 ),
             )
             .0
@@ -470,8 +478,68 @@ mod tests {
         // A real link still signs in while the wrong ones are refused.
         let url = shared.panel.lock().unwrap().login_link().unwrap();
         let path = url.split_once(&address.to_string()).unwrap().1.to_owned();
-        assert!(get(&path, "").0.starts_with("HTTP/1.1 303"));
+        assert!(get(&path, "").0.starts_with("HTTP/1.1 200"));
         assert!(get("/login?code=nope", "").0.starts_with("HTTP/1.1 429"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_request_with_only_the_cookie_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-panel-session-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::new(&dir);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        start(shared.clone(), address).unwrap();
+        let request = |method: &str, path: &str, extra: &str| {
+            send(
+                address,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            )
+        };
+        let url = shared.panel.lock().unwrap().login_link().unwrap();
+        let path = url.split_once(&address.to_string()).unwrap().1.to_owned();
+        let (head, body) = request("GET", &path, "");
+        // Signing in sets no cookie: the session comes in the page, for panel.js to send itself.
+        assert!(!head.to_ascii_lowercase().contains("set-cookie"), "{head}");
+        let session = handed_session(&body).unwrap();
+        let restarted = || shared.restart.load(std::sync::atomic::Ordering::SeqCst);
+        // The session as a cookie authorises nothing, reads or changes.
+        let cookie = format!("Cookie: horizon_panel={session}\r\nX-Horizon: 1\r\n");
+        assert!(
+            request("GET", "/api/v1/status", &cookie)
+                .0
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(
+            request("POST", "/api/v1/restart", &cookie)
+                .0
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(!restarted());
+        // The session in its header does.
+        let header = format!("X-Horizon-Session: {session}\r\nX-Horizon: 1\r\n");
+        let (head, _) = request("POST", "/api/v1/restart", &header);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(restarted());
+        // Signing out ends it on the server.
+        assert!(
+            request("POST", "/logout", &header)
+                .0
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            request("GET", "/api/v1/status", &header)
+                .0
+                .starts_with("HTTP/1.1 401")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
