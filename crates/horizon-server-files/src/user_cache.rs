@@ -5,7 +5,7 @@
 use crate::{
     json::{self, Json},
     profiles::valid_player_name,
-    user_lists::{NameAndId, format_date, parse_date, read_utf8},
+    user_lists::{NameAndId, format_date, parse_date, read_saved},
 };
 use horizon_java_properties::{civil_from_days, days_from_civil, now_millis};
 use std::{collections::HashMap, path::PathBuf};
@@ -60,8 +60,17 @@ impl UserCache {
             resolve_offline_users: true,
         };
         let mut warnings = Vec::new();
-        let entries = match read_utf8(&cache.file) {
-            Ok(text) => cache.parse(&text, &mut warnings),
+        let entries = match read_saved(&cache.file) {
+            Ok((text, copy)) => {
+                if let Some(copy) = copy {
+                    warnings.push(format!(
+                        "{} was cut off by an interrupted save; loading its complete copy {}",
+                        cache.file.display(),
+                        copy.display()
+                    ));
+                }
+                cache.parse(&text, &mut warnings)
+            }
             Err(_) => Vec::new(),
         };
         for info in entries.into_iter().rev() {
@@ -304,6 +313,26 @@ mod tests {
             format_date(one_month_later(jan31_leap)),
             "2028-02-29 00:00:00 +0000"
         );
+    }
+
+    /// A cache save cut off while the file was rewritten: the load takes the complete copy and says so.
+    #[test]
+    fn an_interrupted_save_is_loaded_from_its_complete_copy() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-usercache-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("usercache.json");
+        let saved = r#"[{"name":"Notch","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","expiresOn":"2099-01-01 00:00:00 +0000"}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let (c, warnings) = UserCache::load(&file);
+        assert!(c.find_by_name("Notch").is_some());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(&copy.display().to_string()),
+            "{warnings:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

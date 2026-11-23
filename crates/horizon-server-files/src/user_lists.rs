@@ -468,8 +468,17 @@ impl<E: Entry> UserList<E> {
     /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
     /// be read is an error, as vanilla's reader throws before it clears the map.
     pub fn load(&mut self) -> Result<(), String> {
-        match read_utf8(&self.file) {
-            Ok(text) => self.load_str(&text),
+        match read_saved(&self.file) {
+            Ok((text, copy)) => {
+                if let Some(copy) = copy {
+                    log::warn!(
+                        "{} was cut off by an interrupted save; loading its complete copy {}",
+                        self.file.display(),
+                        copy.display()
+                    );
+                }
+                self.load_str(&text)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {e}", self.file.display())),
         }
@@ -506,6 +515,32 @@ pub(crate) fn read_utf8(file: &std::path::Path) -> std::io::Result<String> {
     Ok(horizon_protocol::buf::java_utf8(&std::fs::read(file)?))
 }
 
+/// A list or cache file's text to load ([`read_utf8`]), and the copy it was read from instead. When
+/// the file is empty or not a JSON array and a save cut off while rewriting it
+/// (`durable::write_in_place`) left a complete copy, the newest copy that is a JSON array is read. When
+/// the file is a whole array, copies left by an earlier cut-off save are removed, so a file emptied or
+/// broken later is never filled from them.
+pub(crate) fn read_saved(
+    file: &std::path::Path,
+) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
+    let whole = |text: &str| matches!(json::parse(text, false), Ok(Json::Array(_)));
+    let text = read_utf8(file)?;
+    let copies = crate::durable::kept_copies(file);
+    if whole(&text) {
+        for copy in copies {
+            let _ = crate::durable::remove(&copy);
+        }
+        return Ok((text, None));
+    }
+    for copy in copies {
+        match read_utf8(&copy) {
+            Ok(saved) if whole(&saved) => return Ok((saved, Some(copy))),
+            _ => {}
+        }
+    }
+    Ok((text, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +566,49 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save cut off while the list was rewritten in place: the next load takes the complete copy
+    /// that save made first, and once the list is whole again the copy is removed.
+    #[test]
+    fn an_interrupted_save_is_loaded_from_its_complete_copy() {
+        let dir = std::env::temp_dir().join(format!("horizon-lists-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let mut whole = OpList::new(&file);
+        whole.load_str(saved).unwrap();
+        let mut ops = OpList::new(&file);
+        ops.load().unwrap();
+        assert_eq!(ops.to_json(), whole.to_json());
+        ops.save().unwrap();
+        OpList::new(&file).load().unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The default list paths are bare file names: the first save creates the list, the next one
+    /// rewrites it, and it loads back.
+    #[test]
+    fn a_list_at_a_bare_file_name_saves_and_loads() {
+        let name = format!("lists-bare-{}.json", std::process::id());
+        struct Cleanup<'a>(&'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _cleanup = Cleanup(&name);
+        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let mut ops = OpList::new(&name);
+        ops.load_str(notch).unwrap();
+        ops.save().unwrap();
+        ops.save().unwrap();
+        let mut loaded = OpList::new(&name);
+        loaded.load().unwrap();
+        assert_eq!(loaded.to_json(), ops.to_json());
     }
 
     #[test]

@@ -13,7 +13,10 @@
 //! because it is the one place both the client and the server depend on
 //! that does not forbid `unsafe`, which the direct Windows call needs.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 /// The directory of `path` synced, so a rename into it is on the disk
 /// (POSIX; Windows has no directory handle to sync, and its write-through
@@ -81,8 +84,6 @@ fn parent_dir(path: &Path) -> &Path {
 /// publication removes the temporary.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
     // Through a link to the file it names, so the link is not replaced by a plain file. A link to
     // nothing is replaced itself.
     let resolved;
@@ -103,30 +104,9 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
     // With a file to keep the permissions of, the temporary one is owner-only until it has them, so it
     // is never more readable than what it replaces. A new file gets the default mode.
-    #[cfg(unix)]
-    if old.is_some() {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    }
-    // A name of its own, made exclusively: another save of this file, or something left at a name, is
-    // never written to, published or removed by this one.
-    let mut tries = 0;
-    let (temporary, mut file) = loop {
-        let temporary = path.with_file_name(format!(
-            ".{name}.{}.{}.durable-new",
-            std::process::id(),
-            ATTEMPTS.fetch_add(1, Ordering::Relaxed)
-        ));
-        match options.open(&temporary) {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
-            Err(error) => return Err(error),
-        }
-    };
+    let (temporary, mut file) = create_sibling(path, NEW, old.is_some())?;
     let written = (|| {
         file.write_all(bytes)?;
         if let Some(old) = &old {
@@ -146,22 +126,123 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// The suffixes of [`write`]'s temporary file and of [`write_in_place`]'s complete copy.
+const NEW: &str = "durable-new";
+const KEPT: &str = "durable-kept";
+
+/// A sibling of `path` with a name of its own (`.NAME.PID.COUNTER.KIND`), made exclusively: another
+/// save of this file, or something left at a name, is never written to, published or removed by
+/// this one. `private` makes it owner-only on Unix.
+fn create_sibling(path: &Path, kind: &str, private: bool) -> io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut tries = 0;
+    loop {
+        let sibling = path.with_file_name(format!(
+            ".{name}.{}.{}.{kind}",
+            std::process::id(),
+            ATTEMPTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        match options.open(&sibling) {
+            Ok(file) => return Ok((sibling, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// [`write`] for a file whose access controls must stay as they are (the server's lists and caches):
 /// an existing file is written in place, the same file, so its owner, its Windows or Unix access
 /// list and any link to it are untouched, as `fs::write` would leave them; only a file that does not
-/// exist yet is created whole through [`write`]. An existing file is therefore not replaced
-/// atomically.
+/// exist yet is created whole through [`write`].
+///
+/// Before the file is touched, `bytes` are written to a sibling of its own (owner-only on Unix) and
+/// made durable; it is removed once the file holds them. A save cut off while the file is rewritten
+/// leaves that complete copy, which [`kept_copies`] finds. A copy that cannot be written leaves the
+/// file as it was.
 pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    match fs::OpenOptions::new().write(true).open(path) {
-        Ok(mut file) => {
-            file.set_len(0)?;
-            file.write_all(bytes)?;
-            file.sync_all()
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => write(path, bytes),
-        Err(error) => Err(error),
+    let mut file = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return write(path, bytes),
+        Err(error) => return Err(error),
+    };
+    let (copy, mut kept) = create_sibling(path, KEPT, true)?;
+    let staged = kept
+        .write_all(bytes)
+        .and_then(|()| kept.sync_all())
+        .and_then(|()| sync_dir(parent_dir(path)));
+    drop(kept);
+    if let Err(error) = staged {
+        let _ = fs::remove_file(&copy);
+        return Err(error);
     }
+    // From here a failure keeps the copy: the file may be cut short.
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    // The file is whole; a copy that stays is only read if it is broken again.
+    let _ = remove(&copy);
+    Ok(())
+}
+
+/// What a crash in the middle of [`write_in_place`] leaves: the complete copy of `bytes`, and `path`
+/// holding only their first half.
+#[cfg(test)]
+pub(crate) fn cut_off_write_in_place(path: &Path, bytes: &[u8]) -> PathBuf {
+    use std::io::Write;
+    let (copy, mut kept) = create_sibling(path, KEPT, true).unwrap();
+    kept.write_all(bytes).unwrap();
+    fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+    copy
+}
+
+/// The complete copies [`write_in_place`] left beside `path` when a save of it was cut off, newest
+/// first.
+pub fn kept_copies(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let (prefix, suffix) = (format!(".{name}."), format!(".{KEPT}"));
+    let Ok(entries) = fs::read_dir(parent_dir(path)) else {
+        return Vec::new();
+    };
+    let mut copies: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // `.NAME.PID.COUNTER.durable-kept`: the middle is two numbers, so `NAME.bak`'s copies are not
+            // taken for `NAME`'s.
+            let Some(middle) = name
+                .strip_prefix(prefix.as_str())
+                .and_then(|rest| rest.strip_suffix(suffix.as_str()))
+            else {
+                return false;
+            };
+            let mut parts = middle.split('.');
+            let number = |part: Option<&str>| {
+                part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            };
+            number(parts.next()) && number(parts.next()) && parts.next().is_none()
+        })
+        .map(|entry| {
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            (modified, path.with_file_name(entry.file_name()))
+        })
+        .collect();
+    copies.sort_by_key(|copy| std::cmp::Reverse(copy.0));
+    copies.into_iter().map(|(_, copy)| copy).collect()
 }
 
 /// Gives `file`, the staged copy of `old`, the owner and group `old` has, when it has others than the
