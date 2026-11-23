@@ -656,8 +656,9 @@ const MAX_REFERENCED_PROVIDERS: usize = 1 << 16;
 /// their `filter` objects. Each font file is read once per load, however often
 /// and under whichever spelling (`default`, `minecraft:default`) it is named:
 /// `FontManager` builds each font once. A reference back to a font that is
-/// still being expanded is a cycle, which vanilla's dependency sorter refuses;
-/// it adds nothing.
+/// still being expanded is a cycle and adds nothing. Vanilla drops the whole
+/// font instead, as it does for a reference to a missing font; Horizon keeps
+/// the font's other providers in both cases.
 fn providers(source: &ResourceSource, id: &str) -> Vec<serde_json::Value> {
     let mut walk = ReferenceWalk {
         source,
@@ -764,8 +765,6 @@ impl ReferenceWalk<'_> {
         self.open.pop();
     }
 }
-/// Providers of a font definition with references expanded, in order, with
-/// their `filter` objects.
 // FontTexture.add nudges UVs inside the glyph to avoid neighboring texels.
 fn glyph_rect(x: u32, y: u32, w: u32, h: u32, atlas: (u32, u32)) -> Rect {
     Rect {
