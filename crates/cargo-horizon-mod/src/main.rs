@@ -649,7 +649,10 @@ mod tests {
         }
         // The same reading serves every command: a missing value never means the default.
         let given = args(&["gems", "--template"]);
-        assert_eq!(flag(&given, "--template").unwrap_err(), "--template needs a value");
+        assert_eq!(
+            flag(&given, "--template").unwrap_err(),
+            "--template needs a value"
+        );
         let given = args(&["gems", "--template", "--horizon", "abc"]);
         assert!(flag(&given, "--template").is_err());
         assert_eq!(flag(&given, "--horizon").unwrap(), Some("abc"));
