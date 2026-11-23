@@ -123,11 +123,11 @@ fn check_projectile_order(game: &mut Game<'_>, spy: &ClickSpy) {
     let id = game.tnts[0].id as i32;
     for (z, tnt_first) in [(7.35, true), (5.0, false)] {
         game.creatures.projectiles.clear();
-        game.add_projectile(Projectile::new(
+        let charge = game.add_projectile(Projectile::new(
             ProjectileKind::WindCharge,
             Vec3::new(0.5, 65.5, z),
             None,
-        ));
+        )) as i32;
         assert!(game.redirectable_hit().is_some());
         assert_eq!(
             game.pick_entity_hit(),
@@ -144,14 +144,18 @@ fn check_projectile_order(game: &mut Game<'_>, spy: &ClickSpy) {
         };
         assert_eq!(*spy.0.lock().unwrap(), expected_attack);
 
+        // `Minecraft.startUseItem`: each hand's turn interacts with the crosshair's entity
+        // whatever it is (`MultiPlayerGameMode.interact` always sends the packet). A wind
+        // charge passes as primed TNT does (`Entity.interact`), so the packets are the same
+        // and only their target tells the two apart.
+        assert_eq!(
+            game.crosshair_entity(false).map(|pick| pick.id),
+            Some(if tnt_first { id } else { charge }),
+            "use target with the wind charge at z={z}"
+        );
         spy.0.lock().unwrap().clear();
         game.remote_use(mod_api::InteractionAttempt::Press);
-        let expected_use: &[&str] = if tnt_first {
-            &["interact", "use_item", "interact"]
-        } else {
-            &["use_item"]
-        };
-        assert_eq!(*spy.0.lock().unwrap(), expected_use);
+        assert_eq!(*spy.0.lock().unwrap(), ["interact", "use_item", "interact"]);
     }
     game.creatures.projectiles.clear();
     game.remove_entity(id);
