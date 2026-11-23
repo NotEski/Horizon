@@ -6,7 +6,8 @@
 //!   opening it swaps the code for a session the page keeps for its tab (`sessionStorage`, which a browser
 //!   keeps per origin, port included) and sends in the `X-Horizon-Session` header. There is no cookie, so only
 //!   the panel's own page ever holds or sends the session. Anyone who can read the server
-//!   folder's token can make a link, and no one else can. Sessions end on sign-out or when the supervisor does.
+//!   folder's token can make a link, and no one else can. A session ends on sign-out, after 12 hours unused, 7 days
+//!   after sign-in, or when the supervisor stops.
 //! - **Rebinding and CSRF.** The `Host` header must name the panel's own address (`localhost` too on
 //!   loopback, a MagicDNS name on a tailnet, any IP address when bound to every interface). Every POST needs the `X-Horizon: 1` header, which a page from
 //!   another site can't send without the browser asking first.
@@ -30,6 +31,10 @@ const LINK_LIFE: Duration = Duration::from_secs(600);
 /// Failed logins allowed per minute before the panel refuses them for a while.
 const FAILURES_PER_MINUTE: usize = 10;
 const SESSIONS: usize = 32;
+/// A session unused this long ends: an open page polls every second, so this ends closed tabs and asleep machines.
+const SESSION_IDLE: Duration = Duration::from_secs(12 * 60 * 60);
+/// A session ends this long after sign-in however much it is used: an open tab needs a new link once a week.
+const SESSION_LIFE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 const PAGE: &str = include_str!("../panel/index.html");
 const SCRIPT: &str = include_str!("../panel/panel.js");
@@ -80,12 +85,26 @@ fn asset(content_type: &'static str, body: &'static [u8]) -> Response {
     response
 }
 
+/// A signed-in browser tab: its token, when it signed in and when it last made a request.
+struct Session {
+    token: String,
+    signed_in: Instant,
+    used: Instant,
+}
+
+impl Session {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.used) < SESSION_IDLE
+            && now.saturating_duration_since(self.signed_in) < SESSION_LIFE
+    }
+}
+
 /// The panel's address, its pending login codes and its sessions.
 #[derive(Default)]
 pub struct Auth {
     address: Option<SocketAddr>,
     codes: Vec<(String, Instant)>,
-    sessions: VecDeque<String>,
+    sessions: VecDeque<Session>,
     failures: VecDeque<Instant>,
 }
 
@@ -124,23 +143,49 @@ impl Auth {
             ));
         };
         self.codes.remove(i);
-        let session = api::random_token();
+        Ok(self.open_session(Instant::now()))
+    }
+
+    /// A new session signed in at `now`; expired ones go first, so they never push out a live one.
+    fn open_session(&mut self, now: Instant) -> String {
+        self.sessions.retain(|s| s.live(now));
         if self.sessions.len() == SESSIONS {
             self.sessions.pop_front();
         }
-        self.sessions.push_back(session.clone());
-        Ok(session)
+        let token = api::random_token();
+        self.sessions.push_back(Session {
+            token: token.clone(),
+            signed_in: now,
+            used: now,
+        });
+        token
     }
 
-    fn signed_in(&self, request: &Request) -> bool {
+    /// Whether `token` is a live session at `now`; using it restarts its idle time, never its life.
+    fn use_session(&mut self, token: &str, now: Instant) -> bool {
+        self.sessions.retain(|s| s.live(now));
+        match self
+            .sessions
+            .iter_mut()
+            .find(|s| api::same_token(&s.token, token))
+        {
+            Some(session) => {
+                session.used = now;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn signed_in(&mut self, request: &Request) -> bool {
         request
             .header(SESSION_HEADER)
-            .is_some_and(|s| self.sessions.iter().any(|t| api::same_token(t, s)))
+            .is_some_and(|s| self.use_session(s, Instant::now()))
     }
 
     fn sign_out(&mut self, request: &Request) {
         if let Some(s) = request.header(SESSION_HEADER) {
-            self.sessions.retain(|t| !api::same_token(t, s));
+            self.sessions.retain(|t| !api::same_token(&t.token, s));
         }
     }
 }
@@ -330,6 +375,48 @@ mod tests {
         // ...and failures older than a minute no longer count.
         auth.failures = (0..FAILURES_PER_MINUTE).map(|_| ago(61)).collect();
         assert_eq!(status(auth.redeem("nope")), Err(403));
+    }
+
+    /// docs/server.md section 6: a session ends "after 12 hours unused or 7 days after sign-in".
+    #[test]
+    fn a_session_unused_for_twelve_hours_ends() {
+        let t0 = Instant::now();
+        let mut auth = Auth::default();
+        let token = auth.open_session(t0);
+        let other = auth.open_session(t0);
+        assert!(auth.use_session(&token, t0 + SESSION_IDLE - Duration::from_secs(1)));
+        // The other one was never used again: twelve hours on, it is gone, and pruned.
+        assert!(!auth.use_session(&other, t0 + SESSION_IDLE));
+        assert_eq!(auth.sessions.len(), 1);
+    }
+
+    #[test]
+    fn a_session_ends_seven_days_after_sign_in_however_much_it_is_used() {
+        let t0 = Instant::now();
+        let mut auth = Auth::default();
+        let token = auth.open_session(t0);
+        // Used every hour for a week, it lives until the seventh day and no longer.
+        let hour = Duration::from_secs(3600);
+        let mut now = t0;
+        while now + hour < t0 + SESSION_LIFE {
+            now += hour;
+            assert!(auth.use_session(&token, now));
+        }
+        assert!(!auth.use_session(&token, t0 + SESSION_LIFE));
+        assert!(auth.sessions.is_empty());
+    }
+
+    #[test]
+    fn using_a_session_restarts_its_idle_time() {
+        let t0 = Instant::now();
+        let eleven_hours = Duration::from_secs(11 * 3600);
+        let mut auth = Auth::default();
+        let token = auth.open_session(t0);
+        // Two uses eleven hours apart keep it alive 22 hours on, past one idle window from sign-in...
+        assert!(auth.use_session(&token, t0 + eleven_hours));
+        assert!(auth.use_session(&token, t0 + 2 * eleven_hours));
+        // ...but a full idle window after the last use ends it.
+        assert!(!auth.use_session(&token, t0 + 2 * eleven_hours + SESSION_IDLE));
     }
 
     #[test]
