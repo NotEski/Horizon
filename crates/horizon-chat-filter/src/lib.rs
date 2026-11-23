@@ -199,20 +199,39 @@ impl Filter {
 
     /// Whether one word holds a slur, after what the allow entries excuse.
     fn word_hits(&self, word: &[Run]) -> bool {
+        // Each state is the run a scan starts at, so the work stays polynomial however many allow
+        // entries overlap.
+        let mut memo = vec![None; word.len() + 1];
+        self.hits_from(word, 0, &mut memo)
+    }
+
+    /// `word_hits` for the runs from `from` on.
+    fn hits_from(&self, word: &[Run], from: usize, memo: &mut [Option<bool>]) -> bool {
+        if let Some(hit) = memo[from] {
+            return hit;
+        }
+        let hit = self.hits_after_allowing(word, from, memo);
+        memo[from] = Some(hit);
+        hit
+    }
+
+    fn hits_after_allowing(&self, word: &[Run], from: usize, memo: &mut [Option<bool>]) -> bool {
+        let rest = &word[from..];
+        // A whole word that is allowed is excused, whatever a prefix would leave of it.
+        if self
+            .allowed
+            .iter()
+            .any(|(a, prefix)| !*prefix && fits(a, rest, true))
+        {
+            return false;
+        }
         let mut excused = false;
-        for (a, prefix) in &self.allowed {
-            if !*prefix {
-                excused |= fits(a, word, true);
-            } else if word.len() >= a.len() && fits(a, word, false) {
-                // The prefix's last run may be part of a longer one.
+        for (a, _) in self.allowed.iter().filter(|(_, prefix)| *prefix) {
+            if fits(a, rest, false) {
                 excused = true;
-                // It excuses only what it matches: a blocked word right after it still counts.
-                let mut rest = word[a.len() - 1..].to_vec();
-                rest[0].count -= a[a.len() - 1].count;
-                if rest[0].count == 0 {
-                    rest.remove(0);
-                }
-                if self.word_hits(&rest) {
+                // It excuses what it matches, with every repeat of its last letter; a blocked
+                // word right after it still counts.
+                if self.hits_from(word, from + a.len(), memo) {
                     return true;
                 }
             }
@@ -220,6 +239,7 @@ impl Filter {
         if excused {
             return false;
         }
+        let word = rest;
         for at in 0..word.len() {
             for &e in &self.by_first[usize::from(word[at].letter)] {
                 let e = &self.entries[e];

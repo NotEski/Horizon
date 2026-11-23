@@ -411,3 +411,30 @@ fn an_allowed_prefix_excuses_only_what_it_matches() {
     assert!(f.matches("sniggerrnigger"));
     assert!(!f.matches("sniggerer"));
 }
+
+#[test]
+fn an_allowed_whole_word_is_excused_though_a_prefix_would_leave_a_listed_word() {
+    let f = Filter::new("!foobar\n!foo*\nbar");
+    assert!(!f.matches("foobar"));
+    // The prefix alone leaves `bar` behind, as in another word.
+    assert!(f.matches("foobarx"));
+    assert!(f.matches("bar"));
+}
+
+#[test]
+fn a_prefix_excuses_every_repeat_of_its_last_letter() {
+    let f = Filter::new("!ab*\nbc");
+    assert!(!f.matches("abbc"));
+    assert!(!f.matches("abbbbc"));
+    assert!(f.matches("abbxbc"));
+    assert!(f.matches("bc"));
+}
+
+#[test]
+fn overlapping_allowed_prefixes_are_scanned_in_polynomial_time() {
+    // Without remembering what each suffix gave, every state tries each prefix again: 1.8^n for n runs.
+    let f = Filter::new("!a*\n!ab*\n!aba*\n!abab*\nzz");
+    let text = "ab".repeat(200);
+    assert!(!f.matches(&text));
+    assert!(f.matches(&format!("{text}zz")));
+}
