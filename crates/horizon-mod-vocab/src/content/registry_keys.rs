@@ -592,14 +592,12 @@ pub fn effect_key_by_index(index: usize) -> Option<EffectKey> {
         .map(EffectKey)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 static EFFECT_OWNERS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<u32, &'static str>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
 /// Record the declaring mod's `[mod] id` for a content-mod effect key so
 /// `Hooks::apply_effect_tick` routes only to that mod.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn set_effect_owner(key: EffectKey, owner: &'static str) {
     EFFECT_OWNERS
         .write()
@@ -608,7 +606,6 @@ pub fn set_effect_owner(key: EffectKey, owner: &'static str) {
 }
 
 /// The declaring mod's `[mod] id` for `key`, if recorded.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn effect_owner(key: EffectKey) -> Option<&'static str> {
     EFFECT_OWNERS
         .read()
@@ -617,12 +614,6 @@ pub fn effect_owner(key: EffectKey) -> Option<&'static str> {
         .copied()
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn effect_owner(_key: EffectKey) -> Option<&'static str> {
-    None
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static ACTIVE_TICK_EFFECTS: std::cell::RefCell<Vec<EffectKey>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -630,13 +621,11 @@ thread_local! {
 
 // no wire: host-side RAII guard for thread-local active effect scoping; never crosses to a guest.
 /// RAII guard restoring the previous thread-local active effect list on drop.
-#[cfg(not(target_arch = "wasm32"))]
 #[non_exhaustive]
 pub struct ActiveTickEffectsGuard {
     previous: Vec<EffectKey>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ActiveTickEffectsGuard {
     fn drop(&mut self) {
         let previous = std::mem::take(&mut self.previous);
@@ -646,7 +635,6 @@ impl Drop for ActiveTickEffectsGuard {
 
 /// Scope the holder's active effects on the current thread during `apply_effect_tick` so
 /// `ApplyEffectTickEvent::has_effect` can query them without changing the event's wire layout.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn scope_active_tick_effects(effects: &[EffectKey]) -> ActiveTickEffectsGuard {
     let previous = ACTIVE_TICK_EFFECTS.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -657,15 +645,7 @@ pub fn scope_active_tick_effects(effects: &[EffectKey]) -> ActiveTickEffectsGuar
 
 /// Whether `effect` is active on the current ticking holder.
 pub(crate) fn active_tick_has_effect(effect: EffectKey) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        ACTIVE_TICK_EFFECTS.with(|slot| slot.borrow().contains(&effect))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = effect;
-        false
-    }
+    ACTIVE_TICK_EFFECTS.with(|slot| slot.borrow().contains(&effect))
 }
 
 impl crate::BoolGameRuleKey {
