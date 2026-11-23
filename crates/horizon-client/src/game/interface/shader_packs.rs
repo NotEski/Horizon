@@ -1297,13 +1297,9 @@ mod block_id_tests {
 /// their sprite layer, not their block. A layer takes the id of the block named like its sprite
 /// (`block/oak_leaves` for `oak_leaves`, and still/flow sprites for their fluid), else the id
 /// most blocks drawing it share (ties: the lowest); -1 when no block drawing it has one.
-/// y is 1 for the fluid sprites, 0 otherwise (`fluid_pairs`).
-pub(super) fn block_id_table(pack: &super::PackResources, ids: &BlockIds) -> Vec<i32> {
-    block_id_table_from(&pack.render, &pack.assets, &pack.layer_names, ids)
-}
-
-/// [`block_id_table`] from the `Arc`-backed parts of `PackResources` so a background native
-/// shader build can compute material block IDs without borrowing `Game`.
+/// Sprite-layer `(id, fluid)` pairs from `block.properties` using the `Arc`-backed parts of
+/// `PackResources` so a background native shader build can compute material block IDs without
+/// borrowing `Game`. `y` is 1 for fluid sprites, 0 otherwise (`fluid_pairs`).
 pub(super) fn block_id_table_from(
     render: &horizon_client::assets::RenderAssets,
     assets: &horizon_client::assets::Assets,

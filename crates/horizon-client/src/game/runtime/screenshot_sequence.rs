@@ -201,15 +201,9 @@ impl Game<'_> {
         if self.screenshot_sequence.is_some() || self.export.is_some() {
             return Err("a capture is already running".into());
         }
-        // Finish any in-flight async native shader-pack compile before snapshotting the scene so
-        // the sequence never captures a stale or half-applied pack.
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(|r| r.native_pack_loading())
-        {
-            self.wait_native_shader_pack();
-        }
+        // Reconcile any newly picked pack, saved options, or in-flight async native build before
+        // snapshotting the scene so the sequence never captures a stale or half-applied pack.
+        self.settle_native_shader_pack();
         let renderer = self.renderer.as_ref().ok_or("no renderer yet")?;
         if self.pending_screenshot.is_some() || renderer.screenshot.is_some() {
             return Err("a screenshot is already pending".into());

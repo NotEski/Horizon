@@ -718,20 +718,22 @@ impl shell::Screen for ShaderScreen {
         let mut outputs = Vec::new();
         s.horizon.shadow_cache = before.horizon.shadow_cache;
         for (i, pack) in s.shader_packs.iter_mut().enumerate() {
-            let was = before.shader_packs.iter().find(|p| p.key == pack.key);
-            if let Some(was) = was.filter(|was| was.values != pack.values) {
+            let Some(was) = before.shader_packs.iter().find(|p| p.key == pack.key) else {
+                continue;
+            };
+            if was.values != pack.values {
                 pack.values = was.values.clone();
-                if self
-                    .native_written
-                    .get(&pack.key)
-                    .is_some_and(|written| *written != was.values)
-                {
-                    self.native_saved
-                        .insert(pack.key.clone(), was.values.clone());
-                    self.native_written
-                        .insert(pack.key.clone(), was.values.clone());
-                    outputs.push(Output::Event(Event::NativePackOptions(i)));
-                }
+            }
+            if self
+                .native_written
+                .get(&pack.key)
+                .is_some_and(|written| *written != was.values)
+            {
+                self.native_saved
+                    .insert(pack.key.clone(), was.values.clone());
+                self.native_written
+                    .insert(pack.key.clone(), was.values.clone());
+                outputs.push(Output::Event(Event::NativePackOptions(i)));
             }
         }
         if s.horizon.shader_pack != before.horizon.shader_pack {
@@ -755,12 +757,18 @@ impl shell::Screen for ShaderScreen {
         }
         outputs
     }
-    /// Undo shows exactly while the pick, the Shadow Cache or a pack's options differ from what
-    /// the screen opened with: an option stepped back to its value isn't a change.
+    /// Undo shows exactly while the pick, the Shadow Cache or a pack's options (visible or already
+    /// written to disk by Apply) differ from what the screen opened with.
     fn differs(&self, s: &Settings, before: &Settings) -> Option<bool> {
         let native = s.shader_packs.iter().any(|pack| {
             let was = before.shader_packs.iter().find(|p| p.key == pack.key);
-            was.is_some_and(|was| was.values != pack.values)
+            was.is_some_and(|was| {
+                was.values != pack.values
+                    || self
+                        .native_written
+                        .get(&pack.key)
+                        .is_some_and(|written| *written != was.values)
+            })
         });
         let options = match (classic(s), before.shader_options.as_ref()) {
             (Some(o), Some(was)) => o.pack == was.pack && o.chosen != was.chosen,
@@ -1195,10 +1203,76 @@ mod tests {
         assert_eq!(applied, [CLICK, Output::Event(Event::NativePackOptions(0))]);
         assert!(!is_pending(&mut shell, &s));
         // A further edit left unapplied flushes cleanly when leaving the screen.
+        shell.set_focus(Some(Target::Row(Item::Option(0))));
+        shell.key(&mut s, K::Enter, None, false, SIZE);
         shell.key(&mut s, K::ArrowLeft, None, false, SIZE);
         assert!(is_pending(&mut shell, &s));
         assert_eq!(shell.screen.flush_native(&s), [Event::NativePackOptions(0)]);
         assert!(!is_pending(&mut shell, &s));
+    }
+
+    #[test]
+    fn undo_stays_available_when_edited_back_to_opening_value_after_apply() {
+        let mut s = horizon_pack();
+        let mut shell = shell_at(Tab::Screen(0));
+        let has_foot = |shell: &mut Shell<ShaderScreen>, s: &Settings, target| {
+            shell.foot_at(s, SIZE).iter().any(|f| f.0 == target)
+        };
+        // Open at 0.5, step to 0.6 and Apply (disk now holds 0.6).
+        shell.set_focus(Some(Target::Row(Item::Option(0))));
+        shell.key(&mut s, K::Enter, None, false, SIZE);
+        shell.key(&mut s, K::ArrowRight, None, false, SIZE);
+        assert!((s.shader_packs[0].values[0] - 0.6).abs() < 1e-6);
+        let apply = shell
+            .foot_at(&s, SIZE)
+            .into_iter()
+            .find(|f| f.0 == Target::Apply)
+            .unwrap();
+        let [ax, ay, aw, ah] = apply.1;
+        let applied = shell.click(
+            &mut s,
+            (ax + aw / 2.0, ay + ah / 2.0),
+            SIZE,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(applied, [CLICK, Output::Event(Event::NativePackOptions(0))]);
+        // Edit back to opening value 0.5 without applying: disk still differs from opening 0.5.
+        shell.set_focus(Some(Target::Row(Item::Option(0))));
+        shell.key(&mut s, K::Enter, None, false, SIZE);
+        shell.key(&mut s, K::ArrowLeft, None, false, SIZE);
+        assert!((s.shader_packs[0].values[0] - 0.5).abs() < 1e-6);
+        assert!(
+            has_foot(&mut shell, &s, Target::Undo),
+            "Undo must stay visible while the applied on-disk value still differs"
+        );
+        assert!(has_foot(&mut shell, &s, Target::Apply));
+        // Clicking Undo restores the on-disk value to 0.5 immediately and clears pending.
+        let undo = shell
+            .foot_at(&s, SIZE)
+            .into_iter()
+            .find(|f| f.0 == Target::Undo)
+            .unwrap();
+        let [ux, uy, uw, uh] = undo.1;
+        let outputs = shell.click(
+            &mut s,
+            (ux + uw / 2.0, uy + uh / 2.0),
+            SIZE,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            outputs.contains(&Output::Event(Event::NativePackOptions(0))),
+            "Undo must rewrite the opening value over the applied one: {outputs:?}"
+        );
+        assert!(!has_foot(&mut shell, &s, Target::Undo));
+        assert!(!has_foot(&mut shell, &s, Target::Apply));
+        assert!(
+            shell.screen.flush_native(&s).is_empty(),
+            "leaving after Undo must not trigger another save/rebuild"
+        );
     }
 
     #[test]

@@ -1803,6 +1803,10 @@ pub struct Renderer {
     /// past the ones in use, the Mipmap Levels option's levels), for native mods
     /// (`WorldDrawn::block_sprites`).
     sprite_views: Vec<wgpu::TextureView>,
+    /// Incremented whenever `sprite_views` is rebuilt (e.g. Mipmap Levels or texture filtering
+    /// changes), so an in-flight async native RT pack build compiled against older views is
+    /// rejected as stale and rebuilt.
+    sprite_views_generation: u64,
     /// Nearest, repeating, nearest mip level: for drawing a sprite's texels sharp elsewhere.
     sprite_nearest: wgpu::Sampler,
     mip_levels: u32,
@@ -4898,6 +4902,7 @@ impl Renderer {
             sprite_unused,
             sprite_arrays: bound_arrays,
             sprite_views,
+            sprite_views_generation: 0,
             mip_levels,
             mipmaps: mip_levels - 1,
             terrain_layout: bindings,
@@ -7326,8 +7331,7 @@ impl Renderer {
                 .and_then(|arrays| arrays.first().cloned()),
             looks_layout: self.looks_layout.clone(),
         };
-        let format = owned.format;
-        let linear = owned.linear;
+        let snapshot = self.native_build_snapshot();
         self.native_pack_loader
             .submit(context, move |cancel| {
                 use std::sync::atomic::Ordering;
@@ -7369,8 +7373,7 @@ impl Renderer {
                             labels,
                             metadata,
                             looks_layout,
-                            format,
-                            linear,
+                            snapshot,
                         }),
                         meta: Box::new(meta),
                     },
@@ -7383,6 +7386,13 @@ impl Renderer {
                 }
             })
             .map_err(|(context, e)| (context, format!("no thread to build shader pack on: {e}")))
+    }
+    fn native_build_snapshot(&self) -> native_pack_async::BuildSnapshot {
+        native_pack_async::BuildSnapshot {
+            format: self.output.frame.format,
+            linear: self.output.frame.linear_light,
+            sprite_views_generation: self.sprite_views_generation,
+        }
     }
     /// Non-blocking poll for a finished background native shader pack build. Installs the pack
     /// into the renderer when ready.
@@ -7426,10 +7436,8 @@ impl Renderer {
                 let meta = *meta
                     .downcast::<M>()
                     .expect("native shader pack metadata type");
-                if built.format != self.output.frame.format
-                    || built.linear != self.output.frame.linear_light
-                {
-                    return NativePackOutcome::Cancelled;
+                if built.snapshot != self.native_build_snapshot() {
+                    return NativePackOutcome::Stale;
                 }
                 self.world_held = false;
                 if self.output.frame.format != LINEAR_FRAME
@@ -7679,6 +7687,7 @@ impl Renderer {
             Some(self.mipmaps + 1),
             self.sprite_arrays,
         );
+        self.sprite_views_generation = self.sprite_views_generation.wrapping_add(1);
         self.group = terrain_group(
             &self.device,
             "Horizon terrain resources",

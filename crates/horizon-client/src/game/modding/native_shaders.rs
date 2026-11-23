@@ -217,15 +217,74 @@ impl Game<'_> {
     }
 
     /// Blocks until any in-flight background native shader pack build completes and applies its
-    /// outcome. Used by deterministic capture paths (`HORIZON_STILL`, `screenshot-sequence`,
-    /// `horizon-ctl screenshot`) and tests.
-    pub(in crate::game) fn wait_native_shader_pack(&mut self) {
+    /// outcome. Returns `true` if the finished build was discarded as stale (renderer state
+    /// changed mid-compile) and needs a rebuild. Used by deterministic capture paths
+    /// (`HORIZON_STILL`, `screenshot-sequence`, `horizon-ctl screenshot`) and tests.
+    pub(in crate::game) fn wait_native_shader_pack(&mut self) -> bool {
         let outcome = self
             .renderer
             .as_mut()
             .and_then(|r| r.wait_native_shader_pack::<NativePackJobContext, NativePackBuiltMeta>());
-        if let Some(outcome) = outcome {
-            self.apply_native_pack_outcome(outcome);
+        match outcome {
+            Some(outcome) => self.apply_native_pack_outcome(outcome),
+            None => false,
+        }
+    }
+
+    /// Reconciles the currently selected native shader pack before arming a deterministic capture
+    /// (`horizon-ctl screenshot`, `screenshot-sequence`): resolves any newly picked pack or saved
+    /// option values, starts its build immediately, and waits for it to finish and install.
+    pub(in crate::game) fn settle_native_shader_pack(&mut self) {
+        let selected = super::shader_packs::picked_pack(&self.settings).to_owned();
+        let path = self.native_shaders.resolve_path(
+            &Self::shader_packs_dir(),
+            &selected,
+            super::shader_packs::dev_pack().is_some(),
+        );
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let picked = if selected.is_empty()
+            || super::shader_packs::active_pack(&file, &self.settings.mods).is_empty()
+        {
+            String::new()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if self.native_shaders.picked != picked {
+            self.native_shaders.select(&picked);
+            self.set_translucent_layers(Vec::new());
+            self.pack_ids = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.drop_shader_packs();
+            }
+        }
+        // Ensure the renderer's frame format matches the newly selected pack before compiling it.
+        self.follow_frame();
+        let native = !picked.is_empty()
+            && ((super::shader_packs::dev_pack().is_none() && selected.starts_with("horizon:"))
+                || horizon_shader_api::package::is_pack(&path));
+        if native {
+            for _ in 0..2 {
+                self.native_shaders.check_now();
+                self.tick_native_shader_pack(&path);
+                let stale = if self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.native_pack_loading())
+                {
+                    self.wait_native_shader_pack()
+                } else {
+                    false
+                };
+                if !stale {
+                    break;
+                }
+            }
+        } else if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_loading())
+        {
+            self.wait_native_shader_pack();
         }
     }
 
@@ -237,17 +296,22 @@ impl Game<'_> {
         if self.screenshot_sequence.is_some() {
             return;
         }
-        // Always drain a finished background build on the next frame without waiting for
-        // `LOOK_EVERY`.
-        self.poll_native_shader_pack();
         let now = Instant::now();
-        let state = &mut self.native_shaders;
-        if state.looked.is_some_and(|t| now - t < LOOK_EVERY) {
+        let scan_due = self
+            .native_shaders
+            .looked
+            .is_none_or(|t| now - t >= LOOK_EVERY);
+        // Reconcile any due fingerprint scan BEFORE polling completions so applying a newer
+        // revision supersedes and discards a just-finished build of an older revision rather than
+        // installing it for one frame and resetting TAA history needlessly.
+        if !scan_due {
+            self.poll_native_shader_pack();
             return;
         }
-        state.looked = Some(now);
+        self.native_shaders.looked = Some(now);
         let stamp = fingerprint(path);
-        if stamp == state.stamp {
+        if stamp == self.native_shaders.stamp {
+            self.poll_native_shader_pack();
             // A pack gone (no stamp) is never read: a renderer made again holds the world for
             // nothing (`release_world`, which leaves a running pack's alone).
             if stamp.is_none()
@@ -259,29 +323,27 @@ impl Game<'_> {
             return;
         }
         if refused(path, stamp) {
-            // A renderer made again for this pack holds the world for it (`release_world`).
-            if let Some(renderer) = &mut self.renderer
-                && !renderer.native_pack_loading()
-            {
+            // The requested revision is already known to fail: cancel any in-flight build for an
+            // older revision so it cannot install over this refusal.
+            if let Some(renderer) = &mut self.renderer {
+                renderer.cancel_native_shader_pack();
                 renderer.release_world();
             }
             return;
         }
-        let reload = state.stamp.is_some();
-        state.stamp = stamp;
+        let reload = self.native_shaders.stamp.is_some();
+        self.native_shaders.stamp = stamp;
         if self.renderer.is_none() {
             return;
         }
+        let manifest_refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let context = NativePackJobContext {
             path: path.to_path_buf(),
             stamp,
             reload,
             started: now,
+            manifest_refused: manifest_refused.clone(),
         };
-        if let Some(why) = manifest_refused(path) {
-            self.apply_native_pack_refusal(context, vec![why], true);
-            return;
-        }
         let path_owned = path.to_path_buf();
         let render = self.pack.render.clone();
         let assets = self.pack.assets.clone();
@@ -300,7 +362,15 @@ impl Game<'_> {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Vec::new());
                 }
-                let pack = Pack::read(&path_owned).map_err(|e| vec![e])?;
+                // Validate manifest compatibility on the exact `Pack` snapshot read by the worker
+                // so a concurrent manifest edit cannot bypass `not_drawn` checks (no TOCTOU).
+                let pack = match validate_pack_snapshot(&path_owned, Pack::read(&path_owned)) {
+                    Ok(pack) => pack,
+                    Err((why, refused_manifest)) => {
+                        manifest_refused.store(refused_manifest, Ordering::Release);
+                        return Err(vec![why]);
+                    }
+                };
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Vec::new());
                 }
@@ -405,9 +475,17 @@ impl Game<'_> {
     fn apply_native_pack_outcome(
         &mut self,
         outcome: horizon_client::gfx::NativePackOutcome<NativePackJobContext, NativePackBuiltMeta>,
-    ) {
+    ) -> bool {
         match outcome {
-            horizon_client::gfx::NativePackOutcome::Cancelled => {}
+            horizon_client::gfx::NativePackOutcome::Cancelled => false,
+            horizon_client::gfx::NativePackOutcome::Stale => {
+                // Renderer state (e.g. sprite-view mipmaps or frame format) changed while this
+                // build was compiling: clear our stamp so the next tick rebuilds cleanly against
+                // the current renderer state.
+                self.native_shaders.stamp = None;
+                self.native_shaders.check_now();
+                true
+            }
             horizon_client::gfx::NativePackOutcome::Installed {
                 context,
                 labels,
@@ -429,9 +507,14 @@ impl Game<'_> {
                         meta.manifest.name
                     )));
                 }
+                false
             }
             horizon_client::gfx::NativePackOutcome::Refused { context, problems } => {
-                self.apply_native_pack_refusal(context, problems, false);
+                let manifest_refused = context
+                    .manifest_refused
+                    .load(std::sync::atomic::Ordering::Acquire);
+                self.apply_native_pack_refusal(context, problems, manifest_refused);
+                false
             }
         }
     }
@@ -493,6 +576,7 @@ struct NativePackJobContext {
     stamp: Option<u64>,
     reload: bool,
     started: Instant,
+    manifest_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct NativePackBuiltMeta {
@@ -500,10 +584,34 @@ struct NativePackBuiltMeta {
     translucent: Vec<bool>,
 }
 
+/// Validates a loaded pack snapshot against renderer compatibility (`not_drawn`) without a
+/// separate manifest read on another thread. On error, returns `(reason, manifest_refused)`:
+/// `true` when the manifest itself failed to read or asks for an unserved feature (stops any
+/// previously running pack), `false` when only a stage file could not be read.
+fn validate_pack_snapshot(
+    path: &Path,
+    read: std::result::Result<Pack, String>,
+) -> std::result::Result<Pack, (String, bool)> {
+    match read {
+        Ok(pack) => match not_drawn(&pack.manifest) {
+            Some(why) => Err((why.into(), true)),
+            None => Ok(pack),
+        },
+        Err(err) => {
+            let refused_manifest = match Pack::read_manifest(path) {
+                Ok(manifest) => not_drawn(&manifest).is_some(),
+                Err(_) => true,
+            };
+            Err((err, refused_manifest))
+        }
+    }
+}
+
 /// Why the manifest of the pack at `path` is refused, if it is: it doesn't read (a shader API
 /// line this build doesn't serve, a mistake in it), or it asks for what isn't drawn yet
 /// (`not_drawn`). A pack that ran before stops then; one whose stages fail keeps its last good
 /// version drawing.
+#[cfg(test)]
 fn manifest_refused(path: &Path) -> Option<String> {
     match Pack::read_manifest(path) {
         Ok(manifest) => not_drawn(&manifest).map(Into::into),
@@ -674,9 +782,9 @@ mod tests {
         std::fs::write(pack.join("post.wgsl"), "not wgsl").unwrap();
         write("0.2", "");
         assert_eq!(manifest_refused(&pack), None);
-        assert!(
-            horizon_shader_api::check(&horizon_shader_api::Pack::read(&pack).unwrap()).is_err()
-        );
+        let snapshot =
+            super::validate_pack_snapshot(&pack, horizon_shader_api::Pack::read(&pack)).unwrap();
+        assert!(horizon_shader_api::check(&snapshot).is_err());
         for (api, extra, why) in [
             ("0.1", "", "needs shader API 0.1; this Horizon serves 0.2"),
             (
@@ -689,6 +797,12 @@ mod tests {
             write(api, extra);
             let refused = manifest_refused(&pack).unwrap_or_default();
             assert!(refused.contains(why), "{api} {extra}: {refused}");
+            let (err, refused_manifest) =
+                super::validate_pack_snapshot(&pack, horizon_shader_api::Pack::read(&pack))
+                    .err()
+                    .expect("manifest refusal");
+            assert!(refused_manifest, "{api} {extra} must stop running pack");
+            assert!(err.contains(why), "{api} {extra}: {err}");
         }
         std::fs::remove_dir_all(pack).unwrap();
     }

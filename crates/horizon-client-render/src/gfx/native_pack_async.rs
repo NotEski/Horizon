@@ -66,14 +66,24 @@ impl OwnedTerrainShape {
     }
 }
 
+/// Renderer state a background native pack build was compiled against: if any of these change
+/// while compiling (frame format, linear-light encoding, or `sprite_views` mipmap range), the
+/// finished build is discarded as [`NativePackOutcome::Stale`] so the caller rebuilds against the
+/// current renderer state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gfx) struct BuildSnapshot {
+    pub format: wgpu::TextureFormat,
+    pub linear: bool,
+    pub sprite_views_generation: u64,
+}
+
 /// A built `NativePack` ready to install on the main thread.
 pub(in crate::gfx) struct BuiltNativePack {
     pub pack: NativePack,
     pub labels: Vec<String>,
     pub metadata: Metadata,
     pub looks_layout: Option<wgpu::BindGroupLayout>,
-    pub format: wgpu::TextureFormat,
-    pub linear: bool,
+    pub snapshot: BuildSnapshot,
 }
 
 /// What the background worker produced for one generation.
@@ -100,6 +110,9 @@ pub enum NativePackOutcome<C, M> {
     Refused { context: C, problems: Vec<String> },
     /// Superseded or cancelled before completion (not a pack failure).
     Cancelled,
+    /// Completed, but renderer state (frame format, linear encoding, or sprite-view mipmaps)
+    /// changed while compiling; the caller should schedule a fresh build against current state.
+    Stale,
 }
 
 type JobFn = Box<dyn FnOnce(&AtomicBool) -> WorkerOutcome + Send + 'static>;
@@ -446,5 +459,68 @@ mod tests {
         let done = loader.wait().expect("worker still runs");
         assert_eq!(*done.context.downcast::<u32>().unwrap(), 43);
         assert!(matches!(done.outcome, Ok(WorkerOutcome::Refused(_))));
+    }
+
+    #[test]
+    fn submit_discards_unpolled_completed_result_from_earlier_generation() {
+        let mut loader = NativePackLoader::default();
+        let finished_first = Arc::new(Barrier::new(2));
+        let f1 = finished_first.clone();
+        loader
+            .submit("A", move |_| {
+                f1.wait();
+                WorkerOutcome::Refused(vec!["result A".into()])
+            })
+            .unwrap();
+        // Let A complete on the worker thread without polling it on the main thread.
+        finished_first.wait();
+        // Wait until A is definitely stored in `completed`, then supersede it with B before poll.
+        let shared = loader.shared.as_ref().unwrap().clone();
+        {
+            let mut state = shared.state.lock().unwrap();
+            while state.completed.is_none() {
+                state = shared.wake.wait(state).unwrap();
+            }
+        }
+        loader
+            .submit("B", |_| WorkerOutcome::Refused(vec!["result B".into()]))
+            .unwrap();
+        let done = loader.wait().expect("B completes");
+        assert_eq!(*done.context.downcast::<&str>().unwrap(), "B");
+        match done.outcome {
+            Ok(WorkerOutcome::Refused(problems)) => assert_eq!(problems, vec!["result B"]),
+            _ => panic!("expected B outcome"),
+        }
+    }
+
+    #[test]
+    fn build_snapshot_detects_mipmap_and_frame_changes() {
+        let base = BuildSnapshot {
+            format: wgpu::TextureFormat::Rgba16Float,
+            linear: true,
+            sprite_views_generation: 0,
+        };
+        assert_eq!(base, base);
+        assert_ne!(
+            base,
+            BuildSnapshot {
+                sprite_views_generation: 1,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            BuildSnapshot {
+                linear: false,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            BuildSnapshot {
+                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                ..base
+            }
+        );
     }
 }

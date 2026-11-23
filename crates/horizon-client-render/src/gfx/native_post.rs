@@ -1110,6 +1110,7 @@ impl NativePost {
     /// store runs the compute ones) with the option values `constants`, the last onto `picture`,
     /// and `tonemap` (else Horizon's) onto a screen of `format`. Errors name the pass wgpu
     /// refused.
+    #[cfg(test)]
     pub fn new(
         device: &wgpu::Device,
         stages: Vec<CheckedStage>,
