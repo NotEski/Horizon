@@ -2981,6 +2981,9 @@ fn options_choose_api(home: &Path) -> bool {
 
 /// Sets `graphicsApi:<api>` in `home`'s graphics settings when it is unset or `auto` and options.txt
 /// names no API either, keeping every other line. True when it changed; a player's own choice stays.
+/// `startCrashApi:<api>` says the switch was this one, not the player's: a game that knows the
+/// line (its `graphics.rs`) keeps Auto and holds `<api>` until its next version, and one that
+/// doesn't runs `graphicsApi` as before. The game's own hold lines go: this hold replaces them.
 pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
     if options_choose_api(home) {
         return Ok(false);
@@ -3002,12 +3005,18 @@ pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
                 found = true;
                 lines.push(format!("graphicsApi:{api}"));
             }
+            Some((key, _))
+                if matches!(
+                    key.trim(),
+                    "startCrashApi" | "watchdogApi" | "watchdogDriver" | "watchdogBuild"
+                ) => {}
             _ => lines.push(line.to_owned()),
         }
     }
     if !found {
         lines.push(format!("graphicsApi:{api}"));
     }
+    lines.push(format!("startCrashApi:{api}"));
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
     fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
@@ -5688,7 +5697,7 @@ pub fn {f}("
         assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
         assert_eq!(
             fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:dx12\n"
+            "graphicsApi:dx12\nstartCrashApi:dx12\n"
         );
         // Already DirectX 12, or the player's own Vulkan: left alone.
         assert_eq!(switch_from_auto(&home, "dx12"), Ok(false));
@@ -5703,7 +5712,19 @@ pub fn {f}("
         assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
         assert_eq!(
             fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "sky:false\ngraphicsApi:dx12\nfog:true\n"
+            "sky:false\ngraphicsApi:dx12\nfog:true\nstartCrashApi:dx12\n"
+        );
+        // A game that knows the hold saved it as Auto with a hold of its own, and tried Auto
+        // again on its next version: a crash there holds again, and the try stays remembered.
+        fs::write(
+            home.join(GRAPHICS_FILE),
+            "graphicsApi:auto\nwatchdogApi:opengl\nwatchdogDriver:x\nwatchdogBuild:a\nwatchdogRetry:b\n",
+        )
+        .unwrap();
+        assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
+        assert_eq!(
+            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
+            "graphicsApi:dx12\nwatchdogRetry:b\nstartCrashApi:dx12\n"
         );
         let _ = fs::remove_dir_all(&home);
     }
@@ -5783,7 +5804,7 @@ pub fn {f}("
         for home in [&run, &game] {
             assert_eq!(
                 fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-                "graphicsApi:dx12\n"
+                "graphicsApi:dx12\nstartCrashApi:dx12\n"
             );
         }
         let _ = fs::remove_dir_all(&root);
@@ -5801,7 +5822,7 @@ pub fn {f}("
         assert_eq!(switch_from_auto(&home, api), Ok(true));
         assert_eq!(
             fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:opengl\nvsync:true\n"
+            "graphicsApi:opengl\nvsync:true\nstartCrashApi:opengl\n"
         );
         // The next crash (OpenGL had no GPU either and Vulkan ran again) leaves it: no loop.
         assert_eq!(switch_from_auto(&home, api), Ok(false));

@@ -11395,6 +11395,15 @@ pub(crate) fn run_with(
     if let Some(api) = watchdog_api {
         early_settings.horizon.watchdog_api = Some(api);
         early_settings.horizon.watchdog_driver = None;
+        early_settings.horizon.watchdog_build = None;
+    }
+    // A held graphics API is said in the log, and goes once with a new game build.
+    if let Some(dir) = &marker_dir
+        && early_settings
+            .horizon
+            .settle_hold_build(horizon_client::gfx::safe_start::build())
+    {
+        early_settings.horizon.save(dir);
     }
     options
         .mods

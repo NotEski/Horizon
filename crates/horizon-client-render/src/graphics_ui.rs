@@ -715,6 +715,9 @@ fn description(
 ) -> &'static str {
     match (item, setup(s, out)) {
         (Item::Horizon(H::Hdr), _) if out.held => hdr_held(s),
+        (Item::Horizon(H::GraphicsApi), _) if s.horizon.watchdog_api.is_some() => {
+            crate::gfx::safe_start::api_held(&s.horizon)
+        }
         (Item::Horizon(H::HdrCalibrate), Setup::Unknown) => {
             "Your display didn't say how bright it gets: calibrate to set it up."
         }
@@ -1128,8 +1131,7 @@ impl H {
             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
             H::GraphicsApi => {
                 g.api = step(GraphicsApi::choices(), g.api, back);
-                g.watchdog_api = None;
-                g.watchdog_driver = None;
+                g.drop_api_hold();
             }
             H::TranslucentBatching => g.translucent_batching = !g.translucent_batching,
             H::Pacing => {

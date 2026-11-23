@@ -1141,8 +1141,7 @@ impl Opt {
                     (at + 1) % count
                 }];
                 s.horizon.api = api;
-                s.horizon.watchdog_api = None;
-                s.horizon.watchdog_driver = None;
+                s.horizon.drop_api_hold();
                 s.file.set_name(
                     "preferredGraphicsBackend",
                     match api {
@@ -1383,6 +1382,10 @@ fn graphics_api_tooltip(s: &Settings) -> Text {
         lines.push(String::new());
     }
     lines.push(line("options.graphicsApi.tooltip"));
+    if s.horizon.watchdog_api.is_some() {
+        lines.push(String::new());
+        lines.push(line(crate::gfx::safe_start::api_held(&s.horizon)));
+    }
     if s.horizon.api == crate::graphics::GraphicsApi::Vulkan {
         lines.push(String::new());
         lines.push(line("options.graphicsApi.tooltip.vulkan"));
