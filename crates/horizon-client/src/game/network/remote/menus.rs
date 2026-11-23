@@ -334,6 +334,9 @@ impl Game<'_> {
     }
     /// ClientboundOpenScreenPacket for the menus Horizon draws.
     pub(super) fn remote_open_screen_body(&mut self, p: play::OpenScreen) {
+        // `MenuScreens.create` ends in `Minecraft.setScreen`: the menu's screen replaces a
+        // dialog (and its waiting or warning screen), it does not open under it.
+        self.close_dialogs();
         // A new RecipeBookComponent owns fresh ghost slots and an overlay,
         // even when the server replaces a menu without a close packet.
         self.recipe_ui.reset_screen();
@@ -493,6 +496,8 @@ impl Game<'_> {
     /// `ClientPacketListener.handleMountScreenOpen`: a horse's or llama's
     /// inventory; for another entity the window is closed again.
     pub(super) fn remote_open_mount_body(&mut self, p: play::MountScreenOpen) {
+        // `handleMountScreenOpen` sets the mount's inventory screen over a dialog too.
+        self.close_dialogs();
         let columns = usize::try_from(p.columns).unwrap_or(0).min(5);
         if !self.open_remote_mount_menu(p.entity as u32, columns) {
             self.remote_reject_container(p.container);
