@@ -60,7 +60,13 @@ impl UserCache {
             resolve_offline_users: true,
         };
         let mut warnings = Vec::new();
-        let entries = match read_saved(&cache.file) {
+        // A copy is taken only when every entry in it loads.
+        let whole = |text: &str| {
+            let mut skipped = Vec::new();
+            matches!(json::parse(text, false), Ok(Json::Array(items))
+                if cache.parse(text, &mut skipped).len() == items.len() && skipped.is_empty())
+        };
+        let entries = match read_saved(&cache.file, whole) {
             Ok((text, copy)) => {
                 if let Some(copy) = copy {
                     warnings.push(format!(

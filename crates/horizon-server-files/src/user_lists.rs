@@ -468,7 +468,7 @@ impl<E: Entry> UserList<E> {
     /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
     /// be read is an error, as vanilla's reader throws before it clears the map.
     pub fn load(&mut self) -> Result<(), String> {
-        match read_saved(&self.file) {
+        match read_saved(&self.file, Self::whole) {
             Ok((text, copy)) => {
                 if let Some(copy) = copy {
                     log::warn!(
@@ -482,6 +482,12 @@ impl<E: Entry> UserList<E> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {e}", self.file.display())),
         }
+    }
+    /// `text` is a list every entry of which [`Self::load_str`] reads, none skipped.
+    fn whole(text: &str) -> bool {
+        matches!(json::parse(text, false), Ok(Json::Array(items)) if items
+            .iter()
+            .all(|item| matches!(item, Json::Object(_)) && E::from_json(item).is_some()))
     }
     pub fn load_str(&mut self, text: &str) -> Result<(), String> {
         self.map = JavaHashMap::default();
@@ -510,35 +516,51 @@ pub type IpBanList = UserList<BanEntry<String>>;
 
 /// A list or cache file as vanilla reads it, through Guava's UTF-8 reader: a byte
 /// sequence that is not UTF-8 becomes U+FFFD, grouped as Java's decoder groups it (`java_utf8`), and the
-/// rest is kept. A file that cannot be read at all is an error, as before.
-pub(crate) fn read_utf8(file: &std::path::Path) -> std::io::Result<String> {
-    Ok(horizon_protocol::buf::java_utf8(&std::fs::read(file)?))
+/// rest is kept.
+fn read_utf8(bytes: &[u8]) -> String {
+    horizon_protocol::buf::java_utf8(bytes)
 }
 
-/// A list or cache file's text to load ([`read_utf8`]), and the copy it was read from instead. When
-/// the file is empty or not a JSON array and a save cut off while rewriting it
-/// (`durable::write_in_place`) left a complete copy, the newest copy that is a JSON array is read. When
-/// the file is a whole array, copies left by an earlier cut-off save are removed, so a file emptied or
-/// broken later is never filled from them.
+/// A list or cache file's text to load ([`read_utf8`]), and the copy it was read from instead, under
+/// `durable::lock`. A file that is a JSON array is read, and copies left by earlier saves are removed.
+/// Otherwise the newest copy `durable::write_in_place` left is read only when it is the save that cut
+/// this file off (every save removes older copies before it touches the file, and the file is the
+/// start of the copy's bytes) and `valid` takes it whole, every entry included; that save is then
+/// finished (the file gets the copy, the copy goes). Anything else reads the file as it is.
 pub(crate) fn read_saved(
     file: &std::path::Path,
+    valid: impl Fn(&str) -> bool,
 ) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
-    let whole = |text: &str| matches!(json::parse(text, false), Ok(Json::Array(_)));
-    let text = read_utf8(file)?;
+    let _lock = crate::durable::lock(file)?;
+    let raw = std::fs::read(file)?;
+    let text = read_utf8(&raw);
     let copies = crate::durable::kept_copies(file);
-    if whole(&text) {
+    if matches!(json::parse(&text, false), Ok(Json::Array(_))) {
         for copy in copies {
             let _ = crate::durable::remove(&copy);
         }
         return Ok((text, None));
     }
-    for copy in copies {
-        match read_utf8(&copy) {
-            Ok(saved) if whole(&saved) => return Ok((saved, Some(copy))),
-            _ => {}
-        }
+    let Some(copy) = copies.into_iter().next() else {
+        return Ok((text, None));
+    };
+    let Ok(saved) = std::fs::read(&copy) else {
+        return Ok((text, None));
+    };
+    // A rewrite cut off by a crash leaves the start of its bytes, possibly padded with zeros.
+    let start = &raw[..raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)];
+    let saved_text = read_utf8(&saved);
+    if !saved.starts_with(start) || !valid(&saved_text) {
+        return Ok((text, None));
     }
-    Ok((text, None))
+    if let Err(e) = crate::durable::finish_cut_off_save(file, &copy, &saved) {
+        log::warn!(
+            "{} could not be rewritten from {}: {e}",
+            file.display(),
+            copy.display()
+        );
+    }
+    Ok((saved_text, Some(copy)))
 }
 
 #[cfg(test)]
@@ -565,7 +587,8 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
         }
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // The list and its lock file, no copy.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -598,7 +621,7 @@ mod tests {
     }
 
     /// A save cut off while the list was rewritten in place: the next load takes the complete copy
-    /// that save made first, and once the list is whole again the copy is removed.
+    /// that save made first and finishes the save, so the list is whole and the copy gone.
     #[test]
     fn an_interrupted_save_is_loaded_from_its_complete_copy() {
         let dir = std::env::temp_dir().join(format!("horizon-lists-cut-{}", std::process::id()));
@@ -606,15 +629,87 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("ops.json");
         let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
-        crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
         let mut whole = OpList::new(&file);
         whole.load_str(saved).unwrap();
         let mut ops = OpList::new(&file);
         ops.load().unwrap();
         assert_eq!(ops.to_json(), whole.to_json());
-        ops.save().unwrap();
-        OpList::new(&file).load().unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        assert!(!copy.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A load that comes while a save holds the list's lock waits for it: it neither removes the
+    /// save's copy nor reads the list before the save is done.
+    #[test]
+    fn a_load_waits_for_a_save_in_progress_and_leaves_its_copy() {
+        let dir = std::env::temp_dir().join(format!("horizon-lists-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        // A save that has written its copy and not yet touched the list, which is whole.
+        let held = crate::durable::lock(&file).unwrap();
+        let copy = crate::durable::cut_off_write_in_place(&file, notch.as_bytes());
+        std::fs::write(&file, "[]").unwrap();
+        let reader = std::thread::spawn({
+            let file = file.clone();
+            move || {
+                let mut ops = OpList::new(&file);
+                ops.load().unwrap();
+                ops.entries().len()
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(copy.exists());
+        assert!(!reader.is_finished());
+        // The save finishes and lets go.
+        std::fs::write(&file, notch).unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        drop(held);
+        assert_eq!(reader.join().unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy an older save left is never loaded over a list a later save cut off, and the next save
+    /// removes it before it touches the list.
+    #[test]
+    fn an_older_saves_copy_is_never_loaded() {
+        let dir = std::env::temp_dir().join(format!("horizon-lists-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        let mut older = OpList::new(&file);
+        older.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
+        let stale = crate::durable::cut_off_write_in_place(&file, older.to_json().as_bytes());
+        let mut newer = OpList::new(&file);
+        newer.load_str(r#"[{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
+        let bytes = newer.to_json();
+        std::fs::write(&file, &bytes[..bytes.len() * 3 / 4]).unwrap();
+        let mut ops = OpList::new(&file);
+        assert!(ops.load().is_err());
+        assert!(ops.entries().is_empty());
+        assert!(stale.exists());
+        newer.save().unwrap();
+        assert!(!stale.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy holding an entry the list would skip is not loaded.
+    #[test]
+    fn a_copy_with_an_invalid_entry_is_not_loaded() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-lists-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"not a uuid","name":"jeb_","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let mut ops = OpList::new(&file);
+        assert!(ops.load().is_err());
+        assert!(ops.entries().is_empty());
+        assert!(copy.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -627,6 +722,7 @@ mod tests {
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(self.0);
+                let _ = std::fs::remove_file(format!(".{}.lock", self.0));
             }
         }
         let _cleanup = Cleanup(&name);
@@ -837,7 +933,11 @@ mod tests {
             (&b"Caf\xE9"[..], "Caf\u{fffd}"),
         ] {
             std::fs::write(&file, bytes).unwrap();
-            assert_eq!(read_utf8(&file).unwrap(), expected, "{bytes:x?}");
+            assert_eq!(
+                read_utf8(&std::fs::read(&file).unwrap()),
+                expected,
+                "{bytes:x?}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

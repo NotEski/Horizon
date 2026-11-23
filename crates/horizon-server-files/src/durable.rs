@@ -160,52 +160,125 @@ fn create_sibling(path: &Path, kind: &str, private: bool) -> io::Result<(PathBuf
     }
 }
 
-/// [`write`] for a file whose access controls must stay as they are (the server's lists and caches):
-/// an existing file is written in place, the same file, so its owner, its Windows or Unix access
-/// list and any link to it are untouched, as `fs::write` would leave them; only a file that does not
-/// exist yet is created whole through [`write`].
+/// Held while a list or cache file is saved or loaded: an exclusive lock on its sibling
+/// `.NAME.lock` (an advisory `flock` on Unix, `LockFileEx` on Windows), so the server and the
+/// `horizon-server` CLI never read a file another of them is rewriting, nor remove the copy of a save
+/// in progress. Released when dropped. A folder where the lock file can neither be made nor opened
+/// (closed to new files), or a file system that cannot lock it, is not locked, as before.
+pub(crate) struct ListLock {
+    _held: Option<fs::File>,
+}
+
+/// [`ListLock`] on `path`, waiting for whoever holds it.
+pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
+    let at = path.with_file_name(format!(".{name}.lock"));
+    let closed = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
+    };
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&at)
+    {
+        Ok(file) => file,
+        // A lock file this process may not write (another user's) still takes a lock read-only.
+        Err(error) if closed(&error) => match fs::File::open(&at) {
+            Ok(file) => file,
+            Err(error) if closed(&error) || error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ListLock { _held: None });
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
+    match file.lock() {
+        Ok(()) => Ok(ListLock { _held: Some(file) }),
+        // A file system without locks (some network shares) saves and loads unlocked, as before.
+        Err(error) => {
+            log::warn!("{} could not be locked: {error}", at.display());
+            Ok(ListLock { _held: None })
+        }
+    }
+}
+
+/// [`write`] for a file whose access controls must stay as they are (the server's lists and caches),
+/// under [`lock`]: an existing file is written in place, the same file, so its owner, its Windows or
+/// Unix access list and any link to it are untouched, as `fs::write` would leave them; only a file
+/// that does not exist yet is created whole through [`write`].
 ///
-/// Before the file is touched, `bytes` are written to a sibling of its own (owner-only on Unix) and
-/// made durable; it is removed once the file holds them. A save cut off while the file is rewritten
-/// leaves that complete copy, which [`kept_copies`] finds. A copy that cannot be written leaves the
-/// file as it was, except in a folder where no file may be created, where the file is rewritten
-/// without one.
+/// On Unix, before the file is touched, `bytes` are written to an owner-only sibling of their own and
+/// made durable, and the copies of earlier saves are removed (a save that cannot remove them leaves
+/// the file as it was); the copy is removed once the file holds the bytes. A save cut off while the
+/// file is rewritten so leaves exactly one copy, its own, for [`kept_copies`]. A copy that cannot be
+/// written leaves the file as it was, except in a folder where no file may be created and no earlier
+/// copy is left, where the file is rewritten without one. On Windows no copy is written: a new file
+/// there would take the folder's inherited access list, which may be wider than the list's own.
 pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut file = match fs::OpenOptions::new().write(true).open(path) {
+    let _lock = lock(path)?;
+    let file = match fs::OpenOptions::new().write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return write(path, bytes),
         Err(error) => return Err(error),
     };
-    // A folder the server may write the file in but not create files in (its own access list) gets
-    // the rewrite without a copy, as `fs::write` did; any other failure to make the copy (a full
-    // disk) leaves the file as it was.
-    let copy = match create_sibling(path, KEPT, true) {
-        Ok((copy, mut kept)) => {
-            let staged = kept
-                .write_all(bytes)
-                .and_then(|()| kept.sync_all())
-                .and_then(|()| sync_dir(parent_dir(path)));
-            drop(kept);
-            if let Err(error) = staged {
-                let _ = fs::remove_file(&copy);
-                return Err(error);
-            }
-            Some(copy)
-        }
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
-        Err(error) => return Err(error),
-    };
+    #[cfg(unix)]
+    let copy = stage_copy(path, bytes)?;
     // From here a failure keeps the copy: the file may be cut short.
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    // The file is whole; a copy that stays is only read if it is broken again.
+    rewrite(file, bytes)?;
+    #[cfg(unix)]
     if let Some(copy) = copy {
+        // The file is whole; a copy that stays holds the same bytes and goes at the next load or save.
         let _ = remove(&copy);
     }
     Ok(())
+}
+
+/// The durable copy of `bytes` [`write_in_place`] writes before it touches `path`, with every older
+/// copy removed; `None` in a folder closed to new files that holds no older copy.
+#[cfg(unix)]
+fn stage_copy(path: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
+    use std::io::Write;
+    let older = kept_copies(path);
+    let (copy, mut kept) = match create_sibling(path, KEPT, true) {
+        Ok(made) => made,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && older.is_empty() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let staged = kept
+        .write_all(bytes)
+        .and_then(|()| kept.sync_all())
+        .and_then(|()| sync_dir(parent_dir(path)))
+        .and_then(|()| older.iter().try_for_each(|older| remove(older)));
+    drop(kept);
+    match staged {
+        Ok(()) => Ok(Some(copy)),
+        Err(error) => {
+            let _ = remove(&copy);
+            Err(error)
+        }
+    }
+}
+
+/// `file` emptied and given `bytes`, synced.
+fn rewrite(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Finishes the save that `copy` was written for and that was cut off while it rewrote `path`: the
+/// file gets the copy's `bytes`, then the copy is removed. Called under [`lock`].
+pub(crate) fn finish_cut_off_save(path: &Path, copy: &Path, bytes: &[u8]) -> io::Result<()> {
+    rewrite(fs::OpenOptions::new().write(true).open(path)?, bytes)?;
+    remove(copy)
 }
 
 /// What a crash in the middle of [`write_in_place`] leaves: the complete copy of `bytes`, and `path`
@@ -221,7 +294,7 @@ pub(crate) fn cut_off_write_in_place(path: &Path, bytes: &[u8]) -> PathBuf {
 
 /// The complete copies [`write_in_place`] left beside `path` when a save of it was cut off, newest
 /// first.
-pub fn kept_copies(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn kept_copies(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return Vec::new();
     };
@@ -370,7 +443,8 @@ mod tests {
         let fresh = dir.join("fresh.json");
         write_in_place(&fresh, b"x").unwrap();
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // The two files and their lock files, no copy.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
