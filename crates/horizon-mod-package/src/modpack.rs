@@ -178,17 +178,78 @@ impl Modpack {
                 }
             }
         }
-        let mut written = Vec::new();
-        for (i, (temp, target)) in staged.iter().enumerate() {
-            if let Err(e) = std::fs::rename(temp, target) {
-                for (temp, _) in &staged[i..] {
-                    let _ = std::fs::remove_file(temp);
-                }
-                return Err(format!("{}: {e}", target.display()));
+        Self::commit(&staged)
+    }
+
+    /// Moves the staged files into place. A target that exists is set aside, not overwritten, until
+    /// every file is in: a failure puts the earlier ones back and removes the files it created.
+    fn commit(staged: &[(PathBuf, PathBuf)]) -> Result<Vec<PathBuf>, String> {
+        let drop_staged = |from: usize| {
+            for (temp, _) in &staged[from..] {
+                let _ = std::fs::remove_file(temp);
             }
-            written.push(target.clone());
+        };
+        // Only a file can be replaced by a file: a folder there is refused before anything moves.
+        for (_, target) in staged {
+            if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
+                drop_staged(0);
+                return Err(format!("{}: is a folder", target.display()));
+            }
         }
-        Ok(written)
+        // For each committed file: where its original went, `None` when there was none.
+        let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::new();
+        let mut failure = None;
+        for (i, (temp, target)) in staged.iter().enumerate() {
+            let step = (|| {
+                let kept = if std::fs::symlink_metadata(target).is_ok() {
+                    let old = free_sibling(target, "hpack-old")?;
+                    std::fs::rename(target, &old)
+                        .map_err(|e| format!("{}: {e}", target.display()))?;
+                    Some(old)
+                } else {
+                    None
+                };
+                match std::fs::rename(temp, target) {
+                    Ok(()) => {
+                        done.push((target, kept));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if let Some(old) = &kept {
+                            let _ = std::fs::rename(old, target);
+                        }
+                        Err(format!("{}: {e}", target.display()))
+                    }
+                }
+            })();
+            if let Err(e) = step {
+                drop_staged(i);
+                failure = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = failure {
+            for (target, kept) in done.iter().rev() {
+                match kept {
+                    Some(old) => {
+                        let _ = std::fs::rename(old, target);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(target);
+                    }
+                }
+            }
+            return Err(e);
+        }
+        for (_, kept) in &done {
+            if let Some(old) = kept {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(done
+            .iter()
+            .map(|(target, _)| target.to_path_buf())
+            .collect())
     }
 
     /// Inflates one override to a temporary file beside its target and returns
@@ -207,11 +268,9 @@ impl Modpack {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         // A leading dot is never a valid override part (`check_override`), so
-        // this name cannot be another override's.
-        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or(name);
-        let temp = target.with_file_name(format!(".{file_name}.hpack-new"));
-        let mut out =
-            std::fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+        // these names cannot be another override's.
+        // `create_new` never empties a file that was already there under the staging name.
+        let (temp, mut out) = create_sibling(&target, "hpack-new")?;
         let copied = match std::io::copy(&mut (&mut entry).take(MAX_OVERRIDE + 1), &mut out) {
             Ok(copied) => copied,
             Err(e) => {
@@ -230,6 +289,55 @@ impl Modpack {
         }
         Ok((temp, target))
     }
+}
+
+/// The first of `.<name>.<suffix>`, `.<name>.<suffix>-1`, … beside `target` that does not exist.
+fn free_sibling(target: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    for n in 0..1000 {
+        let tail = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let path = target.with_file_name(format!(".{name}.{suffix}{tail}"));
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(path);
+        }
+    }
+    Err(format!("{}: no free name beside it", target.display()))
+}
+
+/// Creates a new, empty file beside `target` under a name that was free, and returns it open.
+fn create_sibling(target: &Path, suffix: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    for n in 0..1000 {
+        let tail = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let path = target.with_file_name(format!(".{name}.{suffix}{tail}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!(
+        "{}: no free staging name beside it",
+        target.display()
+    ))
 }
 
 /// An override's path under `overrides/`: a settings file, a resource pack
@@ -352,6 +460,58 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
             .collect();
         left.sort();
         assert_eq!(left, ["options.txt", "resourcepacks"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_commit_puts_the_replaced_files_back() {
+        let dir = scratch("commit");
+        let path = write_pack(
+            &dir,
+            PACK,
+            &[
+                ("overrides/options.txt", b"renderDistance:8\n"),
+                ("overrides/resourcepacks/Cozy Look.zip", b"zip"),
+            ],
+        );
+        let home = dir.join("home");
+        // A folder where the second entry's file goes: both entries stage, then the commit
+        // cannot place the second.
+        std::fs::create_dir_all(home.join("resourcepacks/Cozy Look.zip")).unwrap();
+        std::fs::write(home.join("options.txt"), "renderDistance:16\n").unwrap();
+        assert!(Modpack::extract_overrides(&path, &home).is_err());
+        let options = std::fs::read_to_string(home.join("options.txt")).unwrap();
+        assert_eq!(options, "renderDistance:16\n");
+        assert!(home.join("resourcepacks/Cozy Look.zip").is_dir());
+        let mut left: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["options.txt", "resourcepacks"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staging_never_empties_a_file_that_has_its_name() {
+        let dir = scratch("staging");
+        let path = write_pack(
+            &dir,
+            PACK,
+            &[("overrides/options.txt", b"renderDistance:8\n")],
+        );
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".options.txt.hpack-new"), "mine").unwrap();
+        Modpack::extract_overrides(&path, &home).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join(".options.txt.hpack-new")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("options.txt")).unwrap(),
+            "renderDistance:8\n"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
