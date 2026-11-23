@@ -274,6 +274,8 @@ impl Installation {
         let mut state = self.state();
         if state.cached.as_ref().is_some_and(|c| c.token == token) {
             state.cached = None;
+            // The cooldown only kept this token serving: with it gone, the retry must try an exchange.
+            state.failed = None;
         }
     }
 

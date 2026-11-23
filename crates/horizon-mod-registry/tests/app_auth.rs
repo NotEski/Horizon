@@ -276,6 +276,49 @@ async fn a_failed_refresh_keeps_the_old_token_while_it_lasts() {
     assert_eq!(mock.attempts, 2);
 }
 
+/// A failed refresh leaves the old token and a cooldown; when GitHub then refuses that token,
+/// it and the cooldown go, so the call's one retry exchanges for a new token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_old_token_ends_the_cooldown() {
+    let (base, mock) = mock().await;
+    mock.lock().unwrap().expires_at = iso(now() + 8 * 60);
+    let gh = client(&base, INSTALLATION);
+    blob(&gh).await.unwrap();
+    mock.lock().unwrap().fail = true;
+    blob(&gh).await.unwrap();
+    {
+        let mut mock = mock.lock().unwrap();
+        mock.fail = false;
+        mock.refuse = 1;
+    }
+    assert_eq!(blob(&gh).await.unwrap().as_deref(), Some("blob1"));
+    let mock = mock.lock().unwrap();
+    assert_eq!(
+        mock.used,
+        ["ghs_test1", "ghs_test1", "ghs_test1", "ghs_test2"]
+    );
+    assert_eq!(mock.attempts, 3);
+}
+
+/// The same while GitHub is still down: the retry makes one exchange, and the calls after it
+/// get its failure for the cooldown instead of each trying again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_old_token_during_an_outage_tries_once() {
+    let (base, mock) = mock().await;
+    mock.lock().unwrap().expires_at = iso(now() + 8 * 60);
+    let gh = client(&base, INSTALLATION);
+    blob(&gh).await.unwrap();
+    mock.lock().unwrap().fail = true;
+    blob(&gh).await.unwrap();
+    mock.lock().unwrap().refuse = 1;
+    let failure = blob(&gh).await.unwrap_err();
+    assert!(failure.message.contains("500"), "{}", failure.message);
+    assert!(blob(&gh).await.is_err());
+    let mock = mock.lock().unwrap();
+    assert_eq!(mock.used, ["ghs_test1"; 3]);
+    assert_eq!(mock.attempts, 3);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_exchange_answers_every_waiting_call() {
     let (base, mock) = mock().await;
