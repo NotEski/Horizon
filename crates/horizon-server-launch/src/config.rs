@@ -1092,10 +1092,20 @@ pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
+        let old = std::fs::metadata(path).ok();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // These files hold secrets (the RCON password, the management secret, the API token): with an
+        // old file to keep the mode of, the temporary one is owner-only until it has that mode, so it is
+        // never more readable than what it replaces. A new file gets the default mode, as vanilla's.
+        #[cfg(unix)]
+        if old.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut file = options.open(&tmp)?;
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
+        if let Some(meta) = old {
             std::fs::set_permissions(&tmp, meta.permissions())?;
         }
         std::fs::rename(&tmp, path)
@@ -1202,6 +1212,28 @@ mod tests {
             p.put(k, (*v).to_owned());
         }
         p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_keeps_the_mode_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("horizon-replace-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.properties");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        replace(&path, "new").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            (std::fs::read_to_string(&path).unwrap(), mode(&path)),
+            ("new".into(), 0o640)
+        );
+        // A new file is made too, and no temporary file stays.
+        replace(&dir.join("fresh.properties"), "x").unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `server.toml` is checked as `config set` checks `backups.keep`: 0 would make the supervisor delete
