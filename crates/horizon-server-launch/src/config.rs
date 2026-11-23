@@ -1093,6 +1093,9 @@ pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     ));
     let written = (|| {
         let old = std::fs::metadata(path).ok();
+        // A handle on the file being replaced: its mode follows a `chmod` up to the rename.
+        #[cfg(unix)]
+        let replaced = std::fs::File::open(path).ok();
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         // These files hold secrets (the RCON password, the management secret, the API token): with an
@@ -1105,10 +1108,26 @@ pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
         let mut file = options.open(&tmp)?;
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
-        if let Some(meta) = old {
+        // The mode is read after the write, so a `chmod` made during it is kept.
+        let mode = old.and_then(|_| std::fs::metadata(path).ok());
+        if let Some(meta) = &mode {
             std::fs::set_permissions(&tmp, meta.permissions())?;
         }
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        // A `chmod` between that read and the rename went to the old file: the new one must not be
+        // more readable than the old one was at the rename, so it takes the narrower of the two.
+        #[cfg(unix)]
+        if let (Some(replaced), Some(meta)) = (replaced, mode) {
+            use std::os::unix::fs::PermissionsExt;
+            let (kept, last) = (
+                meta.permissions().mode() & 0o7777,
+                replaced.metadata()?.permissions().mode() & 0o7777,
+            );
+            if kept & last != kept {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(kept & last))?;
+            }
+        }
+        Ok(())
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
