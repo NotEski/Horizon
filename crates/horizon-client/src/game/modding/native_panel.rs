@@ -1254,12 +1254,13 @@ mod tests {
 
     #[test]
     fn panel_search_updates_only_for_owner_and_truncates_to_fifty_chars() {
+        keys();
         let mut panel = Panel::default();
         // No owner yet: ignored.
         panel.set_search("recipes", "iron");
         assert!(panel.search.is_none());
 
-        panel.show_items("recipes", vec![stack("minecraft:iron_ingot")]);
+        panel.show_items("recipes", vec![stack("minecraft:stone")]);
         // Non-owner cannot overwrite the panel's search text.
         panel.set_search("other", "gold");
         assert!(panel.search.is_none());
