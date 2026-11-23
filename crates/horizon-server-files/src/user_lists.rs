@@ -461,8 +461,9 @@ impl<E: Entry> UserList<E> {
         Json::Array(items).pretty()
     }
     pub fn save(&self) -> std::io::Result<()> {
-        // Whole or not at all: a cut-off file would load as a shorter list, or as none.
-        crate::durable::write(&self.file, self.to_json().as_bytes())
+        // An existing list is written in place, so its owner and access controls stay; a new one is
+        // created whole.
+        crate::durable::write_in_place(&self.file, self.to_json().as_bytes())
     }
     /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
     /// be read is an error, as vanilla's reader throws before it clears the map.
@@ -520,11 +521,10 @@ mod tests {
         std::fs::write(&file, old).unwrap();
         let mut ops = OpList::new(&file);
         ops.load_str("[]").unwrap();
-        // No new file can be made beside it, so the save must fail before the file is touched.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let probe = std::fs::File::create(dir.join("probe")).is_ok();
+        // A list that cannot be written is left as it was (nothing is truncated first).
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let probe = std::fs::OpenOptions::new().write(true).open(&file).is_ok();
         let result = ops.save();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root can write anywhere, so the failure can't be produced.
         if !probe {
             assert!(result.is_err());

@@ -238,7 +238,7 @@ impl UserCache {
 
     /// `save`: errors are ignored, as vanilla does.
     pub fn save(&self) {
-        let _ = crate::durable::write(&self.file, self.to_json().as_bytes());
+        let _ = crate::durable::write_in_place(&self.file, self.to_json().as_bytes());
     }
 }
 

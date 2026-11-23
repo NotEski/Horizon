@@ -146,6 +146,24 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// [`write`] for a file whose access controls must stay as they are (the server's lists and caches):
+/// an existing file is written in place, the same file, so its owner, its Windows or Unix access
+/// list and any link to it are untouched, as `fs::write` would leave them; only a file that does not
+/// exist yet is created whole through [`write`]. An existing file is therefore not replaced
+/// atomically.
+pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    match fs::OpenOptions::new().write(true).open(path) {
+        Ok(mut file) => {
+            file.set_len(0)?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => write(path, bytes),
+        Err(error) => Err(error),
+    }
+}
+
 /// Gives `file`, the staged copy of `old`, the owner and group `old` has, when it has others than the
 /// staged file's. A process that may not do that (it is not root) cannot replace the file by renaming
 /// without handing it to another owner: that is an error, and the file is left as it is.
@@ -231,13 +249,35 @@ mod tests {
         let link = dir.join("link.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         write(&link, b"through").unwrap();
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        let is_link = std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        assert!(is_link);
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "through");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_file_written_in_place_keeps_its_inode_and_a_new_one_is_created() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-private-durable-inplace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ops.json");
+        std::fs::write(&path, "old and longer").unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        write_in_place(&path, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        let fresh = dir.join("fresh.json");
+        write_in_place(&fresh, b"x").unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
