@@ -53,16 +53,24 @@ mkdir "$W/nossl"
 for t in sh bash cat awk sed grep cut head find mkdir mktemp rm mv ln chmod cp basename dirname tar gzip sha256sum ls uname printf; do
   p=$(command -v "$t") && ln -s "$p" "$W/nossl/$t"
 done
-# The fake curl: the API address answers with release.json, any other address with the file of that name.
+# The fake curl: the API address answers with release.json, any other address with the file of that name. Like curl
+# it prints the status for -w; API_TAGS_NIGHTLY (a status) makes only the nightly lookup answer with that status,
+# and a missing release.json is a 404.
 mkdir "$W/fake"
 cat > "$W/fake/curl" <<'CURL'
 #!/bin/sh
-out=; url=
-while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+out=; url=; fmt=
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2 ;; -w) fmt=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
 case "$url" in
+  https://api.github.com/*/tags/nightly) [ -z "${API_TAGS_NIGHTLY:-}" ] || { [ -n "$fmt" ] || exit 22; printf '%s' "$API_TAGS_NIGHTLY"; exit 0; }
+    src=$REL/release.json ;;
   https://api.github.com/*) src=$REL/release.json ;;
   *) src=$REL/files/$(basename "$url") ;;
 esac
+if [ -n "$fmt" ]; then  # an API lookup: the status goes to stdout, the body to -o
+  if [ -f "$src" ]; then cp "$src" "$out"; printf 200; else printf 404; fi
+  exit 0
+fi
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 CURL
@@ -160,8 +168,23 @@ for v in "OpenSSL 1.1.1w  11 Sep 2023" "LibreSSL 3.3.6"; do
   verdict "${v%% *}: installs, says it can't check signatures" 0 "can't check Ed25519" "$d"
 done
 
-# 9. A release published before signing (no SHA256SUMS): says so, keeps the SHA-256 check.
+# 9. A release without SHA256SUMS while OpenSSL 3 is there: refused (deleting the signature must not be enough),
+# and installed only with --allow-unsigned, which says so and keeps the SHA-256 check.
 d=$W/legacy; make_release "$d" v1.2.3; with_key "$d"; json "$d" v1.2.3 no
-run "$d" "$P" --version v1.2.3; verdict "unsigned release: installs, says so" 0 "no signed checksums" "$d"
+run "$d" "$P" --version v1.2.3; verdict "unsigned release refused by default" 1 "has no signed checksums: not installed" "$d"
+[ ! -e "$d/inst/current" ] || { echo "FAIL an unsigned release was installed"; fails=$((fails+1)); }
+run "$d" "$P" --version v1.2.3 --allow-unsigned; verdict "unsigned release: installs with --allow-unsigned, says so" 0 "no signed checksums, so the signature was not checked" "$d"
+
+# 10. No Nightly (404): GitHub's latest release is installed, and the script says so.
+d=$W/nonightly; make_release "$d" v1.2.3; with_key "$d"
+API_TAGS_NIGHTLY=404 run "$d" "$P"; verdict "no Nightly (404): falls back to the latest release, says so" 0 "no Nightly, installing GitHub's latest" "$d"
+grep -q "Release signature OK" "$d/out" || { echo "FAIL the fallback release was not checked"; fails=$((fails+1)); }
+
+# 11. The Nightly lookup fails for another reason (rate limit, outage): nothing older is installed instead.
+for code in 403 503 000; do
+  d=$W/outage$code; rm -rf "$d"; make_release "$d" v1.2.3; with_key "$d"
+  API_TAGS_NIGHTLY=$code run "$d" "$P"; verdict "Nightly lookup HTTP $code: refuses, no silent fallback" 1 "not installing an older release" "$d"
+  [ ! -e "$d/inst/current" ] || { echo "FAIL HTTP $code installed an older release"; fails=$((fails+1)); }
+done
 
 echo "$fails case(s) failed"; [ "$fails" = 0 ]

@@ -7,6 +7,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --version v0.5.0 --dir /opt/horizon --bin /usr/local/bin
 #   sh install.sh --archive horizon-server-linux-x86_64.tar.gz --version mybuild   (an archive you have)
+#   curl -fsSL .../install.sh | sh -s -- --version v2026.10.12 --allow-unsigned   (a release from before signing)
 #
 # It needs curl, tar or unzip, and sha256sum or shasum (and OpenSSL 3 for the signature: macOS's LibreSSL is not
 # enough, and there the GitHub SHA-256 is all that is checked); it never asks for sudo (pick folders you can write).
@@ -20,6 +21,7 @@ VERSION=latest
 DIR="${XDG_DATA_HOME:-$HOME/.local/share}/horizon"
 BIN="$HOME/.local/bin"
 ARCHIVE=
+ALLOW_UNSIGNED=
 # Horizon's release public keys, base64, space-separated: copy of crates/horizon-release-sign/release-keys.txt
 # (rotation adds a key there first; keep the two in step).
 RELEASE_KEYS="MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw="
@@ -32,7 +34,8 @@ while [ $# -gt 0 ]; do
     --dir) [ $# -ge 2 ] || die "--dir needs a folder"; DIR=$2; shift 2 ;;
     --bin) [ $# -ge 2 ] || die "--bin needs a folder"; BIN=$2; shift 2 ;;
     --archive) [ $# -ge 2 ] || die "--archive needs a file"; ARCHIVE=$2; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0" 2>/dev/null || true; exit 0 ;;
+    --allow-unsigned) ALLOW_UNSIGNED=yes; shift ;;
+    -h|--help) sed -n '2,15p' "$0" 2>/dev/null || true; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -63,11 +66,21 @@ else
   elif command -v shasum >/dev/null; then SHA="shasum -a 256"
   else die "sha256sum or shasum is needed"; fi
 
-  api() { curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/$1"; }
+  # Prints the HTTP status (000: no answer); the body is left in $TMP/api.json.
+  api_status() { curl -sSL -o "$TMP/api.json" -w '%{http_code}' -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/$1" 2>/dev/null || true; }
   if [ "$VERSION" = latest ]; then
-    JSON=$(api tags/nightly) || JSON=$(api latest) || die "no release on GitHub"
+    # Fall back to the newest tagged release only when there is no Nightly (404); a rate limit or an outage must
+    # not quietly install an older build.
+    CODE=$(api_status tags/nightly)
+    if [ "$CODE" = 200 ]; then JSON=$(cat "$TMP/api.json")
+    elif [ "$CODE" = 404 ]; then
+      echo "Note: there is no Nightly, installing GitHub's latest release instead."
+      [ "$(api_status latest)" = 200 ] || die "no release on GitHub"
+      JSON=$(cat "$TMP/api.json")
+    else die "could not look up the Nightly (HTTP $CODE: a rate limit or an outage?): not installing an older release instead. Try again later, or name one with --version."; fi
   else
-    JSON=$(api "tags/$VERSION") || die "no release $VERSION on GitHub"
+    [ "$(api_status "tags/$VERSION")" = 200 ] || die "no release $VERSION on GitHub"
+    JSON=$(cat "$TMP/api.json")
   fi
 
   TAG=$(printf '%s\n' "$JSON" | sed -n 's/^  "tag_name": "\([^"]*\)".*/\1/p' | head -n 1)
@@ -120,7 +133,9 @@ else
     if [ -n "$NAME" ] && { [ -z "$SUMS_URL" ] || [ -z "$SIG_URL" ]; }; then
       die "$TAG has no $SIGFILE (its signature for this exact build): it was published before Nightlies were signed for their own version, so it can't be checked. Install the current Nightly (--version latest) instead."
     elif [ -z "$SUMS_URL" ] || [ -z "$SIG_URL" ]; then
-      echo "Note: release $TAG has no signed checksums (it was published before signing began), so the signature was not checked; checking GitHub's SHA-256 only."
+      # Without this, whoever can replace a release's assets could just delete its signature.
+      [ -n "$ALLOW_UNSIGNED" ] || die "release $TAG has no signed checksums: not installed. Only releases from before signing began have none; to install one anyway, trusting just the SHA-256 GitHub publishes for it, pass --allow-unsigned."
+      echo "Note: release $TAG has no signed checksums, so the signature was not checked (--allow-unsigned); checking GitHub's SHA-256 only."
     else
       curl -fsSL -o "$TMP/SHA256SUMS" "$SUMS_URL" || die "could not download SHA256SUMS"
       curl -fsSL -o "$TMP/SHA256SUMS.sig" "$SIG_URL" || die "could not download $SIGFILE"

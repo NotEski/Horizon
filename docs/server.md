@@ -476,7 +476,10 @@ comes out of the headless-engine work.
   `SHA256SUMS` when OpenSSL 3 is installed, else against the SHA-256 GitHub publishes for each asset
   (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
   `~/.local/share/horizon`), `--bin` (default `~/.local/bin`), and `--archive FILE` to install an archive
-  already on the machine (a build of your own; no download and no checksum).
+  already on the machine (a build of your own; no download and no checksum). With OpenSSL 3 a release without
+  signed checksums (one from before signing began) is refused unless you pass `--allow-unsigned` (PowerShell:
+  `-AllowUnsigned`), which then trusts only GitHub's SHA-256. Without a Nightly (404) the script installs
+  GitHub's latest release and says so; any other failure of the Nightly lookup stops the install.
   A Linux release from before the server archive installs the full game, which links ALSA's and udev's
   libraries (`libasound.so.2`, `libudev.so.1`); minimal server images often lack them (Debian and Ubuntu:
   `sudo apt install libasound2 libudev1`, `libasound2t64` on Ubuntu 24.04 and later). Then the script lists

@@ -137,8 +137,9 @@ For version-pinned records of what a source review actually covered, see
   verifies `SHA256SUMS.sig` (a Nightly's `SHA256SUMS.v2.sig`, for its own version) against the release key built
   into the script, then the archive against `SHA256SUMS`. `install.ps1` looks for OpenSSL on the PATH and in Git
   for Windows, which ships it; Windows itself can't check Ed25519. With an older OpenSSL, LibreSSL (what macOS
-  ships) or none, the script says so and checks only the SHA-256 GitHub publishes. Every update after that checks
-  the signature.
+  ships) or none, the script says so and checks only the SHA-256 GitHub publishes. With OpenSSL 3, a release
+  without signature assets is refused (else deleting them would be enough); `--allow-unsigned` (`-AllowUnsigned`)
+  installs a pre-signing release on GitHub's SHA-256 alone. Every update after that checks the signature.
 
 ## Reporting a security problem
 

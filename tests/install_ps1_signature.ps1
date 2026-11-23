@@ -201,9 +201,10 @@ try {
         $r = Invoke-Case $d $Bin @("-Version", "v1.2.3"); Test-Case "$($v.Split(' ')[0]): installs, says it can't check signatures" $true "can't check Ed25519" $r
     }
 
-    # 9. A release published before signing (no SHA256SUMS): says so, keeps the SHA-256 check.
+    # 9. A release without SHA256SUMS while OpenSSL 3 is there: refused, and installed only with -AllowUnsigned.
     $d = Join-Path $W "legacy"; New-Release $d "v1.2.3"; Set-Release $d "v1.2.3" $false
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "unsigned release: installs, says so" $true "no signed checksums" $r
+    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "unsigned release refused by default" $false "has no signed checksums: not installed" $r
+    $r = Invoke-Case $d $P @("-Version", "v1.2.3", "-AllowUnsigned"); Test-Case "unsigned release: installs with -AllowUnsigned, says so" $true "no signed checksums, so the signature was not checked" $r
 
     # 10. OpenSSL found in Git for Windows, not on the PATH: git.exe in Git\cmd, OpenSSL in Git\usr\bin (or
     # Git\mingw64\bin). Only when this machine's OpenSSL is such a copy, which the fake Git folder links to.

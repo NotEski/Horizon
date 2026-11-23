@@ -5,13 +5,16 @@
 #
 #   irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex
 #   & ([scriptblock]::Create((irm .../install.ps1))) -Version v0.5.0 -Dir D:\Horizon
+#   & ([scriptblock]::Create((irm .../install.ps1))) -Version v2026.10.12 -AllowUnsigned   (a release from before signing)
 #
 # Releases go to <Dir>\releases\<version>, <Dir>\current points at the one in use, and <Dir>\bin (added to
 # your PATH) holds horizon-server.cmd and horizon-prepare.cmd. The game files you prepare from your own
 # Minecraft stay in <Dir>\game-files across updates. Nothing of Mojang's is downloaded. No admin rights.
 param(
     [string]$Version = "latest",
-    [string]$Dir = (Join-Path $env:LOCALAPPDATA "Horizon")
+    [string]$Dir = (Join-Path $env:LOCALAPPDATA "Horizon"),
+    # A release from before signing has no SHA256SUMS: installed only with this, trusting GitHub's SHA-256 alone.
+    [switch]$AllowUnsigned
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -34,7 +37,19 @@ function Get-Release([string]$Path) {
     Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/$Path" -Headers @{ Accept = "application/vnd.github+json" }
 }
 if ($Version -eq "latest") {
-    try { $Release = Get-Release "tags/nightly" } catch { $Release = Get-Release "latest" }
+    # Fall back to the newest tagged release only when there is no Nightly (404); a rate limit or an outage must
+    # not quietly install an older build.
+    try {
+        $Release = Get-Release "tags/nightly"
+    } catch {
+        $Status = $null
+        if ($_.Exception.Response) { $Status = [int]$_.Exception.Response.StatusCode }
+        if ($Status -ne 404) {
+            throw "Could not look up the Nightly ($($_.Exception.Message)): not installing an older release instead. Try again later, or name one with -Version."
+        }
+        Write-Host "Note: there is no Nightly, installing GitHub's latest release instead."
+        $Release = Get-Release "latest"
+    }
 } else {
     $Release = Get-Release "tags/$Version"
 }
@@ -111,7 +126,11 @@ try {
         if ($Nightly -and (-not $SumsItem -or -not $SigItem)) {
             throw "$Tag has no $SigFile (its signature for this exact build): it was published before Nightlies were signed for their own version, so it can't be checked. Install the current Nightly (-Version latest) instead."
         } elseif (-not $SumsItem -or -not $SigItem) {
-            Write-Host "Note: release $Tag has no signed checksums (it was published before signing began), so the signature was not checked; checking GitHub's SHA-256 only."
+            # Without this, whoever can replace a release's assets could just delete its signature.
+            if (-not $AllowUnsigned) {
+                throw "Release $Tag has no signed checksums: not installed. Only releases from before signing began have none; to install one anyway, trusting just the SHA-256 GitHub publishes for it, pass -AllowUnsigned."
+            }
+            Write-Host "Note: release $Tag has no signed checksums, so the signature was not checked (-AllowUnsigned); checking GitHub's SHA-256 only."
         } else {
             $Sums = Join-Path $Tmp "SHA256SUMS"
             $Sigs = Join-Path $Tmp "SHA256SUMS.sig"
