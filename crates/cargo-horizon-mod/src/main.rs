@@ -307,8 +307,9 @@ fn content_files(fill: &dyn Fn(&str) -> String) -> Vec<(String, String)> {
     .into()
 }
 
-/// Writes `files` and empty `folders` into a sibling staging folder, runs `check` on it, and
-/// only then moves it to `dir`: a failure removes the staging folder and nothing else.
+/// Writes `files` and empty `folders` into a staging folder beside `dir`, runs `check` on it, and
+/// only then moves it to `dir`: a failure removes what this call made (the staging folder and the
+/// parents it created, while empty) and nothing else, and an existing `dir` is never replaced.
 fn stage(
     dir: &Path,
     files: &[(String, String)],
@@ -319,29 +320,51 @@ fn stage(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let base = dir
-        .file_name()
+    dir.file_name()
         .and_then(|n| n.to_str())
         .ok_or("the path needs a folder name")?;
-    // The parents this call creates, shallowest first: a failure takes back these and no others.
-    let mut created: Vec<&Path> = parent.ancestors().take_while(|p| !p.exists()).collect();
-    created.reverse();
-    let undo_parents = || {
+    // The parents this call made itself, shallowest first: `create_dir` says which ones were
+    // already there (or appeared meanwhile), so a failure takes back only the former.
+    let mut created: Vec<PathBuf> = Vec::new();
+    let undo = |created: &[PathBuf]| {
         for made in created.iter().rev() {
             // Only while empty: a folder that gained content meanwhile stays.
             let _ = std::fs::remove_dir(made);
         }
     };
-    if let Err(e) = std::fs::create_dir_all(parent) {
-        undo_parents();
-        return Err(format!("{}: {e}", parent.display()));
+    let mut missing: Vec<&Path> = parent.ancestors().take_while(|p| !p.exists()).collect();
+    missing.reverse();
+    for next in missing {
+        match std::fs::create_dir(next) {
+            Ok(()) => created.push(next.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && next.is_dir() => {}
+            Err(e) => {
+                undo(&created);
+                return Err(format!("{}: {e}", next.display()));
+            }
+        }
     }
-    let staging = parent.join(format!(".{base}.new-{}", std::process::id()));
+    // A short name that does not depend on the destination's, so a long folder name still stages.
     // `create_dir` fails when the name is taken, so this never removes a folder that was there.
-    if let Err(e) = std::fs::create_dir(&staging) {
-        undo_parents();
-        return Err(format!("{}: {e}", staging.display()));
+    let mut staging = None;
+    for n in 0..100 {
+        let path = parent.join(format!(".hmod-new-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                staging = Some(path);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                undo(&created);
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
     }
+    let Some(staging) = staging else {
+        undo(&created);
+        return Err(format!("{}: no free staging name", parent.display()));
+    };
     let built = (|| {
         for (file, text) in files {
             let to = staging.join(file);
@@ -353,13 +376,34 @@ fn stage(
             std::fs::create_dir_all(staging.join(folder)).map_err(|e| e.to_string())?;
         }
         check(&staging)?;
-        std::fs::rename(&staging, dir).map_err(|e| format!("{}: {e}", dir.display()))
+        publish(&staging, dir)
     })();
     if built.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
-        undo_parents();
+        undo(&created);
     }
     built
+}
+
+/// Moves the staged folder to `dir` without replacing anything that is there. On Unix a rename
+/// replaces an empty folder, so `dir` is claimed first with `create_dir` (which fails when the name
+/// is taken); the rename then only ever replaces that empty claim, and fails if anything was put in
+/// it meanwhile. Elsewhere a rename onto an existing folder already fails.
+fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+    if cfg!(unix) {
+        std::fs::create_dir(dir).map_err(fail)?;
+        if let Err(e) = std::fs::rename(staging, dir) {
+            let _ = std::fs::remove_dir(dir);
+            return Err(fail(e));
+        }
+        Ok(())
+    } else {
+        if dir.exists() {
+            return Err(format!("{}: already exists", dir.display()));
+        }
+        std::fs::rename(staging, dir).map_err(fail)
+    }
 }
 
 /// The build a code mod pins: `--horizon`'s (a sha or a Nightly name), or the current Nightly's,
@@ -767,6 +811,35 @@ mod tests {
         let path = dir.path().join("new/parents").join(&long).join("mod");
         assert!(new(&[path.display().to_string()]).is_err());
         assert!(!dir.path().join("new").exists());
+    }
+
+    #[test]
+    fn publishing_never_replaces_a_destination_that_appeared_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mine");
+        // The folder shows up after `new` looked, while the staged one is being checked.
+        let error = stage(&dest, &[("a.txt".into(), "x".into())], &[], |_| {
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::write(dest.join("keep.txt"), "keep").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("mine"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!dest.join("a.txt").exists());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[test]
+    fn a_long_folder_name_still_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a".repeat(250));
+        stage(&dest, &[("a.txt".into(), "x".into())], &[], |_| Ok(())).unwrap();
+        assert!(dest.join("a.txt").is_file());
     }
 
     #[test]
