@@ -800,7 +800,12 @@ public final class VanillaCommandExecOracle {
                             JsonObject state=new JsonObject();state.addProperty("health",player.getHealth());
                             state.addProperty("poison_ticks",poison==null?0:poison.getDuration());state.add("loaded",gson.toJsonTree(loaded));state.add("done",gson.toJsonTree(done));
                             JsonObject record=new JsonObject();record.addProperty("cmd","#player_state "+op.get("label").getAsString());
-                            record.add("messages",new JsonArray());record.add("results",new JsonArray());record.add("state",state);
+                            record.add("messages",new JsonArray());record.add("results",new JsonArray());
+                            if (op.has("observe") && op.get("observe").getAsString().equals("trident_spin")) {
+                                record.addProperty("state", player.getDeltaMovement().z);
+                            } else {
+                                record.add("state", state);
+                            }
                             out.append(gson.toJson(record)).append('\n');
                         } catch (ReflectiveOperationException e) {throw new IllegalStateException(e);}
                     }
