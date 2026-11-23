@@ -398,7 +398,10 @@ fn missing_parents(parent: &Path) -> Vec<&Path> {
 /// a rename that refuses an existing name (Linux `renameat2`, macOS `renamex_np`) that is the
 /// publication. Elsewhere on Unix a rename replaces an empty folder, so `dir` is claimed first with
 /// `create_dir` (which fails when the name is taken) and the rename only replaces that claim, failing
-/// if anything was put in it meanwhile. On Windows a rename onto an existing folder already fails.
+/// if anything was put in it meanwhile. On Windows `dir` is looked for first: std's rename there
+/// replaces an existing empty folder too (Windows 10 1607+ on a file system with POSIX rename
+/// semantics), so an empty folder made between the look and the rename would be replaced; one with
+/// anything in it never is.
 fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
