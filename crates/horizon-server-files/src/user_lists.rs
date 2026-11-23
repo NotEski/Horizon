@@ -596,6 +596,31 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A list the server may write but not read, with no copy beside it, is saved as on main.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_only_list_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("horizon-lists-writeonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        std::fs::write(&file, "[]").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Root reads anything, so a write-only list can't be produced.
+        let write_only = std::fs::read(&file).is_err();
+        let mut ops = OpList::new(&file);
+        ops.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
+        let result = ops.save();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if write_only {
+            result.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), ops.to_json());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A list the server may write in a folder it may not create files in is still saved, as on main,
     /// only without the complete copy.
     #[cfg(unix)]

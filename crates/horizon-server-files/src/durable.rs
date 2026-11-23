@@ -219,7 +219,8 @@ pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
 /// Unix access list and any link to it are untouched, as `fs::write` would leave them; only a file
 /// that does not exist yet is created whole through [`write`].
 ///
-/// With the lock held, an earlier save cut off while it rewrote the file is finished first
+/// With the lock held and a copy beside the file, an earlier save cut off while it rewrote the file is
+/// finished first
 /// ([`cut_off_copy`], with `valid` the load's own check of a whole file); a failure to finish it fails
 /// this save. Then the file is only touched once [`stage_copy`] has made this save's copy and removed
 /// the copies of earlier saves; the copy is removed once the file holds the bytes. A save cut off
@@ -233,12 +234,19 @@ pub fn write_in_place(path: &Path, bytes: &[u8], valid: impl Fn(&[u8]) -> bool) 
         Err(error) => return Err(error),
     };
     let copy = if lock.held() {
-        let raw = fs::read(path)?;
-        // A file that already holds all of a copy's bytes needs nothing finished.
-        let cut = cut_off_copy(&raw, &kept_copies(path), valid)
-            .filter(|(_, saved)| trimmed(&raw) != saved.as_slice());
-        if let Some((cut, saved)) = cut {
-            finish_cut_off_save(path, &cut, &saved)?;
+        // The file is only read when there is a copy to compare it with, so a list the server may
+        // write but not read is saved as on main. With a copy beside it, a file that cannot be read
+        // fails the save: whether that copy is the only complete list cannot be told, and staging
+        // this save would remove it.
+        let copies = kept_copies(path);
+        if !copies.is_empty() {
+            let raw = fs::read(path)?;
+            // A file that already holds all of a copy's bytes needs nothing finished.
+            let cut = cut_off_copy(&raw, &copies, valid)
+                .filter(|(_, saved)| trimmed(&raw) != saved.as_slice());
+            if let Some((cut, saved)) = cut {
+                finish_cut_off_save(path, &cut, &saved)?;
+            }
         }
         stage_copy(path, bytes)?
     } else {
