@@ -4,22 +4,17 @@ use super::*;
 impl Launcher {
     /// After a native crash with no report (`backend::native_crash_exit`): when the game's output
     /// ends while its Vulkan or OpenGL renderer started, a crash in the graphics driver
-    /// (arismoko/horizon#746, #18291), switches the game to `backend::start_crash_fallback`
-    /// (DirectX 12 on Windows, OpenGL after Vulkan on Linux; only where the crashed run left the
-    /// graphics API on Auto, `backend::switch_after_start_crash`). The crashed API's label and the
-    /// new one's when it did.
+    /// (arismoko/horizon#746, #18291), holds another graphics API in the crashed run's own game
+    /// folder (`backend::hold_after_start_crash`: DirectX 12 on Windows, OpenGL after Vulkan on
+    /// Linux; never over an API the player chose). The crashed API's label and the new one's
+    /// when the next start runs another API.
     pub(crate) fn switched_after_start_crash(&self) -> Option<(&'static str, &'static str)> {
         let crashed = backend::renderer_start_crash(&self.prepare_log)?;
-        let (api, label) = backend::start_crash_fallback(crashed, std::env::consts::OS)?;
-        let game_home = backend::game_home();
-        let run_home = self
-            .client_home
-            .clone()
-            .unwrap_or_else(|| game_home.clone());
-        match backend::switch_after_start_crash(&run_home, &game_home, api) {
-            Ok(switched) => switched.then_some((crashed.label(), label)),
+        let run_home = self.client_home.clone().unwrap_or_else(backend::game_home);
+        match backend::hold_after_start_crash(&run_home, crashed, std::env::consts::OS) {
+            Ok(held) => held.map(|label| (crashed.label(), label)),
             Err(e) => {
-                eprintln!("Horizon launcher: could not switch to {label}: {e}");
+                eprintln!("Horizon launcher: could not hold another graphics API: {e}");
                 None
             }
         }

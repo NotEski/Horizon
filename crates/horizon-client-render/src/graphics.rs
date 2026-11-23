@@ -923,21 +923,13 @@ pub struct Graphics {
     pub shadow_cache: bool,
     /// The graphics API (Windows only; see `GraphicsApi`).
     pub api: GraphicsApi,
-    /// Backend hold after a GPU search watchdog timeout (`gfx::safe_start`): applied in memory
-    /// without overwriting [`Graphics::api`] (`graphicsApi`) in `horizon-graphics.txt`, and
-    /// dropped when the graphics driver changes (`watchdog_driver`), `api` is changed, or once on
-    /// another game build (`watchdog_build`). The launcher's switch after a crash at the
-    /// renderer's start is read as this hold too (`startCrashApi`, [`Graphics::parse`]).
+    /// The graphics API held over [`Graphics::api`] after a start that hung or crashed in the
+    /// graphics driver. It lives in a file of its own (`gfx::api_hold`), never in
+    /// `horizon-graphics.txt`: a load takes it (`apply_hold`), no save writes it.
     pub watchdog_api: Option<GraphicsApi>,
-    /// Graphics driver on which [`Graphics::watchdog_api`] settled (`watchdogDriver`).
-    pub watchdog_driver: Option<String>,
-    /// The game build [`Graphics::watchdog_api`] was first held on (`watchdogBuild`); `None`
-    /// for a hold no start has seen yet. Another build drops the hold once
-    /// (`Graphics::settle_hold_build`).
-    pub watchdog_build: Option<String>,
-    /// The game build that dropped a hold to try [`Graphics::api`] again (`watchdogRetry`): a
-    /// hold set again on that build stays through later builds.
-    pub watchdog_retry: Option<String>,
+    /// [`Graphics::watchdog_api`] stays through later game builds: trying the setting again
+    /// failed too.
+    pub watchdog_stays: bool,
     /// Translucent quads in vertex buffers of their own (`gfx`'s translucent arena), so their
     /// back-to-front draws go out in a few calls, for a little more video memory. On by
     /// default (Translucent Batching, Advanced graphics); read when a renderer is made (start,
@@ -1007,9 +999,7 @@ impl Default for Graphics {
             shadow_cache: false,
             api: GraphicsApi::Auto,
             watchdog_api: None,
-            watchdog_driver: None,
-            watchdog_build: None,
-            watchdog_retry: None,
+            watchdog_stays: false,
             translucent_batching: true,
             shader_pack: String::new(),
         }
@@ -1023,6 +1013,7 @@ impl Graphics {
         let mut g: Self = fs::read_to_string(dir.join(FILE))
             .map(|t| Self::parse(&t))
             .unwrap_or_default();
+        g.apply_hold(dir);
         let marker = dir.join(HDR_MARKER);
         if let Ok(text) = fs::read_to_string(&marker)
             && fs::remove_file(&marker).is_ok()
@@ -1075,18 +1066,7 @@ impl Graphics {
                 .filter(|_| self.hdr == before.hdr),
             safe_start: self.safe_start.clone().filter(|_| self.hdr == before.hdr),
             watchdog_api: self.watchdog_api.filter(|_| self.api == before.api),
-            watchdog_driver: self
-                .watchdog_driver
-                .clone()
-                .filter(|_| self.api == before.api),
-            watchdog_build: self
-                .watchdog_build
-                .clone()
-                .filter(|_| self.api == before.api),
-            watchdog_retry: self
-                .watchdog_retry
-                .clone()
-                .filter(|_| self.api == before.api),
+            watchdog_stays: self.watchdog_stays && self.api == before.api,
             ..before.clone()
         }
     }
@@ -1096,8 +1076,6 @@ impl Graphics {
         let (mut ui_nits, mut ui_share) = (None, None);
         // The look: `hdrLook`, else an older file's `hdrLighting`, whose off was Vanilla.
         let (mut look, mut lighting) = (None, None);
-        // The API the launcher wrote into `graphicsApi` after a crash at the renderer's start.
-        let mut start_crash = None;
         for line in text.lines() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
@@ -1203,11 +1181,6 @@ impl Graphics {
                 "shadowCache" => g.shadow_cache = flag(g.shadow_cache),
                 "batchTranslucent" => g.translucent_batching = flag(g.translucent_batching),
                 "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
-                "watchdogApi" => g.watchdog_api = GraphicsApi::from_name(value),
-                "watchdogDriver" => g.watchdog_driver = Some(value.to_owned()),
-                "watchdogBuild" => g.watchdog_build = Some(value.to_owned()),
-                "watchdogRetry" => g.watchdog_retry = Some(value.to_owned()),
-                "startCrashApi" => start_crash = GraphicsApi::from_name(value),
                 "pickedShaderPack" => g.shader_pack = value.to_owned(),
                 "overlay" => {
                     g.overlay = match value {
@@ -1236,14 +1209,6 @@ impl Graphics {
         // (edited by hand) keeps it, as the Anti-aliasing button would.
         if g.msaa4x {
             (g.fxaa, g.taa, g.upscaling) = (false, false, Upscaling::Native);
-        }
-        // The launcher's switch after a start crash is a hold, not the player's choice: it
-        // writes `graphicsApi` too, for the builds that know no hold, and names it here.
-        if let Some(api) = start_crash.filter(|api| *api == g.api && *api != GraphicsApi::Auto) {
-            g.api = GraphicsApi::Auto;
-            g.watchdog_api = Some(api);
-            g.watchdog_driver = None;
-            g.watchdog_build = None;
         }
         g
     }
@@ -1315,23 +1280,16 @@ impl Graphics {
         if let Some(driver) = &self.safe_start {
             text += &format!("safeStart:{driver}\n");
         }
-        if let Some(api) = self.watchdog_api {
-            text += &format!("watchdogApi:{}\n", api.name());
-        }
-        if let Some(driver) = &self.watchdog_driver {
-            text += &format!("watchdogDriver:{driver}\n");
-        }
-        if let Some(build) = &self.watchdog_build {
-            text += &format!("watchdogBuild:{build}\n");
-        }
-        if let Some(build) = &self.watchdog_retry {
-            text += &format!("watchdogRetry:{build}\n");
-        }
         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
         text
     }
     pub fn save(&self, dir: &Path) {
-        let _ = fs::write(dir.join(FILE), self.serialize());
+        // By replacing the file, so an interrupted save leaves the old settings whole; where
+        // the file can't be replaced (another program holds it open), written in place.
+        let (path, text) = (dir.join(FILE), self.serialize());
+        if crate::gfx::api_hold::atomic_write(&path, &text).is_err() {
+            let _ = fs::write(path, text);
+        }
     }
     /// Paper white, in nits: the player's, or on Auto the desktop's SDR white as the
     /// system `reported` it for the renderer's display, else 203 (BT.2408's reference white).
@@ -1712,10 +1670,8 @@ mod tests {
             battery: true,
             shadow_cache: true,
             api: GraphicsApi::Dx12,
-            watchdog_api: Some(GraphicsApi::OpenGl),
-            watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
-            watchdog_build: Some("2b77287".into()),
-            watchdog_retry: Some("f037744a".into()),
+            watchdog_api: None,
+            watchdog_stays: false,
             translucent_batching: false,
             shader_pack: "Golden Hour".into(),
         };

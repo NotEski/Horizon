@@ -10480,7 +10480,7 @@ impl Game<'_> {
                         }
                         self.debug_charts.frame_times.log(elapsed.as_nanos() as i64);
                         if self.frames == 0 {
-                            horizon_client::gfx::safe_start::clear_retry(&Game::options_path());
+                            horizon_client::gfx::safe_start::first_frame();
                             // The launcher times Play to this line (launcher/src/perf.rs).
                             log::info!(
                                 "Horizon: first frame after {} ms",
@@ -11386,29 +11386,14 @@ pub(crate) fn run_with(
     let device_loss_hold = marker_dir
         .as_deref()
         .and_then(horizon_client::gfx::safe_start::take);
-    let watchdog_api = marker_dir
-        .as_deref()
-        .and_then(|dir| horizon_client::gfx::safe_start::take_watchdog(dir, std::env::consts::OS));
+    // A graphics API held after a start that crashed or hung is settled before the settings
+    // load takes it (`gfx::api_hold`).
+    if let Some(dir) = &marker_dir {
+        horizon_client::gfx::safe_start::start_api_hold(dir, std::env::consts::OS);
+    }
     let mut early_settings = Settings::load(&Game::options_path());
     if device_loss_hold.is_some() {
         early_settings.horizon.safe_start = device_loss_hold;
-    }
-    if let Some(api) = watchdog_api {
-        early_settings.horizon.watchdog_api = Some(api);
-        early_settings.horizon.watchdog_driver = None;
-        early_settings.horizon.watchdog_build = None;
-    }
-    // A held graphics API is said in the log, and goes once with a new game build; an older
-    // launcher's DirectX 12 becomes such a hold.
-    if let Some(dir) = &marker_dir
-        && horizon_client::gfx::safe_start::start_api_hold(
-            dir,
-            &mut early_settings.horizon,
-            horizon_client::gfx::safe_start::build(),
-            std::env::consts::OS,
-        )
-    {
-        early_settings.horizon.save(dir);
     }
     options
         .mods

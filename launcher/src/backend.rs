@@ -2905,23 +2905,39 @@ fn adapter_backend(line: &str) -> Option<&str> {
     DEVICE_TYPES.contains(&kind).then_some(backend)
 }
 
-/// The game's graphics settings file in its home (the game's `graphics.rs`).
-const GRAPHICS_FILE: &str = "horizon-graphics.txt";
+/// The graphics API hold the launcher shares with the game: one file of the game's, built into
+/// both, so they read and write one format.
+#[rustfmt::skip]
+#[allow(dead_code)]
+#[path = "../../crates/horizon-client-render/src/gfx/api_hold.rs"]
+pub mod api_hold;
 
-/// The graphics API (the game's setting name, and its label) Auto switches to after a native
-/// crash at the renderer's start on `crashed`. Windows: DirectX 12 (#746), which then never
-/// tries Vulkan or OpenGL again, so an Intel HD 4000 whose OpenGL driver crashes gets WARP
-/// (#18291). Linux: OpenGL after Vulkan, where Auto also runs Mesa's hasvk on Ivy Bridge and
-/// Haswell, which Mesa itself calls incomplete there (#4293); nothing after OpenGL, which Auto
-/// reached only because Vulkan had no device. `None` where the game has no other API (macOS:
-/// Metal only).
-pub fn start_crash_fallback(crashed: StartCrash, os: &str) -> Option<(&'static str, &'static str)> {
-    match (crashed, os) {
-        (_, "macos") => None,
-        (_, "windows") => Some(("dx12", "DirectX 12")),
-        (StartCrash::Vulkan, _) => Some(("opengl", "OpenGL")),
-        (StartCrash::OpenGl, _) => None,
-    }
+/// After a native crash at the renderer's start on `crashed` in `home`, the crashed run's own
+/// game folder: holds the next graphics API that has not failed there (`api_hold`). Windows:
+/// DirectX 12 (#746), which never tries Vulkan or OpenGL again, so an Intel HD 4000 whose
+/// OpenGL driver crashes gets WARP (#18291). Linux: OpenGL after Vulkan, where Auto also runs
+/// Mesa's hasvk on Ivy Bridge and Haswell, which Mesa itself calls incomplete there (#4293);
+/// nothing after OpenGL. macOS has Metal only. The hold stands beside the player's setting and
+/// the game tries that again on its next version. The new API's name for the player when the
+/// next start runs another API than the one that crashed; `None` where nothing changes (an API
+/// the player chose, or no API left), so the crash is shown.
+pub fn hold_after_start_crash(
+    home: &Path,
+    crashed: StartCrash,
+    os: &str,
+) -> Result<Option<&'static str>, String> {
+    use api_hold::Api;
+    let crashed = match crashed {
+        StartCrash::Vulkan => Api::Vulkan,
+        StartCrash::OpenGl => Api::OpenGl,
+    };
+    let held = api_hold::launcher_crash(home, crashed, os, options_choose_api(home))?;
+    Ok(held.map(|api| match api {
+        Api::Dx12 => "DirectX 12",
+        Api::OpenGl => "OpenGL",
+        Api::Vulkan => "Vulkan",
+        Api::Auto => "Auto",
+    }))
 }
 
 /// Whether a game's exit can be a native crash in a graphics driver. On Windows, an NTSTATUS error
@@ -2946,25 +2962,6 @@ pub fn native_crash_exit(status: std::process::ExitStatus) -> bool {
     }
 }
 
-/// Switches the crashed run's home from Auto to `api`, and only when it was on Auto the game home
-/// too: the GPU is the same for every profile, while an instance that chose its own API keeps
-/// every home as it is. True when the run's home changed.
-pub fn switch_after_start_crash(
-    run_home: &Path,
-    game_home: &Path,
-    api: &str,
-) -> Result<bool, String> {
-    if !switch_from_auto(run_home, api)? {
-        return Ok(false);
-    }
-    if game_home != run_home {
-        if let Err(e) = switch_from_auto(game_home, api) {
-            eprintln!("Horizon launcher: could not switch the game home to {api}: {e}");
-        }
-    }
-    Ok(true)
-}
-
 /// Whether `home`'s options.txt names a graphics API the player chose in Video Settings
 /// (`preferredGraphicsBackend:"opengl"` or `"vulkan"`), which the game runs when `graphicsApi` is
 /// unset or `auto` (the game's `settings.rs`).
@@ -2977,58 +2974,6 @@ fn options_choose_api(home: &Path) -> bool {
             })
         })
     })
-}
-
-/// Sets `graphicsApi:<api>` in `home`'s graphics settings when it is unset or `auto` and options.txt
-/// names no API either, keeping every other line. True when it changed; a player's own choice stays.
-/// `startCrashApi:<api>` says the switch was this one, not the player's: a game that knows the
-/// line (its `graphics.rs`) keeps Auto and holds `<api>` until its next version, and one that
-/// doesn't runs `graphicsApi` as before. The game's own hold lines go: this hold replaces them.
-pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
-    if options_choose_api(home) {
-        return Ok(false);
-    }
-    let path = home.join(GRAPHICS_FILE);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    // The game saved an earlier switch to `api` as its hold and crashed all the same (OpenGL
-    // had no GPU and Vulkan ran again): switching again would loop.
-    let held = text.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(key, value)| key.trim() == "watchdogApi" && value.trim() == api)
-    });
-    if held {
-        return Ok(false);
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut found = false;
-    for line in text.lines() {
-        match line.split_once(':') {
-            Some((key, value)) if key.trim() == "graphicsApi" => {
-                if value.trim() != "auto" {
-                    return Ok(false);
-                }
-                found = true;
-                lines.push(format!("graphicsApi:{api}"));
-            }
-            Some((key, _))
-                if matches!(
-                    key.trim(),
-                    "startCrashApi" | "watchdogApi" | "watchdogDriver" | "watchdogBuild"
-                ) => {}
-            _ => lines.push(line.to_owned()),
-        }
-    }
-    if !found {
-        lines.push(format!("graphicsApi:{api}"));
-    }
-    lines.push(format!("startCrashApi:{api}"));
-    fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
-    fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(true)
 }
 
 /// The last `lines` lines of `file`, or why it cannot be read.
@@ -5684,58 +5629,54 @@ pub fn {f}("
         );
     }
 
-    /// Where each start crash sends Auto: DirectX 12 on Windows after either (#746, #18291);
-    /// on Linux OpenGL after Vulkan (#4293) and nothing after OpenGL; nothing on macOS.
+    /// A start crash holds DirectX 12 on Windows and OpenGL on Linux, in the crashed home's
+    /// hold file, and writes it into `graphicsApi` for game builds without the hold; an API
+    /// chosen in options.txt stays. The sequences are `api_hold`'s tests.
     #[test]
-    fn a_start_crash_falls_back_by_api_and_system() {
-        let (vulkan, gl) = (StartCrash::Vulkan, StartCrash::OpenGl);
-        let api = |crashed, os| start_crash_fallback(crashed, os).map(|(api, _)| api);
-        assert_eq!(api(vulkan, "windows"), Some("dx12"));
-        assert_eq!(api(gl, "windows"), Some("dx12"));
-        assert_eq!(api(vulkan, "linux"), Some("opengl"));
-        assert_eq!(api(gl, "linux"), None);
-        assert_eq!(api(vulkan, "macos"), None);
-        assert_eq!(api(gl, "macos"), None);
-    }
-
-    #[test]
-    fn a_renderer_start_crash_switches_auto_to_dx12_once() {
-        let home = std::env::temp_dir().join(format!("horizon-dx12-switch-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        // No settings file yet: one with the API alone.
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
-        assert_eq!(
-            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:dx12\nstartCrashApi:dx12\n"
-        );
-        // Already DirectX 12, or the player's own Vulkan: left alone.
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(false));
-        fs::write(home.join(GRAPHICS_FILE), "sky:false\ngraphicsApi:vulkan\n").unwrap();
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(false));
-        // Auto becomes DirectX 12 and the other settings stay.
+    fn a_renderer_start_crash_holds_another_api() {
+        let root = std::env::temp_dir().join(format!("horizon-start-hold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (home, linux, own) = (root.join("home"), root.join("linux"), root.join("own"));
+        for dir in [&home, &linux, &own] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let settings = |dir: &Path| fs::read_to_string(dir.join(api_hold::SETTINGS)).unwrap();
         fs::write(
-            home.join(GRAPHICS_FILE),
+            home.join(api_hold::SETTINGS),
             "sky:false\ngraphicsApi:auto\nfog:true\n",
         )
         .unwrap();
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
         assert_eq!(
-            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "sky:false\ngraphicsApi:dx12\nfog:true\nstartCrashApi:dx12\n"
+            hold_after_start_crash(&home, StartCrash::Vulkan, "windows"),
+            Ok(Some("DirectX 12"))
         );
-        // A game that knows the hold saved it as Auto with a hold of its own, and tried Auto
-        // again on its next version: a crash there holds again, and the try stays remembered.
+        assert_eq!(settings(&home), "sky:false\ngraphicsApi:dx12\nfog:true\n");
+        assert!(home.join(api_hold::FILE).exists());
+        // Vulkan crashing again changes nothing more: the crash is shown, not another switch.
+        assert_eq!(
+            hold_after_start_crash(&home, StartCrash::Vulkan, "windows"),
+            Ok(None)
+        );
+        assert_eq!(
+            hold_after_start_crash(&linux, StartCrash::Vulkan, "linux"),
+            Ok(Some("OpenGL"))
+        );
+        assert_eq!(settings(&linux), "graphicsApi:opengl\n");
+        assert_eq!(
+            hold_after_start_crash(&linux, StartCrash::OpenGl, "macos"),
+            Ok(None)
+        );
         fs::write(
-            home.join(GRAPHICS_FILE),
-            "graphicsApi:auto\nwatchdogApi:opengl\nwatchdogDriver:x\nwatchdogBuild:a\nwatchdogRetry:b\n",
+            own.join("options.txt"),
+            "version:4790\npreferredGraphicsBackend:\"opengl\"\n",
         )
         .unwrap();
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
         assert_eq!(
-            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:dx12\nwatchdogRetry:b\nstartCrashApi:dx12\n"
+            hold_after_start_crash(&own, StartCrash::Vulkan, "windows"),
+            Ok(None)
         );
-        let _ = fs::remove_dir_all(&home);
+        assert!(!own.join(api_hold::FILE).exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Stop ends a starting game too, without a report: only a driver's crash switches the API.
@@ -5764,83 +5705,6 @@ pub fn {f}("
             assert!(!exit(libc::SIGTERM));
             assert!(!exit(2 << 8));
         }
-    }
-
-    /// Video Settings' Graphics API (options.txt) is the player's own choice under `graphicsApi:auto`.
-    #[test]
-    fn an_api_chosen_in_options_txt_is_not_switched() {
-        let home = std::env::temp_dir().join(format!("horizon-options-api-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join(GRAPHICS_FILE), "graphicsApi:auto\n").unwrap();
-        fs::write(
-            home.join("options.txt"),
-            "version:4790\npreferredGraphicsBackend:\"opengl\"\n",
-        )
-        .unwrap();
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(false));
-        assert_eq!(
-            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:auto\n"
-        );
-        fs::write(
-            home.join("options.txt"),
-            "version:4790\npreferredGraphicsBackend:\"default\"\n",
-        )
-        .unwrap();
-        assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    /// An instance that chose its own API crashes: neither its home nor the game home switches.
-    #[test]
-    fn a_start_crash_switches_the_game_home_only_after_the_crashed_runs_own() {
-        let root = std::env::temp_dir().join(format!("horizon-run-switch-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (run, game) = (root.join("instance"), root.join("game"));
-        fs::create_dir_all(&run).unwrap();
-        fs::create_dir_all(&game).unwrap();
-        fs::write(run.join(GRAPHICS_FILE), "graphicsApi:opengl\n").unwrap();
-        fs::write(game.join(GRAPHICS_FILE), "graphicsApi:auto\n").unwrap();
-        assert_eq!(switch_after_start_crash(&run, &game, "dx12"), Ok(false));
-        assert_eq!(
-            fs::read_to_string(game.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:auto\n"
-        );
-        // On Auto, the run's home and the game home both switch.
-        fs::write(run.join(GRAPHICS_FILE), "graphicsApi:auto\n").unwrap();
-        assert_eq!(switch_after_start_crash(&run, &game, "dx12"), Ok(true));
-        for home in [&run, &game] {
-            assert_eq!(
-                fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-                "graphicsApi:dx12\nstartCrashApi:dx12\n"
-            );
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// #4293: an Ivy Bridge on Linux whose Vulkan driver (Mesa's hasvk) crashes at the renderer's
-    /// start plays on OpenGL next time.
-    #[test]
-    fn a_vulkan_start_crash_on_linux_switches_auto_to_opengl() {
-        let (api, _) = start_crash_fallback(StartCrash::Vulkan, "linux").unwrap();
-        let home = std::env::temp_dir().join(format!("horizon-gl-switch-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join(GRAPHICS_FILE), "graphicsApi:auto\nvsync:true\n").unwrap();
-        assert_eq!(switch_from_auto(&home, api), Ok(true));
-        assert_eq!(
-            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
-            "graphicsApi:opengl\nvsync:true\nstartCrashApi:opengl\n"
-        );
-        // The next crash (OpenGL had no GPU either and Vulkan ran again) leaves it: no loop.
-        assert_eq!(switch_from_auto(&home, api), Ok(false));
-        // Nor once the game saved the switch as its hold over Auto.
-        let saved = "graphicsApi:auto\nvsync:true\nwatchdogApi:opengl\n";
-        fs::write(home.join(GRAPHICS_FILE), saved).unwrap();
-        assert_eq!(switch_from_auto(&home, api), Ok(false));
-        assert_eq!(fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(), saved);
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

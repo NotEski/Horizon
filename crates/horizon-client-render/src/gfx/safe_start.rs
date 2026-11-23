@@ -7,14 +7,13 @@
 //! so in the log. Offscreen renderers, split-screen guests, dedicated servers and scripted starts
 //! never write the marker or take it.
 //!
-//! A graphics API held after a start that hung ([`take_watchdog`]) or crashed in the driver (the
-//! launcher's `startCrashApi`) never replaces the player's `graphicsApi`. It is said in the log
-//! at every start and in Video Settings ([`api_held`]), and the first start of another game build
-//! drops it once to try the player's API again ([`Graphics::settle_hold_build`]). That try
-//! leaves [`RETRY_MARKER`] until its first frame, so a try that shows none brings the hold back
-//! whoever started the game ([`start_api_hold`]). Older launchers wrote `graphicsApi:dx12` for
-//! good after a start crash: on Windows that is turned into a hold once ([`DX12_MIGRATED`]).
+//! A graphics API held after a start that hung picking a GPU or crashed in the driver is kept
+//! in a file of its own (`api_hold`), shared with the launcher, and never replaces the player's
+//! `graphicsApi`. A window's start settles it ([`start_api_hold`]); every settings load runs it
+//! (`Graphics::apply_hold`); the log and Video Settings say it ([`api_held`]).
+use super::api_hold::{self, Api};
 use crate::graphics::{FILE, Graphics, GraphicsApi};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Written beside [`FILE`] when the window's graphics device is lost.
@@ -68,182 +67,147 @@ pub fn clear_watchdog_hang() {
     }
 }
 
-/// Next graphics API to try after `hung` timed out inside the driver on `os`.
-pub fn fallback_api_for_hang(hung: GraphicsApi, os: &str) -> Option<GraphicsApi> {
-    if os == "windows" {
-        match hung {
-            GraphicsApi::Auto | GraphicsApi::Vulkan => Some(GraphicsApi::Dx12),
-            GraphicsApi::Dx12 => Some(GraphicsApi::OpenGl),
-            GraphicsApi::OpenGl => None,
-        }
-    } else {
-        match hung {
-            GraphicsApi::Auto | GraphicsApi::Vulkan => Some(GraphicsApi::OpenGl),
-            GraphicsApi::OpenGl | GraphicsApi::Dx12 => None,
-        }
+fn to_hold(api: GraphicsApi) -> Api {
+    match api {
+        GraphicsApi::Auto => Api::Auto,
+        GraphicsApi::Vulkan => Api::Vulkan,
+        GraphicsApi::Dx12 => Api::Dx12,
+        GraphicsApi::OpenGl => Api::OpenGl,
     }
 }
 
-/// Consumes [`WATCHDOG_MARKER`] in `dir` and, if `horizon-graphics.txt` still asks for the hung
-/// API (or `auto`) and `HORIZON_GRAPHICS_API` is not set, records a `watchdogApi` hold in
-/// `horizon-graphics.txt` without changing `graphicsApi` (#19573).
-pub fn take_watchdog(dir: &std::path::Path, os: &str) -> Option<GraphicsApi> {
-    take_watchdog_with_env(dir, os, GraphicsApi::from_env().is_some())
+fn from_hold(api: Api) -> GraphicsApi {
+    match api {
+        Api::Auto => GraphicsApi::Auto,
+        Api::Vulkan => GraphicsApi::Vulkan,
+        Api::Dx12 => GraphicsApi::Dx12,
+        Api::OpenGl => GraphicsApi::OpenGl,
+    }
 }
 
-fn take_watchdog_with_env(
-    dir: &std::path::Path,
-    os: &str,
-    env_override: bool,
-) -> Option<GraphicsApi> {
-    if env_override {
-        return None;
+/// The APIs that failed during this recovery, which this run's device search must not fall
+/// through to (`api_hold::Start::skip`).
+static SKIP: std::sync::Mutex<Vec<GraphicsApi>> = std::sync::Mutex::new(Vec::new());
+/// This run tries the player's API again: its first frame removes the hold.
+static RETRYING: AtomicBool = AtomicBool::new(false);
+/// This run holds an API and has yet to name the hardware's graphics drivers.
+static NAMES_DRIVERS: AtomicBool = AtomicBool::new(false);
+
+/// The settings directory of the window's start ([`arm_watchdog_dir`]).
+fn hold_dir() -> Option<std::path::PathBuf> {
+    WATCHDOG_DIR.lock().ok()?.clone()
+}
+
+/// What names this game build, for the hold's one retry on another build: the Nightly or the
+/// release it was packaged as, else (a build from source) when its program was made.
+pub fn build() -> Option<String> {
+    use horizon_core::release::{NIGHTLY, RELEASE};
+    NIGHTLY.or(RELEASE).map(str::to_owned).or_else(|| {
+        let made = std::env::current_exe()
+            .ok()?
+            .metadata()
+            .ok()?
+            .modified()
+            .ok()?;
+        let seconds = made.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        Some(format!("local {seconds}"))
+    })
+}
+
+/// A window's start in `dir` on `os`, before the settings are loaded and a GPU is picked:
+/// takes [`WATCHDOG_MARKER`] and settles the graphics API hold (`api_hold::game_start`).
+/// `HORIZON_GRAPHICS_API` overrides the setting and the hold, so such a run settles nothing.
+pub fn start_api_hold(dir: &std::path::Path, os: &str) {
+    if GraphicsApi::from_env().is_some() {
+        return;
     }
     let marker = dir.join(WATCHDOG_MARKER);
-    let text = std::fs::read_to_string(&marker).ok()?;
-    let hung = text
-        .lines()
-        .find_map(|line| line.strip_prefix("api:"))
-        .and_then(|v| GraphicsApi::from_name(v.trim()));
-    let Some(hung) = hung else {
+    let hung = std::fs::read_to_string(&marker).ok().and_then(|text| {
         let _ = std::fs::remove_file(&marker);
-        return None;
-    };
-    let Some(next) = fallback_api_for_hang(hung, os) else {
-        let _ = std::fs::remove_file(&marker);
-        return None;
-    };
-    let file = dir.join(FILE);
-    let settings = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            log::warn!(
-                "Horizon renderer: the last start hung while picking a GPU ({}), but {FILE} can't be read ({e}); graphicsApi is unchanged",
-                hung.name()
-            );
-            return None;
-        }
-    };
-    let mut g = Graphics::parse(&settings);
-    let current = g.effective_api();
-    if current != GraphicsApi::Auto && current != hung {
-        let _ = std::fs::remove_file(&marker);
-        return None;
+        text.lines()
+            .find_map(|line| line.strip_prefix("api:"))
+            .and_then(Api::from_name)
+    });
+    let start = api_hold::game_start(dir, build().as_deref(), os, hung);
+    for note in &start.notes {
+        log::warn!("Horizon renderer: {note}");
     }
-    log::warn!(
-        "Horizon renderer: the last start hung while picking a GPU with {}; holding graphics backend at {} for this driver",
-        hung.name(),
-        next.name()
-    );
-    g.watchdog_api = Some(next);
-    g.watchdog_driver = None;
-    g.watchdog_build = None;
-    if std::fs::write(&file, g.serialize()).is_ok() {
-        let _ = std::fs::remove_file(&marker);
+    if let Some(held) = start.held {
+        log::warn!(
+            "Horizon renderer: graphics API held at {} after a start that crashed or hung in the graphics driver (graphicsApi is unchanged); {}",
+            held.name(),
+            if start.stays {
+                "trying the setting again failed too, so it stays until the graphics driver changes or a Graphics API is chosen in Video Settings"
+            } else {
+                "the next game version tries the setting again, and so does choosing a Graphics API in Video Settings"
+            }
+        );
     }
-    Some(next)
+    if let Ok(mut skip) = SKIP.lock() {
+        *skip = start.skip.iter().copied().map(from_hold).collect();
+    }
+    RETRYING.store(start.pending, Ordering::Release);
+    NAMES_DRIVERS.store(start.held.is_some(), Ordering::Release);
 }
-/// Written beside [`FILE`] by the start that drops a hold to try the player's API again, and
-/// removed at its first frame ([`clear_retry`]): the API that was held.
-pub const RETRY_MARKER: &str = "horizon-api-retry";
-/// Written beside [`FILE`] on Windows by the first start that looked for an older launcher's
-/// `graphicsApi:dx12`: no later start looks again, so DirectX 12 chosen after it stays.
-pub const DX12_MIGRATED: &str = "horizon-dx12-migrated";
 
-/// Whether this run wrote [`RETRY_MARKER`]: only it removes it.
-static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether this run's device search leaves `backends` out: an API that already failed during
+/// the recovery the hold stands for.
+pub(crate) fn skipped(backends: wgpu::Backends) -> bool {
+    let api = if backends == wgpu::Backends::VULKAN {
+        GraphicsApi::Vulkan
+    } else if backends == wgpu::Backends::DX12 {
+        GraphicsApi::Dx12
+    } else if backends == wgpu::Backends::GL {
+        GraphicsApi::OpenGl
+    } else {
+        return false;
+    };
+    SKIP.lock().is_ok_and(|skip| skip.contains(&api))
+}
 
-/// A window's start on game build `build` and `os`, before it picks a GPU, with the settings
-/// `g` read from `dir`: a try that showed no frame brings its hold back, an older launcher's
-/// DirectX 12 becomes a hold, and the hold is said and expires ([`Graphics::settle_hold_build`]).
-/// True when `g` changed and is to be saved.
-pub fn start_api_hold(
-    dir: &std::path::Path,
-    g: &mut Graphics,
-    build: Option<&str>,
-    os: &str,
-) -> bool {
-    let mut changed = take_retry(dir, g);
-    changed |= migrate_old_dx12(dir, g, os);
-    let held = g.watchdog_api;
-    changed |= g.settle_hold_build(build);
-    if let (Some(api), None) = (held, g.watchdog_api)
-        && std::fs::write(dir.join(RETRY_MARKER), format!("api:{}\n", api.name())).is_ok()
+/// True once in a run that holds an API: its first device names the hardware's drivers
+/// ([`settle_drivers`]).
+pub(crate) fn names_drivers() -> bool {
+    NAMES_DRIVERS.swap(false, Ordering::AcqRel)
+}
+
+/// The graphics `drivers` of the hardware the held API sees. Other ones than the hold was made
+/// on drop it, so the player's API is tried again from the next start.
+pub(crate) fn settle_drivers(drivers: &str) {
+    if let Some(dir) = hold_dir()
+        && api_hold::settle_drivers(&dir, drivers)
     {
-        RETRYING.store(true, std::sync::atomic::Ordering::Release);
-    }
-    changed
-}
-
-/// Takes [`RETRY_MARKER`]: the start that tried the player's API again showed no frame, so
-/// the hold it dropped is back, and stays (`watchdog_retry` names this build).
-fn take_retry(dir: &std::path::Path, g: &mut Graphics) -> bool {
-    let marker = dir.join(RETRY_MARKER);
-    let Ok(text) = std::fs::read_to_string(&marker) else {
-        return false;
-    };
-    let _ = std::fs::remove_file(&marker);
-    let api = text
-        .lines()
-        .find_map(|line| line.strip_prefix("api:"))
-        .and_then(|v| GraphicsApi::from_name(v.trim()));
-    // A hold the launcher or the watchdog already set again stands; a player's choice since
-    // forgot the try.
-    let (Some(api), None, true) = (api, g.watchdog_api, g.watchdog_retry.is_some()) else {
-        return false;
-    };
-    log::warn!(
-        "Horizon renderer: the last start tried {} again and showed no frame; the graphics API is held at {} again",
-        g.api.name(),
-        api.name()
-    );
-    g.watchdog_api = Some(api);
-    g.watchdog_driver = None;
-    g.watchdog_build = None;
-    true
-}
-
-/// Once per settings folder, on Windows: `graphicsApi:dx12` with no hold becomes Auto held at
-/// DirectX 12. Launchers before `startCrashApi` wrote it for good after one crashed start, and
-/// nothing tells theirs from a player's own, so every one is taken: this start still runs
-/// DirectX 12, and the next game build tries Auto once.
-fn migrate_old_dx12(dir: &std::path::Path, g: &mut Graphics, os: &str) -> bool {
-    let marker = dir.join(DX12_MIGRATED);
-    // The marker first: a start that can't write it changes nothing, so none migrates twice.
-    if os != "windows" || marker.exists() || std::fs::write(&marker, "").is_err() {
-        return false;
-    }
-    if g.api != GraphicsApi::Dx12 || g.watchdog_api.is_some() {
-        return false;
-    }
-    log::warn!(
-        "Horizon renderer: graphicsApi was dx12, which older launchers set for good after one crashed start; it is auto again, held at dx12 until the next game version tries auto. To keep DirectX 12, choose it as the Graphics API in Video Settings"
-    );
-    g.api = GraphicsApi::Auto;
-    g.watchdog_api = Some(GraphicsApi::Dx12);
-    g.watchdog_driver = None;
-    g.watchdog_build = None;
-    g.watchdog_retry = None;
-    true
-}
-
-/// The first frame was shown: removes this run's [`RETRY_MARKER`] beside `options` (the
-/// player's `options.txt`).
-pub fn clear_retry(options: &std::path::Path) {
-    if RETRYING.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        let _ = std::fs::remove_file(options.with_file_name(RETRY_MARKER));
+        log::warn!(
+            "Horizon renderer: the graphics drivers changed, so the held graphics API is dropped; the next start runs the Graphics API setting again"
+        );
     }
 }
 
-/// The build this game was made from; `None` for one made outside a release.
-pub fn build() -> Option<&'static str> {
-    option_env!("HORIZON_COMMIT").filter(|commit| !commit.is_empty())
+/// The first frame was shown: a run that tried the player's API again drops the hold.
+pub fn first_frame() {
+    if RETRYING.swap(false, Ordering::AcqRel)
+        && let Some(dir) = hold_dir()
+    {
+        api_hold::first_frame(&dir);
+        log::info!(
+            "Horizon renderer: the Graphics API setting works again, so the held graphics API is dropped"
+        );
+    }
 }
 
-/// What Video Settings says beside Graphics API while a hold is on ([`Graphics::watchdog_api`]).
+/// The player closed the game before its first frame: a run that tried the player's API again
+/// has learnt nothing, and the next start tries again.
+pub fn closed_early() {
+    if RETRYING.swap(false, Ordering::AcqRel)
+        && let Some(dir) = hold_dir()
+    {
+        api_hold::closed_early(&dir);
+    }
+}
+
+/// What Video Settings says beside Graphics API while one is held ([`Graphics::watchdog_api`]).
 pub fn api_held(g: &Graphics) -> &'static str {
-    match (g.watchdog_api, g.watchdog_retry.is_some()) {
+    match (g.watchdog_api, g.watchdog_stays) {
         (Some(GraphicsApi::Dx12), false) => {
             "The game runs on DirectX 12: a start crashed or hung in the graphics driver, or an older launcher or you set it earlier. The next game version tries Auto again. To keep DirectX 12, choose it here."
         }
@@ -344,89 +308,41 @@ impl Graphics {
         self.safe_start.as_deref() == Some(driver)
     }
 
-    /// The window's renderer runs on `driver`: a device-loss or watchdog-step-down hold on another
-    /// driver (an update, another GPU) is dropped, so HDR output and the configured `graphicsApi`
-    /// are tried again. True when it changed.
+    /// The window's renderer runs on `driver`: a device-loss hold on another driver (an update,
+    /// another GPU) is dropped, so HDR output is tried again. True when it changed.
     pub(crate) fn settle_safe_start(&mut self, driver: &str) -> bool {
-        let mut changed = false;
-        if self
+        let other = self
             .safe_start
             .as_deref()
-            .is_some_and(|held| held != driver)
-        {
+            .is_some_and(|held| held != driver);
+        if other {
             self.safe_start = None;
-            changed = true;
         }
-        if self.watchdog_api.is_some() {
-            match self.watchdog_driver.as_deref() {
-                None => {
-                    self.watchdog_driver = Some(driver.to_owned());
-                    changed = true;
-                }
-                Some(held) if held != driver => {
-                    self.drop_api_hold();
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        changed
+        other
     }
 
-    /// Drops the graphics API hold and what it remembers: the player chose an API, or the
-    /// graphics driver changed.
+    /// Takes the graphics API hold beside the settings in `dir` (`api_hold`), read only: the
+    /// held API runs ([`Graphics::effective_api`]) and `graphicsApi` stays the player's, also
+    /// where the launcher wrote the held API into it for game builds without the hold.
+    pub(crate) fn apply_hold(&mut self, dir: &std::path::Path) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        if let Some(hold) = api_hold::game_load(dir, to_hold(self.api)) {
+            self.api = from_hold(hold.over);
+            self.watchdog_api = Some(from_hold(hold.held));
+            self.watchdog_stays = hold.stays;
+        }
+    }
+
+    /// The player chose a Graphics API: the hold is gone, here and in its file.
     pub(crate) fn drop_api_hold(&mut self) {
-        self.watchdog_api = None;
-        self.watchdog_driver = None;
-        self.watchdog_build = None;
-        self.watchdog_retry = None;
-    }
-
-    /// A window's start on game build `build`, before it picks a GPU: says a graphics API hold
-    /// in the log, and lets it expire. A new hold is stamped with the build; the first start of
-    /// another build drops it, so the player's `graphicsApi` is tried again, and remembers that
-    /// (`watchdog_retry`). A hold set again on the build that tried stays through later builds,
-    /// so a driver that really crashes costs one more failed start, not one per game version.
-    /// The markers still catch each failed start. Without a build (`None`) nothing expires.
-    /// True when the settings changed.
-    pub fn settle_hold_build(&mut self, build: Option<&str>) -> bool {
-        let Some(held) = self.watchdog_api else {
-            return false;
-        };
-        let since = self.watchdog_build.clone();
-        let mut changed = false;
-        match (build, since.as_deref()) {
-            (Some(build), None) => {
-                // A try on an older build says nothing about this one.
-                if self.watchdog_retry.as_deref() != Some(build) {
-                    self.watchdog_retry = None;
-                }
-                self.watchdog_build = Some(build.to_owned());
-                changed = true;
-            }
-            (Some(build), Some(since)) if since != build && self.watchdog_retry.is_none() => {
-                log::warn!(
-                    "Horizon renderer: new game version, so the graphics API hold at {} is dropped and {} is tried again",
-                    held.name(),
-                    self.api.name()
-                );
-                self.drop_api_hold();
-                self.watchdog_retry = Some(build.to_owned());
-                return true;
-            }
-            _ => {}
+        if self.watchdog_api.take().is_some()
+            && let Some(dir) = hold_dir()
+        {
+            api_hold::forget(&dir);
         }
-        log::warn!(
-            "Horizon renderer: graphics API held at {} after a start that crashed or hung in the graphics driver (graphicsApi stays {}); {}",
-            held.name(),
-            self.api.name(),
-            if self.watchdog_retry.is_some() {
-                "trying again failed too, so it stays until the graphics driver changes or a Graphics API is chosen in Video Settings"
-            } else {
-                "the next game version tries again, and so does choosing a Graphics API in Video Settings"
-            }
-        );
-        changed
+        self.watchdog_stays = false;
     }
 }
 
@@ -566,302 +482,58 @@ mod tests {
         assert!(own.exit());
     }
 
+    /// The watchdog's marker is written while the search still runs, never under
+    /// `HORIZON_GRAPHICS_API` nor by a timeout that fires after the search ended.
     #[test]
-    fn watchdog_hang_steps_down_graphics_api_and_respects_manual_override() {
-        let dir = scratch("watchdog_step_down");
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:auto\n").unwrap();
-        assert_eq!(
-            take_watchdog_with_env(&dir, "windows", false),
-            Some(GraphicsApi::Dx12)
-        );
-        assert!(!dir.join(WATCHDOG_MARKER).exists());
-        let mut saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
-        assert_eq!(saved.api, GraphicsApi::Auto);
-        assert_eq!(saved.watchdog_api, Some(GraphicsApi::Dx12));
-        assert_eq!(saved.effective_api(), GraphicsApi::Dx12);
-
-        // Settling on the active driver keeps the hold; changing drivers drops it.
-        assert!(saved.settle_safe_start(NV));
-        assert_eq!(saved.watchdog_driver.as_deref(), Some(NV));
-        assert!(!saved.settle_safe_start(NV));
-        assert_eq!(saved.watchdog_api, Some(GraphicsApi::Dx12));
-        assert!(saved.settle_safe_start(NV_NEW));
-        assert_eq!(saved.watchdog_api, None);
-        assert_eq!(saved.watchdog_driver, None);
-        assert_eq!(saved.effective_api(), GraphicsApi::Auto);
-
-        // Second hang on dx12 steps down to opengl on Windows without mutating graphicsApi.
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:dx12\n").unwrap();
-        assert_eq!(
-            take_watchdog_with_env(&dir, "windows", false),
-            Some(GraphicsApi::OpenGl)
-        );
-        let saved2 = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
-        assert_eq!(saved2.api, GraphicsApi::Auto);
-        assert_eq!(saved2.watchdog_api, Some(GraphicsApi::OpenGl));
-
-        // Third hang on opengl has no further fallback.
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:opengl\n").unwrap();
-        assert_eq!(take_watchdog_with_env(&dir, "windows", false), None);
-
-        // Manual override in horizon-graphics.txt is preserved.
-        let manual = Graphics {
-            api: GraphicsApi::OpenGl,
-            ..Graphics::default()
-        };
-        manual.save(&dir);
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:vulkan\n").unwrap();
-        assert_eq!(take_watchdog_with_env(&dir, "windows", false), None);
-        let after_manual = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
-        assert_eq!(after_manual.api, GraphicsApi::OpenGl);
-        assert_eq!(after_manual.watchdog_api, None);
-
-        // Linux steps down from auto/vulkan to opengl without mutating graphicsApi.
-        let linux_g = Graphics::default();
-        linux_g.save(&dir);
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:auto\n").unwrap();
-        assert_eq!(
-            take_watchdog_with_env(&dir, "linux", false),
-            Some(GraphicsApi::OpenGl)
-        );
-        let after_linux = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
-        assert_eq!(after_linux.api, GraphicsApi::Auto);
-        assert_eq!(after_linux.watchdog_api, Some(GraphicsApi::OpenGl));
-
-        // HORIZON_GRAPHICS_API override skips both marking and stepping down the file setting.
+    fn the_watchdog_marker_is_written_for_a_search_still_running() {
+        let dir = scratch("watchdog_marker");
         arm_watchdog_dir(&dir);
-        let not_done = std::sync::atomic::AtomicBool::new(false);
-        mark_watchdog_hang_with_env(&not_done, GraphicsApi::Vulkan, true);
+        let running = AtomicBool::new(false);
+        mark_watchdog_hang_with_env(&running, GraphicsApi::Vulkan, true);
         assert!(!dir.join(WATCHDOG_MARKER).exists());
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:vulkan\n").unwrap();
-        assert_eq!(take_watchdog_with_env(&dir, "windows", true), None);
-        assert!(dir.join(WATCHDOG_MARKER).exists());
-        let _ = std::fs::remove_file(dir.join(WATCHDOG_MARKER));
-
-        // A new hold forgets the build of the one before it.
-        let stamped = Graphics {
-            watchdog_api: Some(GraphicsApi::Dx12),
-            watchdog_build: Some("a".into()),
-            ..Graphics::default()
-        };
-        stamped.save(&dir);
-        std::fs::write(dir.join(WATCHDOG_MARKER), "api:dx12\n").unwrap();
-        assert_eq!(
-            take_watchdog_with_env(&dir, "windows", false),
-            Some(GraphicsApi::OpenGl)
-        );
-        let restamped = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
-        assert_eq!(restamped.watchdog_build, None);
-
-        // Delayed timeout callback after search completed must not leave a stale marker.
-        let done = std::sync::atomic::AtomicBool::new(true);
+        let done = AtomicBool::new(true);
         mark_watchdog_hang_with_env(&done, GraphicsApi::Vulkan, false);
         assert!(!dir.join(WATCHDOG_MARKER).exists());
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn held(api: GraphicsApi) -> Graphics {
-        Graphics {
-            watchdog_api: Some(api),
-            ..Graphics::default()
-        }
-    }
-
-    /// The hold keeps `graphicsApi`, is said in Video Settings, and the first start of another
-    /// game build drops it once.
+    /// A settings load runs the held API and keeps the player's `graphicsApi`, also where the
+    /// launcher wrote the held API into it; what it saves never holds the hold.
     #[test]
-    fn a_hold_is_shown_and_expires_with_the_game_build() {
-        let mut g = held(GraphicsApi::Dx12);
-        assert!(api_held(&g).contains("The next game version tries Auto again"));
-        // Its first start stamps it; later starts of that build keep it.
-        assert!(g.settle_hold_build(Some("a")));
-        assert_eq!(g.watchdog_build.as_deref(), Some("a"));
-        assert!(!g.settle_hold_build(Some("a")));
-        assert_eq!(g.effective_api(), GraphicsApi::Dx12);
-        assert_eq!(g.api, GraphicsApi::Auto);
-        // A game made outside a release expires nothing.
-        assert!(!g.settle_hold_build(None));
-        assert_eq!(g.watchdog_api, Some(GraphicsApi::Dx12));
-        // Another build: the hold goes, the try is remembered, and it round-trips.
-        assert!(g.settle_hold_build(Some("b")));
-        assert_eq!(g.effective_api(), GraphicsApi::Auto);
-        assert_eq!(
-            (g.watchdog_build.as_deref(), g.watchdog_retry.as_deref()),
-            (None, Some("b"))
-        );
-        assert_eq!(Graphics::parse(&g.serialize()), g);
-        // No hold: nothing to do.
-        assert!(!g.settle_hold_build(Some("b")));
-        assert!(!Graphics::default().settle_hold_build(Some("a")));
-    }
-
-    /// A hold set again on the build that tried stays through later builds: one more failed
-    /// start, not one per game version. A try that worked is forgotten by a later build's hold.
-    #[test]
-    fn a_hold_after_a_failed_try_stays() {
-        let mut g = held(GraphicsApi::Dx12);
-        g.watchdog_retry = Some("b".into());
-        assert!(g.settle_hold_build(Some("b")));
-        assert_eq!(g.watchdog_retry.as_deref(), Some("b"));
-        assert!(api_held(&g).starts_with("Starts keep crashing"));
-        for later in ["c", "d"] {
-            assert!(!g.settle_hold_build(Some(later)));
-            assert_eq!(g.effective_api(), GraphicsApi::Dx12);
-        }
-        // Another driver, or the player's own choice, starts over.
-        assert!(g.settle_safe_start(NV));
-        assert!(g.settle_safe_start(NV_NEW));
-        assert_eq!(g, Graphics::default());
-
-        let mut worked = held(GraphicsApi::Dx12);
-        worked.watchdog_retry = Some("b".into());
-        assert!(worked.settle_hold_build(Some("j")));
-        assert_eq!(worked.watchdog_retry, None);
-        assert!(worked.settle_hold_build(Some("k")));
-        assert_eq!(worked.effective_api(), GraphicsApi::Auto);
-    }
-
-    /// The launcher's switch after a start crash (`graphicsApi` and `startCrashApi` naming the
-    /// same API) is read as a hold over Auto; the player's own DirectX 12 is left alone.
-    #[test]
-    fn the_launcher_s_switch_is_read_as_a_hold() {
-        let mut g = Graphics::parse("graphicsApi:dx12\nstartCrashApi:dx12\nwatchdogBuild:a\n");
-        assert_eq!(
-            (g.api, g.watchdog_api),
-            (GraphicsApi::Auto, Some(GraphicsApi::Dx12))
-        );
-        assert_eq!(g.watchdog_build, None);
-        assert!(g.settle_hold_build(Some("b")));
-        let saved = g.serialize();
-        assert!(saved.contains("graphicsApi:auto\n") && saved.contains("watchdogApi:dx12\n"));
-        assert!(!saved.contains("startCrashApi"));
-        assert_eq!(Graphics::parse(&saved), g);
-
-        let own = Graphics::parse("graphicsApi:dx12\n");
-        assert_eq!((own.api, own.watchdog_api), (GraphicsApi::Dx12, None));
-        // The player moved on from the launcher's switch in a build that knows no hold.
-        let moved = Graphics::parse("graphicsApi:vulkan\nstartCrashApi:dx12\n");
-        assert_eq!((moved.api, moved.watchdog_api), (GraphicsApi::Vulkan, None));
-    }
-
-    /// An older launcher's `graphicsApi:dx12` becomes Auto held at DirectX 12, once, on
-    /// Windows only; the other settings stay, and DirectX 12 chosen afterwards is kept.
-    #[test]
-    fn an_older_launcher_s_dx12_is_migrated_once_on_windows() {
-        let old = "graphicsApi:dx12\nsky:false\ntargetFps:75\n";
-        for os in ["linux", "macos"] {
-            let dir = scratch(&format!("migrate-{os}"));
-            let mut g = Graphics::parse(old);
-            assert!(!start_api_hold(&dir, &mut g, Some("a"), os));
-            assert_eq!(g, Graphics::parse(old));
-            assert!(!dir.join(DX12_MIGRATED).exists());
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        let dir = scratch("migrate-windows");
-        let mut g = Graphics::parse(old);
-        assert!(start_api_hold(&dir, &mut g, Some("a"), "windows"));
-        assert!(dir.join(DX12_MIGRATED).exists());
-        assert_eq!(g.api, GraphicsApi::Auto);
-        assert_eq!(g.effective_api(), GraphicsApi::Dx12);
-        assert_eq!(g.watchdog_build.as_deref(), Some("a"));
-        assert_eq!((g.sky, g.target_fps), (false, 75));
-        assert_eq!(Graphics::parse(&g.serialize()), g);
-        // The player keeps DirectX 12: no later start takes it again.
-        g.drop_api_hold();
-        g.api = GraphicsApi::Dx12;
-        let chosen = g.clone();
-        for build in ["a", "b"] {
-            assert!(!start_api_hold(&dir, &mut g, Some(build), "windows"));
-            assert_eq!(g, chosen);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Any other API is left alone, as is a hold already there; the folder is marked all the
-    /// same, so DirectX 12 chosen later is the player's.
-    #[test]
-    fn other_apis_and_holds_are_not_migrated() {
-        for (at, file) in [
-            "",
-            "graphicsApi:auto\n",
-            "graphicsApi:vulkan\n",
-            "graphicsApi:opengl\n",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let dir = scratch(&format!("migrate-other-{at}"));
-            let mut g = Graphics::parse(file);
-            assert!(!start_api_hold(&dir, &mut g, Some("a"), "windows"));
-            assert_eq!(g, Graphics::parse(file));
-            assert!(dir.join(DX12_MIGRATED).exists());
-            g.api = GraphicsApi::Dx12;
-            assert!(!start_api_hold(&dir, &mut g, Some("a"), "windows"));
+    fn a_settings_load_runs_the_held_api() {
+        let dir = scratch("hold_load");
+        std::fs::write(dir.join(FILE), "graphicsApi:dx12\nsky:false\n").unwrap();
+        std::fs::write(
+            dir.join(api_hold::FILE),
+            "held:dx12\nsource:crash\nover:auto\nwrote:dx12\nfailed:vulkan\nretry:failed\n",
+        )
+        .unwrap();
+        let g = Graphics::load(&dir);
+        if cfg!(target_os = "macos") {
             assert_eq!((g.api, g.watchdog_api), (GraphicsApi::Dx12, None));
-            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            assert_eq!(
+                (g.api, g.effective_api()),
+                (GraphicsApi::Auto, GraphicsApi::Dx12)
+            );
+            assert!(g.watchdog_stays && !g.sky);
+            assert!(api_held(&g).starts_with("Starts keep crashing"));
+            let saved = g.serialize();
+            assert!(saved.contains("graphicsApi:auto\n") && !saved.contains("watchdog"));
+            // The player's own DirectX 12, with no hold, stays what it is.
+            std::fs::remove_file(dir.join(api_hold::FILE)).unwrap();
+            let own = Graphics::load(&dir);
+            assert_eq!((own.api, own.watchdog_api), (GraphicsApi::Dx12, None));
         }
-        // The player's DirectX 12 with a watchdog hold under it keeps both.
-        let dir = scratch("migrate-held");
-        let mut g = Graphics::parse("graphicsApi:dx12\nwatchdogApi:opengl\n");
-        assert!(start_api_hold(&dir, &mut g, Some("a"), "windows"));
-        assert_eq!(
-            (g.api, g.watchdog_api),
-            (GraphicsApi::Dx12, Some(GraphicsApi::OpenGl))
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The start that tries the player's API again leaves a marker; found by the next start,
-    /// the try showed no frame, and the hold is back for good.
+    /// The hold's names for the APIs are the settings' own.
     #[test]
-    fn a_try_that_shows_no_frame_brings_the_hold_back() {
-        let dir = scratch("retry");
-        std::fs::write(dir.join(DX12_MIGRATED), "").unwrap();
-        let mut g = held(GraphicsApi::Dx12);
-        assert!(start_api_hold(&dir, &mut g, Some("a"), "windows"));
-        assert!(!dir.join(RETRY_MARKER).exists());
-        assert!(start_api_hold(&dir, &mut g, Some("b"), "windows"));
-        assert_eq!(g.effective_api(), GraphicsApi::Auto);
-        assert_eq!(
-            std::fs::read_to_string(dir.join(RETRY_MARKER)).unwrap(),
-            "api:dx12\n"
-        );
-        // No frame: the hold is back, and later builds keep it.
-        assert!(start_api_hold(&dir, &mut g, Some("b"), "windows"));
-        assert!(!dir.join(RETRY_MARKER).exists());
-        assert_eq!(g.effective_api(), GraphicsApi::Dx12);
-        assert_eq!(g.api, GraphicsApi::Auto);
-        assert!(!start_api_hold(&dir, &mut g, Some("c"), "windows"));
-        assert_eq!(g.effective_api(), GraphicsApi::Dx12);
-        assert!(!dir.join(RETRY_MARKER).exists());
-
-        // The player chose an API after the failed try: a marker left over holds nothing.
-        let mut chosen = Graphics {
-            api: GraphicsApi::Vulkan,
-            ..Graphics::default()
-        };
-        std::fs::write(dir.join(RETRY_MARKER), "api:dx12\n").unwrap();
-        assert!(!start_api_hold(&dir, &mut chosen, Some("b"), "windows"));
-        assert_eq!(chosen.effective_api(), GraphicsApi::Vulkan);
-        assert!(!dir.join(RETRY_MARKER).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A try that shows its first frame removes its marker, and the player's API stays.
-    #[test]
-    fn a_try_that_shows_a_frame_keeps_the_player_s_api() {
-        let dir = scratch("retry-ok");
-        std::fs::write(dir.join(DX12_MIGRATED), "").unwrap();
-        let mut g = held(GraphicsApi::Dx12);
-        g.watchdog_build = Some("a".into());
-        assert!(start_api_hold(&dir, &mut g, Some("b"), "windows"));
-        assert!(dir.join(RETRY_MARKER).exists());
-        clear_retry(&dir.join("options.txt"));
-        assert!(!dir.join(RETRY_MARKER).exists());
-        assert!(!start_api_hold(&dir, &mut g, Some("b"), "windows"));
-        assert_eq!(g.effective_api(), GraphicsApi::Auto);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn the_hold_names_apis_as_the_settings_do() {
+        for api in GraphicsApi::ALL {
+            assert_eq!(from_hold(to_hold(api)), api);
+            assert_eq!(to_hold(api).name(), api.name());
+        }
     }
 }

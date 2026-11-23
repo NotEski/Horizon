@@ -318,6 +318,20 @@ pub(super) async fn open_device(
         &active_api,
     )
     .await;
+    // A run that holds a graphics API names the hardware's drivers once, still under the
+    // watchdog: the hold goes when they change (`safe_start::settle_drivers`).
+    if let Ok(opened) = &opened
+        && !offscreen
+        && super::safe_start::names_drivers()
+    {
+        let adapters = opened
+            .instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .await;
+        super::safe_start::settle_drivers(&hardware_drivers(
+            adapters.iter().map(|adapter| adapter.get_info()),
+        ));
+    }
     searched.store(true, std::sync::atomic::Ordering::Release);
     if opened.is_ok() {
         super::safe_start::clear_watchdog_hang();
@@ -325,8 +339,20 @@ pub(super) async fn open_device(
     drop(disarm);
     opened
 }
+/// The graphics drivers of the hardware adapters among `adapters` (no software adapter: WARP
+/// and llvmpipe stay when a GPU's driver changes), in one line whatever their order.
+fn hardware_drivers(adapters: impl Iterator<Item = wgpu::AdapterInfo>) -> String {
+    let mut drivers: Vec<String> = adapters
+        .filter(|info| !is_software(info.device_type))
+        .map(|info| super::output::driver_fingerprint(&info, ""))
+        .collect();
+    drivers.sort();
+    drivers.dedup();
+    drivers.join(" | ")
+}
 /// `open_device`'s tries in turn, each a set of backends and whether a software adapter
-/// (WARP, llvmpipe) is allowed.
+/// (WARP, llvmpipe) is allowed. Backends that already failed during the recovery a graphics
+/// API hold stands for are left out (`safe_start::skipped`).
 async fn open_device_search(
     window: Arc<Window>,
     offscreen: bool,
@@ -342,6 +368,14 @@ async fn open_device_search(
         horizon_system::machine_arch(),
         wgpu_backend,
     );
+    let tries: Vec<_> = tries
+        .into_iter()
+        .map(|(mut order, allow_cpu)| {
+            order.retain(|backends| !super::safe_start::skipped(*backends));
+            (order, allow_cpu)
+        })
+        .filter(|(order, _)| !order.is_empty())
+        .collect();
     let mut first = None;
     for (order, allow_cpu) in tries {
         match open_device_with(&window, offscreen, &order, needs, allow_cpu, active_api).await {
