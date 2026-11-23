@@ -8,6 +8,8 @@ on the same column. Every mob type is tried on surfaces, caves, water, lava,
 the nether and the end, dangerous blocks, light levels, thunder, difficulty,
 biomes, slime chunks, nearby players and several spawn reasons; each case
 also prints the next draw of its random, pinning the number of draws.
+The phantom_block cases compare the block test of PhantomSpawner.tick
+(isValidEmptySpawnBlock for the phantom) over one block per clause.
 """
 import argparse
 import json
@@ -176,6 +178,28 @@ def obstruction_cases(types):
     return cases
 
 
+# Blocks the phantom spawner's chosen position can land in: one or more per
+# clause of `NaturalSpawner.isValidEmptySpawnBlock` (full collision shape,
+# signal source, fluid, #prevent_mob_spawning_inside, dangerous for the type).
+PHANTOM_BLOCKS = [
+    'minecraft:air', 'minecraft:cave_air', 'minecraft:void_air', 'minecraft:snow[layers=1]',
+    'minecraft:snow[layers=7]', 'minecraft:snow[layers=8]', 'minecraft:short_grass', 'minecraft:tall_grass[half=lower]',
+    'minecraft:torch', 'minecraft:wall_torch[facing=north]', 'minecraft:oak_slab[type=bottom]',
+    'minecraft:oak_slab[type=bottom,waterlogged=true]', 'minecraft:white_carpet', 'minecraft:cobweb', 'minecraft:vine',
+    'minecraft:oak_fence', 'minecraft:glass_pane', 'minecraft:oak_leaves', 'minecraft:stone', 'minecraft:glass',
+    'minecraft:redstone_torch', 'minecraft:lever', 'minecraft:stone_pressure_plate', 'minecraft:water', 'minecraft:lava',
+    'minecraft:seagrass', 'minecraft:rail', 'minecraft:fire', 'minecraft:soul_fire', 'minecraft:campfire[lit=true]',
+    'minecraft:campfire[lit=false]', 'minecraft:wither_rose', 'minecraft:sweet_berry_bush', 'minecraft:cactus',
+    'minecraft:powder_snow', 'minecraft:magma_block', 'minecraft:lantern',
+]
+
+
+def phantom_block_cases():
+    """`PhantomSpawner.tick`'s check of the block a phantom group spawns in."""
+    return [f'phantom/block/{k} type=minecraft:phantom mode=phantom_block y=120 at0={block}'
+            for k, block in enumerate(PHANTOM_BLOCKS)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', action='store_true')
@@ -198,6 +222,7 @@ def main():
     cases = corpus(types)
     if not args.no_obstruction:
         cases += obstruction_cases(types)
+    cases += phantom_block_cases()
     inputs.write_text(''.join(line + '\n' for line in cases), encoding='utf-8')
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
@@ -229,7 +254,7 @@ def main():
         'types': len(types), 'scenarios': sorted(SCENARIOS), 'sources_sha256': tested,
         'scope': 'SpawnPlacements.isSpawnPositionOk (placement types, isValidSpawn, isValidEmptySpawnBlock with per-type '
                  'dangerous blocks) and checkSpawnRules (every registered predicate, peaceful, spawn reasons) with the '
-                 'random draw count.'})
+                 'random draw count; PhantomSpawner.tick\'s spawn block test.'})
     print(f'{len(cases):,} spawn rule cases over {len(types)} entity types match vanilla')
 
 

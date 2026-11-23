@@ -233,6 +233,11 @@ pub fn is_valid_empty_spawn<L: SpawnLevel>(s: Species, l: &L, x: i32, y: i32, z:
         && f.fluid == Fluid::None
         && !l.block_tag("minecraft:prevent_mob_spawning_inside", block)
 }
+/// `PhantomSpawner.tick`'s test of the block a group of phantoms would spawn in:
+/// `NaturalSpawner.isValidEmptySpawnBlock(level, pos, state, fluid, PHANTOM)`.
+pub fn phantom_spawn_block_ok<L: SpawnLevel>(l: &L, x: i32, y: i32, z: i32) -> bool {
+    is_valid_empty_spawn(Species::Phantom, l, x, y, z)
+}
 /// `SpawnPlacements.isSpawnPositionOk` for the entity type `entity`, of species `s`.
 pub fn is_spawn_position_ok<L: SpawnLevel>(
     entity: &str,

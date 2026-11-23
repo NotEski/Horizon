@@ -201,7 +201,12 @@ public final class VanillaSpawnRulesOracle {
                     EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(c.get("type")));
                     EntitySpawnReason reason = EntitySpawnReason.valueOf(c.getOrDefault("reason", "natural").toUpperCase(Locale.ROOT));
                     BlockPos pos = new BlockPos(level.x0, y, level.z0);
-                    if (c.getOrDefault("mode", "").equals("obstruction")) {
+                    if (c.getOrDefault("mode", "").equals("phantom_block")) {
+                        // PhantomSpawner.tick's test of the chosen spawn position.
+                        boolean ok = net.minecraft.world.level.NaturalSpawner.isValidEmptySpawnBlock(
+                            level, pos, level.getBlockState(pos), level.getFluidState(pos), type);
+                        w.println(c.get("name") + " " + ok);
+                    } else if (c.getOrDefault("mode", "").equals("obstruction")) {
                         level.unobstructed = !c.getOrDefault("unobstructed", "1").equals("0");
                         var entity = type.create(level, EntitySpawnReason.LOAD);
                         if (entity != null) entity.setPosRaw(level.x0 + 0.5, y, level.z0 + 0.5);

@@ -305,6 +305,11 @@ pub fn main() -> horizon_client::Result<()> {
             unobstructed: !get("unobstructed", "1").eq("0"),
             structure_spawns: StructureSpawns::default(),
         };
+        if c.get("mode") == Some(&"phantom_block") {
+            let ok = spawn_rules::phantom_spawn_block_ok(&level, x0, y, z0);
+            let _ = writeln!(out, "{name} {ok}");
+            continue;
+        }
         if c.get("mode") == Some(&"obstruction") {
             let s = kind.species;
             let bounds = spawn_aabb(
