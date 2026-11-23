@@ -287,11 +287,14 @@ const SERVER: &str = "<server>";
 
 /// The game's log lines that print the address the player typed (a host name the scrubber's
 /// patterns don't know), as the text before it and after it: the address in between goes.
-const ADDRESS_LINES: [(&str, &str); 4] = [
+const ADDRESS_LINES: [(&str, &str); 5] = [
     ("Connecting to ", ", "),
     ("Joining ", " as a "),
     ("reconnecting to ", " in "),
     ("Unknown host ", ": "),
+    // The refusal of an address that does not parse (a bad port), to the end of the line. The
+    // game logs `<server>` there itself; older games logged what was typed.
+    ("Invalid server address: ", ""),
 ];
 
 /// `text` with the server addresses of [`ADDRESS_LINES`] replaced; the lines stay.
@@ -303,9 +306,13 @@ fn hide_server_addresses(text: &str) -> String {
             let start = from + at + before.len();
             // The address ends where the text after it starts, else with the line.
             let line_end = out[start..].find('\n').map_or(out.len(), |i| start + i);
-            let end = out[start..line_end]
-                .find(after)
-                .map_or(line_end, |i| start + i);
+            let end = if after.is_empty() {
+                line_end
+            } else {
+                out[start..line_end]
+                    .find(after)
+                    .map_or(line_end, |i| start + i)
+            };
             out.replace_range(start..end, SERVER);
             from = start + SERVER.len();
         }
@@ -531,7 +538,8 @@ mod tests {
             [10:00:02] [Render thread/INFO]: Horizon: could not join server: Unknown host my-private-smp.example.com: failed to lookup\n\
             [10:00:03] [Render thread/INFO]: Horizon: reconnecting to my-private-smp.example.com in 5 s\n\
             [10:00:04] [Render thread/INFO]: [CHAT] <Ana> my-private-smp.example.com\n\
-            [10:00:05] [Render thread/INFO]: Reloading resource packs\n";
+            [10:00:05] [Render thread/INFO]: Horizon: disconnected: Invalid server address: my-private-smp.example.com:99999\n\
+            [10:00:06] [Render thread/INFO]: Reloading resource packs\n";
         let kept = report_log(log, &Scrubber::bare());
         assert!(!kept.contains("example.com"), "{kept}");
         assert!(!kept.contains("CHAT"), "{kept}");
@@ -540,6 +548,7 @@ mod tests {
             "Joining <server> as a 1.20.4 server",
             "could not join server: Unknown host <server>: failed to lookup",
             "reconnecting to <server> in 5 s",
+            "disconnected: Invalid server address: <server>",
             "Reloading resource packs",
         ] {
             assert!(kept.contains(line), "{line} missing from {kept}");
