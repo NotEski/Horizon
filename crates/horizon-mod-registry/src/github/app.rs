@@ -324,7 +324,7 @@ mod tests {
         let cut: String = pem
             .lines()
             .take(6)
-            .chain(pem.lines().last())
+            .chain(pem.lines().next_back())
             .collect::<Vec<_>>()
             .join("\n");
         let broken: [&str; 5] = [
@@ -335,7 +335,9 @@ mod tests {
             &pem.replace(body_line, "!!!!"),
         ];
         for broken in broken {
-            let error = private_key(broken).err().expect("refused");
+            let Err(error) = private_key(broken) else {
+                panic!("refused")
+            };
             assert!(!error.contains(body_line), "{error}");
         }
     }

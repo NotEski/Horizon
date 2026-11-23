@@ -255,18 +255,19 @@ impl GitHub {
                 Payload::Json(body) => request.send_json(body),
                 Payload::Bytes(bytes) => request.send_bytes(bytes),
             }
+            .map_err(failure)
         };
         match &self.bot {
-            Bot::Token(token) => attempt(token).map_err(failure),
+            Bot::Token(token) => attempt(token),
             Bot::App(app) => {
                 let token = app.token(&self.agent, &self.at.api, self.call_timeout)?;
                 match attempt(&token) {
-                    Err(ureq::Error::Status(401, _)) => {
+                    Err(e) if e.status == 401 => {
                         app.forget(&token);
                         let token = app.token(&self.agent, &self.at.api, self.call_timeout)?;
-                        attempt(&token).map_err(failure)
+                        attempt(&token)
                     }
-                    other => other.map_err(failure),
+                    other => other,
                 }
             }
         }

@@ -253,7 +253,7 @@ fn the_app_is_all_three_variables_or_none() {
     let good = dir.join("key.pem");
     std::fs::write(&good, KEY).unwrap();
     // The key's first lines and its end: base64 that reads, DER that doesn't.
-    let cut: Vec<&str> = KEY.lines().take(6).chain(KEY.lines().last()).collect();
+    let cut: Vec<&str> = KEY.lines().take(6).chain(KEY.lines().next_back()).collect();
     let bad = dir.join("bad.pem");
     std::fs::write(&bad, cut.join("\n")).unwrap();
     let vars = |set: &[(&str, &str)]| {
@@ -305,7 +305,10 @@ fn the_app_is_all_three_variables_or_none() {
     ];
     let messages: Vec<String> = refused
         .into_iter()
-        .map(|r| r.err().expect("refused"))
+        .map(|r| match r {
+            Err(message) => message,
+            Ok(_) => panic!("refused"),
+        })
         .collect();
     assert!(
         messages[0].contains("REGISTRY_APP_INSTALLATION_ID and REGISTRY_APP_KEY_FILE not set"),
