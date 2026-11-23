@@ -1,6 +1,6 @@
 use super::*;
 
-/// `Villager.readAdditionalSaveData`: a tag with `VillagerData` or
+/// `Villager.readAdditionalSaveData`: a tag with a `VillagerData` compound or
 /// `VillagerDataFinalized: 1b` finalizes; one with neither stays false.
 #[test]
 fn a_villagers_finalized_flag_follows_its_save() {
@@ -34,4 +34,8 @@ fn a_villagers_finalized_flag_follows_its_save() {
     let mut with_data = base();
     with_data.push(("VillagerData", Tag::compound([("level", Tag::Int(1))])));
     assert_eq!(flag_of(with_data), Some(1));
+    // `input.read("VillagerData", VillagerData.CODEC)` is empty for a tag that is no compound.
+    let mut with_number = base();
+    with_number.push(("VillagerData", Tag::Int(0)));
+    assert_eq!(flag_of(with_number), Some(0));
 }
