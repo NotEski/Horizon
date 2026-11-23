@@ -947,13 +947,24 @@ impl Launcher {
         // long saves folder is done off the UI thread; the rows show their pictures when it ends.
         if glass {
             let folders: Vec<PathBuf> = worlds.iter().map(|(_, path)| path.clone()).collect();
-            let task = cx
-                .background_executor()
-                .spawn(async move { worlds_page::icons(folders.iter().map(PathBuf::as_path)) });
+            let task = cx.background_executor().spawn(async move {
+                let icons = worlds_page::icons(folders.iter().map(PathBuf::as_path));
+                (folders, icons)
+            });
             cx.spawn(async move |this, cx| {
-                let icons = task.await;
+                let (folders, icons) = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(create) = &mut this.servers.create {
+                    // A dialog opened again meanwhile takes these pictures only when it lists
+                    // the same worlds, whose pictures they are.
+                    let Some(create) = &mut this.servers.create else {
+                        return;
+                    };
+                    if create
+                        .worlds
+                        .iter()
+                        .map(|(_, path)| path)
+                        .eq(folders.iter())
+                    {
                         create.icons = icons;
                         cx.notify();
                     }
