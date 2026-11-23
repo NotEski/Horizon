@@ -638,7 +638,6 @@ mod loader_tests {
     }
     #[test]
     fn composite_children_share_one_budget_per_resolve() {
-        use crate::resolve::MAX_COMPOSITE_WORK;
         // `levels` files of 6 children, each naming the next file: 6 + 36 + ... children,
         // each costing itself plus its one inherited slot.
         let fan_out = |levels: usize| {
@@ -661,10 +660,10 @@ mod loader_tests {
                 .collect();
             library(&models, &[]).resolve("t:m0")
         };
-        // 4 levels: 1 554 children at about 30 000 units; 6 levels would be 55 986 children.
+        // 4 levels: 1 554 children of about 230 bytes each; 6 levels would be 55 986 children.
         assert_eq!(children(&fan_out(4).unwrap()), 6 + 36 + 216 + 1296);
         assert!(fan_out(6).is_err());
-        // One file is enough when every child carries many slots...
+        // One file is enough when every child copies many slots...
         let wide = |slots: usize| {
             let textures: Vec<String> =
                 (0..slots).map(|i| format!(r#""s{i}":"block/a""#)).collect();
@@ -676,8 +675,8 @@ mod loader_tests {
             );
             library(&[("t:wide", &json)], &[]).resolve("t:wide")
         };
-        assert_eq!(children(&wide(500).unwrap()), 64);
-        assert!(wide(MAX_COMPOSITE_WORK / 64).is_err());
+        assert_eq!(children(&wide(10).unwrap()), 64);
+        assert!(wide(1000).is_err());
         // ...or a parent whose `visibility` every child copies into the objects it hides.
         let hiding = |entries: usize| {
             let hidden: Vec<String> = (0..entries).map(|i| format!(r#""o{i}":false"#)).collect();
@@ -695,7 +694,20 @@ mod loader_tests {
             library(&[("t:o", &obj), ("t:c", &json)], &[]).resolve("t:c")
         };
         assert_eq!(children(&hiding(100).unwrap()), 64);
-        assert!(hiding(MAX_COMPOSITE_WORK / 64).is_err());
+        assert!(hiding(2000).is_err());
+        // ...or a few slots of long names: bytes count, not entries. Each child copies the
+        // inherited 100 KiB sprite twice (its slot, then its material).
+        let long = |count: usize| {
+            let sprite = format!("block/{}", "a".repeat(100 << 10));
+            let children: Vec<String> = (0..count).map(|c| format!(r#""c{c}":{{}}"#)).collect();
+            let json = format!(
+                r#"{{"loader":"neoforge:composite","textures":{{"all":"{sprite}"}},"children":{{{}}}}}"#,
+                children.join(",")
+            );
+            library(&[("t:long", &json)], &[]).resolve("t:long")
+        };
+        assert_eq!(children(&long(2).unwrap()), 2);
+        assert!(long(8).is_err());
     }
 
     const OBJ: &str = "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nv 0 1 0\n\

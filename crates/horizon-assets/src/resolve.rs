@@ -15,12 +15,46 @@ pub const MISSING_MODEL: &str = "minecraft:builtin/missing";
 pub const GENERATED_MODEL: &str = "minecraft:builtin/generated";
 /// Composite children nest through parents that may name the composite again.
 const MAX_LOADER_DEPTH: u8 = 8;
-/// What one top-level resolve may spend on composite children. Each child costs what it walks and
-/// keeps a copy of: one, plus the models of its parent chain, its texture slots, the `visibility`
-/// entries along the chain and the bytes of its label (`parent#child`). Depth alone lets a few
-/// files that each name the next one many times fan out exponentially. Real composites have a
-/// handful of children at a few dozen units each; a model that is not a composite spends nothing.
-pub(crate) const MAX_COMPOSITE_WORK: usize = 1 << 16;
+/// What one top-level resolve may copy, in bytes: every model of every parent chain it walks,
+/// composite children included, is charged its name, texture slots and `visibility` names before
+/// they are copied, and every resolved material its slot and sprite name, [`ENTRY_COST`] each
+/// besides their text. Depth alone lets a few files that each name the next one many times fan
+/// out exponentially, and an alias copies the sprite it names. A vanilla block model's resolve
+/// copies about 2 KB; this leaves room for a composite of hundreds of such children.
+pub(crate) const MAX_RESOLVE_WORK: usize = 1 << 20;
+/// About what a `String` and its map node take besides their text.
+const ENTRY_COST: usize = 32;
+fn charge(work: &mut usize, cost: usize) -> Result<()> {
+    *work = work.saturating_add(cost);
+    if *work > MAX_RESOLVE_WORK {
+        return Err(error("model resolves too much texture and composite data"));
+    }
+    Ok(())
+}
+fn slot_cost(name: &str, slot: &TextureSlot) -> usize {
+    ENTRY_COST
+        + name.len()
+        + match slot {
+            TextureSlot::Reference(target) => target.len(),
+            TextureSlot::Material(material) => material.sprite.len(),
+        }
+}
+fn slots_cost(slots: &BTreeMap<String, TextureSlot>) -> usize {
+    slots.iter().map(|(k, v)| slot_cost(k, v)).sum()
+}
+/// What resolving through `model` copies of it: its name, slots and `visibility` names.
+fn model_cost(name: &str, model: &CuboidModel) -> usize {
+    let names =
+        |map: &BTreeMap<String, bool>| -> usize { map.keys().map(|k| ENTRY_COST + k.len()).sum() };
+    ENTRY_COST
+        + name.len()
+        + slots_cost(&model.textures)
+        + names(&model.visibility)
+        + match &model.loader {
+            Some(Loader::Composite { visibility, .. }) => names(visibility),
+            _ => 0,
+        }
+}
 
 /// Reads asset files that models point at (`namespace:path` is `assets/namespace/path`).
 pub trait AssetReader: Send + Sync {
@@ -256,8 +290,8 @@ impl ModelLibrary {
     }
     /// `chain` and `names` start with models that are not in the library (a
     /// composite child); `next` is the parent to follow. `fallback` slots lose
-    /// to any slot the chain defines. `work` is what composite children have spent so far in
-    /// this top-level resolve ([`MAX_COMPOSITE_WORK`]).
+    /// to any slot the chain defines. `work` is what this top-level resolve has copied so far
+    /// ([`MAX_RESOLVE_WORK`]).
     fn resolve_chain(
         &self,
         mut chain: Vec<Arc<CuboidModel>>,
@@ -271,12 +305,23 @@ impl ModelLibrary {
         if depth > MAX_LOADER_DEPTH {
             return Err(error("composite models nest too deeply"));
         }
+        // The inherited and child slots, and the models handed in, are copied below too.
+        let given: usize = chain
+            .iter()
+            .zip(&names)
+            .map(|(m, n)| model_cost(n, m))
+            .sum();
+        charge(
+            work,
+            given + slots_cost(fallback) + child.map_or(0, slots_cost),
+        )?;
         let mut visited = BTreeSet::new();
         while let Some(name) = next.take() {
             if !visited.insert(name.clone()) {
                 return Err(error("cyclic model parent"));
             }
             let model = self.models.get(&name).unwrap_or(&self.missing);
+            charge(work, model_cost(&name, model))?;
             chain.push(Arc::clone(model));
             names.push(name);
             next = model.parent.clone();
@@ -317,27 +362,12 @@ impl ModelLibrary {
         if let Some(child) = child {
             slots.extend(child.iter().map(|(k, v)| (k.clone(), v)));
         }
-        if depth > 0 {
-            let visibility: usize = chain
-                .iter()
-                .map(|m| {
-                    m.visibility.len()
-                        + match &m.loader {
-                            Some(Loader::Composite { visibility, .. }) => visibility.len(),
-                            _ => 0,
-                        }
-                })
-                .sum();
-            *work += 1 + chain.len() + slots.len() + visibility + names[0].len();
-            if *work > MAX_COMPOSITE_WORK {
-                return Err(error("composite model resolves too many children"));
-            }
-        }
         let loader = match chain.iter().find_map(|m| m.loader.as_ref()) {
             Some(Loader::Composite {
                 children,
                 visibility,
             }) => {
+                charge(work, slots.iter().map(|(k, v)| slot_cost(k, v)).sum())?;
                 let inherited: BTreeMap<String, TextureSlot> = slots
                     .iter()
                     .map(|(k, v)| (k.clone(), (*v).clone()))
@@ -431,6 +461,7 @@ impl ModelLibrary {
             match material {
                 Some(material) => {
                     for name in path {
+                        charge(work, ENTRY_COST + name.len() + material.sprite.len())?;
                         textures.insert(name.to_owned(), material.clone());
                     }
                 }
@@ -788,6 +819,20 @@ mod tests {
             ("minecraft:item/x".to_owned(), model("{}")),
         ]);
         assert!(base.overlaid(twins).is_err());
+    }
+    #[test]
+    fn aliases_that_copy_a_long_sprite_past_the_budget_are_an_error() {
+        // Every alias of `all` holds its own copy of the 64 KiB sprite once resolved.
+        let model = |aliases: usize| {
+            let mut textures = vec![format!(r#""all":"block/{}""#, "a".repeat(64 << 10))];
+            textures.extend((0..aliases).map(|i| format!(r##""a{i}":"#all""##)));
+            format!(r#"{{"textures":{{{}}}}}"#, textures.join(","))
+        };
+        let few = model(4);
+        let many = model(32);
+        let library = library(&[("block/few", &few), ("block/many", &many)]);
+        assert_eq!(library.resolve("block/few").unwrap().textures.len(), 5);
+        assert!(library.resolve("block/many").is_err());
     }
     #[test]
     fn absent_parents_fall_back_but_cycles_invalidate_descendants() {
