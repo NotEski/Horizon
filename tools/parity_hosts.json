@@ -93,7 +93,6 @@
   "command_parse": "#18133: SNBT error text and empty-suggestion ranges differ from Brigadier",
   "crafter": "#18133: crafted tools keep damage:0/max_damage; hopper minecart slot0 record missing",
   "datafix": "#18133: runner's .local resolves into shared-local, so every shard refuses its default root",
-  "dedicated_server": "#18133: extra config custom_payload horizon:payloads and one extra recipe_book_add entry",
   "dispenser": "#18133: container-entity slot0 and sapling-growth `set` records missing",
   "dragon_render": "#18133: dragon tests exit 101; Rust log not in the artifact",
   "fishing_rng": "#18133: test fixture leaves 5 hooks extracted (UnbalancedPass)",
