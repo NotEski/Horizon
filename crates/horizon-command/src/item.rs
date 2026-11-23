@@ -493,6 +493,11 @@ pub fn decode_component(id: &str, t: &Tag, reg: &Registries) -> Result<(), Strin
             },
             _ => Ok(()),
         },
+        // DataComponents.FIREWORKS / FIREWORK_EXPLOSION.
+        "minecraft:fireworks" => fireworks_component(t),
+        "minecraft:firework_explosion" => firework_explosion_component(t),
+        // ItemPredicateArgument.PSEUDO_COMPONENTS: count uses MinMaxBounds.Ints.CODEC.
+        "minecraft:count" => int_bounds(t),
         _ => Ok(()),
     }
 }
@@ -640,22 +645,516 @@ fn enchantment_map(t: &Tag, reg: &Registries) -> Result<(), String> {
     }
 }
 
-/// MinMaxBounds.Ints.CODEC.
+/// `MinMaxBounds.Ints.CODEC`: exact int or `{min?, max?}` with `min <= max`.
 fn int_bounds(t: &Tag) -> Result<(), String> {
     match t {
-        Tag::Compound(_) => Ok(()),
+        Tag::Compound(c) => {
+            let min = match c.get(&"min".into()) {
+                Some(v) => Some(int_of(v).ok_or("Not a number")?),
+                None => None,
+            };
+            let max = match c.get(&"max".into()) {
+                Some(v) => Some(int_of(v).ok_or("Not a number")?),
+                None => None,
+            };
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return Err(format!("Bounds cannot be swapped: min {min} > max {max}"));
+            }
+            Ok(())
+        }
         _ if is_number(t) => Ok(()),
         _ => Err(either(not_map(t), "Not a number".into())),
     }
 }
-/// DataComponentPredicate type codecs.
+
+/// `MinMaxBounds.Doubles.CODEC`: exact double or `{min?, max?}` with `min <= max`.
+fn double_bounds(t: &Tag) -> Result<(), String> {
+    let double_of = |v: &Tag| -> Option<f64> {
+        Some(match v {
+            Tag::Byte(n) => f64::from(*n),
+            Tag::Short(n) => f64::from(*n),
+            Tag::Int(n) => f64::from(*n),
+            Tag::Long(n) => *n as f64,
+            Tag::Float(bits) => f64::from(f32::from_bits(*bits)),
+            Tag::Double(bits) => f64::from_bits(*bits),
+            _ => return None,
+        })
+    };
+    match t {
+        Tag::Compound(c) => {
+            let min = match c.get(&"min".into()) {
+                Some(v) => Some(double_of(v).ok_or("Not a number")?),
+                None => None,
+            };
+            let max = match c.get(&"max".into()) {
+                Some(v) => Some(double_of(v).ok_or("Not a number")?),
+                None => None,
+            };
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return Err(format!("Bounds cannot be swapped: min {min} > max {max}"));
+            }
+            Ok(())
+        }
+        _ if double_of(t).is_some() => Ok(()),
+        _ => Err(either(not_map(t), "Not a number".into())),
+    }
+}
+
+fn bool_value(t: &Tag) -> Result<(), String> {
+    horizon_items::item_data::component_bool(t)
+        .map(|_| ())
+        .ok_or_else(|| "Not a number".into())
+}
+
+fn string_value(t: &Tag) -> Result<(), String> {
+    if matches!(t, Tag::String(_)) {
+        Ok(())
+    } else {
+        Err("Not a string".into())
+    }
+}
+
+fn list_elements<'a>(t: &'a Tag, elem_name: &str) -> Result<&'a [Tag], String> {
+    match t {
+        Tag::List(items) => Ok(items.as_slice()),
+        Tag::ByteArray(items) if items.is_empty() => Ok(&[]),
+        Tag::IntArray(items) if items.is_empty() => Ok(&[]),
+        Tag::LongArray(items) if items.is_empty() => Ok(&[]),
+        Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => Err(elem_name.into()),
+        _ => Err("Not a list".into()),
+    }
+}
+
+/// `HolderSetCodec`: `"#tag"`, `"id"`, or `["id", ...]`.
+fn holder_set(t: &Tag, registry: &str, reg: &Registries) -> Result<(), String> {
+    let check_id = |raw: &str| -> Result<(), String> {
+        let id =
+            parse_identifier(raw).ok_or_else(|| format!("Not a valid resource location: {raw}"))?;
+        let known = reg.ids(registry);
+        if !known.is_empty() && !known.iter().any(|k| k == &id) {
+            return Err(format!(
+                "Failed to get element {id} from registry {registry}"
+            ));
+        }
+        Ok(())
+    };
+    match t {
+        Tag::String(value) => {
+            let text = String::from_utf16(&value.0)
+                .map_err(|_| "Not a valid resource location".to_owned())?;
+            if let Some(tag_raw) = text.strip_prefix('#') {
+                let tag = parse_identifier(tag_raw)
+                    .ok_or_else(|| format!("Not a valid resource location: {tag_raw}"))?;
+                let tags = reg.tags(registry);
+                if !tags.is_empty() && !tags.iter().any(|k| k == &tag) {
+                    return Err(format!("Unknown tag #{tag} in registry {registry}"));
+                }
+                Ok(())
+            } else {
+                check_id(&text)
+            }
+        }
+        Tag::List(items) => {
+            for item in items {
+                let Tag::String(value) = item else {
+                    return Err("Not a string".into());
+                };
+                let text = String::from_utf16(&value.0)
+                    .map_err(|_| "Not a valid resource location".to_owned())?;
+                check_id(&text)?;
+            }
+            Ok(())
+        }
+        Tag::ByteArray(v) if v.is_empty() => Ok(()),
+        Tag::IntArray(v) if v.is_empty() => Ok(()),
+        Tag::LongArray(v) if v.is_empty() => Ok(()),
+        _ => Err(format!("Not a string or list: {}", snbt(t))),
+    }
+}
+
+/// `CollectionPredicate.codec(elementCodec)`: `{contains?, count?, size?}`.
+fn collection_predicate(
+    t: &Tag,
+    elem_check: &dyn Fn(&Tag) -> Result<(), String>,
+) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(contains) = c.get(&"contains".into()) {
+        for elem in list_elements(contains, "Invalid collection predicate entry")? {
+            elem_check(elem)?;
+        }
+    }
+    if let Some(counts) = c.get(&"count".into()) {
+        for entry in list_elements(counts, "Not a map")? {
+            let Tag::Compound(ec) = entry else {
+                return Err(not_map(entry));
+            };
+            let test = ec
+                .get(&"test".into())
+                .ok_or_else(|| format!("No key test in {}", snbt(entry)))?;
+            elem_check(test)?;
+            let count = ec
+                .get(&"count".into())
+                .ok_or_else(|| format!("No key count in {}", snbt(entry)))?;
+            int_bounds(count)?;
+        }
+    }
+    if let Some(size) = c.get(&"size".into()) {
+        int_bounds(size)?;
+    }
+    Ok(())
+}
+
+fn firework_explosion_predicate(t: &Tag) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(shape) = c.get(&"shape".into()) {
+        string_enum(
+            shape,
+            &["small_ball", "large_ball", "star", "creeper", "burst"],
+        )?;
+    }
+    if let Some(twinkle) = c.get(&"has_twinkle".into()) {
+        bool_value(twinkle)?;
+    }
+    if let Some(trail) = c.get(&"has_trail".into()) {
+        bool_value(trail)?;
+    }
+    Ok(())
+}
+
+fn firework_explosion_component(t: &Tag) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let shape = c
+        .get(&"shape".into())
+        .ok_or_else(|| format!("No key shape in {}", snbt(t)))?;
+    string_enum(
+        shape,
+        &["small_ball", "large_ball", "star", "creeper", "burst"],
+    )?;
+    for key in ["colors", "fade_colors"] {
+        if let Some(list) = c.get(&key.into()) {
+            match list {
+                Tag::IntArray(_) | Tag::ByteArray(_) | Tag::LongArray(_) => {}
+                Tag::List(items) => {
+                    for item in items {
+                        if int_of(item).is_none() {
+                            return Err("Not a number".into());
+                        }
+                    }
+                }
+                _ => return Err("Not a list".into()),
+            }
+        }
+    }
+    if let Some(trail) = c.get(&"has_trail".into()) {
+        bool_value(trail)?;
+    }
+    if let Some(twinkle) = c.get(&"has_twinkle".into()) {
+        bool_value(twinkle)?;
+    }
+    Ok(())
+}
+
+fn fireworks_component(t: &Tag) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(flight) = c.get(&"flight_duration".into()) {
+        let v = int_of(flight).ok_or("Not a number")?;
+        if !(0..=255).contains(&v) {
+            return Err(format!("Value must be unsigned byte: {v}"));
+        }
+    }
+    if let Some(explosions) = c.get(&"explosions".into()) {
+        let items = list_elements(explosions, "Not a map")?;
+        if items.len() > 256 {
+            return Err(format!(
+                "List is too long: {}, expected range [0-256]",
+                items.len()
+            ));
+        }
+        for item in items {
+            firework_explosion_component(item)?;
+        }
+    }
+    Ok(())
+}
+
+fn mob_effects_predicate(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(map) = t else {
+        return Err(not_map(t));
+    };
+    let known = reg.ids("minecraft:mob_effect");
+    for (k, v) in map {
+        let raw = k.to_string_lossy();
+        let id = parse_identifier(&raw)
+            .ok_or_else(|| format!("Not a valid resource location: {raw}"))?;
+        if !known.is_empty() && !known.iter().any(|e| e == &id) {
+            return Err(format!(
+                "Failed to get element {id} from registry minecraft:mob_effect"
+            ));
+        }
+        let Tag::Compound(entry) = v else {
+            return Err(not_map(v));
+        };
+        if let Some(amp) = entry.get(&"amplifier".into()) {
+            int_bounds(amp)?;
+        }
+        if let Some(dur) = entry.get(&"duration".into()) {
+            int_bounds(dur)?;
+        }
+        if let Some(ambient) = entry.get(&"ambient".into()) {
+            bool_value(ambient)?;
+        }
+        if let Some(visible) = entry.get(&"visible".into()) {
+            bool_value(visible)?;
+        }
+    }
+    Ok(())
+}
+
+fn attribute_modifier_entry_predicate(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(attr) = c.get(&"attribute".into()) {
+        holder_set(attr, "minecraft:attribute", reg)?;
+    }
+    if let Some(id) = c.get(&"id".into()) {
+        identifier_value(id)?;
+    }
+    if let Some(amount) = c.get(&"amount".into()) {
+        double_bounds(amount)?;
+    }
+    if let Some(op) = c.get(&"operation".into()) {
+        string_enum(
+            op,
+            &["add_value", "add_multiplied_base", "add_multiplied_total"],
+        )?;
+    }
+    if let Some(slot) = c.get(&"slot".into()) {
+        string_enum(
+            slot,
+            &[
+                "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor",
+                "body", "saddle",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn item_predicate_tag(t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("Item predicate nested too deeply".into());
+    }
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(items) = c.get(&"items".into()) {
+        holder_set(items, "minecraft:item", reg)?;
+    }
+    if let Some(count) = c.get(&"count".into()) {
+        int_bounds(count)?;
+    }
+    if let Some(components) = c.get(&"components".into()) {
+        let Tag::Compound(map) = components else {
+            return Err(not_map(components));
+        };
+        for (k, v) in map {
+            let raw = k.to_string_lossy();
+            let id = parse_identifier(&raw)
+                .ok_or_else(|| format!("Not a valid resource location: {raw}"))?;
+            if !reg.persistent_components.is_empty()
+                && !reg.persistent_components.iter().any(|c| c == &id)
+            {
+                return Err(format!("Unknown data component type: {id}"));
+            }
+            decode_component(&id, v, reg)?;
+        }
+    }
+    if let Some(predicates) = c.get(&"predicates".into()) {
+        let Tag::Compound(map) = predicates else {
+            return Err(not_map(predicates));
+        };
+        for (k, v) in map {
+            let raw = k.to_string_lossy();
+            let id = parse_identifier(&raw)
+                .ok_or_else(|| format!("Not a valid resource location: {raw}"))?;
+            let known_preds = reg.ids("minecraft:data_component_predicate_type");
+            let known_comps = reg.ids("minecraft:data_component_type");
+            if !known_preds.is_empty() && !known_preds.iter().any(|p| p == &id) {
+                if known_comps.iter().any(|c| c == &id) {
+                    decode_predicate_depth(&format!("exists:{id}"), v, reg, depth + 1)?;
+                    continue;
+                }
+                return Err(format!("Unknown data component predicate type: {id}"));
+            }
+            decode_predicate_depth(&id, v, reg, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// DataComponentPredicate type codecs (vanilla 26.3 `DataComponentPredicates`).
 pub fn decode_predicate(id: &str, t: &Tag) -> Result<(), String> {
-    match id {
-        "minecraft:count" => int_bounds(t),
-        "minecraft:damage" => match t {
+    decode_predicate_with(id, t, &Registries::default())
+}
+
+/// DataComponentPredicate type codecs validated against the active registries.
+pub fn decode_predicate_with(id: &str, t: &Tag, reg: &Registries) -> Result<(), String> {
+    decode_predicate_depth(id, t, reg, 0)
+}
+
+fn decode_predicate_depth(id: &str, t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    if id.starts_with("exists:") {
+        return match t {
             Tag::Compound(_) => Ok(()),
             _ => Err(not_map(t)),
+        };
+    }
+    match id {
+        "minecraft:count" => int_bounds(t),
+        "minecraft:custom_data" => match t {
+            Tag::Compound(_) => Ok(()),
+            Tag::String(s) => match super::snbt::parse_fully(&s.to_string_lossy()) {
+                Ok(Tag::Compound(_)) => Ok(()),
+                Ok(other) => Err(not_map(&other)),
+                Err(e) => Err(e.message.plain()),
+            },
+            _ => Err(either(not_map(t), "Not a string".into())),
         },
+        "minecraft:damage" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(dur) = c.get(&"durability".into()) {
+                int_bounds(dur)?;
+            }
+            if let Some(dmg) = c.get(&"damage".into()) {
+                int_bounds(dmg)?;
+            }
+            Ok(())
+        }
+        "minecraft:enchantments" | "minecraft:stored_enchantments" => {
+            let entries = list_elements(t, "Not a map")?;
+            for entry in entries {
+                let Tag::Compound(c) = entry else {
+                    return Err(not_map(entry));
+                };
+                if let Some(ench) = c.get(&"enchantments".into()) {
+                    holder_set(ench, "minecraft:enchantment", reg)?;
+                }
+                if let Some(levels) = c.get(&"levels".into()) {
+                    int_bounds(levels)?;
+                }
+            }
+            Ok(())
+        }
+        "minecraft:potion_contents" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(potions) = c.get(&"potions".into()) {
+                holder_set(potions, "minecraft:potion", reg)?;
+            }
+            if let Some(effects) = c.get(&"effects".into()) {
+                collection_predicate(effects, &|p| mob_effects_predicate(p, reg))?;
+            }
+            Ok(())
+        }
+        "minecraft:container" | "minecraft:bundle_contents" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(items) = c.get(&"items".into()) {
+                collection_predicate(items, &|p| item_predicate_tag(p, reg, depth + 1))?;
+            }
+            Ok(())
+        }
+        "minecraft:firework_explosion" => firework_explosion_predicate(t),
+        "minecraft:fireworks" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(explosions) = c.get(&"explosions".into()) {
+                collection_predicate(explosions, &firework_explosion_predicate)?;
+            }
+            if let Some(flight) = c.get(&"flight_duration".into()) {
+                int_bounds(flight)?;
+            }
+            Ok(())
+        }
+        "minecraft:writable_book_content" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(pages) = c.get(&"pages".into()) {
+                collection_predicate(pages, &string_value)?;
+            }
+            Ok(())
+        }
+        "minecraft:written_book_content" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(pages) = c.get(&"pages".into()) {
+                collection_predicate(pages, &super::component::decode)?;
+            }
+            if let Some(author) = c.get(&"author".into()) {
+                string_value(author)?;
+            }
+            if let Some(title) = c.get(&"title".into()) {
+                string_value(title)?;
+            }
+            if let Some(generation) = c.get(&"generation".into()) {
+                int_bounds(generation)?;
+            }
+            if let Some(resolved) = c.get(&"resolved".into()) {
+                bool_value(resolved)?;
+            }
+            Ok(())
+        }
+        "minecraft:attribute_modifiers" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(modifiers) = c.get(&"modifiers".into()) {
+                collection_predicate(modifiers, &|e| attribute_modifier_entry_predicate(e, reg))?;
+            }
+            Ok(())
+        }
+        "minecraft:trim" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(material) = c.get(&"material".into()) {
+                holder_set(material, "minecraft:trim_material", reg)?;
+            }
+            if let Some(pattern) = c.get(&"pattern".into()) {
+                holder_set(pattern, "minecraft:trim_pattern", reg)?;
+            }
+            Ok(())
+        }
+        "minecraft:jukebox_playable" => {
+            let Tag::Compound(c) = t else {
+                return Err(not_map(t));
+            };
+            if let Some(song) = c.get(&"song".into()) {
+                holder_set(song, "minecraft:jukebox_song", reg)?;
+            }
+            Ok(())
+        }
+        "minecraft:villager/variant" => holder_set(t, "minecraft:villager_type", reg),
         _ => Ok(()),
     }
 }
@@ -1076,9 +1575,16 @@ fn predicate_grammar() -> Grammar<IV> {
             };
             let reader = s.reader();
             let result = if let Some(IV::Pred(p)) = s.scope.get("predicate_type") {
-                decode_predicate(&p, value.as_ref().unwrap_or(&Tag::End)).map_err(|m| {
-                    CommandError::tr_at("arguments.item.predicate.malformed", &[&p, &m], &reader)
-                })
+                decode_predicate_with(&p, value.as_ref().unwrap_or(&Tag::End), reg(s)).map_err(
+                    |m| {
+                        let display = p.strip_prefix("exists:").unwrap_or(&p);
+                        CommandError::tr_at(
+                            "arguments.item.predicate.malformed",
+                            &[&display, &m],
+                            &reader,
+                        )
+                    },
+                )
             } else if let (Some(IV::Comp(c)), Some(v)) = (s.scope.get("component_type"), value) {
                 decode_component(&c, &v, reg(s)).map_err(|m| {
                     CommandError::tr_at("arguments.item.component.malformed", &[&c, &m], &reader)

@@ -923,3 +923,164 @@ fn glider_unit_codec_requires_maps_and_discards_unknown_fields() {
         assert!(decoded_component_value("minecraft:glider", &value, &registry).is_err());
     }
 }
+
+#[test]
+fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed() {
+    use super::{Reader, Registries, parse_predicate};
+    use crate::args::RegistryIds;
+
+    let mut reg = Registries {
+        items: vec!["minecraft:stone".into(), "minecraft:firework_rocket".into()],
+        enchantments: vec!["minecraft:sharpness".into()],
+        attributes: vec!["minecraft:attack_damage".into()],
+        effects: vec!["minecraft:speed".into()],
+        ..Default::default()
+    };
+    let preds = [
+        "minecraft:damage",
+        "minecraft:enchantments",
+        "minecraft:stored_enchantments",
+        "minecraft:potion_contents",
+        "minecraft:custom_data",
+        "minecraft:container",
+        "minecraft:bundle_contents",
+        "minecraft:firework_explosion",
+        "minecraft:fireworks",
+        "minecraft:writable_book_content",
+        "minecraft:written_book_content",
+        "minecraft:attribute_modifiers",
+        "minecraft:trim",
+        "minecraft:jukebox_playable",
+        "minecraft:villager/variant",
+    ];
+    let comps = [
+        "minecraft:max_stack_size",
+        "minecraft:fireworks",
+        "minecraft:firework_explosion",
+        "minecraft:custom_data",
+        "minecraft:damage",
+    ];
+    reg.persistent_components = comps.iter().map(|s| (*s).to_owned()).collect();
+    reg.by_registry.insert(
+        "minecraft:data_component_predicate_type".into(),
+        RegistryIds {
+            ids: preds.iter().map(|s| (*s).to_owned()).collect(),
+            tags: vec![],
+        },
+    );
+    reg.by_registry.insert(
+        "minecraft:data_component_type".into(),
+        RegistryIds {
+            ids: comps.iter().map(|s| (*s).to_owned()).collect(),
+            tags: vec![],
+        },
+    );
+    reg.by_registry.insert(
+        "minecraft:potion".into(),
+        RegistryIds {
+            ids: vec!["minecraft:swiftness".into(), "minecraft:water".into()],
+            tags: vec![],
+        },
+    );
+    reg.by_registry.insert(
+        "minecraft:trim_material".into(),
+        RegistryIds {
+            ids: vec!["minecraft:iron".into()],
+            tags: vec![],
+        },
+    );
+    reg.by_registry.insert(
+        "minecraft:trim_pattern".into(),
+        RegistryIds {
+            ids: vec!["minecraft:coast".into()],
+            tags: vec![],
+        },
+    );
+    reg.by_registry.insert(
+        "minecraft:jukebox_song".into(),
+        RegistryIds {
+            ids: vec!["minecraft:cat".into()],
+            tags: vec![],
+        },
+    );
+    reg.by_registry.insert(
+        "minecraft:villager_type".into(),
+        RegistryIds {
+            ids: vec!["minecraft:plains".into()],
+            tags: vec![],
+        },
+    );
+
+    for valid in [
+        "*[minecraft:custom_data~{}]",
+        "*[minecraft:custom_data~{a:1b}]",
+        r#"*[minecraft:custom_data~"{a:1b}"]"#,
+        "*[minecraft:damage~{}]",
+        "*[minecraft:damage~{damage:0}]",
+        "*[minecraft:damage~{durability:{min:1,max:250}}]",
+        "*[minecraft:enchantments~[]]",
+        r#"*[minecraft:enchantments~[{enchantments:"minecraft:sharpness",levels:{min:1}}]]"#,
+        "*[minecraft:stored_enchantments~[]]",
+        "*[minecraft:potion_contents~{}]",
+        r#"*[minecraft:potion_contents~{potions:"minecraft:swiftness"}]"#,
+        r#"*[minecraft:potion_contents~{potions:["minecraft:swiftness","minecraft:water"],effects:{size:{min:1}}}]"#,
+        r#"*[minecraft:container~{items:{size:{min:1},contains:[{items:"minecraft:stone"}]}}]"#,
+        r#"*[minecraft:bundle_contents~{items:{count:[{test:{items:"minecraft:stone"},count:{min:1}}]}}]"#,
+        r#"*[minecraft:firework_explosion~{shape:"star",has_twinkle:true,has_trail:false}]"#,
+        "*[minecraft:fireworks~{flight_duration:1,explosions:{size:0}}]",
+        r#"*[minecraft:writable_book_content~{pages:{size:0,contains:["a"]}}]"#,
+        r#"*[minecraft:written_book_content~{author:"a",title:"t",generation:{min:0,max:2},resolved:false}]"#,
+        r#"*[minecraft:attribute_modifiers~{modifiers:{contains:[{attribute:"minecraft:attack_damage",amount:{min:1.0},operation:"add_value",slot:"mainhand"}]}}]"#,
+        r#"*[minecraft:trim~{material:"minecraft:iron",pattern:"minecraft:coast"}]"#,
+        r#"*[minecraft:jukebox_playable~{song:"minecraft:cat"}]"#,
+        r#"*[minecraft:villager/variant~"minecraft:plains"]"#,
+        r#"*[minecraft:villager/variant~["minecraft:plains"]]"#,
+        "*[minecraft:max_stack_size~{}]",
+        "*[minecraft:count=1]",
+        "*[minecraft:count={min:1,max:4}]",
+        "*[minecraft:count~{min:2}]",
+        "*[minecraft:fireworks={flight_duration:1,explosions:[]}]",
+    ] {
+        let mut reader = Reader::new(valid);
+        assert!(
+            parse_predicate(&mut reader, &reg).is_ok(),
+            "expected valid predicate: {valid}"
+        );
+        assert_eq!(reader.cursor, valid.len(), "trailing input in {valid}");
+    }
+
+    for invalid in [
+        // 26.3 PotionsPredicate is a record `{potions?, effects?}`, not a bare HolderSet.
+        r#"*[minecraft:potion_contents~"minecraft:swiftness"]"#,
+        r#"*[minecraft:potion_contents~["minecraft:swiftness","minecraft:water"]]"#,
+        "*[minecraft:custom_data~1]",
+        r#"*[minecraft:custom_data~"not_a_compound"]"#,
+        "*[minecraft:damage~5]",
+        "*[minecraft:damage~{damage:{min:5,max:1}}]",
+        "*[minecraft:enchantments~{}]",
+        r#"*[minecraft:enchantments~[{enchantments:"minecraft:missing"}]]"#,
+        "*[minecraft:container~[]]",
+        "*[minecraft:bundle_contents~{items:1}]",
+        r#"*[minecraft:firework_explosion~{shape:"nope"}]"#,
+        "*[minecraft:fireworks~{flight_duration:{min:3,max:1}}]",
+        "*[minecraft:writable_book_content~{pages:{contains:[1]}}]",
+        r#"*[minecraft:written_book_content~{resolved:"bad"}]"#,
+        r#"*[minecraft:attribute_modifiers~{modifiers:{contains:[{slot:"nope"}]}}]"#,
+        "*[minecraft:trim~1]",
+        r#"*[minecraft:jukebox_playable~"minecraft:cat"]"#,
+        "*[minecraft:villager/variant~{}]",
+        "*[minecraft:max_stack_size~1]",
+        r#"*[minecraft:count="bad"]"#,
+        "*[minecraft:count={min:5,max:1}]",
+        "*[minecraft:count~{min:5,max:1}]",
+        "*[minecraft:fireworks=1]",
+        "*[minecraft:fireworks={flight_duration:-1}]",
+    ] {
+        let err = parse_predicate(&mut Reader::new(invalid), &reg).expect_err(invalid);
+        assert!(
+            !err.message.plain().contains("exists:"),
+            "internal exists: prefix leaked in error for {invalid}: {}",
+            err.message.plain()
+        );
+    }
+}
