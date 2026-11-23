@@ -700,11 +700,194 @@ pub fn read_double_bounds(reader: &mut Reader) -> CmdResult<DoubleRange> {
 }
 /// MinMaxBounds.FloatDegrees.fromReader (no swap check).
 pub fn read_float_bounds(reader: &mut Reader) -> CmdResult<(Option<f32>, Option<f32>)> {
-    read_bounds(
-        reader,
-        |s| java_parse_double(s).map(|v| v as f32),
-        "parsing.float.invalid",
-    )
+    read_bounds(reader, java_parse_float, "parsing.float.invalid")
+}
+/// Java float parsing (`Float.parseFloat`) in a single IEEE-754 rounding,
+/// accepting Java's decimal and hexadecimal floating-point forms.
+pub fn java_parse_float(s: &str) -> Option<f32> {
+    let t = s.trim_matches(|c: char| c <= ' ');
+    let (negative, rest) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, t.strip_prefix('+').unwrap_or(t))
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    if rest == "NaN" {
+        return Some(f32::NAN);
+    }
+    if rest == "Infinity" {
+        return Some(if negative {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        });
+    }
+    let body = rest.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(rest);
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        return parse_java_hex_float(negative, hex);
+    }
+    let mut chars = body.chars().peekable();
+    let mut digits = 0;
+    while chars.peek().is_some_and(char::is_ascii_digit) {
+        chars.next();
+        digits += 1;
+    }
+    if chars.peek() == Some(&'.') {
+        chars.next();
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(chars.peek(), Some('e' | 'E')) {
+        chars.next();
+        if matches!(chars.peek(), Some('+' | '-')) {
+            chars.next();
+        }
+        let mut exp = 0;
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+            exp += 1;
+        }
+        if exp == 0 {
+            return None;
+        }
+    }
+    if chars.next().is_some() {
+        return None;
+    }
+    let clean = t.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(t);
+    clean.parse::<f32>().ok()
+}
+fn parse_java_hex_float(negative: bool, hex: &str) -> Option<f32> {
+    let (sig_str, exp_str) = hex.split_once(['p', 'P'])?;
+    let (exp_neg, exp_digits) = if let Some(rest) = exp_str.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, exp_str.strip_prefix('+').unwrap_or(exp_str))
+    };
+    if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut exp_mag: i64 = 0;
+    for b in exp_digits.bytes() {
+        exp_mag = exp_mag
+            .saturating_mul(10)
+            .saturating_add(i64::from(b - b'0'))
+            .min(1_000_000_000);
+    }
+    let p_exp = if exp_neg { -exp_mag } else { exp_mag };
+
+    let mut seen_dot = false;
+    let mut digits = 0usize;
+    let mut sig: u64 = 0;
+    let mut sig_bits: u32 = 0;
+    let mut sticky = false;
+    let mut msb_exp: i64 = 0;
+    let mut leading_frac_zero_exp: i64 = 0;
+    for b in sig_str.bytes() {
+        if b == b'.' {
+            if seen_dot {
+                return None;
+            }
+            seen_dot = true;
+            continue;
+        }
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        digits += 1;
+        if sig_bits == 0 {
+            if d == 0 {
+                if seen_dot {
+                    leading_frac_zero_exp = leading_frac_zero_exp.saturating_sub(4);
+                }
+            } else {
+                let bits = 32 - u32::from(d).leading_zeros();
+                sig = u64::from(d);
+                sig_bits = bits;
+                msb_exp = if seen_dot {
+                    leading_frac_zero_exp.saturating_sub(4) + i64::from(bits) - 1
+                } else {
+                    i64::from(bits) - 1
+                };
+            }
+        } else {
+            if !seen_dot {
+                msb_exp = msb_exp.saturating_add(4);
+            }
+            if sig_bits <= 60 {
+                sig = (sig << 4) | u64::from(d);
+                sig_bits += 4;
+            } else if d != 0 {
+                sticky = true;
+            }
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if sig_bits == 0 {
+        return Some(if negative { -0.0 } else { 0.0 });
+    }
+    let e = msb_exp.saturating_add(p_exp);
+    if e > 127 {
+        return Some(if negative {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        });
+    }
+    if e < -150 {
+        return Some(if negative { -0.0 } else { 0.0 });
+    }
+    let ulp_exp = (e - 23).max(-149);
+    let lsb_exp = e - i64::from(sig_bits - 1);
+    let shift = ulp_exp - lsb_exp;
+    let mut mantissa = if shift <= 0 {
+        sig << (-shift) as u32
+    } else if shift > i64::from(sig_bits) {
+        0
+    } else if shift == i64::from(sig_bits) {
+        let half = 1u64 << (sig_bits - 1);
+        u64::from(sig > half || sticky)
+    } else {
+        let s = shift as u32;
+        let q = sig >> s;
+        let rem = sig & ((1u64 << s) - 1);
+        let half = 1u64 << (s - 1);
+        let round_up = rem > half || (rem == half && (sticky || (q & 1) != 0));
+        q + u64::from(round_up)
+    };
+    let mut bits = if mantissa == 0 {
+        0u32
+    } else if mantissa < (1 << 23) {
+        mantissa as u32
+    } else {
+        let mut final_e = ulp_exp + 23;
+        if mantissa == (1 << 24) {
+            final_e += 1;
+            mantissa >>= 1;
+        }
+        if final_e > 127 {
+            0x7f80_0000
+        } else {
+            let biased = (final_e + 127) as u32;
+            (biased << 23) | ((mantissa as u32) & 0x007f_ffff)
+        }
+    };
+    if negative {
+        bits |= 0x8000_0000;
+    }
+    Some(f32::from_bits(bits))
 }
 /// Java integer parsing over number characters.
 pub fn java_parse_int(s: &str) -> Option<i32> {
@@ -2138,5 +2321,52 @@ impl ArgType {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_parse_float_avoids_double_rounding_and_accepts_hex_floats() {
+        // Strictly below the f32 midpoint 16777219.0 (between 16777218 and 16777220):
+        // f64 rounds up to 16777219.0 and casting to f32 then ties-to-even up to 16777220.0,
+        // whereas single-rounding Float.parseFloat lands on 16777218.0.
+        let boundary = "16777218.9999999999";
+        assert_eq!(
+            java_parse_double(boundary).map(|v| v as f32),
+            Some(16_777_220.0)
+        );
+        assert_eq!(java_parse_float(boundary), Some(16_777_218.0));
+
+        let mut reader = Reader::new(boundary);
+        assert_eq!(
+            read_float_bounds(&mut reader).unwrap(),
+            (Some(16_777_218.0), Some(16_777_218.0))
+        );
+
+        // Hexadecimal floating-point forms (including single-rounding sticky bit and subnormals).
+        assert_eq!(java_parse_float("0x1.8p1"), Some(3.0));
+        assert_eq!(java_parse_float("-0X1.0p-1f"), Some(-0.5));
+        assert_eq!(
+            java_parse_float("0x1.000001p0"),
+            Some(f32::from_bits(0x3f80_0000))
+        );
+        assert_eq!(
+            java_parse_float("0x1.00000100000000000001p0"),
+            Some(f32::from_bits(0x3f80_0001))
+        );
+        // Subnormal half-ULP tie to even -> 0.0; strictly above half-ULP -> min subnormal.
+        assert_eq!(java_parse_float("0x0.000001p-126"), Some(0.0));
+        assert_eq!(
+            java_parse_float("0x0.0000011p-126"),
+            Some(f32::from_bits(1))
+        );
+        // Special values and invalid forms.
+        assert!(java_parse_float("NaN").unwrap().is_nan());
+        assert_eq!(java_parse_float("-Infinity"), Some(f32::NEG_INFINITY));
+        assert_eq!(java_parse_float("NaNf"), None);
+        assert_eq!(java_parse_float("0x1.0"), None);
     }
 }
