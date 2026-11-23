@@ -340,8 +340,8 @@ fn bake_obj(
         .render_type
         .as_deref()
         .map(|name| RenderType::by_name(name).unwrap_or(RenderType::Unsupported));
-    for face in obj.faces.iter().filter(|f| !hidden.contains(&*f.object)) {
-        let slot: &str = match obj.materials.get(&*face.material) {
+    for face in obj.faces.iter().filter(|f| !hidden.contains(&f.object)) {
+        let slot = match obj.materials.get(&face.material) {
             Some(MtlTexture::Sprite(sprite)) => {
                 output.push(obj_quad(
                     face,

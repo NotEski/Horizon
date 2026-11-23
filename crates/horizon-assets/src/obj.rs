@@ -1,10 +1,15 @@
 //! Wavefront OBJ and MTL text, as obj-loader models use them.
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 /// The most faces (after polygons are split into quads) one obj file may have: the same bound
 /// as a registered loader's quads (`MAX_LOADER_QUADS` in horizon-client-render), far above any
 /// block or item model. A file over it is refused whole, never cut.
 pub(crate) const MAX_OBJ_FACES: usize = 65_536;
+/// The most bytes of `usemtl` and `o`/`g` names one obj file's faces may hold, every face
+/// counting its own copy of both: 64 bytes of names per face at [`MAX_OBJ_FACES`]. Each face
+/// owns its names, so without it a long name repeated on many faces is copied once per face.
+/// A file over it is refused whole, before the copy that would pass it.
+pub(crate) const MAX_OBJ_NAME_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObjVertex {
@@ -16,11 +21,10 @@ pub struct ObjVertex {
 /// One quad; a triangle repeats its last vertex.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjFace {
-    /// Empty before any `usemtl`. Shared by every face up to the next `usemtl`.
-    pub material: Arc<str>,
-    /// The `o` (else `g`) it belongs to, which a model's `visibility` names. Shared like
-    /// `material`.
-    pub object: Arc<str>,
+    /// Empty before any `usemtl`.
+    pub material: String,
+    /// The `o` (else `g`) it belongs to, which a model's `visibility` names.
+    pub object: String,
     pub vertices: [ObjVertex; 4],
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -46,9 +50,9 @@ pub fn parse_obj(text: &str) -> Result<ParsedObj, String> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut parsed = ParsedObj::default();
-    // One allocation per statement, so names cost no more than the file's own text.
-    let mut material: Arc<str> = Arc::from("");
-    let mut object: Arc<str> = Arc::from("");
+    let mut material = String::new();
+    let mut object = String::new();
+    let mut name_bytes = 0usize;
     for (number, line) in text.lines().enumerate() {
         let mut words = line.split_whitespace();
         let Some(keyword) = words.next() else {
@@ -68,8 +72,8 @@ pub fn parse_obj(text: &str) -> Result<ParsedObj, String> {
                 uvs.push([u, v]);
             }
             "mtllib" => parsed.mtllib = words.next().map(str::to_owned),
-            "usemtl" => material = Arc::from(words.next().unwrap_or("")),
-            "o" | "g" => object = Arc::from(words.next().unwrap_or("")),
+            "usemtl" => material = words.next().unwrap_or("").to_owned(),
+            "o" | "g" => object = words.next().unwrap_or("").to_owned(),
             "f" => {
                 let mut corners = Vec::new();
                 for word in words {
@@ -99,10 +103,16 @@ pub fn parse_obj(text: &str) -> Result<ParsedObj, String> {
                 if parsed.faces.len() + added > MAX_OBJ_FACES {
                     return Err(at(&format!("more than {MAX_OBJ_FACES} faces")));
                 }
+                name_bytes = name_bytes.saturating_add(added * (material.len() + object.len()));
+                if name_bytes > MAX_OBJ_NAME_BYTES {
+                    return Err(at(&format!(
+                        "faces name more than {MAX_OBJ_NAME_BYTES} bytes of materials and objects"
+                    )));
+                }
                 let mut push = |vertices: [ObjVertex; 4]| {
                     parsed.faces.push(ObjFace {
-                        material: Arc::clone(&material),
-                        object: Arc::clone(&object),
+                        material: material.clone(),
+                        object: object.clone(),
                         vertices,
                     });
                 };
@@ -175,10 +185,10 @@ mod tests {
         let parsed = parse_obj(text).unwrap();
         assert_eq!(parsed.mtllib.as_deref(), Some("a.mtl"));
         assert_eq!(parsed.faces.len(), 2);
-        assert_eq!(&*parsed.faces[0].material, "first");
+        assert_eq!(parsed.faces[0].material, "first");
         assert_eq!(parsed.faces[0].vertices[2].uv, [1.0, 1.0]);
         let triangle = &parsed.faces[1];
-        assert_eq!(&*triangle.material, "second");
+        assert_eq!(triangle.material, "second");
         assert_eq!(triangle.vertices[0].position, [0.0, 0.0, 0.0]);
         assert_eq!(triangle.vertices[3], triangle.vertices[2]);
         assert_eq!(triangle.vertices[2].position, [1.0, 1.0, 0.0]);
@@ -189,23 +199,19 @@ mod tests {
         assert!(parse_obj("v 0 0 0\nv 1 0 0\nf 1 2\n").is_err());
     }
     #[test]
-    fn faces_share_their_names_and_too_many_faces_are_an_error() {
-        let name = "m".repeat(4096);
-        let text = format!(
-            "v 0 0 0\no {name}\nusemtl {name}\n{}",
-            "f 1 1 1\n".repeat(1000)
-        );
-        let parsed = parse_obj(&text).unwrap();
-        assert_eq!(parsed.faces.len(), 1000);
-        // One copy of each name however many faces use it (it was one per face).
-        let first = &parsed.faces[0];
-        assert!(
-            parsed
-                .faces
-                .iter()
-                .all(|f| Arc::ptr_eq(&f.material, &first.material)
-                    && Arc::ptr_eq(&f.object, &first.object))
-        );
+    fn long_names_on_many_faces_and_too_many_faces_are_an_error() {
+        // Each face holds its own copy of both names: 1000 faces of two 1 KiB names fit,
+        // 1000 of two 4 KiB names (8 MB of copies from a 9 KB file) do not.
+        let named = |length: usize| {
+            let name = "m".repeat(length);
+            let text = format!(
+                "v 0 0 0\no {name}\nusemtl {name}\n{}",
+                "f 1 1 1\n".repeat(1000)
+            );
+            parse_obj(&text)
+        };
+        assert_eq!(named(1024).unwrap().faces.len(), 1000);
+        assert!(named(4096).is_err());
         // The limit counts the faces a polygon splits into, and refuses the file whole.
         let full = format!("v 0 0 0\n{}", "f 1 1 1\n".repeat(MAX_OBJ_FACES));
         assert_eq!(parse_obj(&full).unwrap().faces.len(), MAX_OBJ_FACES);
