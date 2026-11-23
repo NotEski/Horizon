@@ -1,0 +1,1 @@
+horizon-client game::trident::tests::a_trident_that_hits_a_block_saves_no_crit_or_pierce_level lib daily resources

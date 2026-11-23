@@ -651,12 +651,19 @@ impl Game<'_> {
                         }
                     }
                 }
-                // Boats, minecarts and primed TNT are pickable too (`isPickable`).
+                // Boats, minecarts, primed TNT and armor stands that are not
+                // markers are pickable too (`isPickable`).
                 if !t.dealt_damage {
                     for (who, b) in self
                         .vehicle_targets()
                         .into_iter()
                         .chain(self.tnts.iter().map(|t| (Who::Mob(t.id), t.bounds())))
+                        .chain(
+                            self.armor_stands
+                                .iter()
+                                .filter(|a| !a.marker)
+                                .map(|a| (Who::Mob(a.id), a.bounds())),
+                        )
                     {
                         if let Who::Mob(id) = who
                             && let Some(d) = segment_box(t.position, t.velocity, b.inflate(grow))
@@ -831,6 +838,10 @@ impl Game<'_> {
                                 let hit = CartHit::attributed(Some(by));
                                 self.hurt_cart(i, damage, creative, false, hit);
                             }
+                        } else if self.armor_stands.iter().any(|a| a.id == id) {
+                            // ArmorStand.hurtServer: `trident` always kills a stand.
+                            let by = t.guest.map_or(Target::Player, Target::Guest);
+                            self.command_damage_stand(id, "minecraft:trident", Some(by));
                         } else {
                             // ItemFrame.hurtServer: the item comes out, or the frame breaks.
                             self.projectile_hurts_frame(id, true, creative);
@@ -927,6 +938,9 @@ impl Game<'_> {
                         t.in_ground = true;
                         t.last_state = Some(self.world.block(block.x, block.y, block.z));
                         t.shake = 7;
+                        // AbstractArrow.onHitBlock: `setCritArrow(false)`, `setPierceLevel(0)`.
+                        t.critical = false;
+                        t.pierce_level = 0;
                         let sound = t.hit_ground_sound();
                         self.audio
                             .play(&sound, Some([stop.x, stop.y, stop.z]), 1.0, 1.0);
@@ -1149,6 +1163,63 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// `AbstractArrow.onHitBlock` clears `crit` and `PierceLevel`: a trident loaded with
+    /// both saves `0b` for each once it sticks in a block, and keeps its loaded damage.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_that_hits_a_block_saves_no_crit_or_pierce_level() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{chunk::Chunk, entity_nbt::trident_from_nbt};
+        use horizon_core::{nbt::Tag, position::ChunkPos};
+        use horizon_gameplay::trident::ThrownTrident;
+        use std::sync::Arc;
+        with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("fill 0 79 0 15 79 15 stone"));
+            let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+            let saved = Tag::compound([
+                ("Pos", doubles([4.5, 81.0, 4.5])),
+                ("Motion", doubles([0.0, -1.0, 0.0])),
+                ("damage", Tag::Double(0.5_f64.to_bits())),
+                ("crit", Tag::Byte(1)),
+                ("PierceLevel", Tag::Byte(3)),
+            ]);
+            let registry = game.pack.assets.registry;
+            let mut trident =
+                ThrownTrident::from_nbt(trident_from_nbt(&saved).unwrap(), &saved, registry);
+            trident.id = 77;
+            game.tridents.push(trident);
+            let fields = |game: &super::Game<'_>| {
+                let tag = game.tridents[0].to_nbt([1, 2, 3, 4], registry, None);
+                (
+                    tag.get("damage").cloned(),
+                    tag.get("crit").cloned(),
+                    tag.get("PierceLevel").cloned(),
+                )
+            };
+            let damage = Some(Tag::Double(0.5_f64.to_bits()));
+            assert_eq!(
+                fields(game),
+                (damage.clone(), Some(Tag::Byte(1)), Some(Tag::Byte(3)))
+            );
+            for _ in 0..10 {
+                game.tick_tridents();
+            }
+            assert!(game.tridents[0].in_ground, "the trident stuck in the stone");
+            assert_eq!(
+                fields(game),
+                (damage, Some(Tag::Byte(0)), Some(Tag::Byte(0)))
+            );
+        });
+    }
+
     /// A stack can reach its final durability point after use began. The release
     /// guard is independent of admission, and short charges still do nothing.
     #[test]
