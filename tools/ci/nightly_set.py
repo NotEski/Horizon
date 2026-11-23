@@ -49,6 +49,8 @@ CODEOWNERS = ".github/CODEOWNERS"
 # What CODEOWNERS guards today, refused even if the file moved: what builds, signs and checks releases.
 ALWAYS_GUARDED = ["/.github/", "/tools/ci/", "/crates/horizon-release-sign/", "/crates/horizon-server/src/update.rs",
                   "/launcher/src/backend.rs", "/launcher/links.json"]
+# `pulls/N/files` stops here however many files the pull request changes.
+LISTING_CAP = 3000
 STATE_BRANCH = "nightly-state"
 BUILD_PREFIX = "nightly/build-"
 MAX_PRS = 30
@@ -262,6 +264,7 @@ class PullRequest:
     author: str
     base: str
     files: list[str]
+    complete: bool = True  # False when GitHub's file listing is cut short, so a guarded file may be missing
 
 
 def check(pr: PullRequest | None, number: int, patterns: list[str]) -> str | None:
@@ -274,6 +277,8 @@ def check(pr: PullRequest | None, number: int, patterns: list[str]) -> str | Non
         return f"#{number} is {pr.state}"
     if pr.base != "main":
         return f"#{number} targets `{safe(pr.base)}`, not main"
+    if not pr.complete:
+        return f"#{number} changes more files than GitHub lists ({LISTING_CAP}), so the guarded paths can't be checked"
     bad = [f for f in pr.files if guarded(f, patterns)]
     if bad:
         more = f" and {len(bad) - 1} more" if len(bad) > 1 else ""
@@ -584,10 +589,15 @@ def lookup(repo: str) -> Callable[[int], PullRequest | None]:
             return None
         p = json.loads(raw)
         pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/pulls/{n}/files"))
-        files = [path for page in pages for item in page
-                 for path in (item["filename"], item.get("previous_filename")) if path is not None]
+        items = [item for page in pages for item in page]
+        files = [path for item in items for path in (item["filename"], item.get("previous_filename"))
+                 if path is not None]
+        # The listing is capped; a missing count counts as unknown, never as complete.
+        changed = p.get("changed_files")
+        complete = isinstance(changed, int) and changed <= len(items) < LISTING_CAP
         state = "merged" if p.get("merged_at") else p["state"]
-        return PullRequest(n, state, p["head"]["sha"], p["title"], p["user"]["login"], p["base"]["ref"], files)
+        return PullRequest(n, state, p["head"]["sha"], p["title"], p["user"]["login"], p["base"]["ref"], files,
+                           complete)
     return get
 
 
