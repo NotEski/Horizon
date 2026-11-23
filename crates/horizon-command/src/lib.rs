@@ -1086,7 +1086,8 @@ impl Dispatcher {
             // A crafted command nested through `execute … run` (which redirects
             // back to the root) recurses here per level; stop before it
             // overflows the parsing thread's stack. The branch yields no result,
-            // so the whole command simply fails to parse.
+            // so the whole command simply fails to parse. Past the visit budget
+            // every branch stops the same way, and `parse_counted` fails the parse.
             return ParseResults {
                 context: so_far.clone(),
                 input: input.to_owned(),

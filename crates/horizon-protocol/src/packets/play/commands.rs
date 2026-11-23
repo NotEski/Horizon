@@ -284,8 +284,8 @@ impl Codec<Commands> for Commands {
         // ClientboundCommandsPacket.validateEntries: every node's redirect builds
         // first (canBuild), then its children (canResolve). A cycle in either never
         // does, and walking it would recurse without end.
-        // The root must be one of the nodes (getRoot resolves `rootIndex` in the list: an
-        // empty tree or an index outside it throws, and the client disconnects).
+        // The root must be one of the nodes: getRoot looks `rootIndex` up in the list, which
+        // an empty tree or an index outside it fails, and the client disconnects.
         let root = r.varint()?;
         let root_in_tree = usize::try_from(root).is_ok_and(|i| i < nodes.len());
         if !root_in_tree
