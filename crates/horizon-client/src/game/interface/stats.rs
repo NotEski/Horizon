@@ -423,7 +423,8 @@ impl Game<'_> {
         let group =
             phantoms.unwrap_or_else(|| phantom_group_size(&mut self.world.random, difficulty_id));
         for _ in 0..group {
-            let _ = self.spawn_mob(
+            // `phantom.snapTo(spawnPos, 0, 0)`: facing south, no draw from the level random.
+            let _ = self.spawn_mob_facing(
                 "minecraft:phantom",
                 [
                     f64::from(at[0]) + 0.5,
@@ -434,6 +435,7 @@ impl Game<'_> {
                 super::creatures::SpawnSite::Finalizing(
                     horizon_client::mobs::spawn_rules::Reason::Natural,
                 ),
+                0.0,
             );
         }
     }

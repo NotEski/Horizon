@@ -164,3 +164,23 @@ fn no_phantoms_under_a_roof_the_sky_light_does_not_reach() {
         assert!(phantoms.is_empty(), "no phantom under {roof}");
     }
 }
+
+/// `phantom.snapTo(spawnPos, 0, 0)`: the group faces yaw 0, not a natural
+/// spawn's random facing.
+#[test]
+#[ignore = "daily"]
+fn spawned_phantoms_face_yaw_zero() {
+    let Some(root) = resources() else { return };
+    let mut resources = None;
+    let mut game = game(&root, &mut resources);
+    let tables = LightTables::load(&root, game.pack.assets.registry, game.res.facts()).unwrap();
+    let (_, phantoms) = attempt(&mut game, &tables, None);
+    assert!(!phantoms.is_empty(), "open sky spawns phantoms");
+    for m in game
+        .mobs
+        .iter()
+        .filter(|m| m.species() == horizon_client::mobs::Species::Phantom)
+    {
+        assert_eq!(m.yaw, 0.0, "phantom at {:?}", m.position);
+    }
+}
