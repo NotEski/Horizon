@@ -46,7 +46,7 @@ EnchantmentHelper.modifyDurabilityToRepairFromXp	port	crates/horizon-client/src/
 EnchantmentHelper.getFishingLuckBonus	port	crates/horizon-client/src/game/items/fishing.rs::Game::use_fishing_rod	Luck of the Sea read when the rod is cast
 EnchantmentHelper.getFishingTimeReduction	port	crates/horizon-client/src/game/items/fishing.rs::Game::use_fishing_rod	Lure ticks read at cast; used by catching_fish
 EnchantmentHelper.getTridentReturnToOwnerAcceleration	port	crates/horizon-client/src/game/items/trident.rs::ThrownTrident::loyalty_pull	Loyalty level pull and acceleration
-EnchantmentHelper.modifyCrossbowChargingTime	port	crates/horizon-client/src/game/items/crossbow.rs::charge_ticks	crossbow_charge_time from 1.25 seconds, with the holder random
+EnchantmentHelper.modifyCrossbowChargingTime	port	crates/horizon-client/src/game/items/crossbow.rs::Game::charge_ticks	crossbow_charge_time from 1.25 seconds, with the holder random
 EnchantmentHelper.getTridentSpinAttackStrength	inline	crates/horizon-client/src/game/items/trident.rs::Game::release_trident	Riptide's strength 1.5 + 0.75 per level above the first, folded into the release
 EnchantmentHelper.hasTag	port	crates/horizon-items/src/enchant.rs::Enchantments::in_tag	per enchantment id; callers loop over the stack
 EnchantmentHelper.has	port	crates/horizon-items/src/enchant.rs::Enchantments::has_component	any enchantment on the stack with the component

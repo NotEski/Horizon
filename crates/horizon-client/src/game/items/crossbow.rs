@@ -77,6 +77,7 @@ fn charge_sounds(
     (played, play[0], play[1])
 }
 
+impl Game<'_> {
 /// `CrossbowItem.getChargeDuration` and `EnchantmentHelper.modifyCrossbowChargingTime`.
 fn charge_ticks(enchantments: &Enchantments, stack: &ItemStack, random: &mut EntityRandom) -> i32 {
     let seconds = enchantments.modify_unfiltered_value(
@@ -107,10 +108,9 @@ fn charging_sounds<'a>(enchantments: &'a Enchantments, stack: &ItemStack) -> [Op
         )
 }
 
-impl Game<'_> {
     /// Read the duration for a pose, model or controller without changing the holder's random.
     pub(super) fn crossbow_charge_preview(&self, stack: &ItemStack, random: &EntityRandom) -> i32 {
-        charge_ticks(self.item_enchantments(), stack, &mut random.clone()).max(1)
+        Self::charge_ticks(self.item_enchantments(), stack, &mut random.clone()).max(1)
     }
 
     /// `CrossbowItem.releaseUsing` checks the duration again before applying use side effects.
@@ -119,7 +119,7 @@ impl Game<'_> {
         let Some(player) = self.player.as_mut() else {
             return;
         };
-        let charge = charge_ticks(&enchantments, stack, &mut player.random);
+        let charge = Self::charge_ticks(&enchantments, stack, &mut player.random);
         if held as f32 / charge as f32 >= 1.0 && stack.data().is_some_and(|d| !d.charged.is_empty()) {
             self.apply_use_cooldown(stack);
         }
@@ -275,8 +275,8 @@ impl Game<'_> {
         let Some(player) = self.player.as_mut() else {
             return;
         };
-        let sounds = charging_sounds(&enchantments, stack);
-        let charge = charge_ticks(&enchantments, stack, &mut player.random);
+        let sounds = Self::charging_sounds(&enchantments, stack);
+        let charge = Self::charge_ticks(&enchantments, stack, &mut player.random);
         let now = held as f32 / charge as f32;
         let at = Some([player.position.x, player.position.y, player.position.z]);
         let (played, start, middle) = charge_sounds(now, self.crossbow_sounds, sounds);
