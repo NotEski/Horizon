@@ -211,18 +211,32 @@ impl QuietLog {
     }
 
     fn summary(&self, name: &str) -> String {
-        let mut line = format!(
-            "{name} ran {} quiet command(s) from mod {}: {} failed",
-            self.ran, self.mod_id, self.failed
-        );
-        if self.dropped > 0 {
-            line += &format!(", {} dropped (more than {PENDING} waiting)", self.dropped);
-        }
+        let total = QuietBatch {
+            conn: 0,
+            mod_id: self.mod_id.clone(),
+            lines: VecDeque::new(),
+            ran: self.ran,
+            failed: self.failed,
+            dropped: self.dropped,
+        };
+        let mut line = summary(name, &total);
         if self.batches > 1 {
             line += &format!(" ({} batches)", self.batches);
         }
         line
     }
+}
+
+/// The batch's line in the server's log.
+fn summary(name: &str, b: &QuietBatch) -> String {
+    let mut line = format!(
+        "{name} ran {} quiet command(s) from mod {}: {} failed",
+        b.ran, b.mod_id, b.failed
+    );
+    if b.dropped > 0 {
+        line += &format!(", {} dropped (more than {PENDING} waiting)", b.dropped);
+    }
+    line
 }
 
 #[cfg(test)]
