@@ -3,22 +3,24 @@
 
 pub trait Hooks {
     /// `MobEffect.applyEffectTick`: the content mod's resolved `EffectKey` `effect` acts on
-    /// `entity` in `dimension` (`minecraft:overworld`). Clear `keep` and the
-    /// effect ends now, before it counts down. `entity` is a mob's
-    /// `Entity.getId`, None for a player (`host.players().acting_player()` says who).
-    /// It runs inside the entity's tick: a mob's world borrows the game
-    /// there, so the game is read-only, and it does not hold the ticking
-    /// mobs, nor the player's effects. `holder` identifies the holder; Host
-    /// reads of a mob holder are unavailable while it is ticking. Queued
-    /// changes apply after the hook; clearing `keep` ends the effect.
-    /// Server-side.
+    /// `entity` in `dimension` (`minecraft:overworld`). Routed only to `owner`, the mod that
+    /// declared `effect`. Clear `keep` and the effect ends now, before it counts down. `entity`
+    /// is a mob's `Entity.getId`, None for a player (`host.players().acting_player()` says who).
+    /// It runs inside the entity's tick: a mob's world borrows the game there, so the game is
+    /// read-only, and it does not hold the ticking mobs, nor the player's effects. `holder`
+    /// identifies the holder; Host reads of a mob holder are unavailable while it is ticking.
+    /// `effects` (queried via `ApplyEffectTickEvent::has_effect`) holds the holder's active
+    /// effects during this tick. Queued changes apply after the hook; clearing `keep` ends the
+    /// effect. Server-side.
     #[hook(
         side = "server",
         contract = "listen",
         host = "read",
+        owner = "owner",
         neoforge = "none (vanilla MobEffect.applyEffectTick; NeoForge adds no event or extension for it)"
     )]
     fn apply_effect_tick(
+        owner: &str,
         effect: EffectKey,
         dimension: &str,
         entity: Option<i32>,
@@ -27,6 +29,7 @@ pub trait Hooks {
         health: f32,
         max_health: f32,
         food: Option<PlayerFood>,
+        effects: &[EffectKey],
         changes: &mut Vec<EffectTickChange>,
         keep: &mut bool,
     );

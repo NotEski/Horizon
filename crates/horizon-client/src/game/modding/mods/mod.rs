@@ -1280,18 +1280,18 @@ fn announced_entry(
 fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
     use horizon_client::brewing::{self, Category};
     use horizon_mod_package::content::EffectCategory;
-    let effects = horizon_client::mod_content::mob_effects(mods);
+    let effects = horizon_client::mod_content::mob_effects_with_owners(mods);
     if effects.is_empty() {
         return;
     }
-    let ids: Vec<String> = effects.iter().map(|e| e.id.clone()).collect();
-    let set = brewing::register_mod_effects(effects.into_iter().map(|e| {
+    let ids: Vec<String> = effects.iter().map(|(_, e)| e.id.clone()).collect();
+    let set = brewing::register_mod_effects_owned(effects.into_iter().map(|(owner, e)| {
         let category = match e.category {
             EffectCategory::Beneficial => Category::Beneficial,
             EffectCategory::Harmful => Category::Harmful,
             EffectCategory::Neutral => Category::Neutral,
         };
-        (e.id.clone(), e.color, category, e.sort_order)
+        (owner.to_owned(), e.id.clone(), e.color, category, e.sort_order)
     }));
     if !set
         && brewing::mod_effects()
