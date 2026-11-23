@@ -294,8 +294,10 @@ shrunk). It takes the data by the rules above and adds none:
   that holds the data. The tested commit's game, preparer and Python tools do run there, as in hosted parity.
 - **What leaves the runner.** Each fuzz job uploads a folder made new after its slices ended: each slice's output,
   and `found.json` and `report.json` (compared values and commands, as hosted parity's logs) parsed as JSON and
-  written again. Only regular files are read, through no link (`staged` in `tools/parity_fuzz_probe.py`). The
-  summary job uploads its merged table. All are kept 3 days.
+  written again. Only regular files are read, through no link (`staged` in `tools/parity_fuzz_probe.py`). A
+  step that runs only when the slices step ran checks that folder against the exact names the slices step
+  writes, and the upload runs only when that check passed and found results. The summary job uploads its merged
+  table. All are kept 3 days.
 - **Cost.** One 16-vCPU runner per 8 slices, plus one for the build.
 
 ## Which jobs, and when

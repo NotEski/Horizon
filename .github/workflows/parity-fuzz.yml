@@ -370,6 +370,7 @@ jobs:
             --work-dir "$GITHUB_WORKSPACE/.local/parity-fuzz-smoke"
       # A slice that found differences is a result, not a failure; the step fails for a slice that compared nothing.
       - name: The slices
+        id: slices
         env:
           FAMILY: ${{ inputs.family }}
           FIRST: ${{ matrix.first }}
@@ -385,23 +386,43 @@ jobs:
           python3 tools/parity_fuzz_probe.py slices --binary "$RUNNER_TEMP/built/horizon-client" \
             --out "$RUNNER_TEMP/parity-fuzz-results" --family "$FAMILY" "${which[@]}" \
             --shrink-rounds "$SHRINK" "${ordinary[@]}"
-      # The upload follows links. The slices step removes this folder when it starts and makes it new once its slices
-      # have ended, with only regular files it read itself (tools/parity_fuzz_probe.py, `staged`). Checked here
-      # again, also for a step that stopped early: a folder that is a link, or holds one, is not uploaded.
-      - name: Only regular files leave the runner
-        if: always()
+      # The upload follows links and takes all it finds. The slices step removes this folder when it starts and makes
+      # it new once its slices have ended, with only regular files it read itself (tools/parity_fuzz_probe.py,
+      # `staged`). This step runs only when the slices step ran (not after a preparer or a smoke that failed), and the
+      # upload only when this step passed and found results: the folder must hold slice-<seed> folders with the four
+      # files the slices step writes and nothing else, each a regular file with one name. Anything else, or a listing
+      # that fails, and nothing is uploaded. The results of slices that ended beside a lost one are staged too.
+      - name: Only the slices' staged results leave the runner
+        id: stage_results
+        if: always() && steps.slices.outcome != 'skipped'
         run: |
+          set -euo pipefail
           out="$RUNNER_TEMP/parity-fuzz-results"
-          if [ -L "$out" ] || [ -n "$(find "$out" ! -type f ! -type d -print -quit 2> /dev/null)" ]; then
-            rm -rf -- "$out"
-            echo "::error::the results folder held what is no regular file: nothing is uploaded"
-            exit 1
+          refuse() { rm -rf -- "$out"; echo "::error::$1: nothing is uploaded"; exit 1; }
+          if [ ! -e "$out" ] && [ ! -L "$out" ]; then  # the slices step stopped before it staged anything
+            echo "has_results=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          [ -d "$out" ] && [ ! -L "$out" ] || refuse "the results folder is no folder"
+          find "$out" -mindepth 1 -print0 > "$RUNNER_TEMP/parity-fuzz-results.list" || refuse "the results folder cannot be listed"
+          files=0
+          while IFS= read -r -d '' entry; do
+            path=${entry#"$out"/}
+            if [ -L "$entry" ]; then refuse "the results folder holds a link"; fi
+            if [ -d "$entry" ] && [[ "$path" =~ ^slice-[0-9]{1,10}$ ]]; then continue; fi
+            if [ -f "$entry" ] && [ "$(stat -c %h "$entry")" = 1 ] &&
+              [[ "$path" =~ ^slice-[0-9]{1,10}/(output\.txt|found\.json|report\.json|harness-tail\.txt)$ ]]; then
+              files=$(( files + 1 ))
+              continue
+            fi
+            refuse "the results folder holds what the slices step does not write"
+          done < "$RUNNER_TEMP/parity-fuzz-results.list"
+          if [ "$files" -gt 0 ]; then echo "has_results=true" >> "$GITHUB_OUTPUT"; else echo "has_results=false" >> "$GITHUB_OUTPUT"; fi
       # Each slice's output, found.json and report.json (compared values and commands, as hosted parity's logs),
       # kept 3 days; the two reports parsed as JSON and written again. A slice's output is what the tested game and
       # tools printed. Nothing else of .local/ or the data leaves the runner.
       - name: Upload the slices' results
-        if: always()
+        if: always() && steps.stage_results.outcome == 'success' && steps.stage_results.outputs.has_results == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parity-fuzz-results-${{ matrix.runner }}

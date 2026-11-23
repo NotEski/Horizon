@@ -126,40 +126,77 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         self.assertLess(given, script.index("cargo build --release --locked -p horizon-prepare"))
         self.assertIn('resource-export "$RUNNER_TEMP/prepare.log" "$preparer"', script)
 
-    def test_a_results_folder_that_is_or_holds_a_link_is_not_uploaded(self):
+    def test_only_the_slices_staged_results_are_uploaded(self):
         fuzz = steps(self.fuzz, "fuzz")
         names = [step.get("name") for step in fuzz]
-        guard = names.index("Only regular files leave the runner")
+        guard = names.index("Only the slices' staged results leave the runner")
+        self.assertEqual(names[guard - 1], "The slices")
         self.assertEqual(names[guard + 1], "Upload the slices' results")
-        self.assertEqual((fuzz[guard]["if"], fuzz[guard + 1]["if"]), ("always()", "always()"))
+        self.assertEqual((fuzz[guard - 1]["id"], fuzz[guard]["id"]), ("slices", "stage_results"))
+        # Not after a preparer or a smoke that failed; and no upload the check did not pass.
+        self.assertEqual(fuzz[guard]["if"], "always() && steps.slices.outcome != 'skipped'")
+        self.assertEqual(fuzz[guard + 1]["if"], "always() && steps.stage_results.outcome == 'success' && "
+                                                "steps.stage_results.outputs.has_results == 'true'")
         self.assertEqual(fuzz[guard + 1]["with"]["path"], "${{ runner.temp }}/parity-fuzz-results/")
+        self.assertNotIn("/dev/null", fuzz[guard]["run"])
+        uploads = [step for job in self.fuzz["jobs"] for step in steps(self.fuzz, job)
+                   if "upload-artifact" in str(step.get("uses", ""))]
+        self.assertEqual(sum(step is fuzz[guard + 1] for step in uploads), 1)
+        # What tools/parity_fuzz_probe.py `slices` writes, and no other name.
+        probe = (ROOT / "tools/parity_fuzz_probe.py").read_text(encoding="utf-8")
+        written = set(re.findall(r"kept / '([\w.-]+)'", probe)) | {"found.json", "report.json"}
+        self.assertEqual(written, {"output.txt", "found.json", "report.json", "harness-tail.txt"})
+        for name in written:
+            self.assertIn(name.replace(".", "\\."), fuzz[guard]["run"])
 
         def guarded(make):
             with tempfile.TemporaryDirectory() as folder:
                 temp, out = Path(folder), Path(folder) / "parity-fuzz-results"
                 (temp / "outside").mkdir()
                 (temp / "outside/data.txt").write_text("data", encoding="utf-8")
+                (temp / "output").touch()
                 make(temp, out)
                 result = subprocess.run([BASH, "-c", fuzz[guard]["run"]], capture_output=True, text=True,
-                                        env={**os.environ, "RUNNER_TEMP": temp.as_posix()})
-                return result.returncode, out.exists() or out.is_symlink(), (temp / "outside/data.txt").exists()
+                                        env={**os.environ, "RUNNER_TEMP": temp.as_posix(),
+                                             "GITHUB_OUTPUT": (temp / "output").as_posix()})
+                return (result.returncode, (temp / "output").read_text(encoding="utf-8").strip(),
+                        out.exists() or out.is_symlink(), (temp / "outside/data.txt").exists())
 
         def results(temp, out):
-            (out / "slice-1").mkdir(parents=True)
-            (out / "slice-1/found.json").write_text("{}", encoding="utf-8")
+            for seed, files in ((1, ("output.txt", "found.json", "report.json")), (26, ("output.txt", "harness-tail.txt"))):
+                (out / f"slice-{seed}").mkdir(parents=True)
+                for name in files:
+                    (out / f"slice-{seed}" / name).write_text("{}", encoding="utf-8")
 
-        def with_a_link(temp, out):
-            results(temp, out)
-            os.symlink(temp / "outside/data.txt", out / "slice-1/report.json")
+        def plus(make):
+            def made(temp, out):
+                results(temp, out)
+                make(temp, out)
+            return made
 
-        def a_link_itself(temp, out):
-            os.symlink(temp / "outside", out, target_is_directory=True)
-
-        self.assertEqual(guarded(lambda temp, out: None), (0, False, True))  # the step stopped before any result
-        self.assertEqual(guarded(results), (0, True, True))
+        self.assertEqual(guarded(lambda temp, out: None), (0, "has_results=false", False, True))  # nothing staged
+        self.assertEqual(guarded(lambda temp, out: out.mkdir()), (0, "has_results=false", True, True))
+        self.assertEqual(guarded(results), (0, "has_results=true", True, True))  # a lost slice's beside a result
+        refused = (1, "", False, True)
+        for name, make in {
+            "a file of another name": lambda temp, out: (out / "slice-1/world.dat").write_text("x", encoding="utf-8"),
+            "a file beside the slices": lambda temp, out: (out / "found.json").write_text("{}", encoding="utf-8"),
+            "a folder of another name": lambda temp, out: (out / "data").mkdir(),
+            "a folder in a slice": lambda temp, out: (out / "slice-1/batch-1").mkdir(),
+            "a file as a slice": lambda temp, out: (out / "slice-7").write_text("x", encoding="utf-8"),
+            "a folder as a report": lambda temp, out: (out / "slice-26/found.json").mkdir(),
+        }.items():
+            self.assertEqual(guarded(plus(make)), refused, name)
+        self.assertEqual(guarded(lambda temp, out: out.write_text("x", encoding="utf-8")), refused)
         try:
-            self.assertEqual(guarded(with_a_link), (1, False, True))
-            self.assertEqual(guarded(a_link_itself), (1, False, True))
+            self.assertEqual(guarded(plus(lambda temp, out: os.symlink(temp / "outside/data.txt", out / "slice-26/report.json"))),
+                             refused)
+            self.assertEqual(guarded(plus(lambda temp, out: os.symlink(temp / "outside", out / "slice-9",
+                                                                       target_is_directory=True))), refused)
+            self.assertEqual(guarded(lambda temp, out: os.symlink(temp / "outside", out, target_is_directory=True)),
+                             refused)
+            self.assertEqual(guarded(plus(lambda temp, out: os.link(temp / "outside/data.txt", out / "slice-26/report.json"))),
+                             refused)  # a second name of a file elsewhere
         except OSError:
             self.skipTest("this account cannot make links")
 
