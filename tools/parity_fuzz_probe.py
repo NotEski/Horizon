@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -57,45 +58,94 @@ def run(slices):
     sys.exit(1)
 
 
+def staged(work, *parts, limit=64 << 20):
+    """The file `parts` name under a slice's folder `work`, as text: only a regular file, with no link on the way to
+    it or as it (the game and the oracle write in that folder, and what is staged is uploaded), and no larger than
+    `limit`. None otherwise."""
+    source = Path(work)
+    for part in ('',) + parts:
+        source = source / part
+        if source.is_symlink():
+            return None
+    try:
+        handle = os.open(source, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except OSError:
+        return None
+    try:
+        status = os.fstat(handle)
+        if not stat.S_ISREG(status.st_mode) or status.st_size > limit:
+            return None
+        with os.fdopen(os.dup(handle), 'rb') as file:
+            return file.read(limit + 1)[:limit].decode('utf-8', 'replace')
+    finally:
+        os.close(handle)
+
+
+def emptied(folder):
+    """`folder` gone, whatever it was: a link is removed, not followed."""
+    if folder.is_symlink() or folder.is_file():
+        folder.unlink()
+    elif folder.exists():
+        shutil.rmtree(folder)  # removes the links it holds, not what they name
+
+
 def slices(args):
     """`args.slices` slices of one family side by side (`args.count` seeds each from `args.seed` on, or one slice for
     each of `args.seeds`), each with a work folder and a game home of its own; what each printed and found goes to
-    `args.out`/slice-<first seed>/. Exits 1 when a slice compared nothing."""
+    `args.out`/slice-<first seed>/. Exits 1 when a slice compared nothing.
+
+    `args.out` is removed first and made new once every slice has ended (a slice runs the tested game, which could
+    have put anything there), and gets only what `staged` reads: each slice's output, its two reports parsed as JSON
+    and written again, and the last harness log's tail of a slice without a result."""
+    firsts = args.seeds or [args.seed + index * args.count for index in range(args.slices)]
+    if len(set(firsts)) != len(firsts):
+        sys.exit(f'a seed is named twice: {firsts}')  # two slices of one seed would share a work folder
+    emptied(args.out)
     running = []
     count = 1 if args.seeds else args.count
-    for first in args.seeds or [args.seed + index * count for index in range(args.slices)]:
-        work, kept = ROOT / '.local' / 'parity-fuzz' / f'slice-{first}', args.out / f'slice-{first}'
+    for first in firsts:
+        work = ROOT / '.local' / 'parity-fuzz' / f'slice-{first}'
         shutil.rmtree(work, ignore_errors=True)
         (work / 'home').mkdir(parents=True)
-        kept.mkdir(parents=True, exist_ok=True)
         command = [sys.executable, str(FUZZER), args.family, '--seed', str(first),
                    '--count', str(count), '--batch', '25', '--shrink-rounds', str(args.shrink_rounds),
                    '--binary', str(args.binary), '--work-dir', str(work)] + (['--ordinary'] if args.ordinary else [])
-        log = (kept / 'output.txt').open('w', encoding='utf-8')
+        log = (work / 'output.txt').open('w', encoding='utf-8')
         # A session of its own: a slice stopped at the limit takes its harness, game and oracle with it.
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                    env={**os.environ, 'HORIZON_HOME': str(work / 'home')})
-        running.append((first, work, kept, log, process))
-    deadline, lost = time.monotonic() + args.limit, []
-    for first, work, kept, log, process in running:
+        running.append((first, work, log, process))
+    deadline, lost, ended = time.monotonic() + args.limit, [], {}
+    for first, work, log, process in running:
         try:
             process.wait(max(1.0, deadline - time.monotonic()))
-            ended = f'exited {process.returncode}'
+            ended[first] = f'exited {process.returncode}'
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-            ended = f'stopped after {args.limit} s'  # what it found by then is in found.json, written before it shrinks
+            ended[first] = f'stopped after {args.limit} s'  # what it found by then is in found.json, written before it shrinks
         log.close()
+    emptied(args.out)
+    args.out.mkdir(parents=True)  # new: nothing a slice could have put there
+    for first, work, _, _ in running:
+        kept = args.out / f'slice-{first}'
+        kept.mkdir()
+        (kept / 'output.txt').write_text(staged(work, 'output.txt') or '', encoding='utf-8')
         for name in ('found.json', 'report.json'):
-            if (work / name).exists():
-                shutil.copy(work / name, kept / name)
+            try:
+                report = json.loads(staged(work, name) or '')
+            except ValueError:
+                continue
+            if isinstance(report, dict):
+                (kept / name).write_text(json.dumps(report), encoding='utf-8')
         logs = sorted(work.glob('batch-*/harness.log'))
         if not (kept / 'found.json').exists():
             lost.append(first)
             if logs:  # nothing compared: the last batch's log says why
-                (kept / 'harness-tail.txt').write_text(logs[-1].read_text(encoding='utf-8', errors='replace')[-6000:],
-                                                       encoding='utf-8')
-        print(f'slice {first}: {ended}, {len(logs)} harness runs' + ('' if first not in lost else ', NO RESULT'), flush=True)
+                tail = staged(work, logs[-1].parent.name, 'harness.log') or ''
+                (kept / 'harness-tail.txt').write_text(tail[-6000:], encoding='utf-8')
+        print(f'slice {first}: {ended[first]}, {len(logs)} harness runs' + ('' if first not in lost else ', NO RESULT'),
+              flush=True)
     sys.exit(f'{len(lost)} slices compared nothing: {lost}' if lost else 0)
 
 

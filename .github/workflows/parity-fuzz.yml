@@ -3,10 +3,11 @@ name: parity-fuzz
 # by hand only: gh workflow run parity-fuzz.yml --ref <branch> -f family=commands -f seed=1 -f count=200 -f runners=2
 # (a wide search), or -f seeds=1017,1325 -f shrink_rounds=4 (those seeds again, one slice each, shrunk).
 # The vanilla data is handled as in the hosted parity workflow and by its rules (docs/ci-runners.md#hosted-parity): only a
-# commit on a branch of this repository, the fetch and unseal scripts from the default branch's commit, and the steps
-# that hold a secret copied from that file line for line (tests/test_ci_parity_fuzz.py compares them). It differs in
-# what it leaves out: no event but a hand start, the game built in a job of its own that has no secret, no data and no
-# cache, and no cache entry written by any job.
+# commit on a branch of this repository, the fetch script from the default branch's commit, and the one step that
+# holds a secret copied from that file line for line (tests/test_ci_parity_fuzz.py compares them). It differs in what
+# it leaves out: no event but a hand start; no cache read or written by any job (so nothing one job could leave for
+# another's step with a secret); and everything Cargo builds, the game and the preparer, built in a job of its own
+# that has no secret and no data.
 on:
   workflow_dispatch:
     inputs:
@@ -44,6 +45,10 @@ concurrency:
   cancel-in-progress: false
 permissions:
   contents: read
+# No job restores or saves a cache entry: the fuzz jobs would restore before their step with a secret, in the cache
+# scope of the dispatched branch, which the build job's code could have written. Said to the cache service too,
+# for a runner whose service honours it; the file has no cache step either way (tests/test_ci_parity_fuzz.py).
+cache-mode: none
 env:
   # Test runs never reach the telemetry server: no live-count ping, no uploads (docs/telemetry.md).
   HORIZON_TELEMETRY_URL: "off"
@@ -52,15 +57,14 @@ jobs:
   # Which seeds, on how many runners: no secret and no game data here.
   plan:
     name: fuzz plan
+    cache-mode: none
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     outputs:
       data: ${{ steps.access.outputs.data }}
       head: ${{ steps.head.outputs.sha }}
       java: ${{ steps.keys.outputs.java }}
-      prepare: ${{ steps.keys.outputs.prepare }}
       trusted: ${{ steps.trusted.outputs.sha }}
-      sealed: ${{ steps.trusted.outputs.sealed }}
       matrix: ${{ steps.slices.outputs.matrix }}
     steps:
       # The file has one trigger. Checked in the shell too, so a trigger added later runs nothing until this job and
@@ -77,6 +81,13 @@ jobs:
         env:
           SET: ${{ secrets.VANILLA_DATA_DEPLOY_KEY != '' && secrets.VANILLA_DATA_PASSPHRASE != '' }}
         run: echo "data=$SET" >> "$GITHUB_OUTPUT"
+      # Not a green run that tested nothing: without the secrets (a fork's dispatch, a repository without them) the
+      # plan fails here and no other job starts.
+      - name: No run without the data
+        env:
+          DATA: ${{ steps.access.outputs.data }}
+        run: |
+          [ "$DATA" = true ] || { echo "::error::no access to the vanilla data: nothing was fuzzed"; exit 1; }
       - name: The commit of the trusted scripts
         id: trusted
         if: steps.access.outputs.data == 'true'
@@ -116,17 +127,13 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      # What the fuzz jobs need from the tested tree before they check it out: they fetch and unseal first (no code of
-      # the tested commit may run beside the passphrase), and validate these. The preparer's key is vanilla-data.sh's.
-      - name: The JDK and the preparer's key, for the fuzz jobs
+      # The JDK the fuzz jobs set up before they check anything out; they check its shape before it names anything.
+      - name: The JDK, for the fuzz jobs
         id: keys
         if: steps.access.outputs.data == 'true'
         run: |
           set -euo pipefail
-          {
-            echo "java=$(sed -n 's/.*"java_major": *\([0-9]*\).*/\1/p' research-lock.json | head -1)"
-            echo "prepare=$(git ls-files -s crates/horizon-prepare mods/horizon/src/test/java research-lock.json tools/ci/vanilla-data.sh tools/ci/seed_prepared_extras.py tools/prepare_output.py | sha256sum | cut -c1-16)"
-          } >> "$GITHUB_OUTPUT"
+          echo "java=$(sed -n 's/.*"java_major": *\([0-9]*\).*/\1/p' research-lock.json | head -1)" >> "$GITHUB_OUTPUT"
       # The inputs reach a shell only as variables, and count only in the shapes checked here.
       - name: The slices, by runner
         id: slices
@@ -151,7 +158,14 @@ jobs:
             { echo "::error::seeds is not a list of at most 64 numbers"; exit 1; }
           include=""
           if [ -n "$SEEDS" ]; then
-            IFS=, read -ra list <<< "$SEEDS"
+            # As numbers: 1 and 01 are one seed, and two slices of one seed would share a work folder.
+            IFS=, read -ra given <<< "$SEEDS"
+            list=()
+            for seed in "${given[@]}"; do
+              seed=$(( 10#$seed ))
+              case " ${list[*]} " in *" $seed "*) echo "::error::seed $seed is named twice"; exit 1 ;; esac
+              list+=("$seed")
+            done
             of=$(( (${#list[@]} + 7) / 8 ))
             for (( at = 0; at < ${#list[@]}; at += 8 )); do
               chunk=$(IFS=,; echo "${list[*]:at:8}")
@@ -168,11 +182,13 @@ jobs:
           fi
           echo "matrix={\"include\":[$include]}" >> "$GITHUB_OUTPUT"
 
-  # The game, built once from the tested commit: no secret, no data, no cache. Its build scripts run here, where
-  # there is nothing of the maintainers' to read; the fuzz jobs only run what this job uploads, after their last step
+  # Everything Cargo builds, once, from the tested commit: the game and the preparer (horizon-prepare, which makes the
+  # prepared resources from the data). No secret, no data, no cache: its build scripts run here, where there is
+  # nothing of the maintainers' to read. The fuzz jobs run no Cargo; they run what this job uploads, after their step
   # with a secret.
   build:
     name: fuzz build (no secret, no data)
+    cache-mode: none
     needs: plan
     if: needs.plan.outputs.data == 'true'
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -192,39 +208,43 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends pkg-config libasound2-dev libudev-dev > /dev/null
-      # The harnesses' own selection (tools/fast_bins.py), so the game is the one a harness would build.
-      - name: The game, in the fast profile
+      # The harnesses' own selection (tools/fast_bins.py), so the game is the one a harness would build; the preparer
+      # as tools/ci/vanilla-data.sh builds it.
+      - name: The game in the fast profile, and the preparer
         run: |
           set -euo pipefail
           mapfile -t build < <(python3 -I -c 'import sys; sys.path.insert(0, "tools"); import fast_bins; print("\n".join(fast_bins.command("horizon-client")))')
           "${build[@]}"
+          cargo build --release --locked -p horizon-prepare
+          mkdir "$RUNNER_TEMP/built"
+          cp target/fast/horizon-client target/release/horizon-prepare "$RUNNER_TEMP/built/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: parity-fuzz-game
-          path: target/fast/horizon-client
+          name: parity-fuzz-built
+          path: ${{ runner.temp }}/built/
           if-no-files-found: error
           retention-days: 1
 
-  # One runner: the data, then 8 slices of the fuzzer side by side against the built game, on a 16-vCPU runner with
-  # no GPU (Xvfb and Mesa's software Vulkan). It reads main's caches (the dataset's encrypted chunks, the sealed
-  # prepared resources) and writes none: this job has no save step and no seal step.
+  # One runner: the data, the resources prepared from it, then 8 slices of the fuzzer side by side against the built
+  # game, on a 16-vCPU runner with no GPU (Xvfb and Mesa's software Vulkan). It restores no cache entry and saves
+  # none: the data is downloaded and the resources are prepared in every job, by the preparer the build job made.
   #
-  # The steps that hold a secret (fetch, unseal) are hosted parity's run job's, line for line, and trust nothing a
-  # cache entry could have written (see that job's comment). They end before the checkout: nothing of the tested
-  # commit, and nothing the build job made, runs beside a secret.
+  # The one step that holds a secret (fetch) is hosted parity's run job's, line for line. Before it the runner has
+  # only pinned actions' work (the JDK) and no file of the tested commit, of the build job or of a cache; the first
+  # checkout comes right after it.
   fuzz:
     name: fuzz ${{ matrix.runner }}/${{ matrix.of }}
     needs: [plan, build]
     if: needs.plan.outputs.data == 'true'
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 90
+    cache-mode: none
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
-      # No compiler cache: sccache would keep what this job builds where nothing checks it.
+      # No compiler cache, should a tool of the runner offer one (tools/ci/runner-env.sh): this job compiles nothing.
       HORIZON_NO_SCCACHE: "1"
-      CARGO_BUILD_JOBS: "16"
       DATASET: 26.3-linux-x64
     steps:
       - name: Folders for the data, outside the checkout
@@ -243,33 +263,18 @@ jobs:
             # an unfinished retry).
             echo "PARITY_LOGS=$GITHUB_WORKSPACE/.local/parity-runner/logs"
           } >> "$GITHUB_ENV"
-      # Before the checkout: the keys below may only come from what the tested commit cannot run.
+      # The JDK, by a pinned action, before anything of the tested commit is on the runner.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: ${{ needs.plan.outputs.java }}
-      # Only for the preparer, when the sealed prepared resources were not restored (tools/ci/vanilla-data.sh).
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
-        with:
-          toolchain: stable
-      # The plan job's values come from the tested tree: checked before they name anything.
-      - name: Cache keys
-        id: keys
+      # The plan job's value comes from the tested tree: checked, though the action above has already read it.
+      - name: The plan's JDK is a number
         env:
           JAVA_MAJOR: ${{ needs.plan.outputs.java }}
-          PREPARE: ${{ needs.plan.outputs.prepare }}
         run: |
-          set -euo pipefail
-          [[ "$JAVA_MAJOR" =~ ^[0-9]+$ && "$PREPARE" =~ ^[0-9a-f]{16}$ ]] ||
-            { echo "::error::the plan's keys are not what it computes"; exit 1; }
-          echo "prepare=$PREPARE" >> "$GITHUB_OUTPUT"
-      - name: Restore the encrypted dataset
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.VANILLA_DATA_CACHE }}
-          key: parity-dataset-v1-${{ env.DATASET }}-newest
-          restore-keys: parity-dataset-v1-${{ env.DATASET }}-
-      # The only step with the deploy key (hosted parity's, line for line).
+          [[ "$JAVA_MAJOR" =~ ^[0-9]+$ ]] || { echo "::error::the plan's JDK is not what it computes"; exit 1; }
+      # The only step with a secret (hosted parity's, line for line). No chunks were restored: it downloads the dataset.
       - name: Fetch the vanilla data
         id: fetch
         shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
@@ -325,113 +330,10 @@ jobs:
           }
           isolated "VANILLA_DATA_DEPLOY_KEY VANILLA_DATA_PASSPHRASE" VANILLA_DATA_CACHE="$VANILLA_DATA_CACHE" -- \
             "$private/fetch-vanilla-data.sh" "$HORIZON_SHARED_SOURCE" "$DATASET"
-      # The one sealed entry this job reads, named as hosted parity names it.
-      - name: Key of the sealed prepared resources
-        id: entries
-        if: needs.plan.outputs.sealed == 'true' && steps.fetch.outputs.digest != ''
-        env:
-          DIGEST: ${{ steps.fetch.outputs.digest }}
-          PREPARE: ${{ steps.keys.outputs.prepare }}
-        run: |
-          set -euo pipefail
-          [[ "$DIGEST" =~ ^[0-9a-f]{16}$ ]] || { echo "::error::bad digest"; exit 1; }
-          echo "prepared=parity-prepared-v2-$PREPARE-$DIGEST" >> "$GITHUB_OUTPUT"
-      - name: Restore the prepared resources (sealed)
-        id: prepared
-        if: steps.entries.outcome == 'success'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.SEALED }}/prepared
-          key: ${{ steps.entries.outputs.prepared }}
-      # The passphrase's second and last step here (hosted parity's, line for line, for the one entry).
-      - name: Unseal the restored caches
-        if: steps.entries.outcome == 'success'
-        shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
-        env:
-          VANILLA_DATA_PASSPHRASE: ${{ secrets.VANILLA_DATA_PASSPHRASE }}
-          GH_TOKEN: ${{ github.token }}
-          TRUSTED_SHA: ${{ needs.plan.outputs.trusted }}
-          BASH_ENV: ''
-          ENV: ''
-          PREPARED: ${{ steps.entries.outputs.prepared }}
-        run: |
-          # The trusted script in a fixed environment (see the run job's comment).
-          export PATH=/usr/bin:/bin
-          unset BASH_ENV ENV CDPATH
-          if [ -w /usr/bin ] || [ -w /bin ]; then echo "::error::/usr/bin is writable: no step with a secret"; exit 1; fi
-          [[ "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no trusted commit"; exit 1; }
-          private=$(mktemp -d /tmp/trusted.XXXXXXXX)
-          trap 'rm -rf "$private"' EXIT
-          mkdir "$private/home"
-          api() {  # api ACCEPT PATH FILE; the token goes on stdin, never on a command line
-            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
-              env -i HOME="$private/home" PATH=/usr/bin:/bin curl -q -fsS --proto =https --retry 3 --max-time 120 -K - \
-                -H "Accept: $1" -o "$3" "https://api.github.com/repos/$GITHUB_REPOSITORY/$2"
-          }
-          # verified FILE ID: FILE is not empty and its git blob id, sha1 of "blob <length>\0" and its bytes, is ID.
-          verified() {
-            [[ "$2" =~ ^[0-9a-f]{40}$ ]] && [ -s "$1" ] &&
-              [ "$({ printf 'blob %d\0' "$(stat -c %s "$1")"; cat "$1"; } | sha1sum | cut -c1-40)" = "$2" ]
-          }
-          # fetched NAME: tools/ci/NAME at the trusted commit into the private folder, its bytes checked against the
-          # blob id the API names for that path at that commit, asked for separately.
-          fetched() {
-            api application/vnd.github+json "contents/tools/ci/$1?ref=$TRUSTED_SHA" "$private/$1.json" &&
-              api application/vnd.github.raw "contents/tools/ci/$1?ref=$TRUSTED_SHA" "$private/$1" &&
-              verified "$private/$1" "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha"])' \
-                "$private/$1.json" 2> /dev/null)"
-          }
-          isolated() {
-            local secrets=$1 name extra=()
-            shift
-            while [ "$1" != -- ]; do extra+=("$1"); shift; done
-            shift
-            for name in $secrets; do printf '%s\0' "${!name}"; done |
-              env -i PATH=/usr/bin:/bin HOME="$private/home" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" RUNNER_TEMP="$RUNNER_TEMP" \
-                GITHUB_OUTPUT="$GITHUB_OUTPUT" "${extra[@]}" bash --noprofile --norc -c \
-                'for name in $1; do IFS= read -r -d "" "$name"; export "$name"; done; shift; exec bash --noprofile --norc "$@"' \
-                isolated "$secrets" "$@"
-          }
-          fetched sealed-cache.sh || {
-            echo "::warning::tools/ci/sealed-cache.sh at $TRUSTED_SHA did not download, or is not the blob the API" \
-              "names: this run starts cold"
-            exit 0
-          }
-          for entry in "prepared $PREPARED"; do
-            read -r label key <<< "$entry"
-            isolated VANILLA_DATA_PASSPHRASE -- "$private/sealed-cache.sh" unseal "$label" "$key" "$SEALED/$label/archive" \
-              --exclude "$RUNTIME_MEMO" --exclude "$PARITY_LOGS" "$UNSEALED/$label"
-            rm -rf "${SEALED:?}/$label"
-          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.head }}
           persist-credentials: false
-      - name: The unsealed files into place
-        run: |
-          python3 - "$UNSEALED" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" <<'EOF'
-          import shutil, sys
-          from pathlib import Path
-          stages, roots = Path(sys.argv[1]), sys.argv[2:]
-          def merge(source, target):
-              for entry in sorted(source.iterdir()):
-                  there = target / entry.name
-                  if entry.is_dir() and not entry.is_symlink() and there.is_dir() and not there.is_symlink():
-                      merge(entry, there)
-                      continue
-                  if there.is_symlink() or there.is_file():
-                      there.unlink()
-                  elif there.exists():
-                      shutil.rmtree(there)
-                  shutil.move(entry, there)
-          for stage in sorted(stages.iterdir()) if stages.is_dir() else []:
-              for root in roots:
-                  source = stage / root.lstrip("/")
-                  if source.is_dir():
-                      Path(root).mkdir(parents=True, exist_ok=True)
-                      merge(source, Path(root))
-          shutil.rmtree(stages, ignore_errors=True)
-          EOF
       - name: Build and screen packages
         run: |
           sudo apt-get update -qq
@@ -451,21 +353,20 @@ jobs:
           python-version: '3.13'
       - name: Tools from the runner
         run: bash tools/ci/runner-env.sh
-      # For the preparer's build, should the prepared resources not be restored. Fetching runs no build script.
-      - name: The crates, before the preparer
-        run: cargo fetch --locked
-      - name: Vanilla data, and resources prepared by this preparer
-        run: bash tools/ci/vanilla-data.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: parity-fuzz-game
-          path: ${{ runner.temp }}/game
+          name: parity-fuzz-built
+          path: ${{ runner.temp }}/built
+      # The resources, prepared here from the data by the preparer the build job made: no Cargo build beside the data.
+      - name: Vanilla data, and resources prepared by the built preparer
+        run: |
+          chmod +x "$RUNNER_TEMP/built/horizon-client" "$RUNNER_TEMP/built/horizon-prepare"
+          HORIZON_PREPARE_BINARY="$RUNNER_TEMP/built/horizon-prepare" bash tools/ci/vanilla-data.sh
       # The fixed scenarios that must match, once per run: a fuzzer that cannot compare finds nothing and says so here.
       - name: The fuzzer works (smoke)
         if: matrix.runner == 1
         run: |
-          chmod +x "$RUNNER_TEMP/game/horizon-client"
-          python3 tools/parity_fuzz.py --smoke --binary "$RUNNER_TEMP/game/horizon-client" \
+          python3 tools/parity_fuzz.py --smoke --binary "$RUNNER_TEMP/built/horizon-client" \
             --work-dir "$GITHUB_WORKSPACE/.local/parity-fuzz-smoke"
       # A slice that found differences is a result, not a failure; the step fails for a slice that compared nothing.
       - name: The slices
@@ -477,16 +378,28 @@ jobs:
           SHRINK: ${{ inputs.shrink_rounds }}
           ORDINARY: ${{ inputs.ordinary }}
         run: |
-          chmod +x "$RUNNER_TEMP/game/horizon-client"
           ordinary=()
           if [ "$ORDINARY" = true ]; then ordinary=(--ordinary); fi
           which=(--seed "$FIRST" --count "$COUNT")
           if [ -n "$SEEDS" ]; then which=(--seeds "$SEEDS"); fi
-          python3 tools/parity_fuzz_probe.py slices --binary "$RUNNER_TEMP/game/horizon-client" \
+          python3 tools/parity_fuzz_probe.py slices --binary "$RUNNER_TEMP/built/horizon-client" \
             --out "$RUNNER_TEMP/parity-fuzz-results" --family "$FAMILY" "${which[@]}" \
             --shrink-rounds "$SHRINK" "${ordinary[@]}"
+      # The upload follows links. The slices step removes this folder when it starts and makes it new once its slices
+      # have ended, with only regular files it read itself (tools/parity_fuzz_probe.py, `staged`). Checked here
+      # again, also for a step that stopped early: a folder that is a link, or holds one, is not uploaded.
+      - name: Only regular files leave the runner
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/parity-fuzz-results"
+          if [ -L "$out" ] || [ -n "$(find "$out" ! -type f ! -type d -print -quit 2> /dev/null)" ]; then
+            rm -rf -- "$out"
+            echo "::error::the results folder held what is no regular file: nothing is uploaded"
+            exit 1
+          fi
       # Each slice's output, found.json and report.json (compared values and commands, as hosted parity's logs),
-      # kept 3 days. Nothing else of .local/ or the data leaves the runner.
+      # kept 3 days; the two reports parsed as JSON and written again. A slice's output is what the tested game and
+      # tools printed. Nothing else of .local/ or the data leaves the runner.
       - name: Upload the slices' results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -501,6 +414,7 @@ jobs:
   # (a slice compared nothing) or nothing could be merged.
   summary:
     name: fuzz summary
+    cache-mode: none
     needs: [plan, fuzz]
     if: always() && needs.plan.outputs.head != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404

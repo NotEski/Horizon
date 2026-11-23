@@ -306,6 +306,115 @@ class StackTests(unittest.TestCase):
             self.assertIn('--seed 9 --count 1 ', (out / 'b/slice-9/output.txt').read_text(encoding='utf-8'))
             self.assertEqual(probe.merge(sorted(out.glob('*/*/found.json')))['totals']['scenarios'], 22)
 
+    def test_slices_refuse_a_seed_twice_and_make_the_results_folder_new(self):
+        import os
+        import argparse
+        import tempfile
+        from tools import parity_fuzz_probe as probe
+        real = probe.FUZZER
+        with tempfile.TemporaryDirectory() as folder:
+            probe.FUZZER = Path(folder) / 'stub.py'
+            probe.FUZZER.write_text('', encoding='utf-8')
+            base = dict(family='commands', seed=1, count=1, slices=1, shrink_rounds=0, ordinary=True,
+                        binary=Path(folder) / 'game', limit=60)
+            try:
+                with self.assertRaises(SystemExit) as twice:
+                    probe.slices(argparse.Namespace(**base, seeds=[5, 7, 5], out=Path(folder) / 'a'))
+                self.assertIn('named twice', str(twice.exception.code))
+                self.assertFalse((probe.ROOT / '.local' / 'parity-fuzz' / 'slice-5').exists())  # nothing started
+                # A results folder someone left, with a file and (where links can be made) a link out of it.
+                planted, outside = Path(folder) / 'b', Path(folder) / 'outside'
+                planted.mkdir()
+                outside.mkdir()
+                (outside / 'kept.txt').write_text('kept', encoding='utf-8')
+                (planted / 'planted.txt').write_text('planted', encoding='utf-8')
+                try:
+                    os.symlink(outside, planted / 'link', target_is_directory=True)
+                except OSError:
+                    pass
+                with self.assertRaises(SystemExit):
+                    probe.slices(argparse.Namespace(**base, seeds=[991], out=planted))
+                self.assertEqual([path.name for path in planted.iterdir()], ['slice-991'])
+                self.assertEqual((outside / 'kept.txt').read_text(encoding='utf-8'), 'kept')
+                try:
+                    shutil.rmtree(planted)
+                    os.symlink(outside, planted, target_is_directory=True)
+                except OSError:
+                    return
+                with self.assertRaises(SystemExit):
+                    probe.slices(argparse.Namespace(**base, seeds=[991], out=planted))
+                self.assertFalse(planted.is_symlink())
+                self.assertEqual(sorted(path.name for path in outside.iterdir()), ['kept.txt'])
+            finally:
+                probe.FUZZER = real
+                shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / 'slice-991', ignore_errors=True)
+
+    def test_only_a_regular_file_reached_through_no_link_is_staged(self):
+        import os
+        import tempfile
+        from tools import parity_fuzz_probe as probe
+        with tempfile.TemporaryDirectory() as folder:
+            work, outside = Path(folder) / 'work', Path(folder) / 'outside'
+            (work / 'batch-1').mkdir(parents=True)
+            outside.mkdir()
+            (work / 'found.json').write_text('{"a": 1}', encoding='utf-8')
+            (work / 'batch-1' / 'harness.log').write_text('log', encoding='utf-8')
+            (outside / 'harness.log').write_text('not a slice file', encoding='utf-8')
+            self.assertEqual(probe.staged(work, 'found.json'), '{"a": 1}')
+            self.assertEqual(probe.staged(work, 'batch-1', 'harness.log'), 'log')
+            self.assertIsNone(probe.staged(work, 'found.json', limit=3))
+            self.assertIsNone(probe.staged(work, 'batch-1'))  # a folder
+            self.assertIsNone(probe.staged(work, 'report.json'))  # missing
+            try:
+                os.symlink(outside / 'harness.log', work / 'report.json')
+                os.symlink(outside, work / 'batch-2', target_is_directory=True)
+                os.symlink(work, Path(folder) / 'linked', target_is_directory=True)
+            except OSError:
+                self.skipTest('this account cannot make links')
+            self.assertIsNone(probe.staged(work, 'report.json'))  # the file is a link
+            self.assertIsNone(probe.staged(work, 'batch-2', 'harness.log'))  # a link on the way
+            self.assertIsNone(probe.staged(Path(folder) / 'linked', 'found.json'))  # the slice's folder is one
+
+    def test_a_slices_report_that_is_no_json_object_or_is_a_link_is_not_kept(self):
+        import argparse
+        import os
+        import tempfile
+        from tools import parity_fuzz_probe as probe
+        # A stand-in fuzzer whose found.json is not JSON (seed 61), a list (62) or a link to a file elsewhere (63).
+        stub = ('import os, sys\n'
+                'args = sys.argv[1:]\n'
+                'seed, work = args[args.index("--seed") + 1], args[args.index("--work-dir") + 1]\n'
+                'found = os.path.join(work, "found.json")\n'
+                'if seed == "63":\n'
+                '    try:\n'
+                '        os.symlink(os.environ["ELSEWHERE"], found)\n'
+                '    except OSError:\n'
+                '        pass\n'
+                'else:\n'
+                '    open(found, "w").write({"61": "{not json", "62": "[1]", "64": "{\\"scenarios\\": 1}"}[seed])\n')
+        real = probe.FUZZER
+        with tempfile.TemporaryDirectory() as folder:
+            probe.FUZZER = Path(folder) / 'stub.py'
+            probe.FUZZER.write_text(stub, encoding='utf-8')
+            elsewhere = Path(folder) / 'elsewhere.json'
+            elsewhere.write_text('{"scenarios": 9}', encoding='utf-8')
+            os.environ['ELSEWHERE'] = str(elsewhere)
+            try:
+                with self.assertRaises(SystemExit) as lost:
+                    probe.slices(argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[61, 62, 63, 64],
+                                                    shrink_rounds=0, ordinary=True, binary=Path(folder) / 'game',
+                                                    limit=60, out=Path(folder) / 'out'))
+            finally:
+                probe.FUZZER = real
+                del os.environ['ELSEWHERE']
+                for seed in (61, 62, 63, 64):
+                    shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / f'slice-{seed}', ignore_errors=True)
+            self.assertIn('[61, 62, 63]', str(lost.exception.code))
+            kept = sorted(path.relative_to(folder).as_posix() for path in (Path(folder) / 'out').rglob('*.json'))
+            self.assertEqual(kept, ['out/slice-64/found.json'])
+            for path in (Path(folder) / 'out').rglob('*'):
+                self.assertFalse(path.is_symlink(), path)
+
     def test_a_merge_takes_the_retry_when_the_first_run_stopped_without_a_result(self):
         import tempfile
         from tools import parity_fuzz_probe as probe
