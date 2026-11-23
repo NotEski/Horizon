@@ -615,7 +615,8 @@ pub fn init(home: &Path, main_thread: &'static str) {
 
 /// `text` on one line. A carriage return and a line feed are written as the two visible characters
 /// `\r` and `\n`, as vanilla's `ChatComponent.logChatMessage` does
-/// (`replaceAll("\r", "\\r").replaceAll("\n", "\\n")`). The other line separators (vertical
+/// (`replaceAll("\r", "\\\\r").replaceAll("\n", "\\\\n")` in its Java source: the replacement is
+/// a backslash and `r` or `n`, read from 26.3's bytecode). The other line separators (vertical
 /// tab, form feed, NEL, U+2028, U+2029) vanilla leaves in; Horizon's own protection turns them into
 /// a space, as some viewers split a line at them. For text a server controls, which would otherwise
 /// log lines of its own (the launcher drops chat by the `[CHAT]` mark on a line, and a forged line
