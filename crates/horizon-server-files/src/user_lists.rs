@@ -565,6 +565,35 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
         }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A list the server may write in a folder it may not create files in is still saved, as on main,
+    /// only without the complete copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_in_a_folder_closed_to_new_files_is_still_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("horizon-lists-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        std::fs::write(&file, "[]").unwrap();
+        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let mut ops = OpList::new(&file);
+        ops.load_str(notch).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root can create files anywhere, so the closed folder can't be produced.
+        let closed = std::fs::write(dir.join("probe"), "").is_err();
+        let result = ops.save();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if closed {
+            result.unwrap();
+            let mut loaded = OpList::new(&file);
+            loaded.load().unwrap();
+            assert_eq!(loaded.to_json(), ops.to_json());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

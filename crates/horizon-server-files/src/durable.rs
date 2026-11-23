@@ -168,7 +168,8 @@ fn create_sibling(path: &Path, kind: &str, private: bool) -> io::Result<(PathBuf
 /// Before the file is touched, `bytes` are written to a sibling of its own (owner-only on Unix) and
 /// made durable; it is removed once the file holds them. A save cut off while the file is rewritten
 /// leaves that complete copy, which [`kept_copies`] finds. A copy that cannot be written leaves the
-/// file as it was.
+/// file as it was, except in a folder where no file may be created, where the file is rewritten
+/// without one.
 pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut file = match fs::OpenOptions::new().write(true).open(path) {
@@ -176,23 +177,34 @@ pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return write(path, bytes),
         Err(error) => return Err(error),
     };
-    let (copy, mut kept) = create_sibling(path, KEPT, true)?;
-    let staged = kept
-        .write_all(bytes)
-        .and_then(|()| kept.sync_all())
-        .and_then(|()| sync_dir(parent_dir(path)));
-    drop(kept);
-    if let Err(error) = staged {
-        let _ = fs::remove_file(&copy);
-        return Err(error);
-    }
+    // A folder the server may write the file in but not create files in (its own access list) gets
+    // the rewrite without a copy, as `fs::write` did; any other failure to make the copy (a full
+    // disk) leaves the file as it was.
+    let copy = match create_sibling(path, KEPT, true) {
+        Ok((copy, mut kept)) => {
+            let staged = kept
+                .write_all(bytes)
+                .and_then(|()| kept.sync_all())
+                .and_then(|()| sync_dir(parent_dir(path)));
+            drop(kept);
+            if let Err(error) = staged {
+                let _ = fs::remove_file(&copy);
+                return Err(error);
+            }
+            Some(copy)
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
+        Err(error) => return Err(error),
+    };
     // From here a failure keeps the copy: the file may be cut short.
     file.set_len(0)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     // The file is whole; a copy that stays is only read if it is broken again.
-    let _ = remove(&copy);
+    if let Some(copy) = copy {
+        let _ = remove(&copy);
+    }
     Ok(())
 }
 
