@@ -1295,7 +1295,6 @@ pub mod tests {
     use serde_json::json;
 
     #[test]
-    #[test]
     fn unfiltered_value_effects_use_the_level_on_the_stack() {
         let component = "minecraft:trident_spin_attack_strength";
         let definition = json!({"effects":{component:{
