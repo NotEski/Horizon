@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::Macros;
 use crate::Pack;
 use crate::condition::{Conditionals, split_directive};
-use crate::macros::{Budget, MAX_LINE_TOKENS};
+use crate::macros::{Budget, MAX_LINE_TOKENS, MAX_NESTING};
 use crate::pack::normalize;
 
 const MAX_DEPTH: usize = 10;
@@ -192,17 +192,7 @@ impl Run<'_> {
                 let allowed = self.tokens_left.min(MAX_LINE_TOKENS);
                 let budget = Budget::new(allowed);
                 let code = self.macros.expand_within(line, &budget);
-                self.tokens_left -= allowed - budget.left();
-                if budget.over() {
-                    self.stopped = true;
-                    let message = if allowed < MAX_LINE_TOKENS {
-                        format!("macro expansions add more than {MAX_TOKENS} tokens")
-                    } else {
-                        format!(
-                            "one line's macro expansion adds more than {MAX_LINE_TOKENS} tokens"
-                        )
-                    };
-                    self.diagnose(origin, &message);
+                if self.charge(&budget, allowed, origin) {
                     return;
                 }
                 code
@@ -212,10 +202,20 @@ impl Run<'_> {
             return self.emit(code, origin);
         };
         self.emit(String::new(), origin);
+        if self.stopped {
+            return;
+        }
         let Some((word, rest)) = split_directive(after) else {
             return self.diagnose(origin, &format!("unknown directive `#{}`", after.trim()));
         };
-        match self.conditionals.apply(word, rest, &self.macros) {
+        // A condition's expansion spends the stage's budget, as a source line's does.
+        let allowed = self.tokens_left.min(MAX_LINE_TOKENS);
+        let budget = Budget::new(allowed);
+        let applied = self.conditionals.apply(word, rest, &self.macros, &budget);
+        if self.charge(&budget, allowed, origin) {
+            return;
+        }
+        match applied {
             // As Iris loads such a pack: the branch is skipped, the program kept.
             Err(e) if e.ends_with("read as false") => {
                 return self.out.warnings.push(Diagnostic { origin, message: e });
@@ -259,6 +259,25 @@ impl Run<'_> {
             "version" | "pragma" | "line" | "" => {}
             _ => self.diagnose(origin, &format!("unknown directive `#{word}`")),
         }
+    }
+
+    /// Takes what `budget` spent out of the stage's tokens; `true` (and stopped, diagnosed once)
+    /// when it ran over.
+    fn charge(&mut self, budget: &Budget, allowed: usize, origin: Origin) -> bool {
+        self.tokens_left -= allowed - budget.left();
+        if !budget.over() {
+            return false;
+        }
+        self.stopped = true;
+        let message = if allowed < MAX_LINE_TOKENS {
+            format!("macro expansions add more than {MAX_TOKENS} tokens")
+        } else {
+            format!(
+                "one line's macro expansion adds more than {MAX_LINE_TOKENS} tokens or nests more than {MAX_NESTING} calls"
+            )
+        };
+        self.diagnose(origin, &message);
+        true
     }
 
     fn define(&mut self, rest: &str, origin: Origin) {
@@ -605,5 +624,27 @@ mod tests {
         assert_eq!(p.warnings.len(), 1);
         let code: Vec<&str> = code_lines(&p).iter().map(|(c, _)| *c).collect();
         assert_eq!(code, ["float b;", "float c;"]);
+    }
+
+    #[test]
+    fn conditions_spend_the_stage_budget() {
+        // One condition expands to 30,001 tokens, under the line limit; 600 of them pass the stage's.
+        let mut src = format!("#define SUM ({}1)\n", "1+".repeat(15_000));
+        src += &"#if SUM\n#endif\n".repeat(600);
+        let p = run(&[("program/final.fsh", &src)]);
+        assert_eq!(p.diagnostics.len(), 1, "{:?}", p.diagnostics.first());
+        assert!(
+            p.diagnostics[0]
+                .message
+                .contains("macro expansions add more")
+        );
+    }
+
+    #[test]
+    fn a_directive_after_the_line_limit_is_not_handled() {
+        let src = format!("{}#error boom\n", "\n".repeat(MAX_LINES));
+        let p = run(&[("program/final.fsh", &src)]);
+        assert_eq!(p.diagnostics.len(), 1, "{:?}", p.diagnostics);
+        assert!(p.diagnostics[0].message.contains("lines"));
     }
 }

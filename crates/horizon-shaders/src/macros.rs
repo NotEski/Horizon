@@ -304,7 +304,13 @@ impl Macros {
             }
             let mut hidden = tokens[i].hidden.clone();
             let (mut body, next) = match &m.params {
-                None => (expansion_tokens(&m.body), i + 1),
+                None => {
+                    let body = expansion_tokens(&m.body);
+                    if !budget.spend(body.len()) {
+                        break;
+                    }
+                    (body, i + 1)
+                }
                 Some(params) => {
                     let Some((args, next)) = arguments(&tokens, i + 1) else {
                         unfinished |= tokens[i + 1..]
@@ -317,12 +323,13 @@ impl Macros {
                     // A call can cross a replacement boundary. Only disabling shared by
                     // its name and closing parenthesis carries into the new replacement.
                     hidden.retain(|h| tokens[next - 1].hidden.contains(h));
-                    (self.substitute(params, &args, &m.body, budget), next)
+                    // `substitute` has charged everything it built, before building it.
+                    let Some(body) = self.substitute(params, &args, &m.body, budget) else {
+                        break;
+                    };
+                    (body, next)
                 }
             };
-            if !budget.spend(body.len()) {
-                break;
-            }
             hidden.push(name);
             for token in &mut body {
                 for h in &hidden {
@@ -338,14 +345,31 @@ impl Macros {
         (tokens, unfinished)
     }
 
-    /// A function-like macro's body with its parameters replaced.
+    /// A function-like macro's body with its parameters replaced, or `None` once `budget` is
+    /// over. Every token is charged before it is copied into the replacement, and a nested
+    /// expansion that goes over stops the construction at once.
     fn substitute<'a>(
         &'a self,
         params: &[String],
         args: &[Vec<ExpansionToken<'a>>],
         body: &str,
         budget: &Budget,
-    ) -> Vec<ExpansionToken<'a>> {
+    ) -> Option<Vec<ExpansionToken<'a>>> {
+        if !budget.enter() {
+            return None;
+        }
+        let built = self.substitute_tokens(params, args, body, budget);
+        budget.leave();
+        built
+    }
+
+    fn substitute_tokens<'a>(
+        &'a self,
+        params: &[String],
+        args: &[Vec<ExpansionToken<'a>>],
+        body: &str,
+        budget: &Budget,
+    ) -> Option<Vec<ExpansionToken<'a>>> {
         let tokens = lex(body);
         let pasted = |at: usize, step: isize| {
             let mut j = at as isize + step;
@@ -361,19 +385,38 @@ impl Macros {
                     let arg = args.get(k).map_or(&[][..], |a| a.as_slice());
                     let from = arg.iter().position(|t| !t.blank()).unwrap_or(arg.len());
                     let end = arg.iter().rposition(|t| !t.blank()).map_or(from, |n| n + 1);
-                    let arg = arg[from..end].to_vec();
+                    let arg = &arg[from..end];
                     if pasted(at, -1) || pasted(at, 1) {
                         if arg.is_empty() {
                             // An empty paste operand must not capture the preceding token.
+                            if !budget.spend(1) {
+                                return None;
+                            }
                             out.push(ExpansionToken::new(""));
                         } else {
-                            out.extend(arg);
+                            if !budget.spend(arg.len()) {
+                                return None;
+                            }
+                            out.extend_from_slice(arg);
                         }
                     } else {
-                        out.extend(self.expand_tokens(arg, budget).0);
+                        // The copy to expand, then its expansion, are charged before they exist.
+                        if !budget.spend(arg.len()) {
+                            return None;
+                        }
+                        let (expanded, _) = self.expand_tokens(arg.to_vec(), budget);
+                        if budget.over() || !budget.spend(expanded.len()) {
+                            return None;
+                        }
+                        out.extend(expanded);
                     }
                 }
-                None => out.push(ExpansionToken::new(token)),
+                None => {
+                    if !budget.spend(1) {
+                        return None;
+                    }
+                    out.push(ExpansionToken::new(token));
+                }
             }
         }
         // `a ## b` → `ab`.
@@ -410,22 +453,24 @@ impl Macros {
         // `colors2_colorspaces_ ## a ## _to_ ## b ##(x)`) stays the tokens it is made of, as
         // GL drivers' preprocessors leave it: the name before the `(` is then rescanned and can
         // call a macro.
-        joined
-            .into_iter()
-            .flat_map(|token| {
-                let parts = lex(&token.text);
-                if parts.len() < 2 {
-                    return vec![token];
-                }
-                parts
-                    .into_iter()
-                    .map(|text| ExpansionToken {
-                        text: text.into(),
-                        hidden: token.hidden.clone(),
-                    })
-                    .collect()
-            })
-            .collect()
+        Some(
+            joined
+                .into_iter()
+                .flat_map(|token| {
+                    let parts = lex(&token.text);
+                    if parts.len() < 2 {
+                        return vec![token];
+                    }
+                    parts
+                        .into_iter()
+                        .map(|text| ExpansionToken {
+                            text: text.into(),
+                            hidden: token.hidden.clone(),
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
     }
 }
 
@@ -433,10 +478,15 @@ impl Macros {
 /// hundred at most.
 pub(crate) const MAX_LINE_TOKENS: usize = 1 << 16;
 
-/// How many more tokens macro replacements may add, spent as they happen.
+/// How deep function-like macro arguments may nest (`f(f(f(...)))`): each level recurses.
+pub(crate) const MAX_NESTING: usize = 64;
+
+/// How many more tokens macro replacements may add, spent as they happen, and how deeply their
+/// arguments may nest.
 pub(crate) struct Budget {
     left: Cell<usize>,
     over: Cell<bool>,
+    depth: Cell<usize>,
 }
 
 impl Budget {
@@ -444,7 +494,23 @@ impl Budget {
         Self {
             left: Cell::new(tokens),
             over: Cell::new(false),
+            depth: Cell::new(0),
         }
+    }
+
+    /// One level deeper; `false` (and from then on `over`) past [`MAX_NESTING`].
+    fn enter(&self) -> bool {
+        if self.depth.get() >= MAX_NESTING {
+            self.left.set(0);
+            self.over.set(true);
+            return false;
+        }
+        self.depth.set(self.depth.get() + 1);
+        true
+    }
+
+    fn leave(&self) {
+        self.depth.set(self.depth.get() - 1);
     }
 
     /// Takes `n` tokens; `false` (and from then on `over`) when fewer are left.
@@ -714,5 +780,44 @@ mod tests {
         assert_eq!(m.expand("CAT(N, 2) CAT(col, ortex4)"), "N2 colortex4");
         assert_eq!(m.expand("PI() SQ SQ(1"), "3.14 SQ SQ(1");
         assert_eq!(m.get("SQ"), None);
+    }
+
+    /// A body repeating its parameter 8,192 times, called with 8,192 tokens, would copy 67
+    /// million tokens: the budget stops it before any of that is built.
+    #[test]
+    fn an_oversized_replacement_stops_before_it_is_built() {
+        let mut m = Macros::standard();
+        m.define_function("F", vec!["x".into()], &"x ".repeat(8192));
+        let call = format!("F({})", "y ".repeat(8192));
+        let budget = Budget::new(MAX_LINE_TOKENS);
+        let out = m.expand_within(&call, &budget);
+        assert!(budget.over());
+        assert_eq!(out, call, "the line is left as it was");
+        // Nothing near the 67 million tokens was charged or kept.
+        assert_eq!(budget.left(), 0);
+    }
+
+    /// `f(f(f(...)))` recurses once per level: a small stack must not matter.
+    #[test]
+    fn deeply_nested_calls_stop_at_the_depth_limit() {
+        let mut m = Macros::standard();
+        m.define_function("f", vec!["x".into()], "x");
+        let depth = 10_000;
+        let call = format!("{}1{}", "f(".repeat(depth), ")".repeat(depth));
+        let (over, shallow) = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let budget = Budget::new(MAX_LINE_TOKENS);
+                m.expand_within(&call, &budget);
+                let ok = format!("{}1{}", "f(".repeat(8), ")".repeat(8));
+                let fine = Budget::new(MAX_LINE_TOKENS);
+                let text = m.expand_within(&ok, &fine);
+                (budget.over(), (fine.over(), text))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(over);
+        assert_eq!(shallow, (false, "1".to_owned()));
     }
 }
