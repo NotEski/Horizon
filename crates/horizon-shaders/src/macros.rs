@@ -1,6 +1,7 @@
 //! Object-like macros: the ones packs test in `#if` lines and use inside property values
 //! (spec 1.5, 1.5.1). The GLSL preprocessor's function-like macros are not needed here.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 /// The feature flags of `iris.features.*` (spec 3.2) Horizon has. A pack that requires one of
@@ -253,7 +254,8 @@ impl Macros {
     /// Whether upcoming source lines continue a call, including one whose expanded name
     /// ends `text` and whose opening parenthesis is on the next nonempty line.
     pub(crate) fn unfinished_call(&self, text: &str, upcoming: &[&str]) -> bool {
-        let (tokens, unfinished) = self.expand_tokens(expansion_tokens(text));
+        let budget = Budget::new(MAX_LINE_TOKENS);
+        let (tokens, unfinished) = self.expand_tokens(expansion_tokens(text), &budget);
         unfinished
             || (tokens.iter().rfind(|t| !t.blank()).is_some_and(|t| {
                 self.0.get_key_value(&t.text).is_some_and(|(name, m)| {
@@ -270,7 +272,14 @@ impl Macros {
     /// expansion, so `A` defined as `A + 1` stops. Function-like macros take their arguments
     /// (expanded first, raw beside `##`, which pastes) when a `(` follows their name.
     pub fn expand(&self, text: &str) -> String {
-        self.expand_tokens(expansion_tokens(text))
+        self.expand_within(text, &Budget::new(MAX_LINE_TOKENS))
+    }
+
+    /// [`Self::expand`] that stops, leaving the rest as it is, once the replacements have added
+    /// more tokens than `budget` allows (`budget.over()` then): `#define A1 A0 A0`, `#define A2
+    /// A1 A1`... doubles the text with every level.
+    pub(crate) fn expand_within(&self, text: &str, budget: &Budget) -> String {
+        self.expand_tokens(expansion_tokens(text), budget)
             .0
             .iter()
             .map(|t| t.text.as_str())
@@ -280,10 +289,11 @@ impl Macros {
     fn expand_tokens<'a>(
         &'a self,
         mut tokens: Vec<ExpansionToken<'a>>,
+        budget: &Budget,
     ) -> (Vec<ExpansionToken<'a>>, bool) {
         let mut i = 0;
         let mut unfinished = false;
-        while i < tokens.len() {
+        while i < tokens.len() && !budget.over() {
             let Some((name, m)) = self.0.get_key_value(tokens[i].text.as_str()) else {
                 i += 1;
                 continue;
@@ -307,9 +317,12 @@ impl Macros {
                     // A call can cross a replacement boundary. Only disabling shared by
                     // its name and closing parenthesis carries into the new replacement.
                     hidden.retain(|h| tokens[next - 1].hidden.contains(h));
-                    (self.substitute(params, &args, &m.body), next)
+                    (self.substitute(params, &args, &m.body, budget), next)
                 }
             };
+            if !budget.spend(body.len()) {
+                break;
+            }
             hidden.push(name);
             for token in &mut body {
                 for h in &hidden {
@@ -331,6 +344,7 @@ impl Macros {
         params: &[String],
         args: &[Vec<ExpansionToken<'a>>],
         body: &str,
+        budget: &Budget,
     ) -> Vec<ExpansionToken<'a>> {
         let tokens = lex(body);
         let pasted = |at: usize, step: isize| {
@@ -356,7 +370,7 @@ impl Macros {
                             out.extend(arg);
                         }
                     } else {
-                        out.extend(self.expand_tokens(arg).0);
+                        out.extend(self.expand_tokens(arg, budget).0);
                     }
                 }
                 None => out.push(ExpansionToken::new(token)),
@@ -412,6 +426,48 @@ impl Macros {
                     .collect()
             })
             .collect()
+    }
+}
+
+/// Most tokens the replacements of one line may add; a line of real code expands to a few
+/// hundred at most.
+pub(crate) const MAX_LINE_TOKENS: usize = 1 << 16;
+
+/// How many more tokens macro replacements may add, spent as they happen.
+pub(crate) struct Budget {
+    left: Cell<usize>,
+    over: Cell<bool>,
+}
+
+impl Budget {
+    pub(crate) fn new(tokens: usize) -> Self {
+        Self {
+            left: Cell::new(tokens),
+            over: Cell::new(false),
+        }
+    }
+
+    /// Takes `n` tokens; `false` (and from then on `over`) when fewer are left.
+    fn spend(&self, n: usize) -> bool {
+        match self.left.get().checked_sub(n) {
+            Some(left) => {
+                self.left.set(left);
+                true
+            }
+            None => {
+                self.left.set(0);
+                self.over.set(true);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn left(&self) -> usize {
+        self.left.get()
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.over.get()
     }
 }
 
