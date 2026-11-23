@@ -197,41 +197,25 @@ impl Filter {
         false
     }
 
-    /// Whether one word holds a slur, after what the allow entries excuse.
+    /// Whether one word holds a slur, after what the allow entries excuse. Allow entries and
+    /// whole-word blocks are tied to the word as it was written, from its first run to its last.
     fn word_hits(&self, word: &[Run]) -> bool {
-        // Each state is the run a scan starts at, so the work stays polynomial however many allow
-        // entries overlap.
-        let mut memo = vec![None; word.len() + 1];
-        self.hits_from(word, 0, &mut memo)
-    }
-
-    /// `word_hits` for the runs from `from` on.
-    fn hits_from(&self, word: &[Run], from: usize, memo: &mut [Option<bool>]) -> bool {
-        if let Some(hit) = memo[from] {
-            return hit;
-        }
-        let hit = self.hits_after_allowing(word, from, memo);
-        memo[from] = Some(hit);
-        hit
-    }
-
-    fn hits_after_allowing(&self, word: &[Run], from: usize, memo: &mut [Option<bool>]) -> bool {
-        let rest = &word[from..];
         // A whole word that is allowed is excused, whatever a prefix would leave of it.
         if self
             .allowed
             .iter()
-            .any(|(a, prefix)| !*prefix && fits(a, rest, true))
+            .any(|(a, prefix)| !*prefix && fits(a, word, true))
         {
             return false;
         }
         let mut excused = false;
         for (a, _) in self.allowed.iter().filter(|(_, prefix)| *prefix) {
-            if fits(a, rest, false) {
+            if fits(a, word, false) {
                 excused = true;
-                // It excuses what it matches, with every repeat of its last letter; a blocked
-                // word right after it still counts.
-                if self.hits_from(word, from + a.len(), memo) {
+                // It excuses what it matches, with every repeat of its last letter. What is left is
+                // scanned for blocked words inside it: a whole-word block never matches it (it is
+                // part of a longer word), and no allow entry applies to it (it is no word of its own).
+                if self.embedded_hit(&word[a.len()..]) {
                     return true;
                 }
             }
@@ -239,7 +223,6 @@ impl Filter {
         if excused {
             return false;
         }
-        let word = rest;
         for at in 0..word.len() {
             for &e in &self.by_first[usize::from(word[at].letter)] {
                 let e = &self.entries[e];
@@ -250,6 +233,16 @@ impl Filter {
             }
         }
         false
+    }
+
+    /// Whether `runs`, the end of a longer word, hold a blocked word inside them.
+    fn embedded_hit(&self, runs: &[Run]) -> bool {
+        (0..runs.len()).any(|at| {
+            self.by_first[usize::from(runs[at].letter)]
+                .iter()
+                .map(|&e| &self.entries[e])
+                .any(|e| e.kind != Kind::Whole && fits(&e.runs, &runs[at..], false))
+        })
     }
 }
 
