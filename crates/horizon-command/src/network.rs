@@ -525,13 +525,46 @@ mod tests {
             let (parse, visits) = shared_levels(levels).parse_counted(&input, 0, &reg);
             (parse.is_valid(), visits)
         };
-        // Every branch is tried: `p` and 2 + 4 + … + 2^levels arguments.
-        assert_eq!(parse(10), (true, (1 << 11) - 1));
-        assert_eq!(parse(14), (true, (1 << 15) - 1));
+        // Every branch is tried: `p` and 2 + 4 + … + 2^levels arguments, each looked at once
+        // by its parent's selection and once tried.
+        assert_eq!(parse(10), (true, 2 * ((1 << 11) - 1)));
+        assert_eq!(parse(14), (true, 2 * ((1 << 15) - 1)));
         // 2^41 tries without the budget; past it the command does not parse.
         let (valid, visits) = parse(40);
         assert!(!valid);
         assert!(visits <= crate::MAX_PARSE_VISITS + 64, "{visits}");
+    }
+
+    #[test]
+    fn looking_at_children_counts_against_the_parse_budget() {
+        // `p` has `wide` word arguments that all lead to one shared argument with `wide`
+        // literal children. `p a b missing` reaches the shared argument once per branch, and
+        // each time looks at all of its literals to find none that matches, so the tries alone
+        // stay near 2 * `wide` while the looking is `wide` squared.
+        let wide = 1_000;
+        let shared = wide + 2;
+        let mut nodes = vec![
+            root(vec![1]),
+            literal("p", (2..shared as i32).collect(), false),
+        ];
+        for i in 0..wide {
+            let mut node = argument(&format!("w{i}"), "brigadier:string", vec![0], false);
+            node.children = vec![shared as i32];
+            nodes.push(node);
+        }
+        let first_literal = shared as i32 + 1;
+        let mut middle = argument("s", "brigadier:string", vec![0], false);
+        middle.children = (first_literal..first_literal + wide as i32).collect();
+        nodes.push(middle);
+        for i in 0..wide {
+            nodes.push(literal(&format!("l{i}"), vec![], true));
+        }
+        let tree = from_packet(&Commands { nodes, root: 0 }, &Dispatcher::new());
+        let reg = crate::Registries::default();
+        let (parse, visits) = tree.parse_counted("p a b missing", 0, &reg);
+        assert!(!parse.is_valid());
+        assert!(visits > crate::MAX_PARSE_VISITS, "{visits}");
+        assert!(visits <= crate::MAX_PARSE_VISITS + wide, "{visits}");
     }
 
     #[test]

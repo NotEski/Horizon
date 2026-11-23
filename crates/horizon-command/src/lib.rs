@@ -830,11 +830,14 @@ impl Suggests {
 /// command nesting.
 const MAX_PARSE_DEPTH: usize = 128;
 
-/// The most children one parse tries, over all its branches. Depth alone does not bound the
+/// The most children one parse examines, over all its branches: each child a node's selection
+/// looks at counts once, and each child it then tries once more. Depth alone does not bound the
 /// work: a server's tree whose every level has two arguments leading to the same next level
-/// doubles the branches per word, so 40 words were 2^41 tries (Brigadier does the same). A
-/// parse of vanilla's tree in this crate's tests tries at most 12 children, and an `execute`
-/// nested almost to [`MAX_PARSE_DEPTH`] about 130; past this the whole command fails to parse.
+/// doubles the branches per word, so 40 words were 2^41 tries (Brigadier does the same), and a
+/// node with many children reached on many branches is scanned on each. A parse of vanilla's
+/// tree looks at the root's hundred-odd children and a few dozen more per level, so an
+/// `execute` nested almost to [`MAX_PARSE_DEPTH`] stays far below this; past it the whole
+/// command fails to parse.
 const MAX_PARSE_VISITS: usize = 100_000;
 
 /// The most nodes one usage line follows down a chain of single children before it ends in
@@ -1011,8 +1014,14 @@ impl Dispatcher {
             .copied()
             .find(|&c| self.nodes[c].name() == name)
     }
-    fn relevant(&self, node: usize, reader: &Reader) -> Vec<usize> {
+    /// The children of `node` worth trying (Brigadier's `getRelevantNodes`). Looking at them is
+    /// charged to `visits` first, and past [`MAX_PARSE_VISITS`] none are.
+    fn relevant(&self, node: usize, reader: &Reader, visits: &mut usize) -> Vec<usize> {
         let children = &self.nodes[node].children;
+        *visits = visits.saturating_add(children.len());
+        if *visits > MAX_PARSE_VISITS {
+            return Vec::new();
+        }
         let literals: Vec<usize> = children
             .iter()
             .copied()
@@ -1101,7 +1110,7 @@ impl Dispatcher {
             string: input,
             cursor,
         };
-        for child in self.relevant(node, &original) {
+        for child in self.relevant(node, &original, visits) {
             if self.nodes[child].permission > level {
                 continue;
             }
@@ -1194,7 +1203,7 @@ impl Dispatcher {
     pub fn parse_at(&self, input: &str, start: usize, reg: &Registries) -> ParseResults {
         self.parse_counted(input, start, reg).0
     }
-    /// [`Self::parse_at`], and how many children the parse tried. A parse that tried more than
+    /// [`Self::parse_at`], and how many children the parse examined. A parse past
     /// [`MAX_PARSE_VISITS`] fails as a whole, as an unknown command: what it found before the
     /// budget ran out depends on the order it went in.
     fn parse_counted(&self, input: &str, start: usize, reg: &Registries) -> (ParseResults, usize) {
