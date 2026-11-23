@@ -1,3 +1,4 @@
 # Packets naming the inventory window while another is open, and viewer transfers into a menu no longer valid (crafting table open): prepared resources.
+horizon-client game::lan_actions::tests::a_grid_transfer_behind_a_broken_table_moves_nothing lib daily resources
 horizon-client game::lan_actions::tests::a_recipe_transfer_into_a_broken_table_moves_nothing lib daily resources
 horizon-client game::lan_actions::tests::an_inventory_click_behind_an_open_table_changes_nothing lib daily resources

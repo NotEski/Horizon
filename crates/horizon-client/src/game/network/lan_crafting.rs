@@ -870,14 +870,18 @@ impl Game<'_> {
         };
         // A transfer moves items in a menu, so it asks `stillValid` first, as the
         // vanilla menu packets do: a table walked away from or broken closes, and
-        // the transfer finds no window to fill.
+        // the transfer finds no window to fill. Vanilla compares the window id
+        // with the current menu before `stillValid`, so a request for the 2x2
+        // grid made while another window was open is refused even when that
+        // window is the one validation closes.
+        let window_open = self.guest_window_open(conn);
         self.guest_validate_menu(conn);
         let Some(host) = self.lan.as_ref() else {
             return;
         };
         let g = &host.hub.guests[gi];
         // The 2x2 grid is the current menu only while no other window is open.
-        let blocked = container == 0 && (self.guest_window_open(conn) || g.creative());
+        let blocked = container == 0 && (window_open || g.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
         let answered = self.guest_menu_transfer(gi, container, &id, all, false);
         let result = if let Some(answer) = answered {

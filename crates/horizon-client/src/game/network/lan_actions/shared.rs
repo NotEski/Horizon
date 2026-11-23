@@ -1108,6 +1108,45 @@ mod tests {
         });
     }
 
+    /// handlePlaceRecipe compares the window id before `stillValid`: a
+    /// transfer into the 2x2 grid (window 0) sent while a table is open is
+    /// refused, even when the table is broken and validation closes it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_grid_transfer_behind_a_broken_table_moves_nothing() {
+        use horizon_client::chunk::Chunk;
+        use horizon_client::items::ItemStack;
+        use std::sync::Arc;
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = &game.pack.assets.registry;
+            let (table, air) = (
+                registry.default_state("minecraft:crafting_table").unwrap(),
+                registry.default_state("minecraft:air").unwrap(),
+            );
+            game.world.set(1, 64, 1, table).unwrap();
+            let planks = ItemStack::new("minecraft:oak_planks", 2);
+            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                guest.brand = "horizon".into();
+                guest.inventory[0] = Some(planks.clone());
+            });
+            game.lan_open_crafting(12, [1, 64, 1]);
+            game.world.set(1, 64, 1, air).unwrap();
+            game.guest_recipe_transfer(12, &{
+                let mut w = horizon_protocol::buf::Writer::new();
+                w.varint(0);
+                w.string("minecraft:stick");
+                w.data
+            });
+            assert_eq!(
+                game.lan.as_ref().unwrap().hub.guests[0].inventory[0],
+                Some(planks)
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn block_menu_handle_and_use_each_count_the_guest_once() {
