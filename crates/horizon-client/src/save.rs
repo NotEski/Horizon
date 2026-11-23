@@ -2030,8 +2030,20 @@ fn write_region_records(
         .map_or(0, |d| d.as_secs() as u32);
     let compressed = compress_records(records, timestamp);
     let mut by_region: BTreeMap<(i32, i32), Vec<(ChunkPos, Option<ChunkRecord>)>> = BTreeMap::new();
+    // A record that can't be encoded must not drop the batch's other chunks:
+    // the rest is written and the first failure is returned afterwards.
+    let mut failed: Option<std::io::Error> = None;
     for (&((x, z), _), record) in records.iter().zip(compressed) {
-        let record = record?;
+        let record = match record {
+            Ok(record) => record,
+            Err(e) => {
+                log::error!("Horizon: failed to encode {folder} record {x},{z}: {e}");
+                failed.get_or_insert_with(|| {
+                    std::io::Error::new(e.kind(), format!("{folder} record {x},{z}: {e}"))
+                });
+                continue;
+            }
+        };
         by_region
             .entry((x >> 5, z >> 5))
             .or_default()
@@ -2060,7 +2072,7 @@ fn write_region_records(
             region.sync()?;
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), |e| Err(e.into()))
 }
 
 /// `job(i)` for every `i` below `count`, in order, shared between this thread
