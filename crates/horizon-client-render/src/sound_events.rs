@@ -309,11 +309,13 @@ impl SoundRegistry {
         self.events.keys()
     }
     /// `Weighted.getWeight` of one entry, with the sounds `refused` names left
-    /// out of every pool (the Music page's off tracks).
-    fn entry_weight<'a>(
-        &'a self,
-        sound: &'a Sound,
-        lookup: &mut Lookup<'a>,
+    /// out of every pool (the Music page's off tracks). A reference weighs what
+    /// its event weighs, and nothing when that event leads into a cycle; `weigh`
+    /// has worked the events out before.
+    fn entry_weight(
+        &self,
+        sound: &Sound,
+        lookup: &Lookup<'_>,
         refused: &dyn Fn(&str) -> bool,
     ) -> i32 {
         if !sound.event {
@@ -323,41 +325,95 @@ impl SoundRegistry {
                 sound.weight
             };
         }
-        self.event_weight(&sound.location, lookup, refused)
+        match lookup.weights.get(sound.location.as_str()) {
+            Some(Weight::Done {
+                weight,
+                cyclic: false,
+            }) => *weight,
+            _ => 0,
+        }
     }
-    /// `WeighedSoundEvents.getWeight` of a registered event, worked out once per lookup. An event
-    /// that is reached again through its own references (a cycle, on which vanilla overflows its
-    /// stack) weighs nothing there, as does one nested more than 65 below the event asked for.
-    fn event_weight<'a>(
-        &'a self,
-        location: &str,
-        lookup: &mut Lookup<'a>,
-        refused: &dyn Fn(&str) -> bool,
-    ) -> i32 {
-        let Some((location, event)) = self.events.get_key_value(location) else {
-            return 0;
+    /// `WeighedSoundEvents.getWeight` of `root` and of every event it references,
+    /// each worked out once, depth first without recursion. An event that can reach
+    /// itself again through references (vanilla overflows its stack on one) leads
+    /// into a cycle, and so does every event that references one: a reference to such
+    /// an event weighs nothing, wherever it is reached from.
+    fn weigh<'a>(&'a self, root: &str, lookup: &mut Lookup<'a>, refused: &dyn Fn(&str) -> bool) {
+        struct Frame<'a> {
+            location: &'a str,
+            event: &'a WeighedSoundEvents,
+            next: usize,
+            weight: i32,
+            cyclic: bool,
+        }
+        let Some((location, event)) = self.events.get_key_value(root) else {
+            return;
         };
-        if let Some(&weight) = lookup.weights.get(location.as_str()) {
-            return weight;
+        if lookup.weights.contains_key(location.as_str()) {
+            return;
         }
-        let location_str = location.as_str();
-        if lookup.open.len() > 65
-            || lookup.open.contains(&location_str)
-            || lookup.picked.contains(&location_str)
-        {
-            return 0;
+        lookup.weights.insert(location, Weight::Open);
+        let mut stack = vec![Frame {
+            location,
+            event,
+            next: 0,
+            weight: 0,
+            cyclic: false,
+        }];
+        while let Some(top) = stack.last_mut() {
+            let event: &'a WeighedSoundEvents = top.event;
+            let Some(sound) = event.sounds.get(top.next) else {
+                let done = stack.pop().expect("a frame on top");
+                lookup.weights.insert(
+                    done.location,
+                    Weight::Done {
+                        weight: done.weight,
+                        cyclic: done.cyclic,
+                    },
+                );
+                if let Some(parent) = stack.last_mut() {
+                    if done.cyclic {
+                        parent.cyclic = true;
+                    } else {
+                        parent.weight = parent.weight.wrapping_add(done.weight);
+                    }
+                }
+                continue;
+            };
+            top.next += 1;
+            if !sound.event {
+                if !refused(&sound.location) {
+                    top.weight = top.weight.wrapping_add(sound.weight);
+                }
+                continue;
+            }
+            match lookup.weights.get(sound.location.as_str()) {
+                Some(Weight::Open | Weight::Done { cyclic: true, .. }) => top.cyclic = true,
+                Some(Weight::Done { weight, .. }) => top.weight = top.weight.wrapping_add(*weight),
+                None => {
+                    // An unregistered event weighs nothing.
+                    if let Some((location, event)) = self.events.get_key_value(&sound.location) {
+                        lookup.weights.insert(location, Weight::Open);
+                        stack.push(Frame {
+                            location,
+                            event,
+                            next: 0,
+                            weight: 0,
+                            cyclic: false,
+                        });
+                    }
+                }
+            }
         }
-        lookup.open.push(location);
-        let weight = event.sounds.iter().fold(0i32, |sum, s| {
-            sum.wrapping_add(self.entry_weight(s, lookup, refused))
-        });
-        lookup.open.pop();
-        lookup.weights.insert(location, weight);
-        weight
     }
     /// `WeighedSoundEvents.getWeight`.
     pub fn weight(&self, event: &str) -> i32 {
-        self.event_weight(event, &mut Lookup::default(), &|_| false)
+        let mut lookup = Lookup::default();
+        self.weigh(event, &mut lookup, &|_| false);
+        match lookup.weights.get(event) {
+            Some(Weight::Done { weight, .. }) => *weight,
+            _ => 0,
+        }
     }
     /// `WeighedSoundEvents.getSound`: None when the event is not registered.
     pub fn sound(&self, event: &str, random: &mut impl RandomSource) -> Option<Sound> {
@@ -372,10 +428,10 @@ impl SoundRegistry {
         random: &mut impl RandomSource,
         refused: &dyn Fn(&str) -> bool,
     ) -> Option<Sound> {
-        let (location, e) = self.events.get_key_value(event)?;
+        let e = self.events.get(event)?;
         let mut lookup = Lookup::default();
-        lookup.picked.push(location);
-        Some(self.pick(e, random, &mut lookup, refused))
+        self.weigh(event, &mut lookup, refused);
+        Some(self.pick(e, random, &lookup, refused))
     }
     /// The sound files an event names itself, in `sounds.json` order: the
     /// rows of the Music page. A `"type": "event"` reference is not followed
@@ -392,73 +448,81 @@ impl SoundRegistry {
         }
         tracks
     }
-    /// `WeighedSoundEvents.getSound` of `event`, the last of `lookup.picked`. A reference back
-    /// to an event being picked from weighs nothing here.
-    fn pick<'a>(
-        &'a self,
-        event: &'a WeighedSoundEvents,
+    /// `WeighedSoundEvents.getSound`: a draw in `event`'s pool, and for a reference
+    /// a draw in the referenced event's, down to a sound file. A reference that leads
+    /// into a cycle weighs nothing, so the walk ends.
+    fn pick(
+        &self,
+        event: &WeighedSoundEvents,
         random: &mut impl RandomSource,
-        lookup: &mut Lookup<'a>,
+        lookup: &Lookup<'_>,
         refused: &dyn Fn(&str) -> bool,
     ) -> Sound {
-        let weights: Vec<i32> = event
-            .sounds
-            .iter()
-            .map(|s| {
-                if s.event && lookup.picked.contains(&s.location.as_str()) {
-                    0
-                } else {
-                    self.entry_weight(s, lookup, refused)
-                }
-            })
-            .collect();
-        let weight = weights.iter().fold(0i32, |sum, w| sum.wrapping_add(*w));
-        if event.sounds.is_empty() || weight == 0 {
-            return Sound::empty();
-        }
-        let Ok(mut index) = random.next_int_bound(weight) else {
-            return Sound::empty();
-        };
-        for (sound, entry_weight) in event.sounds.iter().zip(weights) {
-            index -= entry_weight;
-            if index < 0 {
-                if !sound.event {
-                    return sound.clone();
-                }
-                // The anonymous reference Weighted: the referenced event's
-                // sound with this entry's volume, pitch and stream folded in.
-                let Some((location, inner)) = self.events.get_key_value(&sound.location) else {
-                    return Sound::empty();
-                };
-                if lookup.picked.len() > 65 {
-                    return Sound::empty();
-                }
-                lookup.picked.push(location);
-                let wrapped = self.pick(inner, random, lookup, refused);
-                return Sound {
-                    location: wrapped.location,
-                    volume: Sampled::Product(vec![wrapped.volume, sound.volume.clone()]),
-                    pitch: Sampled::Product(vec![wrapped.pitch, sound.pitch.clone()]),
-                    weight: sound.weight,
-                    event: false,
-                    stream: wrapped.stream || sound.stream,
-                    preload: wrapped.preload,
-                    attenuation_distance: wrapped.attenuation_distance,
-                    sentinel: Sentinel::None,
-                };
+        let mut references: Vec<&Sound> = Vec::new();
+        let mut event = event;
+        let mut picked = Sound::empty();
+        'pools: loop {
+            let weights: Vec<i32> = event
+                .sounds
+                .iter()
+                .map(|s| self.entry_weight(s, lookup, refused))
+                .collect();
+            let weight = weights.iter().fold(0i32, |sum, w| sum.wrapping_add(*w));
+            if event.sounds.is_empty() || weight == 0 {
+                break;
             }
+            let Ok(mut index) = random.next_int_bound(weight) else {
+                break;
+            };
+            for (sound, entry_weight) in event.sounds.iter().zip(weights) {
+                index -= entry_weight;
+                if index < 0 {
+                    if !sound.event {
+                        picked = sound.clone();
+                        break 'pools;
+                    }
+                    let Some(inner) = self.events.get(&sound.location) else {
+                        break 'pools;
+                    };
+                    references.push(sound);
+                    event = inner;
+                    continue 'pools;
+                }
+            }
+            break;
         }
-        Sound::empty()
+        // The anonymous reference Weighted, innermost first: the referenced event's
+        // sound with this entry's volume, pitch and stream folded in.
+        for sound in references.into_iter().rev() {
+            picked = Sound {
+                location: picked.location,
+                volume: Sampled::Product(vec![picked.volume, sound.volume.clone()]),
+                pitch: Sampled::Product(vec![picked.pitch, sound.pitch.clone()]),
+                weight: sound.weight,
+                event: false,
+                stream: picked.stream || sound.stream,
+                preload: picked.preload,
+                attenuation_distance: picked.attenuation_distance,
+                sentinel: Sentinel::None,
+            };
+        }
+        picked
     }
 }
 
-/// One sound lookup's memory: the weight of each event worked out so far, the events whose
-/// weight is being worked out, and the events picked from, outermost first.
+/// One sound lookup's memory: each event's weight, worked out once.
 #[derive(Default)]
 struct Lookup<'a> {
-    weights: HashMap<&'a str, i32>,
-    open: Vec<&'a str>,
-    picked: Vec<&'a str>,
+    weights: HashMap<&'a str, Weight>,
+}
+
+enum Weight {
+    /// Being worked out: a reference to it closes a cycle.
+    Open,
+    Done {
+        weight: i32,
+        cyclic: bool,
+    },
 }
 
 #[cfg(test)]
@@ -571,21 +635,76 @@ mod tests {
     }
 
     #[test]
-    fn an_event_that_names_itself_weighs_only_its_other_entries() {
+    fn references_into_a_cycle_weigh_nothing_wherever_they_are_reached_from() {
         let mut r = SoundRegistry::default();
+        // `a` names itself; `b` and `c` name each other; `d` reaches the `b`/`c` cycle; `e` is clean.
         let json = br#"{
-            "a": {"sounds": [{"name": "a", "type": "event"}, {"name": "a", "type": "event"}, "x", {"name": "b", "type": "event"}]},
-            "b": {"sounds": [{"name": "a", "type": "event"}, "y"]}
+            "a": {"sounds": [{"name": "a", "type": "event"}, {"name": "a", "type": "event"}, "x"]},
+            "b": {"sounds": [{"name": "c", "type": "event"}]},
+            "c": {"sounds": [{"name": "b", "type": "event"}, "y"]},
+            "d": {"sounds": [{"name": "c", "type": "event"}, "w"]},
+            "e": {"sounds": ["z"]},
+            "root": {"sounds": [{"name": "a", "type": "event"}, {"name": "b", "type": "event"}, {"name": "d", "type": "event"}, {"name": "e", "type": "event"}, "v"]}
         }"#;
         r.add_file("minecraft", json, &|_, _| true);
-        assert_eq!(r.weight("minecraft:a"), 2);
+        // An event in or before a cycle weighs its own files, whichever is asked for first.
+        assert_eq!(r.weight("minecraft:a"), 1);
+        assert_eq!(r.weight("minecraft:c"), 1);
+        assert_eq!(r.weight("minecraft:d"), 1);
+        // From outside, only the clean reference and the root's own file count.
+        assert_eq!(r.weight("minecraft:root"), 2);
         let mut random = LegacyRandom::new(1);
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..64 {
-            seen.insert(r.sound("minecraft:a", &mut random).unwrap().location);
+            seen.insert(r.sound("minecraft:root", &mut random).unwrap().location);
         }
         let seen: Vec<&str> = seen.iter().map(String::as_str).collect();
-        assert_eq!(seen, ["minecraft:x", "minecraft:y"]);
+        assert_eq!(seen, ["minecraft:v", "minecraft:z"]);
+        // Inside the cycle, a pick never descends into it again.
+        for _ in 0..64 {
+            assert_eq!(
+                r.sound("minecraft:c", &mut random).unwrap().location,
+                "minecraft:y"
+            );
+        }
+    }
+
+    #[test]
+    fn an_event_reached_at_two_depths_weighs_the_same_at_both() {
+        // `root` names `s` directly and through a chain of 80 events; `s` names `t`, which holds `x`.
+        let mut json = serde_json::Map::new();
+        let reference = |name: &str| serde_json::json!({"name": name, "type": "event"});
+        json.insert(
+            "root".into(),
+            serde_json::json!({"sounds": [reference("c0"), reference("s")]}),
+        );
+        for k in 0..80 {
+            let next = if k == 79 {
+                "s".to_string()
+            } else {
+                format!("c{}", k + 1)
+            };
+            json.insert(
+                format!("c{k}"),
+                serde_json::json!({"sounds": [reference(&next)]}),
+            );
+        }
+        json.insert("s".into(), serde_json::json!({"sounds": [reference("t")]}));
+        json.insert("t".into(), serde_json::json!({"sounds": ["x"]}));
+        let mut r = SoundRegistry::default();
+        r.add_file(
+            "minecraft",
+            serde_json::Value::Object(json).to_string().as_bytes(),
+            &|_, _| true,
+        );
+        assert_eq!(r.weight("minecraft:root"), 2);
+        let mut random = LegacyRandom::new(1);
+        for _ in 0..16 {
+            assert_eq!(
+                r.sound("minecraft:root", &mut random).unwrap().location,
+                "minecraft:x"
+            );
+        }
     }
 
     #[test]
