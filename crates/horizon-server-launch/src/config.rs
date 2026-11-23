@@ -1122,8 +1122,11 @@ pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
                 Err(e) => return Err(e),
             }
         }
-        std::fs::rename(&tmp, path)
+        Ok(())
     })();
+    // Closed before the rename and the cleanup, as Windows may refuse either on an open file.
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
