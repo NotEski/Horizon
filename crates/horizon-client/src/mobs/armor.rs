@@ -55,6 +55,28 @@ fn effective(map: Option<&EntityAttributes>, name: &str, base: f64, bonus: f64) 
     Some(definition.sanitize(map.base_value(key).unwrap_or(base) + bonus))
 }
 
+/// Same as [`effective`], over a built [`crate::living_attributes::Live`] map.
+fn effective_live(
+    live: &crate::living_attributes::Live,
+    name: &str,
+    base: f64,
+    bonus: f64,
+) -> Option<f64> {
+    let key = live.key(name)?;
+    if let Some(handle) = live.lookup(Some(&key))
+        && let Ok(source) = live.instance(&handle)
+    {
+        let mut value = source.clone();
+        value
+            .set_base_value(source.base_value() + bonus, &mut Calculation)
+            .unwrap();
+        return Some(value.value());
+    }
+    let definition = live.catalog().attribute(key.attribute()).definition;
+    let base = live.value(Some(key), ValueKind::Base).unwrap_or(base);
+    Some(definition.sanitize(base + bonus))
+}
+
 /// LivingEntity.getArmorValue floors the effective double before converting
 /// its integer result to float. Toughness converts its effective double directly.
 ///
@@ -126,6 +148,51 @@ pub fn max_absorption(mob: &Mob) -> f32 {
                 .attribute_bounds
                 .sanitize_max_absorption(default + bonus)
         }) as f32
+}
+
+/// Jump Boost's `safe_fall_distance` modifier (`MobEffects.JUMP_BOOST`:
+/// +1 per level, `ADD_VALUE`) for the effects a mob has.
+pub fn jump_boost_safe_fall_bonus(effects: &[super::StoredEffect]) -> f64 {
+    effects
+        .iter()
+        .find(|e| e.id == "minecraft:jump_boost")
+        .map_or(0.0, |e| f64::from(e.amplifier + 1))
+}
+
+/// `getAttributeValue(Attributes.SAFE_FALL_DISTANCE)` from a mob's attribute
+/// map and Jump Boost's `ADD_VALUE` modifier.
+pub fn safe_fall_distance_of(map: &EntityAttributes, default: f64, bonus: f64) -> Option<f64> {
+    effective(Some(map), "minecraft:safe_fall_distance", default, bonus)
+}
+
+/// A mob's effective `minecraft:safe_fall_distance`, reading its attribute
+/// store (explicit `/attribute` or live modifiers) with Jump Boost's
+/// `+1 * (amplifier + 1)` `ADD_VALUE` modifier applied.
+pub fn safe_fall_distance(mob: &Mob) -> f64 {
+    let default = mob
+        .kind
+        .attributes
+        .get("minecraft:safe_fall_distance")
+        .copied()
+        .unwrap_or(mob.kind.safe_fall_distance);
+    let bonus = jump_boost_safe_fall_bonus(&mob.extra.effects);
+    if let Some(value) = mob
+        .extra
+        .armor_attributes
+        .as_deref()
+        .and_then(|map| safe_fall_distance_of(map, default, bonus))
+    {
+        return value;
+    }
+    if let Some(value) = mob
+        .extra
+        .live
+        .built()
+        .and_then(|live| effective_live(live, "minecraft:safe_fall_distance", default, bonus))
+    {
+        return value;
+    }
+    (default + bonus).clamp(-1024.0, 1024.0)
 }
 
 #[cfg(test)]
