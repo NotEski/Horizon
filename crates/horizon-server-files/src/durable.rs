@@ -73,18 +73,22 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // A name left by a crash, or a link planted there, is removed (the link itself, not its
     // target), and `create_new` refuses to follow one raced in after it.
     let _ = fs::remove_file(&temporary);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            // The file keeps the permissions it had, as an in-place write would.
-            if let Ok(old) = fs::metadata(path) {
-                file.set_permissions(old.permissions())?;
-            }
-            file.sync_all()
-        });
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // With a file to keep the permissions of, the temporary one is owner-only until it has them, so it
+    // is never more readable than what it replaces. A new file gets the default mode.
+    #[cfg(unix)]
+    if fs::metadata(path).is_ok() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let written = options.open(&temporary).and_then(|mut file| {
+        file.write_all(bytes)?;
+        // The file keeps the permissions it had, as an in-place write would.
+        if let Ok(old) = fs::metadata(path) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.sync_all()
+    });
     match written {
         Ok(()) => match replace(&temporary, path) {
             Ok(()) => Ok(()),
