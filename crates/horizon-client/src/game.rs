@@ -10480,6 +10480,7 @@ impl Game<'_> {
                         }
                         self.debug_charts.frame_times.log(elapsed.as_nanos() as i64);
                         if self.frames == 0 {
+                            horizon_client::gfx::safe_start::clear_retry(&Game::options_path());
                             // The launcher times Play to this line (launcher/src/perf.rs).
                             log::info!(
                                 "Horizon: first frame after {} ms",
@@ -11397,11 +11398,15 @@ pub(crate) fn run_with(
         early_settings.horizon.watchdog_driver = None;
         early_settings.horizon.watchdog_build = None;
     }
-    // A held graphics API is said in the log, and goes once with a new game build.
+    // A held graphics API is said in the log, and goes once with a new game build; an older
+    // launcher's DirectX 12 becomes such a hold.
     if let Some(dir) = &marker_dir
-        && early_settings
-            .horizon
-            .settle_hold_build(horizon_client::gfx::safe_start::build())
+        && horizon_client::gfx::safe_start::start_api_hold(
+            dir,
+            &mut early_settings.horizon,
+            horizon_client::gfx::safe_start::build(),
+            std::env::consts::OS,
+        )
     {
         early_settings.horizon.save(dir);
     }
