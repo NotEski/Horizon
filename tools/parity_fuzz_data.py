@@ -250,6 +250,8 @@ def items(rng, seed):
         patched.pop('minecraft:max_damage', None)
         patched.pop('minecraft:max_stack_size', None)
         limit = stack_limit(prototype, patched)[0]
+    if route == 'modify':  # the stack is placed bare first, and patched where it lies
+        limit = min(limit, stack_limit(prototype, {})[0])
     if EDGES and rng.random() < 0.1:
         limit = 64
     count = rng.choice([n for n in ([1, 2] if after == 'hopper' else [1, 1, 2, 16, 64]) if n <= limit] or [1])

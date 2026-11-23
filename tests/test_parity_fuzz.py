@@ -248,6 +248,46 @@ class StackTests(unittest.TestCase):
         self.assertEqual(merged['totals']['scenarios'], 100)
         self.assertEqual(merged['groups']['items|with|live|x']['seeds'], [3, 3])
 
+    def test_a_merge_takes_the_retry_when_the_first_run_stopped_without_a_result(self):
+        import tempfile
+        from tools import parity_fuzz_probe as probe
+        found = json.dumps({'scenarios': 25, 'invalid': [], 'refused': [], 'groups': []})
+        with tempfile.TemporaryDirectory() as folder:
+            logs = {'fuzz_probe#1.first-run.log': 'parity_fuzz stopped after 1800 s',
+                    'fuzz_probe#1.log': '=== found.json ===' + chr(10) + found,
+                    'fuzz_probe#2.first-run.log': '=== found.json ===' + chr(10) + found,
+                    'fuzz_probe#2.log': 'parity_fuzz stopped after 1800 s',
+                    'fuzz_probe#3.first-run.log': 'batch 1', 'fuzz_probe#3.log': 'batch 1'}
+            for name, text in logs.items():
+                (Path(folder) / name).write_text(text + chr(10), encoding='utf-8')
+            merged = probe.merge(sorted(Path(folder).iterdir()))
+        self.assertEqual(merged['totals']['scenarios'], 50)
+        self.assertEqual(merged['lost'], ['fuzz_probe#3.first-run.log'])
+
+    def test_a_stack_patched_where_it_lies_is_placed_within_the_bare_items_limit(self):
+        from tools import parity_fuzz_data as data
+        old = dict(data.PROTOTYPES), dict(data.GAME)
+        data.PROTOTYPES.clear()
+        data.PROTOTYPES['minecraft:ender_pearl'] = {'minecraft:max_stack_size': 16}
+        data.GAME.clear()
+        data.GAME['minecraft:max_stack_size'] = ['64']
+        data.EDGES = False
+        real, data.ITEMS = data.ITEMS, ['ender_pearl']
+        try:
+            placed = []
+            for seed in range(300):
+                scenario = data.items(random.Random(seed), seed)
+                if any(step.get('how') == 'modify' for step in scenario['steps']):
+                    placed += [op['cmd'] for op in fuzz.render(scenario, 0)
+                               if op['op'] == 'cmd' and ' with minecraft:ender_pearl ' in op['cmd']]
+            self.assertTrue(placed)
+            self.assertTrue(all(int(cmd.rsplit(' ', 1)[1]) <= 16 for cmd in placed), placed[:3])
+        finally:
+            data.EDGES, data.ITEMS = True, real
+            for store, kept in zip((data.PROTOTYPES, data.GAME), old):
+                store.clear()
+                store.update(kept)
+
     def test_retype_draws_the_same_whatever_order_vanilla_saved_the_fields_in(self):
         from tools import parity_fuzz_scenarios as families
         fields = {'Air': '300s', 'Fire': '-1s', 'PortalCooldown': '0', 'Motion': {'x': '0.0d'}, 'CustomName': '"a"'}

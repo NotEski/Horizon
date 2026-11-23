@@ -80,12 +80,15 @@ def merge(paths):
     """The shards' groups as one: per signature its seeds and one seed's first difference. A log without found.json
     is a shard that compared nothing (it hung or crashed): lost, not clean."""
     groups, clusters, totals, lost = {}, {}, {'scenarios': 0, 'invalid': 0, 'refused': 0}, []
-    # The artifact holds a shard that failed twice: `NAME.first-run.log` and the retry's `NAME.log`, the same output.
+    # The artifact holds a shard that failed twice as `NAME.first-run.log` and the retry's `NAME.log`. One counts:
+    # the retry when it has a result (the first run may have stopped before its own), else the first run.
     shards = {}
-    for path in sorted(paths, key=lambda p: not str(p).endswith('.first-run.log')):
-        shards.setdefault(re.sub(r'(\.first-run)?\.log$', '', Path(path).name), path)
-    for path in shards.values():
-        text = Path(path).read_text(encoding='utf-8', errors='replace')
+    for path in sorted(paths, key=lambda p: str(p).endswith('.first-run.log')):
+        shards.setdefault(re.sub(r'(\.first-run)?\.log$', '', Path(path).name), []).append(path)
+    for logs in shards.values():
+        texts = [Path(path).read_text(encoding='utf-8', errors='replace') for path in logs]
+        path, text = next(((p, t) for p, t in zip(logs, texts) if section(t, 'found.json') is not None),
+                          (logs[-1], texts[-1]))
         found = section(text, 'found.json')
         if found is None:
             if 'smoke' not in text or 'parity_fuzz exited 0' not in text:
