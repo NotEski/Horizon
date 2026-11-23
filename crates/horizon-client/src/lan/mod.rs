@@ -67,7 +67,7 @@ use horizon_protocol::{
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -592,40 +592,34 @@ impl Shared {
         {
             return Some(reason);
         }
-        {
-            let online = self.online.lock().unwrap();
-            let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
-            let taken = online.len();
-            if taken >= self.max_players() && !bypass {
+        let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
+        let mut deadline: Option<std::time::Instant> = None;
+        loop {
+            // Full check, duplicate check and push share one lock hold, so two logins of one
+            // profile (or two for the last place) cannot both pass before either pushes.
+            let mut online = self.online.lock().unwrap();
+            if online.len() >= self.max_players() && !bypass {
                 return Some(translatable("multiplayer.disconnect.server_full", &[]));
             }
-        }
-        if self.is_online(uuid) {
-            let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while self.is_online(uuid) {
-                if std::time::Instant::now() > deadline {
-                    return Some(translatable("multiplayer.disconnect.slow_login", &[]));
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            if !online.iter().any(|(u, _, _)| *u == uuid) {
+                online.push((uuid, name.to_owned(), true));
+                return None;
             }
+            drop(online);
+            // The wait must not hold the lock: the kicked session needs it to leave.
+            if deadline.is_none() {
+                let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
+                deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.online
-            .lock()
-            .unwrap()
-            .push((uuid, name.to_owned(), true));
-        None
     }
     /// A stop has begun: every login from now on is refused as the server's shutdown.
     pub fn refuse_logins(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
-    }
-    fn is_online(&self, uuid: u128) -> bool {
-        self.online
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(u, _, _)| *u == uuid)
     }
     pub fn motd(&self) -> String {
         self.motd.lock().unwrap().clone()
@@ -1039,6 +1033,18 @@ fn shared_address(ip: IpAddr) -> bool {
     }
 }
 
+/// The key a connection is counted under per address: an IPv6 peer by its /64 prefix (one
+/// subscriber holds a whole /64, so per-address keys would be unlimited), a mapped IPv4 as itself.
+fn address_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (!0u128 << 64))),
+        },
+        v4 => v4,
+    }
+}
+
 /// How often the log says how many connections were turned away, and who held the places.
 const TURNED_AWAY_EVERY: Duration = Duration::from_secs(60);
 
@@ -1082,7 +1088,8 @@ impl Shared {
     /// most and no connection that waits could be closed to make room ([`Shared::make_room`]).
     fn count(self: &Arc<Self>, ip: IpAddr) -> Option<Counted> {
         let most = self.max_players().saturating_add(SPARE_CONNECTIONS);
-        let here = |by: &HashMap<IpAddr, usize>| by.get(&ip).copied().unwrap_or(0);
+        let key = address_key(ip);
+        let here = |by: &HashMap<IpAddr, usize>| by.get(&key).copied().unwrap_or(0);
         let by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
         if here(&by) >= PER_ADDRESS && !shared_address(ip) {
             return None;
@@ -1094,10 +1101,10 @@ impl Shared {
         }
         let mut by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
         let n = here(&by) + 1;
-        by.insert(ip, n);
+        by.insert(key, n);
         self.connections.fetch_add(1, Ordering::AcqRel);
         let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
-        Some(Counted(self.clone(), ip, id))
+        Some(Counted(self.clone(), key, id))
     }
 
     /// Notes `stream`, counted as `counted`, as waiting until it plays.
@@ -1633,6 +1640,115 @@ mod tests {
         drop((one, local));
         assert!(lan.shared.by_address.lock().unwrap().is_empty());
         assert_eq!(lan.shared.connections.load(Ordering::Acquire), 0);
+    }
+
+    /// An IPv6 peer is counted by its /64 prefix and a mapped IPv4 as that IPv4, so one subscriber's
+    /// many addresses (or the two spellings of one IPv4) share a single [`PER_ADDRESS`] allowance.
+    #[test]
+    fn the_share_is_counted_per_ipv6_prefix() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Share".into(), 40)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let held: Vec<Counted> = (1..=PER_ADDRESS)
+            .map(|i| {
+                lan.shared
+                    .count(ip(&format!("2001:db8:1:2::{i:x}")))
+                    .unwrap()
+            })
+            .collect();
+        assert!(lan.shared.count(ip("2001:db8:1:2:ffff::1")).is_none());
+        assert!(lan.shared.count(ip("2001:db8:1:3::1")).is_some());
+        let mapped: Vec<Counted> = (0..PER_ADDRESS)
+            .map(|_| lan.shared.count(ip("203.0.113.9")).unwrap())
+            .collect();
+        assert!(lan.shared.count(ip("::ffff:203.0.113.9")).is_none());
+        drop((held, mapped));
+    }
+
+    /// `PlayerList.canPlayerLogin` and the places: logins racing for one profile admit exactly one
+    /// session, the others wait for it to leave (here released by the test once measured).
+    #[test]
+    fn racing_logins_of_one_profile_admit_one_session() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Race".into(), 64)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = lan.shared.clone();
+        let uuid = 7u128;
+        let threads = 4;
+        let mut worst = 0;
+        for _ in 0..400 {
+            let barrier = std::sync::Barrier::new(threads + 1);
+            let done = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        shared.try_admit(MEMORY_ADDRESS, uuid, "Same");
+                        done.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+                barrier.wait();
+                // The kick event of each waiting login must be taken for the next to be sent.
+                for _ in 0..3 {
+                    lan.poll();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let count = |s: &Shared| {
+                    s.online
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| e.0 == uuid)
+                        .count()
+                };
+                worst = worst.max(count(&shared));
+                // Each release lets the next waiting login in, until all have returned.
+                while done.load(Ordering::SeqCst) < threads {
+                    lan.poll();
+                    shared.release(uuid);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            shared.release(uuid);
+        }
+        assert_eq!(worst, 1, "two sessions held one profile");
+    }
+
+    /// Logins racing for the last places never take more than `max_players`.
+    #[test]
+    fn racing_logins_never_exceed_the_player_limit() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Full".into(), 2)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = lan.shared.clone();
+        let mut worst = 0;
+        for _ in 0..200 {
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for uuid in 0..8u128 {
+                    let (barrier, shared) = (&barrier, &shared);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        shared.try_admit(MEMORY_ADDRESS, uuid, "P");
+                    });
+                }
+            });
+            worst = worst.max(shared.online());
+            for uuid in 0..8u128 {
+                shared.release(uuid);
+            }
+        }
+        assert_eq!(worst, 2, "more logins than places were admitted");
     }
 
     #[test]
