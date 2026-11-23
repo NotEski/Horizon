@@ -452,7 +452,22 @@ fn what_an_allowed_prefix_leaves_is_part_of_the_longer_word() {
 }
 
 #[test]
-fn overlapping_allowed_prefixes_cost_a_scan_each() {
+fn the_longest_allowed_prefix_decides_what_is_left_to_scan() {
+    let f = Filter::new("!ab*\n!abc*\ncd\nef");
+    // `abcd` is covered by `!abc*`; scanning after the shorter `!ab*` would flag `cd`.
+    assert!(!f.matches("abcd"));
+    // A blocked word after the longest prefix still counts.
+    assert!(f.matches("abcef"));
+    // An entirely allowed word is not flagged.
+    assert!(!f.matches("abc"));
+    assert!(!f.matches("ab"));
+    // With only the shorter prefix matching, what it leaves is scanned.
+    assert!(!f.matches("abxd"));
+    assert!(f.matches("abef"));
+}
+
+#[test]
+fn overlapping_allowed_prefixes_cost_one_scan() {
     // Many overlapping prefixes at the start of a long word each leave a scan of the rest.
     let f = Filter::new("!a*\n!ab*\n!aba*\n!abab*\nzz");
     let text = "ab".repeat(200);

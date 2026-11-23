@@ -208,20 +208,19 @@ impl Filter {
         {
             return false;
         }
-        let mut excused = false;
-        for (a, _) in self.allowed.iter().filter(|(_, prefix)| *prefix) {
-            if fits(a, word, false) {
-                excused = true;
-                // It excuses what it matches, with every repeat of its last letter. What is left is
-                // scanned for blocked words inside it: a whole-word block never matches it (it is
-                // part of a longer word), and no allow entry applies to it (it is no word of its own).
-                if self.embedded_hit(&word[a.len()..]) {
-                    return true;
-                }
-            }
-        }
-        if excused {
-            return false;
+        // The longest allowed prefix that starts the word covers the most: what it leaves is
+        // scanned once, and text a shorter prefix would leave but this one covers is not flagged.
+        let longest = self
+            .allowed
+            .iter()
+            .filter(|(a, prefix)| *prefix && fits(a, word, false))
+            .map(|(a, _)| a.len())
+            .max();
+        if let Some(covered) = longest {
+            // It excuses what it matches, with every repeat of its last letter. What is left is
+            // scanned for blocked words inside it: a whole-word block never matches it (it is
+            // part of a longer word), and no allow entry applies to it (it is no word of its own).
+            return self.embedded_hit(&word[covered..]);
         }
         for at in 0..word.len() {
             for &e in &self.by_first[usize::from(word[at].letter)] {
