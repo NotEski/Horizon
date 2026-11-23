@@ -40,6 +40,15 @@ fn a_menu_the_server_opens_closes_an_open_dialog() {
         }))
         .unwrap();
         assert!(game.dialog_open());
+        // `MenuScreens.create` sets no screen for a menu type it has no screen for, and
+        // `handleMountScreenOpen` none for an entity that is no mount: the dialog stays.
+        game.handle_packet(C::MountScreenOpen(play::MountScreenOpen {
+            container: 6,
+            columns: 3,
+            entity: 4242,
+        }))
+        .unwrap();
+        assert!(game.dialog_open());
         let chest = game
             .remote
             .as_ref()
