@@ -2994,6 +2994,15 @@ pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    // The game saved an earlier switch to `api` as its hold and crashed all the same (OpenGL
+    // had no GPU and Vulkan ran again): switching again would loop.
+    let held = text.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(key, value)| key.trim() == "watchdogApi" && value.trim() == api)
+    });
+    if held {
+        return Ok(false);
+    }
     let mut lines: Vec<String> = Vec::new();
     let mut found = false;
     for line in text.lines() {
@@ -5826,6 +5835,11 @@ pub fn {f}("
         );
         // The next crash (OpenGL had no GPU either and Vulkan ran again) leaves it: no loop.
         assert_eq!(switch_from_auto(&home, api), Ok(false));
+        // Nor once the game saved the switch as its hold over Auto.
+        let saved = "graphicsApi:auto\nvsync:true\nwatchdogApi:opengl\n";
+        fs::write(home.join(GRAPHICS_FILE), saved).unwrap();
+        assert_eq!(switch_from_auto(&home, api), Ok(false));
+        assert_eq!(fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(), saved);
         let _ = fs::remove_dir_all(&home);
     }
 
