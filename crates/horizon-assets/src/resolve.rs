@@ -15,10 +15,11 @@ pub const MISSING_MODEL: &str = "minecraft:builtin/missing";
 pub const GENERATED_MODEL: &str = "minecraft:builtin/generated";
 /// Composite children nest through parents that may name the composite again.
 const MAX_LOADER_DEPTH: u8 = 8;
-/// What one top-level resolve may spend on composite children: each costs one plus the texture
-/// slots it resolves (every child carries a copy of them). Depth alone lets a few files that each
-/// name the next one many times fan out exponentially. Real composites have a handful of
-/// children with a few dozen slots, a few hundred units; a plain model spends nothing.
+/// What one top-level resolve may spend on composite children. Each child costs what it walks and
+/// keeps a copy of: one, plus the models of its parent chain, its texture slots, the `visibility`
+/// entries along the chain and the bytes of its label (`parent#child`). Depth alone lets a few
+/// files that each name the next one many times fan out exponentially. Real composites have a
+/// handful of children at a few dozen units each; a model that is not a composite spends nothing.
 pub(crate) const MAX_COMPOSITE_WORK: usize = 1 << 16;
 
 /// Reads asset files that models point at (`namespace:path` is `assets/namespace/path`).
@@ -317,7 +318,17 @@ impl ModelLibrary {
             slots.extend(child.iter().map(|(k, v)| (k.clone(), v)));
         }
         if depth > 0 {
-            *work += 1 + slots.len();
+            let visibility: usize = chain
+                .iter()
+                .map(|m| {
+                    m.visibility.len()
+                        + match &m.loader {
+                            Some(Loader::Composite { visibility, .. }) => visibility.len(),
+                            _ => 0,
+                        }
+                })
+                .sum();
+            *work += 1 + chain.len() + slots.len() + visibility + names[0].len();
             if *work > MAX_COMPOSITE_WORK {
                 return Err(error("composite model resolves too many children"));
             }

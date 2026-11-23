@@ -661,12 +661,10 @@ mod loader_tests {
                 .collect();
             library(&models, &[]).resolve("t:m0")
         };
-        let cost = |levels: u32| (1..=levels).map(|i| 6usize.pow(i)).sum::<usize>() * 2;
-        let over = (1..).find(|&l| cost(l) > MAX_COMPOSITE_WORK).unwrap();
-        let fits = fan_out(over as usize - 1).unwrap();
-        assert_eq!(children(&fits), cost(over - 1) / 2);
-        assert!(fan_out(over as usize).is_err());
-        // One file is enough when every child carries many slots.
+        // 4 levels: 1 554 children at about 30 000 units; 6 levels would be 55 986 children.
+        assert_eq!(children(&fan_out(4).unwrap()), 6 + 36 + 216 + 1296);
+        assert!(fan_out(6).is_err());
+        // One file is enough when every child carries many slots...
         let wide = |slots: usize| {
             let textures: Vec<String> =
                 (0..slots).map(|i| format!(r#""s{i}":"block/a""#)).collect();
@@ -678,9 +676,26 @@ mod loader_tests {
             );
             library(&[("t:wide", &json)], &[]).resolve("t:wide")
         };
-        let slots = MAX_COMPOSITE_WORK / 64 - 1;
-        assert_eq!(children(&wide(slots).unwrap()), 64);
-        assert!(wide(slots + 1).is_err());
+        assert_eq!(children(&wide(500).unwrap()), 64);
+        assert!(wide(MAX_COMPOSITE_WORK / 64).is_err());
+        // ...or a parent whose `visibility` every child copies into the objects it hides.
+        let hiding = |entries: usize| {
+            let hidden: Vec<String> = (0..entries).map(|i| format!(r#""o{i}":false"#)).collect();
+            let obj = format!(
+                r#"{{"loader":"neoforge:obj","model":"t:x.obj","visibility":{{{}}}}}"#,
+                hidden.join(",")
+            );
+            let children: Vec<String> = (0..64)
+                .map(|c| format!(r#""c{c}":{{"parent":"t:o"}}"#))
+                .collect();
+            let json = format!(
+                r#"{{"loader":"neoforge:composite","children":{{{}}}}}"#,
+                children.join(",")
+            );
+            library(&[("t:o", &obj), ("t:c", &json)], &[]).resolve("t:c")
+        };
+        assert_eq!(children(&hiding(100).unwrap()), 64);
+        assert!(hiding(MAX_COMPOSITE_WORK / 64).is_err());
     }
 
     const OBJ: &str = "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nv 0 1 0\n\
