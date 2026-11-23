@@ -137,6 +137,9 @@ impl Options {
             Ok(None) => {}
             Err(e) => eprintln!("Horizon: not signed in: {e}"),
         }
+        if let Some(name) = &o.player_name {
+            horizon_client::telemetry::note_player(name);
+        }
         if !o.developer_single_player {
             split::launcher::read_now();
         }
