@@ -531,13 +531,35 @@ impl App {
     }
 }
 
+/// Most addresses one rate-limit map holds (a few tens of bytes each: about 15 MB at the cap).
+const MAX_BUCKETS: usize = 200_000;
+
 /// Takes a token for `key` from its bucket in `buckets` (`per_hour`, bursts of a tenth of it);
-/// false when it has none left.
+/// false when it has none left. A map at its cap drops the buckets that have refilled (they are
+/// the same as a new one) and, if that frees nothing, turns new addresses away until the upkeep
+/// or time does: `maintain` runs only every few minutes, a big IPv6 range makes keys faster.
 fn take<K: Hash + Eq>(buckets: &Mutex<HashMap<K, (f64, Instant)>>, per_hour: f64, key: K) -> bool {
+    take_capped(buckets, per_hour, key, MAX_BUCKETS)
+}
+
+fn take_capped<K: Hash + Eq>(
+    buckets: &Mutex<HashMap<K, (f64, Instant)>>,
+    per_hour: f64,
+    key: K,
+    max: usize,
+) -> bool {
     let rate = per_hour / 3600.0;
     let burst = (per_hour / 10.0).max(1.0);
     let mut buckets = buckets.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
+    if buckets.len() >= max && !buckets.contains_key(&key) {
+        buckets.retain(|_, (tokens, at)| {
+            *tokens + now.duration_since(*at).as_secs_f64() * rate < burst
+        });
+        if buckets.len() >= max {
+            return false;
+        }
+    }
     let (tokens, at) = buckets.entry(key).or_insert((burst, now));
     *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(burst);
     *at = now;
@@ -908,6 +930,22 @@ pub fn router(app: Arc<App>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_full_bucket_map_stops_growing() {
+        let buckets = Mutex::new(HashMap::new());
+        // Two buckets' worth of addresses against a cap of two: the third is turned away, not stored.
+        assert!(take_capped(&buckets, 3600.0, 1u32, 2));
+        assert!(take_capped(&buckets, 3600.0, 2u32, 2));
+        assert!(!take_capped(&buckets, 3600.0, 3u32, 2));
+        assert_eq!(buckets.lock().unwrap().len(), 2);
+        // Known addresses still count as before.
+        assert!(take_capped(&buckets, 3600.0, 1u32, 2));
+        // A refilled bucket is the same as none: it makes room.
+        buckets.lock().unwrap().get_mut(&2).unwrap().1 -= Duration::from_secs(3600);
+        assert!(take_capped(&buckets, 3600.0, 3u32, 2));
+        assert_eq!(buckets.lock().unwrap().len(), 2);
+    }
+
     use super::*;
 
     #[test]
