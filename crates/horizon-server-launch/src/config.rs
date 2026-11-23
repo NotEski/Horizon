@@ -1091,43 +1091,38 @@ pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    // A target that is missing is a new file; any other failure to look at it is the caller's to see,
+    // not a reason to treat the file as new.
+    let old = match std::fs::metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // These files hold secrets (the RCON password, the management secret, the API token): with an
+    // old file to keep the mode of, the temporary one is owner-only until it has that mode, so it is
+    // never more readable than what it replaces. A new file gets the default mode, as vanilla's.
+    #[cfg(unix)]
+    if old.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    // A temporary name taken by another writer fails here, and that writer's file is left alone:
+    // only a file this call created is removed below.
+    let mut file = options.open(&tmp)?;
     let written = (|| {
-        let old = std::fs::metadata(path).ok();
-        // A handle on the file being replaced: its mode follows a `chmod` up to the rename.
-        #[cfg(unix)]
-        let replaced = std::fs::File::open(path).ok();
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        // These files hold secrets (the RCON password, the management secret, the API token): with an
-        // old file to keep the mode of, the temporary one is owner-only until it has that mode, so it is
-        // never more readable than what it replaces. A new file gets the default mode, as vanilla's.
-        #[cfg(unix)]
-        if old.is_some() {
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        }
-        let mut file = options.open(&tmp)?;
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
-        // The mode is read after the write, so a `chmod` made during it is kept.
-        let mode = old.and_then(|_| std::fs::metadata(path).ok());
-        if let Some(meta) = &mode {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, path)?;
-        // A `chmod` between that read and the rename went to the old file: the new one must not be
-        // more readable than the old one was at the rename, so it takes the narrower of the two.
-        #[cfg(unix)]
-        if let (Some(replaced), Some(meta)) = (replaced, mode) {
-            use std::os::unix::fs::PermissionsExt;
-            let (kept, last) = (
-                meta.permissions().mode() & 0o7777,
-                replaced.metadata()?.permissions().mode() & 0o7777,
-            );
-            if kept & last != kept {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(kept & last))?;
+        // The old file's mode, read as late as possible and applied to the staged file's own handle
+        // before it is renamed into place.
+        if old.is_some() {
+            match std::fs::metadata(path) {
+                Ok(meta) => file.set_permissions(meta.permissions())?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
-        Ok(())
+        std::fs::rename(&tmp, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
