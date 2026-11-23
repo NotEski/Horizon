@@ -37,8 +37,27 @@ const RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_millis(500)
 };
-/// How long a client may take to answer StartConfiguration.
+/// How long a client may take to answanswer StartConfiguration.
 const ACK_WAIT: Duration = Duration::from_secs(10);
+/// How long one packet may take to reach the client. The socket's write timeout is per `write`, so a client
+/// that drains a few bytes at a time would otherwise keep a send (and the writer lock) going for minutes.
+const SEND_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The client's writer, which notes when a send began: the keep-alive thread can then cut a send that
+/// takes too long without waiting for the writer's lock.
+struct ClientWriter {
+    inner: ConnWriter,
+    since: Arc<Mutex<Option<Instant>>>,
+}
+
+impl ClientWriter {
+    fn send(&mut self, body: &[u8]) -> Result<(), super::wire::Error> {
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let sent = self.inner.send(body);
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        sent
+    }
+}
 
 pub struct Session {
     inner: Arc<Inner>,
@@ -50,7 +69,9 @@ pub struct Session {
     client_closer: Closer,
     /// Every write to the client goes through this lock, and a packet from a game is written only while
     /// its generation is the current one: nothing from the old game follows StartConfiguration.
-    client: Mutex<ConnWriter>,
+    client: Mutex<ClientWriter>,
+    /// When the send in progress began, if any: see [`Session::cut_slow_send`].
+    sending: Arc<Mutex<Option<Instant>>>,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -127,13 +148,18 @@ pub(super) fn run(
     let Ok(client_closer) = client_reader.closer() else {
         return;
     };
+    let sending: Arc<Mutex<Option<Instant>>> = Arc::default();
     let session = Arc::new(Session {
         inner: inner.clone(),
         name: who.name.clone(),
         identity: (peer, who.uuid, who.properties.clone()),
         intent,
         client_closer,
-        client: Mutex::new(client_writer),
+        client: Mutex::new(ClientWriter {
+            inner: client_writer,
+            since: sending.clone(),
+        }),
+        sending,
         state: Mutex::new(State {
             held: true,
             phase: Phase::Config,
@@ -224,7 +250,7 @@ impl Session {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn client(&self) -> std::sync::MutexGuard<'_, ConnWriter> {
+    fn client(&self) -> std::sync::MutexGuard<'_, ClientWriter> {
         self.client.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -465,7 +491,14 @@ impl Session {
         self.hold_if(|st| st.engine_generation == Some(engine));
     }
 
-    fn hold_if(self: &Arc<Self>, current: impl FnOnce(&State) -> bool) {
+    fn hold_if(self: &Arc<Self>, current: impl Fn(&State) -> bool) {
+        // Nothing to hold (or send) for a session already held or gone: do not wait for its writer.
+        {
+            let st = self.lock();
+            if st.held || st.ended || !current(&st) {
+                return;
+            }
+        }
         let old = {
             let mut client = self.client();
             let mut st = self.lock();
@@ -497,7 +530,7 @@ impl Session {
 
     fn start_configuration(
         st: &mut State,
-        client: &mut ConnWriter,
+        client: &mut ClientWriter,
     ) -> Result<(), super::wire::Error> {
         if !st.pending_ack {
             client.send(&body(ids::play::clientbound::START_CONFIGURATION, &[]))?;
@@ -615,8 +648,23 @@ impl Session {
 
     /// Keeps a held client alive and gives up on one held too long. Every second.
     pub fn tick(self: &Arc<Self>, now: Instant, hold: Duration) {
+        self.cut_slow_send(now, SEND_DEADLINE);
+        // This runs on the one thread that looks after every session: it must not wait for a session's writer
+        // (one that is being written to is busy, and a send that stalls is cut above), nor for one that
+        // has nothing to be kept alive.
+        let idle = {
+            let st = self.lock();
+            !st.held || st.ended
+        };
+        if idle {
+            return;
+        }
+        let mut client = match self.client.try_lock() {
+            Ok(client) => client,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         let expired = {
-            let mut client = self.client();
             let mut st = self.lock();
             if !st.held || st.ended {
                 return;
@@ -646,6 +694,7 @@ impl Session {
             }
             expired.then_some(st.generation)
         };
+        drop(client);
         if let Some(generation) = expired {
             let reason = translated(
                 "horizon.proxy.restart_timed_out",
@@ -660,6 +709,15 @@ impl Session {
         } else {
             // Also retries if a resume thread could not be started on the previous tick.
             self.resume();
+        }
+    }
+
+    /// Ends the session if a send to the client has been under way for longer than `limit`: a client that
+    /// takes a packet a few bytes at a time is not worth the writer lock the others wait for.
+    fn cut_slow_send(&self, now: Instant, limit: Duration) {
+        let since = *self.sending.lock().unwrap_or_else(|e| e.into_inner());
+        if since.is_some_and(|since| now.duration_since(since) > limit) {
+            self.end();
         }
     }
 
@@ -798,6 +856,111 @@ mod tests {
             ids::play::clientbound::DISCONNECT,
             &literal.data
         ));
+    }
+
+    fn session_named(proxy: &super::super::Proxy, name: &str) -> Arc<Session> {
+        proxy
+            .inner
+            .snapshot()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_busy_writer_does_not_stop_the_keep_alives_of_the_other_sessions() {
+        use super::super::join_tests::{FakeGame, join, proxy_for, temp_dir};
+        let dir = temp_dir("busy-writer");
+        let secret = super::super::secret(&dir).unwrap();
+        let game = FakeGame::start(&secret);
+        let (proxy, port) = proxy_for(&game, &dir);
+        proxy.game_up();
+        let _first = join(port, "Slow", &[]);
+        let mut second = join(port, "Other", &[]);
+        let (slow, other) = (
+            session_named(&proxy, "Slow"),
+            session_named(&proxy, "Other"),
+        );
+        proxy.game_stopping();
+        for s in [&slow, &other] {
+            while !s.lock().held {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // The second player answers StartConfiguration, so that it is kept alive.
+        second
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        while second.recv().unwrap().0 != ids::play::clientbound::START_CONFIGURATION {}
+        second
+            .send(&body(
+                ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
+                &[],
+            ))
+            .unwrap();
+        while other.lock().pending_ack {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // A send to the first player is under way.
+        let busy = slow.client();
+        let (done, finished) = std::sync::mpsc::channel();
+        let (ticking, other_ticking) = (slow.clone(), other.clone());
+        thread::spawn(move || {
+            let later = Instant::now() + Duration::from_secs(60);
+            ticking.tick(later, Duration::from_secs(3600));
+            other_ticking.tick(later, Duration::from_secs(3600));
+            let _ = done.send(());
+        });
+        let ticked = finished.recv_timeout(Duration::from_secs(2));
+        drop(busy);
+        assert!(ticked.is_ok(), "tick waited for a writer that is busy");
+        // The other player still hears the keep-alive.
+        loop {
+            let (id, _) = second.recv().unwrap();
+            if id == ids::configuration::clientbound::KEEP_ALIVE {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_takes_a_packet_a_few_bytes_at_a_time_is_cut_off() {
+        use super::super::join_tests::{ECHOED, FakeGame, join, proxy_for, temp_dir};
+        let dir = temp_dir("slow-reader");
+        let secret = super::super::secret(&dir).unwrap();
+        let game = FakeGame::start(&secret);
+        let (proxy, port) = proxy_for(&game, &dir);
+        proxy.game_up();
+        let mut client = join(port, "Drip", &[]);
+        let session = session_named(&proxy, "Drip");
+        // Reads often enough that no single write times out, yet far too slowly to take the packet.
+        thread::spawn(move || {
+            while client.reader.read_raw(16 * 1024).is_ok() {
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut x = 1u32;
+        let payload: Vec<u8> = (0..8_000_000)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let started = Instant::now();
+        let sender = session.clone();
+        let sent = thread::spawn(move || sender.client().send(&body(ECHOED, &payload)));
+        while !sent.is_finished() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the send was not cut"
+            );
+            session.cut_slow_send(Instant::now(), Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(50));
+        }
+        let sent = sent.join().unwrap();
+        assert!(sent.is_err(), "{sent:?}");
+        assert!(session.lock().ended);
     }
 
     fn translated_payload(key: &str) -> Vec<u8> {
