@@ -598,6 +598,11 @@ impl Game<'_> {
     /// needs the level running normally. `HORIZON_STILL` keeps both with the world.
     pub(super) fn tick_frame_visuals(&mut self, running: bool) {
         self.hold_fullbright();
+        if let Some(e) = self.eye_position() {
+            // Gui.tick eases the HUD vignette every client tick, including under /tick freeze.
+            let brightness = self.eye_brightness(e);
+            self.screen_fx.tick_vignette(brightness);
+        }
         if running || !self.clock.still() {
             self.fog.tick_flicker();
         }
@@ -665,9 +670,8 @@ impl Game<'_> {
         let mut laps = horizon_client::spans::laps();
         let eye = self.eye_position();
         if let Some(e) = eye {
-            let brightness = self.eye_brightness(e);
             let inside_portal = self.client_portal_effect();
-            self.screen_fx.tick(brightness, inside_portal);
+            self.screen_fx.tick_portal(inside_portal);
             // LocalPlayer.aiStep: processPortalCooldown after the transition
             // effect (a local world's player counts down in handlePortal).
             if self.remote.is_some() && self.portals.player.cooldown > 0 {
