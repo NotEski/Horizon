@@ -66,6 +66,7 @@ call, 5 minutes for the file's upload), 502 for GitHub's other failures.
 cargo test                     # against a mock GitHub (tests/submit.rs)
 REGISTRY_PUBLIC_URL=http://localhost:4173 REGISTRY_SESSION_KEY=... GITHUB_CLIENT_ID=... GITHUB_CLIENT_SECRET=... \
   GITHUB_BOT_TOKEN=... REGISTRY_REPO=you/horizon-mods-test REGISTRY_DB=/tmp/registry.sqlite3 cargo run
+# tests/app-key.pem is a throwaway key made for tests/app_auth.rs, nobody's App.
 ```
 
 | Variable | |
@@ -73,13 +74,35 @@ REGISTRY_PUBLIC_URL=http://localhost:4173 REGISTRY_SESSION_KEY=... GITHUB_CLIENT
 | `REGISTRY_PUBLIC_URL` | The site, `https://playhorizon.dev`: the OAuth callback is `<it>/api/mods/auth/callback` |
 | `REGISTRY_SESSION_KEY` | 32 characters or more, random: signs sessions |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | The OAuth app |
-| `GITHUB_BOT_TOKEN` | Fine-grained, the registry repository only: Contents and Pull requests read and write |
+| `GITHUB_BOT_TOKEN` | Fine-grained, the registry repository only: the permissions below. Not needed while the App is set |
+| `REGISTRY_APP_ID`, `REGISTRY_APP_INSTALLATION_ID`, `REGISTRY_APP_KEY_FILE` | The service's GitHub App (below): its App ID or client ID, its installation's number, and the path of its private key (`.pem`). All three or none: only some of them stops the service at start |
 | `REGISTRY_UPDATE_KEY` | Optional, random, 32 characters or more: signs owner updates' trailers (below). Unset: every update waits for a reviewer. The same value is the secret `REGISTRY_UPDATE_KEY` of horizon-mods |
 | `REGISTRY_REPO` | Default `horizon-rust/horizon-mods` |
 | `REGISTRY_DB` | The ratings' SQLite file: default `/data/registry.sqlite3`, the volume |
 | `PORT` | Default 8080 |
-
 | `HOST` | Default `0.0.0.0` |
+
+### The bot: a GitHub App or a token
+
+The service writes to horizon-mods as its bot: with `GITHUB_BOT_TOKEN` its pull requests are opened by the token's
+owner, and as a GitHub App by `<app-slug>[bot]`. The App is the horizon-rust organization's, installed on
+horizon-mods only, and is not the App horizon-mods' `owner-update` workflow merges with (`vars.REGISTRY_APP_ID`
+there): that one may merge past the review rule, and the website's service needs no such right. Both, App and
+token, need these repository permissions:
+
+| Permission | For |
+| --- | --- |
+| Contents: read and write | the entry and `revoked.toml` on `main`, a submission's branch (refs, compare) and its commits, the `staging` release and its uploads, native-build releases |
+| Pull requests: read and write | finding a branch's open pull request, opening it, its `owner-update` or `owner-edit` label |
+| Actions: read and write | starting `native-build.yml` for a prebuilt request |
+| Metadata: read | every App has it |
+
+With all three `REGISTRY_APP_*` set, the service signs a JWT with the key (ten minutes), exchanges it for an
+installation token (an hour) and replaces that token ten minutes before it ends, or right away when GitHub refuses
+it (one retry a call). The log at start names the bot (`as the GitHub App <id>` or `as GITHUB_BOT_TOKEN`), never a secret. To switch,
+put the key file where the service user can read it (mode 0400), add the three variables to the environment file and
+restart: `GITHUB_BOT_TOKEN` may stay. To switch back, remove the three variables and restart. A pull request opened
+before the switch keeps its author.
 
 Production runs on Ludovic's home server **ludothinkpad** (NixOS) since 2026-11-22, next to the website, declared in
 `nixos/ludothinkpad/horizon.nix` of ludovic111/LifeOS: the system service `horizon-registry` (user `horizon`, a
