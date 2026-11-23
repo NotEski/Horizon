@@ -137,21 +137,31 @@ impl SaveDir {
                     .filter_map(|(k, r, _)| Some((*k, resolve_poi(&root, cache, *k, r)?)))
                     .collect();
                 let records: Vec<_> = resolved.iter().map(|(k, r)| (*k, r)).collect();
-                let result = write_region_records(&root, cache, folder, &records);
+                let (persisted, result) =
+                    write_region_records_kept(&root, cache, folder, &records);
+                // The chunks of the batch that did not reach the disk: a record that fails
+                // leaves the batch's others written.
+                let persisted: std::collections::HashSet<_> = persisted.into_iter().collect();
+                let failed: std::collections::HashSet<(i32, i32)> = records
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .filter(|k| !persisted.contains(k))
+                    .collect();
                 if let Err(e) = &result {
                     let message = format!("failed to write {folder} files: {e}");
                     log::warn!("Horizon: {message}");
                     *outstanding.error.lock().unwrap() = Some(message);
-                    // `reportChunkSaveFailure` for each chunk of the batch.
-                    for (k, _, _) in &batch {
+                    // `reportChunkSaveFailure` for each chunk that was not written.
+                    for (k, _, _) in batch.iter().filter(|(k, _, _)| failed.contains(k)) {
                         crate::chunk_io::report_save_failure(&root, k.0, k.1, e);
                     }
                 }
                 // Keep failed snapshots readable; never report them as durable.
-                if result.is_ok()
-                    && let Ok(mut pending) = pending.lock()
-                {
+                if let Ok(mut pending) = pending.lock() {
                     for (k, _, seq) in &batch {
+                        if failed.contains(k) {
+                            continue;
+                        }
                         if pending.get(&(kind, k.0, k.1)).is_some_and(|p| p.0 == *seq) {
                             pending.remove(&(kind, k.0, k.1));
                         }
