@@ -525,12 +525,15 @@ impl Launcher {
                                     "Horizon launcher: the {crashed} renderer crashed while starting in {}, so graphicsApi was switched from auto to {api}",
                                     home.display()
                                 );
-                                eprintln!("{line}");
-                                console_page::keep_line(
-                                    &mut self.prepare_log,
-                                    &mut self.log_revision,
-                                    line,
-                                );
+                                // Windows only, as the record and the notice are.
+                                if std::env::consts::OS == "windows" {
+                                    eprintln!("{line}");
+                                    console_page::keep_line(
+                                        &mut self.prepare_log,
+                                        &mut self.log_revision,
+                                        line,
+                                    );
+                                }
                                 self.client_error = Some(trf(
                                     "Horizon's {crashed} renderer crashed while starting on this \
                                      graphics card, so the game now uses {api}. Press Play to \

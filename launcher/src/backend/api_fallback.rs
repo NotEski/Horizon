@@ -8,18 +8,16 @@
 //! notice for good. A Windows folder whose settings say DirectX 12 with no record gets the same
 //! question once, because launchers before the record set that without leaving a trace.
 //!
-//! The record never decides which API a start runs. One that is missing, unreadable or
-//! damaged reads as no record: nothing is changed, Play is never held up, and at worst the
-//! question is asked once more.
+//! The record never decides which API a start runs. One that is missing, unreadable, not a
+//! regular file, or not exactly what this launcher writes reads as no record: nothing is
+//! changed, Play is never held up, and at worst the question is asked once more. All of it is
+//! Windows only: elsewhere no file is opened and nothing is shown.
 use super::GRAPHICS_FILE;
 use std::fs;
 use std::path::Path;
 
 /// The record's file in a game folder.
 pub const FILE: &str = "horizon-launcher-graphics-api.txt";
-
-/// The APIs `graphicsApi` names.
-const APIS: [&str; 4] = ["auto", "vulkan", "dx12", "opengl"];
 
 /// An API's name for the player.
 pub fn label(api: &str) -> &'static str {
@@ -52,29 +50,41 @@ pub struct Record {
 }
 
 impl Record {
+    /// Only the two texts [`Record::serialize`] writes are a record: an answer alone, or a
+    /// switch from Auto to DirectX 12 and whether it was answered. Anything else is none, so
+    /// no other API can come out of a record.
     pub fn parse(text: &str) -> Self {
-        let field = |key: &str| {
-            text.lines().find_map(|line| {
-                let (found, value) = line.split_once(':')?;
-                (found.trim() == key).then_some(value.trim())
+        fn decided(line: &str) -> Option<bool> {
+            match line {
+                "decided:true" => Some(true),
+                "decided:false" => Some(false),
+                _ => None,
+            }
+        }
+        fn switched(when: &str, build: &str, answer: &str) -> Option<Record> {
+            Some(Record {
+                switch: Some(Switch {
+                    from: "auto".to_owned(),
+                    to: "dx12".to_owned(),
+                    when: when.strip_prefix("when:")?.parse().ok()?,
+                    build: build.strip_prefix("build:")?.to_owned(),
+                }),
+                decided: decided(answer)?,
             })
+        }
+        let Some(lines) = text.strip_suffix('\n') else {
+            return Self::default();
         };
-        let api = |key: &str| field(key).filter(|api| APIS.contains(api));
-        let switch = match (api("from"), api("to")) {
-            (Some(from), Some(to)) => Some(Switch {
-                from: from.to_owned(),
-                to: to.to_owned(),
-                when: field("when")
-                    .and_then(|when| when.parse().ok())
-                    .unwrap_or(0),
-                build: field("build").unwrap_or_default().to_owned(),
+        let lines: Vec<&str> = lines.split('\n').collect();
+        let parsed = match lines[..] {
+            [answer] => decided(answer).map(|decided| Self {
+                switch: None,
+                decided,
             }),
+            ["from:auto", "to:dx12", when, build, answer] => switched(when, build, answer),
             _ => None,
         };
-        Self {
-            switch,
-            decided: field("decided") == Some("true"),
-        }
+        parsed.unwrap_or_default()
     }
 
     pub fn serialize(&self) -> String {
@@ -90,9 +100,20 @@ impl Record {
     }
 }
 
-/// `home`'s record; none for a file that is missing, unreadable or damaged.
+/// The text of the regular file at `path`. Anything else there (a folder, a pipe, a device) is
+/// not opened: reading it could wait forever.
+fn regular(path: &Path) -> Result<String, String> {
+    let read = match fs::metadata(path) {
+        Ok(found) if !found.is_file() => Err("not a regular file".to_owned()),
+        Ok(_) => fs::read_to_string(path).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    read.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `home`'s record; none for one that is missing, unreadable, not a regular file or damaged.
 pub fn read(home: &Path) -> Record {
-    fs::read_to_string(home.join(FILE))
+    regular(&home.join(FILE))
         .map(|text| Record::parse(&text))
         .unwrap_or_default()
 }
@@ -125,16 +146,20 @@ fn api_of(text: &str) -> String {
         .unwrap_or_else(|| "auto".to_owned())
 }
 
-/// Settings `text` with its `graphicsApi` line naming `api`, every other line as it is.
+/// Settings `text` with its `graphicsApi` line naming `api`: every other byte as it is, the
+/// line endings and a missing last one too.
 fn with_api(text: &str, api: &str) -> String {
-    let lines: Vec<String> = text
-        .lines()
-        .map(|line| match line.split_once(':') {
-            Some((key, _)) if key.trim() == "graphicsApi" => format!("graphicsApi:{api}"),
-            _ => line.to_owned(),
+    text.split_inclusive('\n')
+        .map(|line| {
+            let body = line.trim_end_matches(['\r', '\n']);
+            match body.split_once(':') {
+                Some((key, _)) if key.trim() == "graphicsApi" => {
+                    format!("{key}:{api}{}", &line[body.len()..])
+                }
+                _ => line.to_owned(),
+            }
         })
-        .collect();
-    lines.join("\n") + "\n"
+        .collect()
 }
 
 /// The launcher moved `home` from `from` to `to` after `build` crashed while starting: the
@@ -167,35 +192,31 @@ pub enum Notice {
     FoundDx12,
 }
 
-/// The notice `home` is due on `os`, reading only: none once the player answered, none when
-/// the settings can't be read, and none when they no longer name the API the launcher set.
+/// The notice `home` is due on `os`, reading only: none anywhere but Windows, where no file is
+/// opened either; none once the player answered, none when the settings can't be read, and
+/// none when they no longer name DirectX 12.
 pub fn notice(home: &Path, os: &str) -> Option<Notice> {
-    let record = read(home);
-    if record.decided {
+    if os != "windows" {
         return None;
     }
-    let api = api_of(&fs::read_to_string(home.join(GRAPHICS_FILE)).ok()?);
-    match record.switch {
-        Some(switch) => (api == switch.to).then_some(Notice::Switched(switch)),
-        None => (os == "windows" && api == "dx12").then_some(Notice::FoundDx12),
+    let record = read(home);
+    if record.decided || api_of(&regular(&home.join(GRAPHICS_FILE)).ok()?) != "dx12" {
+        return None;
     }
+    Some(record.switch.map_or(Notice::FoundDx12, Notice::Switched))
 }
 
-/// "Try Automatic again": writes the setting from before the switch back (Auto where nothing
-/// recorded one), as choosing it in the game's graphics options does, and remembers the
-/// answer. Settings that no longer name the API in question are the player's own by now and
+/// "Try Automatic again": writes Auto over DirectX 12, as choosing it in the game's graphics
+/// options does, and remembers the answer. Auto is the only setting this ever writes, whatever
+/// the record says. Settings that no longer name DirectX 12 are the player's own by now and
 /// stay. True when the settings changed.
 pub fn try_previous(home: &Path) -> Result<bool, String> {
     let record = read(home);
-    let (from, to) = match &record.switch {
-        Some(switch) => (switch.from.clone(), switch.to.clone()),
-        None => ("auto".to_owned(), "dx12".to_owned()),
-    };
     let path = home.join(GRAPHICS_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let changed = api_of(&text) == to;
+    let text = regular(&path)?;
+    let changed = api_of(&text) == "dx12";
     if changed {
-        replace(&path, &with_api(&text, &from))?;
+        replace(&path, &with_api(&text, "auto"))?;
     }
     write(
         home,
@@ -270,22 +291,109 @@ mod tests {
         // Only the record and the settings are there: no temporary file stays.
         assert_eq!(files(&home), [GRAPHICS_FILE, FILE]);
 
+        // Anything but the exact text this launcher writes is no record. It is then asked
+        // about as DirectX 12 nobody recorded, and the only setting an answer writes is Auto.
         for damaged in [
             "",
             "\u{0}\u{1}garbage",
             "from:auto\n",
             "from:auto\nto:metal\n",
+            "from:vulkan\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\n",
+            "from:auto\nto:opengl\nwhen:1\nbuild:v1\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:soon\nbuild:v1\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:-1\nbuild:v1\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\n",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:yes\n",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\nextra:1\n",
+            "from:auto\r\nto:dx12\r\nwhen:1\r\nbuild:v1\r\ndecided:false\r\n",
+            " from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\n",
+            "to:dx12\nfrom:auto\nwhen:1\nbuild:v1\ndecided:false\n",
+            "decided:true\ndecided:true\n",
         ] {
             fs::write(home.join(FILE), damaged).unwrap();
             assert_eq!(read(&home), Record::default(), "{damaged:?}");
             assert_eq!(settings(&home), "sky:false\ngraphicsApi:dx12\n");
+            assert_eq!(notice(&home, "windows"), Some(Notice::FoundDx12));
         }
+        fs::write(
+            home.join(FILE),
+            "from:vulkan\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\n",
+        )
+        .unwrap();
+        assert_eq!(try_previous(&home), Ok(true));
+        assert_eq!(settings(&home), "sky:false\ngraphicsApi:auto\n");
+        assert_eq!(
+            read(&home),
+            Record {
+                switch: None,
+                decided: true
+            }
+        );
+        fs::write(home.join(GRAPHICS_FILE), "sky:false\ngraphicsApi:dx12\n").unwrap();
         // A folder in the record's place can't be read either.
         fs::remove_file(home.join(FILE)).unwrap();
         fs::create_dir(home.join(FILE)).unwrap();
         assert_eq!(read(&home), Record::default());
         assert_eq!(notice(&home, "windows"), Some(Notice::FoundDx12));
         assert_eq!(notice(&home, "linux"), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Linux and macOS show nothing and open nothing, a recorded switch or not: a pipe in a
+    /// file's place, which would hold a read forever, is never opened. Windows' rules never
+    /// open one either: it is no record, and settings that can't be read.
+    #[test]
+    fn other_systems_show_nothing_and_open_nothing() {
+        let home = scratch("other");
+        fs::write(home.join(GRAPHICS_FILE), "graphicsApi:dx12\n").unwrap();
+        record_switch(&home, "auto", "dx12", "v1").unwrap();
+        for os in ["linux", "macos", "freebsd", ""] {
+            assert_eq!(notice(&home, os), None, "{os}");
+        }
+        #[cfg(unix)]
+        {
+            let pipe = |name: &str| {
+                let path = home.join(name);
+                let _ = fs::remove_file(&path);
+                let made = std::process::Command::new("mkfifo").arg(&path).status();
+                assert!(made.unwrap().success());
+            };
+            pipe(FILE);
+            assert_eq!(notice(&home, "linux"), None);
+            assert_eq!(read(&home), Record::default());
+            assert_eq!(notice(&home, "windows"), Some(Notice::FoundDx12));
+            pipe(GRAPHICS_FILE);
+            assert_eq!(notice(&home, "linux"), None);
+            assert_eq!(notice(&home, "windows"), None);
+            assert!(try_previous(&home).is_err());
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The answer's write changes the API's name and no other byte: Windows line endings stay,
+    /// and so do odd spacing, a line without an ending and lines nobody knows.
+    #[test]
+    fn the_settings_keep_their_line_endings() {
+        let home = scratch("endings");
+        for (before, after) in [
+            (
+                "sky:false\r\ngraphicsApi:dx12\r\nfutureKey:1\r\n",
+                "sky:false\r\ngraphicsApi:auto\r\nfutureKey:1\r\n",
+            ),
+            (
+                "sky:false\r\ngraphicsApi:dx12\nfutureKey: 1 \n\n",
+                "sky:false\r\ngraphicsApi:auto\nfutureKey: 1 \n\n",
+            ),
+            ("graphicsApi:dx12", "graphicsApi:auto"),
+            ("a:1\r\ngraphicsApi:DX12\r", "a:1\r\ngraphicsApi:auto\r"),
+            (" graphicsApi : dx12 \r\n", " graphicsApi :auto\r\n"),
+        ] {
+            fs::write(home.join(GRAPHICS_FILE), before).unwrap();
+            let _ = fs::remove_file(home.join(FILE));
+            assert_eq!(try_previous(&home), Ok(true), "{before:?}");
+            assert_eq!(settings(&home), after);
+        }
         let _ = fs::remove_dir_all(&home);
     }
 
