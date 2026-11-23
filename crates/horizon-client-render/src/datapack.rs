@@ -966,14 +966,13 @@ impl DataStore {
         s
     }
     /// `ServerFunctionLibrary.getTag`: only valid function tags expand
-    /// (nested tags included, each function once).
+    /// (nested tags included, each function once, each tag resolved once).
     pub fn tag_functions(&self, id: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen_fns = std::collections::HashSet::new();
-        let mut seen_tags = std::collections::HashSet::new();
         let invalid = self.invalid_function_tags(id);
-        self.expand(id, &mut out, &mut seen_fns, &mut seen_tags, &invalid);
-        out
+        self.expand(id, &invalid)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
     /// `TagLoader.tryBuildTag`: missing required members invalidate their tag and
     /// required parents. Optional invalid children contribute nothing.
@@ -1017,70 +1016,95 @@ impl DataStore {
         }
         invalid
     }
-    /// Depth-first walk keeping first-seen order. Each tag is expanded at most
-    /// once, so reference cycles end and nesting depth is not capped.
+    /// Expands a tag keeping first-seen order. Each tag is expanded once per
+    /// call (finished tags are memoised) and the walk uses an explicit stack, so
+    /// neither shared sub-tags nor a long chain can blow up time or the call
+    /// stack. A tag that is still being expanded contributes nothing, which ends
+    /// reference cycles.
     fn expand<'a>(
         &'a self,
-        id: &'a str,
-        out: &mut Vec<String>,
-        seen_fns: &mut std::collections::HashSet<&'a str>,
-        seen_tags: &mut std::collections::HashSet<&'a str>,
+        root: &'a str,
         invalid: &std::collections::HashSet<&'a str>,
-    ) {
-        if invalid.contains(id) || !seen_tags.insert(id) {
-            return;
+    ) -> Vec<&'a str> {
+        use std::collections::{HashMap, HashSet};
+        struct Frame<'a> {
+            id: &'a str,
+            entries: &'a [TagEntryOf],
+            next: usize,
+            out: Vec<&'a str>,
+            seen: HashSet<&'a str>,
         }
-        let Some(entries) = self.function_tags.get(id) else {
-            return;
+        let mut done: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let mut open: HashSet<&'a str> = HashSet::new();
+        let mut stack: Vec<Frame<'a>> = Vec::new();
+        let start = |id: &'a str, stack: &mut Vec<Frame<'a>>, open: &mut HashSet<&'a str>| {
+            if let Some(entries) = self.function_tags.get(id) {
+                open.insert(id);
+                stack.push(Frame {
+                    id,
+                    entries,
+                    next: 0,
+                    out: Vec::new(),
+                    seen: HashSet::new(),
+                });
+            }
         };
-        for (e, required, remove) in entries {
+        if !invalid.contains(root) {
+            start(root, &mut stack, &mut open);
+        }
+        let mut result = Vec::new();
+        while let Some(frame) = stack.last_mut() {
+            let Some((e, _required, remove)) = frame.entries.get(frame.next) else {
+                let frame = stack.pop().expect("frame was just borrowed");
+                open.remove(frame.id);
+                if stack.is_empty() {
+                    result = frame.out.clone();
+                }
+                done.insert(frame.id, frame.out);
+                continue;
+            };
+            let inner = e.strip_prefix('#');
+            if let Some(inner) = inner
+                && !invalid.contains(inner)
+                && !open.contains(inner)
+                && !done.contains_key(inner)
+            {
+                // Expand the child first; this entry is revisited afterwards.
+                if self.function_tags.contains_key(inner) {
+                    start(inner, &mut stack, &mut open);
+                    continue;
+                }
+                done.insert(inner, Vec::new());
+            }
+            let members: &[&'a str] = inner
+                .and_then(|inner| done.get(inner))
+                .map_or(&[], Vec::as_slice);
             // A removal (a `remove` list's entry, after the file's values)
             // takes an id or a tag's members out of the set built so far; it
             // is optional: an unknown id removes nothing and never
             // invalidates the tag.
             if *remove {
-                match e.strip_prefix('#') {
-                    Some(inner) => {
-                        let mut members = Vec::new();
-                        self.expand(
-                            inner,
-                            &mut members,
-                            &mut Default::default(),
-                            seen_tags,
-                            invalid,
-                        );
-                        out.retain(|f| !members.contains(f));
-                        seen_fns.retain(|f| !members.iter().any(|member| member.as_str() == *f));
-                    }
-                    None => {
-                        out.retain(|f| f.as_str() != e.as_str());
-                        seen_fns.remove(e.as_str());
+                if inner.is_some() {
+                    let gone: HashSet<&str> = members.iter().copied().collect();
+                    frame.out.retain(|f| !gone.contains(f));
+                    frame.seen.retain(|f| !gone.contains(f));
+                } else if frame.seen.remove(e.as_str()) {
+                    frame.out.retain(|f| *f != e.as_str());
+                }
+            } else if inner.is_some() {
+                for &member in members {
+                    if frame.seen.insert(member) {
+                        frame.out.push(member);
                     }
                 }
-                continue;
+            } else if let Some((key, _)) = self.functions.get_key_value(e)
+                && frame.seen.insert(key)
+            {
+                frame.out.push(key);
             }
-            let _ = required;
-            match e.strip_prefix('#') {
-                Some(inner) => {
-                    let mut members = Vec::new();
-                    let mut member_ids = Default::default();
-                    self.expand(inner, &mut members, &mut member_ids, seen_tags, invalid);
-                    for member in members {
-                        if let Some(&id) = member_ids.get(member.as_str())
-                            && seen_fns.insert(id)
-                        {
-                            out.push(member);
-                        }
-                    }
-                }
-                None => {
-                    if self.functions.contains_key(e) && seen_fns.insert(e) {
-                        out.push(e.clone());
-                    }
-                }
-            }
+            frame.next += 1;
         }
-        seen_tags.remove(id);
+        result
     }
 }
 fn normalize(id: &str) -> String {
@@ -1954,6 +1978,60 @@ mod tests {
             .function_tags
             .insert("d:40".into(), vec![("t:deep".into(), true, false)]);
         assert_eq!(store.tag_functions("d:0"), ["t:deep"]);
+    }
+
+    #[test]
+    fn tag_resolution_expands_shared_tags_once_and_survives_long_chains() {
+        let mut store = DataStore::default();
+        for id in ["t:a", "t:b", "t:leaf"] {
+            store.functions.insert(
+                id.into(),
+                Function {
+                    id: id.into(),
+                    lines: Vec::new(),
+                    parameters: Vec::new(),
+                },
+            );
+        }
+        // Each level includes the next one twice: 2^24 visits without memoising.
+        for i in 0..24 {
+            let next = (format!("#d:{}", i + 1), true, false);
+            store
+                .function_tags
+                .insert(format!("d:{i}"), vec![next.clone(), next]);
+        }
+        store.function_tags.insert(
+            "d:24".into(),
+            vec![("t:leaf".into(), true, false), ("t:a".into(), true, false)],
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(store.tag_functions("d:0"), ["t:leaf", "t:a"]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // A shared tag keeps working for a later removal of its members.
+        store.function_tags.insert(
+            "s:shared".into(),
+            vec![("t:a".into(), true, false), ("t:b".into(), true, false)],
+        );
+        store.function_tags.insert(
+            "s:top".into(),
+            vec![
+                ("#s:shared".into(), true, false),
+                ("#s:shared".into(), true, true),
+                ("t:b".into(), true, false),
+            ],
+        );
+        assert_eq!(store.tag_functions("s:top"), ["t:b"]);
+        // A chain far deeper than any thread stack could recurse through.
+        for i in 0..200_000 {
+            store.function_tags.insert(
+                format!("c:{i:06}"),
+                vec![(format!("#c:{:06}", i + 1), true, false)],
+            );
+        }
+        store
+            .function_tags
+            .insert("c:200000".into(), vec![("t:leaf".into(), true, false)]);
+        assert_eq!(store.tag_functions("c:000000"), ["t:leaf"]);
     }
 
     #[test]
