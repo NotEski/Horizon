@@ -101,6 +101,11 @@ impl Game<'_> {
             .get(self.world.block(key.0, key.1, key.2))
             .name;
         let mut tag = save::block_entity_encode::encode(key, entity, block);
+        save::write_stored_block_entity_components(
+            &mut tag,
+            entity,
+            self.world.block_entity_source(key),
+        );
         if let (Some(name), Tag::Compound(map)) = (self.world.block_names.get(&key), &mut tag) {
             map.insert("CustomName".into(), name.clone());
         }
@@ -358,6 +363,7 @@ impl Game<'_> {
             new.state_triggered = old.state_triggered;
         }
         self.load_block_name(key, &entity, &placed);
+        self.world.set_block_entity_metadata(key, &placed);
         self.world.block_entities.insert(key, entity);
         self.update_spawner_display(key);
     }

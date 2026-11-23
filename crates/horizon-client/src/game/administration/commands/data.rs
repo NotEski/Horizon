@@ -943,7 +943,7 @@ impl Game<'_> {
         if self.pot_data(pos).is_some() {
             return self.set_pot_data(pos, &tag).unwrap_or(false);
         }
-        if let Some(changed) = self.load_comparator_output(pos, &tag) {
+        if let Some(changed) = self.load_comparator_data(pos, &tag) {
             let changed = changed.unwrap_or(false);
             if changed {
                 self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
@@ -969,10 +969,7 @@ impl Game<'_> {
         };
         let rolled = self.take_loot_table(key, &tag, &mut new);
         let after = horizon_client::save::block_entity_encode::encode(key, &new, &name);
-        // The lock is outside the model: a tag that only changes it still
-        // changes the block entity.
-        let lock_changed = self.world.block_lock(key) != tag.get("lock");
-        // So is the custom name.
+        let metadata_changed = self.world.set_block_entity_metadata(key, &tag);
         let name_changed = self.load_block_name(key, &new, &tag);
         let cooldown_changed = if name == "minecraft:hopper" {
             let state = super::super::machines::HopperState::load(&tag);
@@ -982,11 +979,10 @@ impl Game<'_> {
         } else {
             false
         };
-        if after == before && !rolled && !lock_changed && !name_changed && !cooldown_changed {
+        if after == before && !rolled && !metadata_changed && !name_changed && !cooldown_changed {
             return false;
         }
         self.world.block_entities.insert(key, new);
-        self.world.set_block_lock(key, &tag);
         self.update_spawner_display(key);
         self.command_block_loaded(key, was_auto);
         self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
@@ -1102,67 +1098,77 @@ impl Game<'_> {
         true
     }
 
-    /// `ComparatorBlockEntity.loadAdditional` (`getIntOr("OutputSignal", 0)`)
-    /// for a comparator at `p`: None for any other block; else whether the
-    /// loaded output differs from the one it had (None inside when the tag
-    /// does not decode). The block's own metadata comes from `comparator_data`.
-    fn load_comparator_output(&mut self, p: [i32; 3], tag: &Tag) -> Option<Option<bool>> {
+    /// Load the comparator's live output and stored component map. The outer
+    /// option identifies comparators and the inner one reports whether loading
+    /// succeeded and changed the saved data.
+    fn load_comparator_data(&mut self, p: [i32; 3], tag: &Tag) -> Option<Option<bool>> {
         let mut input = self.comparator_data(p)?;
-        let before = input.get("OutputSignal").cloned();
-        if let Some(value) = tag.get("OutputSignal") {
-            set_key(&mut input, "OutputSignal", value.clone());
-        } else if let Tag::Compound(map) = &mut input {
-            map.remove(&"OutputSignal".into());
+        let before = input.clone();
+        for field in ["OutputSignal", "components"] {
+            if let Some(value) = tag.get(field) {
+                set_key(&mut input, field, value.clone());
+            } else if let Tag::Compound(map) = &mut input {
+                map.remove(&field.into());
+            }
         }
-        let Some(normalized) = horizon_client::block_entity_nbt::canonical(&input) else {
+        let Some(mut normalized) = horizon_client::block_entity_nbt::canonical(&input) else {
             return Some(None);
         };
-        let output = normalized.get("OutputSignal").cloned();
-        if let Some(Tag::Int(value)) = output {
+        if let Some(Tag::Int(value)) = normalized.get("OutputSignal") {
             let pos = horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
-            self.block_ticks.comparator_outputs.insert(pos, value);
+            self.block_ticks.comparator_outputs.insert(pos, *value);
         }
-        Some(Some(output != before))
+        if let Tag::Compound(map) = &mut normalized {
+            map.remove(&"keepPacked".into());
+        }
+        let changed = normalized != before;
+        if normalized.get("components") != before.get("components") {
+            super::super::spill::put_saved_entity(&mut self.world, p, normalized);
+        }
+        Some(Some(changed))
     }
 
-    /// `ComparatorBlockEntity.saveAdditional`: expose the circuit's live output,
-    /// rather than keeping a second copy in the ordinary block entity map.
+    /// `ComparatorBlockEntity.saveAdditional`: the circuit holds the live
+    /// output, and the chunk's saved block entity holds its explicit components.
     fn comparator_data(&self, p: [i32; 3]) -> Option<Tag> {
         if self.data_block_name(p) != "minecraft:comparator" {
             return None;
         }
         let pos = horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
+        let saved = self
+            .world
+            .chunks
+            .get(&(p[0] >> 4, p[2] >> 4))
+            .and_then(|chunk| chunk.saved.as_deref())
+            .and_then(|saved| {
+                saved.block_entities.iter().find(|t| {
+                    [t.get("x"), t.get("y"), t.get("z")]
+                        .map(|v| save::number(v).unwrap_or(0) as i32)
+                        == p
+                        && save::text(t.get("id")).as_deref() == Some("minecraft:comparator")
+                })
+            });
         let output = self
             .block_ticks
             .comparator_outputs
             .get(&pos)
             .copied()
             .or_else(|| {
-                let saved = self
-                    .world
-                    .chunks
-                    .get(&(p[0] >> 4, p[2] >> 4))?
-                    .saved
-                    .as_deref()?;
-                let tag = saved.block_entities.iter().find(|t| {
-                    [t.get("x"), t.get("y"), t.get("z")]
-                        .map(|v| save::number(v).unwrap_or(0) as i32)
-                        == p
-                        && save::text(t.get("id")).as_deref() == Some("minecraft:comparator")
-                })?;
-                let tag = horizon_client::block_entity_nbt::canonical(tag)?;
-                match tag.get("OutputSignal") {
-                    Some(Tag::Int(v)) => Some(*v),
-                    _ => None,
-                }
+                let tag = horizon_client::block_entity_nbt::canonical(saved?)?;
+                horizon_client::nbt_path::int_value(tag.get("OutputSignal")?)
             })
             .unwrap_or(0);
+        let components = saved
+            .and_then(|tag| tag.get("components"))
+            .filter(|tag| matches!(tag, Tag::Compound(_)))
+            .cloned()
+            .unwrap_or_else(empty);
         Some(Tag::compound([
             ("id", Tag::String("minecraft:comparator".into())),
             ("x", Tag::Int(p[0])),
             ("y", Tag::Int(p[1])),
             ("z", Tag::Int(p[2])),
-            ("components", empty()),
+            ("components", components),
             ("OutputSignal", Tag::Int(output)),
         ]))
     }
@@ -1261,6 +1267,11 @@ impl Game<'_> {
         let name = self.data_block_name(p);
         let e = self.world.block_entities.get(&key)?;
         let mut tag = save::block_entity_data(key, e, &name, self.world.block_lock(key));
+        save::write_stored_block_entity_components(
+            &mut tag,
+            e,
+            self.world.block_entity_source(key),
+        );
         if name == "minecraft:hopper" {
             set_key(
                 &mut tag,
@@ -1288,7 +1299,7 @@ impl Game<'_> {
                     return Ok(());
                 }
                 let key = (p[0], p[1], p[2]);
-                if let Some(changed) = self.load_comparator_output(*p, &tag) {
+                if let Some(changed) = self.load_comparator_data(*p, &tag) {
                     changed.ok_or_else(|| err("commands.data.block.invalid", &[]))?;
                     self.mark_block_entity_updated(key);
                     return Ok(());
@@ -1313,7 +1324,7 @@ impl Game<'_> {
                     } else {
                         self.world.block_entities.insert(key, new);
                     }
-                    self.world.set_block_lock(key, &tag);
+                    self.world.set_block_entity_metadata(key, &tag);
                     self.update_spawner_display(key);
                     self.command_block_loaded(key, was_auto);
                     // BlockDataAccessor.setData: setChanged and sendBlockUpdated(3),
@@ -1346,7 +1357,7 @@ impl Game<'_> {
         self.take_loot_table(key, tag, &mut new);
         self.load_block_name(key, &new, tag);
         self.world.block_entities.insert(key, new);
-        self.world.set_block_lock(key, tag);
+        self.world.set_block_entity_metadata(key, tag);
         self.update_spawner_display(key);
         true
     }

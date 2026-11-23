@@ -478,3 +478,41 @@ fn a_loot_table_that_is_not_an_identifier_is_dropped_with_its_seed() {
         (None, None)
     );
 }
+
+#[test]
+fn block_entity_components_stay_with_the_model_through_chunk_nbt() {
+    let (registry, biomes) = fixture();
+    let pos = (1, 64, 2);
+    let chest = registry.default_state("minecraft:chest").unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(pos.0, pos.1, pos.2, chest.0);
+    let mut world = crate::world::World::new(registry.default_state("minecraft:air").unwrap(), 0);
+    world.chunks.insert((0, 0), Arc::new(chunk));
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let raw = read(
+        r#"{id:"minecraft:chest",x:1,y:64,z:2,CustomName:"Implicit",components:{"minecraft:custom_name":"Explicit","minecraft:custom_data":{a:1b}}}"#,
+    );
+    let expected = read(r#"{"minecraft:custom_name":"Explicit","minecraft:custom_data":{a:1b}}"#);
+    let (_, entity) = decode_block_entity(&raw).unwrap();
+    world.block_entities.insert(pos, entity);
+    world
+        .block_names
+        .insert(pos, Tag::String("Implicit".into()));
+    assert!(world.set_block_entity_metadata(pos, &raw));
+
+    let entity = world.block_entities.get(&pos).unwrap();
+    let mut queried = block_entity_data(pos, entity, "minecraft:chest", None);
+    write_stored_block_entity_components(&mut queried, entity, world.block_entity_source(pos));
+    assert_eq!(queried.get("components"), Some(&expected));
+    let chunk = chunks_with_block_entities(
+        [world.chunks.get(&(0, 0)).unwrap()],
+        &world.block_entities,
+        &world.block_names,
+    )
+    .remove(0);
+    let saved = encode(&chunk, &registry, &biomes);
+    let loaded = decode(&saved, &registry, &biomes).unwrap();
+    assert_eq!(loaded.block_names, [(pos, Tag::String("Implicit".into()))]);
+    let source = &loaded.saved.as_ref().unwrap().block_entity_sources[0].1;
+    assert_eq!(source.get("components"), Some(&expected));
+}

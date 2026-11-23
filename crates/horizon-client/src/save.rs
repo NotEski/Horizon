@@ -691,6 +691,27 @@ pub fn block_entity_data(
     }
     tag
 }
+/// Add the explicit component map to a tag encoded from the live model.
+pub fn write_stored_block_entity_components(
+    tag: &mut Tag,
+    e: &crate::containers::BlockEntity,
+    source: Option<&Tag>,
+) {
+    use crate::containers::BlockEntity;
+    if matches!(
+        e,
+        BlockEntity::Banner(_) | BlockEntity::CopperGolemStatue(_) | BlockEntity::Mod(_)
+    ) {
+        return;
+    }
+    if let Some(source) = source
+        && source.get("id") == tag.get("id")
+        && let Some(components @ Tag::Compound(_)) = source.get("components")
+        && let Tag::Compound(map) = tag
+    {
+        map.insert("components".into(), components.clone());
+    }
+}
 /// `BlockEntity.saveWithFullMetadata` for a modelled entity: the model's
 /// fields plus what Horizon keeps only in the tag it was loaded with (the
 /// `components` a type stores, a container's `lock`, other unmodelled keys),

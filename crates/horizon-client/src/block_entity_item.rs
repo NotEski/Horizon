@@ -573,14 +573,15 @@ mod tests {
     fn a_filled_named_chest_gives_its_items_and_name_as_components() {
         let chest = saved(
             "{id:\"minecraft:chest\",x:1,y:2,z:3,CustomName:\"Loot\",\
-             Items:[{Slot:4b,id:\"minecraft:stone\",count:5}]}",
+             Items:[{Slot:4b,id:\"minecraft:stone\",count:5}],\
+             components:{\"minecraft:custom_data\":{a:1b}}}",
         );
         let patch = pick(&chest);
         assert_eq!(
             canon(&patch),
             crate::item_data::canon_tag(&snbt(
                 "{\"minecraft:container\":[{slot:4,item:{id:\"minecraft:stone\",count:5}}],\
-                 \"minecraft:custom_name\":\"Loot\"}"
+                 \"minecraft:custom_name\":\"Loot\",\"minecraft:custom_data\":{a:1b}}"
             ))
         );
         // Placing it back gives the same chest.
