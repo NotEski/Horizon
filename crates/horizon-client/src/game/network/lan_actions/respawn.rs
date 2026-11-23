@@ -31,7 +31,7 @@ impl Game<'_> {
         // The new `ServerPlayer` is filed where it is placed, untold.
         self.entity_section_forget(entity_id as u32);
         // PlayerList.respawn removes the dead player (Player.remove).
-        self.guest_drop_carried(i);
+        self.guest_body_removed(i);
         // AbstractContainerScreen.tick / ServerPlayer.closeContainer: the dead
         // player's open container goes with it, so a chest's lid (its opener
         // count) falls instead of staying up for a player who is gone.

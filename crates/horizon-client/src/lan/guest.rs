@@ -1060,6 +1060,18 @@ impl Guest {
         }
         removed
     }
+    /// `InventoryMenu.removed` for a player being removed (`Player.remove`): the cursor
+    /// stack (`AbstractContainerMenu.removed`), then the 2x2 grid slot by slot
+    /// (`clearContainer`), to be dropped as `dropOrPlaceInInventory` drops for a removed
+    /// player. The result is cleared (`resultSlots.clearContent`): it is no item of its own.
+    pub fn take_inventory_menu_items(&mut self) -> Vec<ItemStack> {
+        self.craft_result = None;
+        self.carried
+            .take()
+            .into_iter()
+            .chain(self.craft_grid.iter_mut().filter_map(Option::take))
+            .collect()
+    }
     pub fn send_all(&self, packets: &[play::Clientbound]) {
         for p in packets {
             self.send(p);
@@ -3430,6 +3442,31 @@ mod tests {
                 &format!("scale {scale}"),
             );
         }
+    }
+
+    #[test]
+    fn a_removed_players_inventory_menu_gives_up_the_cursor_then_the_grid_but_no_result() {
+        let mut guest = guest_at([0.5, 64.0, 0.5]);
+        guest.carried = Some(ItemStack::new("minecraft:diamond", 2));
+        guest.craft_grid = [
+            Some(ItemStack::new("minecraft:oak_planks", 1)),
+            None,
+            Some(ItemStack::new("minecraft:stick", 3)),
+            Some(ItemStack::new("minecraft:coal", 1)),
+        ];
+        guest.craft_result = Some(ItemStack::new("minecraft:torch", 4));
+        assert_eq!(
+            guest.take_inventory_menu_items(),
+            vec![
+                ItemStack::new("minecraft:diamond", 2),
+                ItemStack::new("minecraft:oak_planks", 1),
+                ItemStack::new("minecraft:stick", 3),
+                ItemStack::new("minecraft:coal", 1),
+            ]
+        );
+        assert_eq!(guest.carried, None);
+        assert_eq!(guest.craft_grid, [None, None, None, None]);
+        assert_eq!(guest.craft_result, None);
     }
 
     #[test]

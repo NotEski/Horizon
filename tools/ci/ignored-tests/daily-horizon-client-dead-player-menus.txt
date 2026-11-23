@@ -1,0 +1,3 @@
+horizon-client game::lan_actions::death_menu_drops_tests::a_dead_players_crafting_grid_and_cursor_drop_where_it_died lib daily resources
+horizon-client game::lan_actions::death_menu_drops_tests::a_dead_players_table_and_station_inputs_drop_where_it_died lib daily resources
+horizon-client game::lan_trading::tests::a_dead_traders_payment_and_cursor_drop_where_it_died lib daily resources

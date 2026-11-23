@@ -24,8 +24,27 @@ impl Game<'_> {
                 f64::from(dimensions.height),
             );
             if !death_canceled {
-                self.guest_drop_carried(gi);
+                self.guest_body_removed(gi);
             }
+        }
+    }
+
+    /// `Player.remove` of a dead guest's body (`LivingEntity.tickDeath` on its twentieth
+    /// death tick, or `PlayerList.respawn` before then; both remove it as `KILLED`):
+    /// `InventoryMenu.removed` drops the cursor stack and the 2x2 grid where the body is
+    /// (`AbstractContainerMenu.dropOrPlaceInInventory` drops for a removed player), whether
+    /// keepInventory kept the inventory or not.
+    pub(super) fn guest_body_removed(&mut self, gi: usize) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let conn = host.hub.guests[gi].conn;
+        let stacks = host.hub.guests.update(gi, |g| g.take_inventory_menu_items());
+        if let Some(menus) = host.menus.get_mut(&conn) {
+            *menus.crafting.inventory = None;
+        }
+        if !stacks.is_empty() {
+            self.drop_guest_items(gi, stacks);
         }
     }
 

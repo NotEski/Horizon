@@ -479,6 +479,30 @@ impl Game<'_> {
     /// The guest closed the trading window (or it is closed for them):
     /// MerchantMenu.removed, then the villager gets its state back.
     pub(super) fn lan_merchant_closed(&mut self, conn: u32, window: Option<i32>) -> bool {
+        // MerchantMenu.removed for a player who is not alive: the cursor stack
+        // (AbstractContainerMenu.removed), then both payment slots, drop.
+        let dead = self.lan.as_mut().and_then(|host| {
+            let gi = host
+                .hub
+                .guests
+                .iter()
+                .position(|g| g.conn == conn && g.dead)?;
+            let gm = host
+                .play
+                .get_mut(&conn)?
+                .merchant
+                .as_mut()
+                .filter(|gm| window.is_none_or(|w| gm.window == w))?;
+            let payment: Vec<ItemStack> =
+                gm.slots[..2].iter_mut().filter_map(Option::take).collect();
+            let carried = host.hub.guests.update(gi, |g| g.carried.take());
+            Some((gi, carried.into_iter().chain(payment).collect::<Vec<_>>()))
+        });
+        if let Some((gi, stacks)) = dead
+            && !stacks.is_empty()
+        {
+            self.drop_guest_items(gi, stacks);
+        }
         if !self.lan_merchant_op(conn, window, false, |menu, env| menu.merchant_close(env)) {
             return false;
         }
