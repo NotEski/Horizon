@@ -461,7 +461,8 @@ impl<E: Entry> UserList<E> {
         Json::Array(items).pretty()
     }
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::write(&self.file, self.to_json())
+        // Whole or not at all: a cut-off file would load as a shorter list, or as none.
+        crate::durable::write(&self.file, self.to_json().as_bytes())
     }
     /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
     /// be read is an error, as vanilla's reader throws before it clears the map.
@@ -507,6 +508,31 @@ pub(crate) fn read_utf8(file: &std::path::Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_leaves_the_previous_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("horizon-lists-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        let old = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":3}]"#;
+        std::fs::write(&file, old).unwrap();
+        let mut ops = OpList::new(&file);
+        ops.load_str("[]").unwrap();
+        // No new file can be made beside it, so the save must fail before the file is touched.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = std::fs::File::create(dir.join("probe")).is_ok();
+        let result = ops.save();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root can write anywhere, so the failure can't be produced.
+        if !probe {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn saves_like_gson() {
         let mut ops = OpList::new("/nonexistent/ops.json");
