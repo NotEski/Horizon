@@ -1020,6 +1020,7 @@ mod tests {
                 guest.inventory[0] = Some(stone.clone());
             });
             game.lan_open_crafting(12, [1, 64, 1]);
+            assert!(game.guest_menu_still_valid(12), "the table is in reach");
             let table_open = |game: &crate::game::Game<'_>| {
                 game.lan
                     .as_ref()
@@ -1082,6 +1083,7 @@ mod tests {
                 guest.inventory[0] = Some(planks.clone());
             });
             game.lan_open_crafting(12, [1, 64, 1]);
+            assert!(game.guest_menu_still_valid(12), "the table is in reach");
             let window = game.lan.as_ref().unwrap().menus[&12]
                 .crafting
                 .table
