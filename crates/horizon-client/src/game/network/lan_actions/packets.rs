@@ -1303,8 +1303,9 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
-    /// `handleContainerClick` for a player who `isDeadOrDying`: no click, only
-    /// `sendAllDataToRemote` of the menu open now, when the click names it. The
+    /// `ServerGamePacketListenerImpl.handleContainerClick` for a player who
+    /// `isDeadOrDying`: no click, only `AbstractContainerMenu.sendAllDataToRemote`
+    /// of the menu open now, when the click names it. The
     /// inventory menu (window 0) is the one open when no other is.
     fn dead_guest_resync(&mut self, conn: u32, gi: usize, window: i32) {
         let Some(host) = self.lan.as_mut() else {
