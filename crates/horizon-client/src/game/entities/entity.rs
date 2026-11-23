@@ -2814,6 +2814,7 @@ mod no_gravity_stand_tests {
 mod portal_bounds_tests {
     use super::Entity as _;
     use crate::mobs::{Anim, Brain, Flags, Mob, MobType, Part, Species, shulker::PEEK};
+    use horizon_client::projectiles::{Projectile, ProjectileKind};
     use horizon_core::geometry::Vec3;
     use std::sync::Arc;
 
@@ -2884,6 +2885,21 @@ mod portal_bounds_tests {
             assert_eq!(portal.min_position(), bounds.min_position(), "face {face}");
             assert_eq!(portal.max_position(), bounds.max_position(), "face {face}");
         }
+    }
+
+    /// `ThrownEnderpearl` is a `ThrowableProjectile`: `Entity.checkInsideBlocks`
+    /// gives a pearl the portal block its 0.25 box swept through, as it does a
+    /// snowball's (#19308). The pearl used to be left out of the sweep and flew
+    /// through the portal block without entering it.
+    #[test]
+    fn a_thrown_pearl_sweeps_portal_blocks() {
+        let pearl = Projectile::new(
+            ProjectileKind::EnderPearl,
+            Vec3::new(8.5, 100.0, 0.5),
+            None,
+        );
+        assert!(pearl.sweeps_portals());
+        assert_eq!(pearl.portal_bounds(pearl.position), Some(pearl.bounds()));
     }
 }
 

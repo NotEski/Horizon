@@ -158,16 +158,17 @@ pub(super) fn is_arrow(p: &horizon_client::projectiles::Projectile) -> bool {
     )
 }
 /// The projectiles besides arrows that a portal sends on: the thrown items
-/// and fireballs a chunk saves. A pearl has its own rules (it keeps its owner's
-/// dimension) and a wind charge is not saved, so both stay.
+/// and fireballs a chunk saves. A thrown ender pearl is a `ThrowableProjectile`
+/// like a snowball, so `Entity.checkInsideBlocks` gives it the portal it flies
+/// through; `ThrownEnderpearl.getOwner` looks the owner up in the pearl's own
+/// level (26.3), so a pearl that crossed teleports nobody that stayed behind.
+/// A wind charge is not saved, so it stays.
 pub(super) fn is_portal_projectile(p: &horizon_client::projectiles::Projectile) -> bool {
     use horizon_client::projectiles::ProjectileKind;
     !is_arrow(p)
         && !matches!(
             p.kind,
-            ProjectileKind::EnderPearl
-                | ProjectileKind::WindCharge
-                | ProjectileKind::BreezeWindCharge
+            ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
         )
         && horizon_client::entity_nbt::saved_with_chunk(p)
 }
@@ -868,7 +869,7 @@ impl Game<'_> {
                 present.insert(entity.id());
             }
             // Entity.processPortalCooldown still runs for entities this
-            // portal pass cannot send, such as an ender pearl.
+            // portal pass cannot send, such as a falling block.
             if entity.is_vehicle() == vehicles
                 && entity.portal_after_move() == after_move
                 && (can_sweep || has_portal_state)
