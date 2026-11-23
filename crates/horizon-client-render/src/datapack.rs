@@ -1021,6 +1021,12 @@ impl DataStore {
     /// neither shared sub-tags nor a long chain can blow up time or the call
     /// stack. A tag that is still being expanded contributes nothing, which ends
     /// reference cycles.
+    ///
+    /// A finished tag's member list is kept only until its last reference has
+    /// been applied (references are counted in a first pass), so a chain of
+    /// tags that each add a function holds two lists at a time, not one per
+    /// level. What stays kept for later references is capped at
+    /// [`MAX_RETAINED_TAG_MEMBERS`]; past it the tag resolves to no functions.
     fn expand<'a>(
         &'a self,
         root: &'a str,
@@ -1034,7 +1040,30 @@ impl DataStore {
             out: Vec<&'a str>,
             seen: HashSet<&'a str>,
         }
+        // How many entries still have to read each tag's finished members.
+        let mut refs: HashMap<&'a str, usize> = HashMap::new();
+        if !invalid.contains(root) {
+            let mut seen: HashSet<&'a str> = HashSet::new();
+            let mut pending = vec![root];
+            while let Some(tag) = pending.pop() {
+                let Some(entries) = self.function_tags.get(tag) else {
+                    continue;
+                };
+                if !seen.insert(tag) {
+                    continue;
+                }
+                for (e, _, _) in entries {
+                    if let Some(inner) = e.strip_prefix('#')
+                        && !invalid.contains(inner)
+                    {
+                        *refs.entry(inner).or_default() += 1;
+                        pending.push(inner);
+                    }
+                }
+            }
+        }
         let mut done: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let mut retained = 0usize;
         let mut open: HashSet<&'a str> = HashSet::new();
         let mut stack: Vec<Frame<'a>> = Vec::new();
         let start = |id: &'a str, stack: &mut Vec<Frame<'a>>, open: &mut HashSet<&'a str>| {
@@ -1058,9 +1087,18 @@ impl DataStore {
                 let frame = stack.pop().expect("frame was just borrowed");
                 open.remove(frame.id);
                 if stack.is_empty() {
-                    result = frame.out.clone();
+                    result = frame.out;
+                } else if refs.get(frame.id).is_some_and(|left| *left > 0) {
+                    retained += frame.out.len();
+                    if retained > MAX_RETAINED_TAG_MEMBERS {
+                        log::warn!(
+                            "Horizon: function tag {root} nests more than {MAX_RETAINED_TAG_MEMBERS} \
+                             members at once; it resolves to no functions"
+                        );
+                        return Vec::new();
+                    }
+                    done.insert(frame.id, frame.out);
                 }
-                done.insert(frame.id, frame.out);
                 continue;
             };
             let inner = e.strip_prefix('#');
@@ -1103,10 +1141,24 @@ impl DataStore {
                 frame.out.push(key);
             }
             frame.next += 1;
+            // The last entry that reads a tag's members frees them.
+            if let Some(inner) = inner
+                && let Some(left) = refs.get_mut(inner)
+            {
+                *left = left.saturating_sub(1);
+                if *left == 0
+                    && let Some(list) = done.remove(inner)
+                {
+                    retained -= list.len();
+                }
+            }
         }
         result
     }
 }
+/// Most member references the expansion of one function tag keeps for tags still to be read
+/// (4 Mi, 64 MiB): real tags keep a few; only a crafted pack gets near it.
+const MAX_RETAINED_TAG_MEMBERS: usize = 1 << 22;
 fn normalize(id: &str) -> String {
     if id.contains(':') {
         id.to_owned()
@@ -2032,6 +2084,41 @@ mod tests {
             .function_tags
             .insert("c:200000".into(), vec![("t:leaf".into(), true, false)]);
         assert_eq!(store.tag_functions("c:000000"), ["t:leaf"]);
+    }
+
+    /// Every tag adds a function and includes the next: finished lists must not pile up.
+    #[test]
+    fn a_chain_of_tags_that_each_add_a_function_resolves_in_order() {
+        const N: usize = 3_000;
+        let mut store = DataStore::default();
+        for i in 0..N {
+            let id = format!("f:{i}");
+            store.functions.insert(
+                id.clone(),
+                Function {
+                    id,
+                    lines: Vec::new(),
+                    parameters: Vec::new(),
+                },
+            );
+            let mut entries = vec![(format!("f:{i}"), true, false)];
+            if i + 1 < N {
+                entries.push((format!("#c:{}", i + 1), true, false));
+            }
+            store.function_tags.insert(format!("c:{i}"), entries);
+        }
+        let got = store.tag_functions("c:0");
+        let want: Vec<String> = (0..N).map(|i| format!("f:{i}")).collect();
+        assert_eq!(got, want);
+        // A root that reads the last 200 levels one after the other (each is a suffix of the
+        // first) resolves to the same functions in first-seen order.
+        let all: Vec<TagEntryOf> = (0..200)
+            .map(|i| (format!("#c:{}", N - 200 + i), true, false))
+            .collect();
+        store.function_tags.insert("all".into(), all);
+        let got = store.tag_functions("all");
+        let want: Vec<String> = (N - 200..N).map(|i| format!("f:{i}")).collect();
+        assert_eq!(got, want);
     }
 
     #[test]
