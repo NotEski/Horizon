@@ -177,23 +177,78 @@ fn new(args: &[String]) -> Result<Option<PathBuf>, String> {
         })
         .collect();
     let name = flag(args, "--name").map_or_else(|| base.replace(['-', '_'], " "), str::to_string);
+    // The name lands inside a TOML basic string, so it is escaped there; the id is [a-z0-9_] already.
+    let name = toml_escape(&name);
     let fill = |t: &str| t.replace("{id}", &id).replace("{name}", &name);
-    match flag(args, "--template") {
-        None | Some("content") => {}
-        Some(template @ ("native" | "wasm")) => {
-            new_code(
-                dir,
-                &id,
-                template == "native",
-                flag(args, "--horizon"),
-                fill,
-            )?;
-            return Ok(Some(dir.to_owned()));
-        }
+    let (files, folders) = match flag(args, "--template") {
+        None | Some("content") => (content_files(&fill), Vec::new()),
+        Some(template @ ("native" | "wasm")) => (
+            new_code(&id, template == "native", flag(args, "--horizon"), &fill)?,
+            vec!["assets", "data"],
+        ),
         Some(_) => return Err("--template is content, native or wasm".into()),
+    };
+    let code = !folders.is_empty();
+    let manifest = files
+        .iter()
+        .find(|(file, _)| file == MANIFEST)
+        .map(|(_, text)| text.as_str())
+        .expect("every template has a manifest");
+    // Checked before anything is written, so a bad id or name leaves nothing behind.
+    let manifest = Manifest::parse(manifest)?;
+    stage(dir, &files, &folders, |staged| {
+        if code {
+            return Ok(());
+        }
+        Content::read(staged, &manifest).map(|_| ())
+    })?;
+    if code {
+        let native = manifest.native.is_some();
+        let next = if native {
+            format!(
+                "horizon-launcher native-build {} --instance <instance> --trust-native-code",
+                dir.display()
+            )
+        } else {
+            format!("cd {} && cargo horizon-mod build --wasm", dir.display())
+        };
+        println!(
+            "Created {} ({} mod id {id}). Your editor resolves horizon-mod-api once the SDK is in .horizon/sdk/: \
+             any cargo horizon-mod command fetches it in a fresh clone. Next: {next}",
+            dir.display(),
+            if native { "native" } else { "wasm" },
+        );
+        return Ok(Some(dir.to_owned()));
     }
-    // A block copying a vanilla one, with its model, name, loot, recipe and tag.
-    let files = [
+    println!(
+        "Created {} (mod id {id}). Next: cd {path} && cargo horizon-mod build, then copy \
+         target/horizon-mod/{id}.hmod into your game folder's horizon-mods/ \
+         (docs/modding/src/start/first-content-mod.md)",
+        dir.display()
+    );
+    Ok(None)
+}
+
+/// `text` as the inside of a TOML basic string.
+fn toml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A block copying a vanilla one, with its model, name, loot, recipe and tag.
+fn content_files(fill: &dyn Fn(&str) -> String) -> Vec<(String, String)> {
+    [
         (
             MANIFEST,
             include_str!("../template/content/horizon-mod.toml"),
@@ -231,25 +286,48 @@ fn new(args: &[String]) -> Result<Option<PathBuf>, String> {
             include_str!("../template/content/pickaxe.json"),
         ),
         (".gitignore", include_str!("../template/gitignore")),
-    ];
-    for (file, text) in files {
-        let file = fill(file);
-        let file = file.as_str();
-        let to = dir.join(file);
-        std::fs::create_dir_all(to.parent().expect("a file in the mod"))
-            .map_err(|e| e.to_string())?;
-        std::fs::write(&to, fill(text)).map_err(|e| format!("{}: {e}", to.display()))?;
+    ]
+    .map(|(file, text)| (fill(file), fill(text)))
+    .into()
+}
+
+/// Writes `files` and empty `folders` into a sibling staging folder, runs `check` on it, and
+/// only then moves it to `dir`: a failure removes the staging folder and nothing else.
+fn stage(
+    dir: &Path,
+    files: &[(String, String)],
+    folders: &[&str],
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let base = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("the path needs a folder name")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let staging = parent.join(format!(".{base}.new-{}", std::process::id()));
+    // `create_dir` fails when the name is taken, so this never removes a folder that was there.
+    std::fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let built = (|| {
+        for (file, text) in files {
+            let to = staging.join(file);
+            std::fs::create_dir_all(to.parent().expect("a file in the mod"))
+                .map_err(|e| e.to_string())?;
+            std::fs::write(&to, text).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+        for folder in folders {
+            std::fs::create_dir_all(staging.join(folder)).map_err(|e| e.to_string())?;
+        }
+        check(&staging)?;
+        std::fs::rename(&staging, dir).map_err(|e| format!("{}: {e}", dir.display()))
+    })();
+    if built.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    let manifest =
-        Manifest::parse(&std::fs::read_to_string(dir.join(MANIFEST)).map_err(|e| e.to_string())?)?;
-    Content::read(dir, &manifest)?;
-    println!(
-        "Created {} (mod id {id}). Next: cd {path} && cargo horizon-mod build, then copy \
-         target/horizon-mod/{id}.hmod into your game folder's horizon-mods/ \
-         (docs/modding/src/start/first-content-mod.md)",
-        dir.display()
-    );
-    Ok(None)
+    built
 }
 
 /// The build a code mod pins: `--horizon`'s (a sha or a Nightly name), or the current Nightly's,
@@ -296,16 +374,15 @@ fn update(dir: &Path, horizon: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// A flat code mod project, native or wasm, pinned to the build it is made for. Its `Cargo.toml`
-/// names the SDK by path (`.horizon/sdk/api/crates/horizon-mod-api`); a native mod pins its
-/// build in `[native] horizon`, a wasm mod in `[package.metadata.horizon] sdk`.
+/// The files of a flat code mod project, native or wasm, pinned to the build it is made for. Its
+/// `Cargo.toml` names the SDK by path (`.horizon/sdk/api/crates/horizon-mod-api`); a native mod pins
+/// its build in `[native] horizon`, a wasm mod in `[package.metadata.horizon] sdk`.
 fn new_code(
-    dir: &Path,
     id: &str,
     native: bool,
     horizon: Option<&str>,
-    fill: impl Fn(&str) -> String,
-) -> Result<(), String> {
+    fill: &dyn Fn(&str) -> String,
+) -> Result<Vec<(String, String)>, String> {
     if id.len() > 64 {
         return Err(format!("mod id {id}: 64 characters at most"));
     }
@@ -329,36 +406,14 @@ fn new_code(
         )
     };
     let cargo = include_str!("../template/native/api.toml").replace("{metadata}", &metadata);
-    let files = [
+    Ok([
         ("Cargo.toml", cargo.as_str()),
         ("src/lib.rs", include_str!("../template/native/lib.rs")),
         (MANIFEST, manifest.as_str()),
         (".gitignore", include_str!("../template/gitignore")),
-    ];
-    for (file, text) in files {
-        let to = dir.join(file);
-        std::fs::create_dir_all(to.parent().expect("a file in the mod"))
-            .map_err(|e| e.to_string())?;
-        std::fs::write(&to, fill(text)).map_err(|e| format!("{}: {e}", to.display()))?;
-    }
-    for folder in ["assets", "data"] {
-        std::fs::create_dir_all(dir.join(folder)).map_err(|e| e.to_string())?;
-    }
-    let next = if native {
-        format!(
-            "horizon-launcher native-build {} --instance <instance> --trust-native-code",
-            dir.display()
-        )
-    } else {
-        format!("cd {} && cargo horizon-mod build --wasm", dir.display())
-    };
-    println!(
-        "Created {} ({} mod id {id}). Your editor resolves horizon-mod-api once the SDK is in .horizon/sdk/: \
-         any cargo horizon-mod command fetches it in a fresh clone. Next: {next}",
-        dir.display(),
-        if native { "native" } else { "wasm" },
-    );
-    Ok(())
+    ]
+    .map(|(file, text)| (file.to_owned(), fill(text)))
+    .into())
 }
 
 /// Packs the mod in the current folder into `target/horizon-mod/<id>.hmod`: the manifest and
@@ -598,6 +653,78 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_quoted_name_reaches_the_manifest_unchanged_in_every_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let name = "My \"Mod\" \\ back";
+        for template in ["content", "native", "wasm"] {
+            let path = dir.path().join(format!("quoted-{template}"));
+            new(&[
+                path.display().to_string(),
+                "--name".into(),
+                name.into(),
+                "--template".into(),
+                template.into(),
+                "--horizon".into(),
+                commit.into(),
+            ])
+            .unwrap();
+            let manifest =
+                Manifest::parse(&std::fs::read_to_string(path.join(MANIFEST)).unwrap()).unwrap();
+            assert_eq!(manifest.name, name, "{template}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_newline_cannot_add_manifest_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sneaky");
+        let name = "x\"\nversion = \"9.9.9";
+        match new(&[path.display().to_string(), "--name".into(), name.into()]) {
+            Ok(_) => {
+                let manifest =
+                    Manifest::parse(&std::fs::read_to_string(path.join(MANIFEST)).unwrap())
+                        .unwrap();
+                assert_eq!(manifest.version, "0.1.0");
+                assert_eq!(manifest.name, name);
+            }
+            Err(_) => assert!(!path.exists()),
+        }
+    }
+
+    #[test]
+    fn an_over_long_id_fails_before_anything_is_left_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let long = "a".repeat(65);
+        for template in ["content", "native", "wasm"] {
+            let path = dir.path().join(format!("{long}{template}"));
+            let error = new(&[
+                path.display().to_string(),
+                "--template".into(),
+                template.into(),
+                "--horizon".into(),
+                commit.into(),
+            ])
+            .unwrap_err();
+            assert!(error.contains("id"), "{template}: {error}");
+            assert!(!path.exists(), "{template}");
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_failed_new_never_removes_a_folder_that_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("mine.txt"), "keep").unwrap();
+        assert!(new(&[path.display().to_string()]).is_err());
+        assert_eq!(std::fs::read_to_string(path.join("mine.txt")).unwrap(), "keep");
     }
 
     #[test]
