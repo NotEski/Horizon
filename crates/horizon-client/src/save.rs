@@ -2019,6 +2019,7 @@ fn cached_region(
 /// clears a chunk. The chunks are encoded and compressed before their region
 /// is locked for the writes (`compress_records`), and each region is flushed
 /// to the disk once.
+#[cfg(test)]
 fn write_region_records(
     root: &Path,
     cache: &RegionCache,

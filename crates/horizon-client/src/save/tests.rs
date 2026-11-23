@@ -4488,7 +4488,13 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
                         ("DataVersion", Tag::Int(DATA_VERSION)),
                         ("Sections", Tag::Compound(Default::default())),
                     ]);
-                    ((x, z), Some(NamedTag { name: "".into(), tag }))
+                    (
+                        (x, z),
+                        Some(NamedTag {
+                            name: "".into(),
+                            tag,
+                        }),
+                    )
                 })
                 .collect();
             save.write_records("poi", poi, true)
@@ -4504,7 +4510,10 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
     // A fresh folder reads the disk only: the failed chunk's snapshot stays readable in `save`.
     let on_disk = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
     for (key, written) in [(good, true), (bad, false), (other, true)] {
-        assert_eq!(on_disk.read_record("region", key.0, key.1).is_some(), written);
+        assert_eq!(
+            on_disk.read_record("region", key.0, key.1).is_some(),
+            written
+        );
         assert_eq!(on_disk.read_record("poi", key.0, key.1).is_some(), written);
     }
     let _ = std::fs::remove_dir_all(&dir);

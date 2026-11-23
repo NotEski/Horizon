@@ -137,8 +137,7 @@ impl SaveDir {
                     .filter_map(|(k, r, _)| Some((*k, resolve_poi(&root, cache, *k, r)?)))
                     .collect();
                 let records: Vec<_> = resolved.iter().map(|(k, r)| (*k, r)).collect();
-                let (persisted, result) =
-                    write_region_records_kept(&root, cache, folder, &records);
+                let (persisted, result) = write_region_records_kept(&root, cache, folder, &records);
                 // The chunks of the batch that did not reach the disk: a record that fails
                 // leaves the batch's others written.
                 let persisted: std::collections::HashSet<_> = persisted.into_iter().collect();
