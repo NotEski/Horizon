@@ -3807,3 +3807,18 @@ mod required_tag_tests {
         assert_eq!(&*fns.ticking(), ["t:b", "t:c"]);
     }
 }
+
+#[cfg(test)]
+include!("functions/typed_state_range_tests.rs");
+
+#[cfg(test)]
+#[path = "functions/pack_tag_tests.rs"]
+mod pack_tag_tests;
+
+#[cfg(test)]
+#[path = "functions/schedule_reload_tests.rs"]
+mod schedule_reload_tests;
+
+#[cfg(test)]
+#[path = "functions/loading_tests.rs"]
+mod loading_tests;
