@@ -703,8 +703,9 @@ impl Game<'_> {
         };
         let g = &host.hub.guests[gi];
         // handlePlaceRecipe acts on the current menu only: the 2x2 grid of window 0
-        // is not it while another window is open.
-        if g.spectator() || (p.container == 0 && self.guest_window_open(conn)) {
+        // is not it while another window is open, and any other id that is not the
+        // open window's is ignored too, before the mods hear of the click.
+        if g.spectator() || !self.guest_window_is_current(conn, p.container) {
             return;
         }
         // The server menu uses the world's active data-pack tables, the same
@@ -868,12 +869,15 @@ impl Game<'_> {
         else {
             return;
         };
-        // A transfer moves items in a menu, so it asks `stillValid` first, as the
-        // vanilla menu packets do: a table walked away from or broken closes, and
-        // the transfer finds no window to fill. Vanilla compares the window id
-        // with the current menu before `stillValid`, so a request for the 2x2
-        // grid made while another window was open is refused even when that
-        // window is the one validation closes.
+        // A transfer moves items in a menu, so it asks `stillValid` first, as
+        // Horizon's handling of the vanilla menu packets does (`guest_validate_menu`):
+        // a table walked away from or broken closes on the spot, and the transfer
+        // finds no window to fill. Vanilla's handlers only ignore such a packet and
+        // leave the close to `ServerPlayer.tick`, which Horizon runs for `Guest::menu`
+        // only, not for a crafting table. Vanilla compares the window id with the
+        // current menu before `stillValid`, so a request for the 2x2 grid made while
+        // another window was open is refused even when that window is the one
+        // validation closes.
         let window_open = self.guest_window_open(conn);
         self.guest_validate_menu(conn);
         let Some(host) = self.lan.as_ref() else {

@@ -659,6 +659,35 @@ impl Game<'_> {
             })
     }
 
+    /// Whether `container` names the guest's current menu: the id of the window
+    /// `guest_window_open` finds, or 0 (the inventory) while none is open. Vanilla's
+    /// menu handlers compare `containerId` with `player.containerMenu` and ignore any
+    /// other id.
+    pub(in crate::game) fn guest_window_is_current(&self, conn: u32, container: i32) -> bool {
+        if container == 0 {
+            return !self.guest_window_open(conn);
+        }
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        let menus = host.menus.get(&conn);
+        host.hub
+            .guest(conn)
+            .and_then(|g| g.menu.as_ref())
+            .is_some_and(|m| m.window == container)
+            || menus
+                .and_then(|m| m.crafting.table.as_ref())
+                .is_some_and(|t| t.0 == container)
+            || menus
+                .and_then(|m| m.station.as_ref())
+                .is_some_and(|s| s.window == container)
+            || host.play.get(&conn).is_some_and(|p| {
+                p.lectern.as_ref().is_some_and(|l| l.window == container)
+                    || p.merchant.as_ref().is_some_and(|m| m.window == container)
+                    || p.mount_window.as_ref().is_some_and(|m| m.window == container)
+            })
+    }
+
     /// `ContainerEntity.isChestVehicleStillValid`: the chest minecart or chest
     /// boat is still there and within the guest's entity interaction range
     /// plus 4 of its box.
