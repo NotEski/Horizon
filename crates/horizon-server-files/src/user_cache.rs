@@ -5,7 +5,7 @@
 use crate::{
     json::{self, Json},
     profiles::valid_player_name,
-    user_lists::{NameAndId, format_date, parse_date, read_saved},
+    user_lists::{NameAndId, format_date, parse_date, read_saved, read_utf8},
 };
 use horizon_java_properties::{civil_from_days, days_from_civil, now_millis};
 use std::{collections::HashMap, path::PathBuf};
@@ -60,13 +60,7 @@ impl UserCache {
             resolve_offline_users: true,
         };
         let mut warnings = Vec::new();
-        // A copy is taken only when every entry in it loads.
-        let whole = |text: &str| {
-            let mut skipped = Vec::new();
-            matches!(json::parse(text, false), Ok(Json::Array(items))
-                if cache.parse(text, &mut skipped).len() == items.len() && skipped.is_empty())
-        };
-        let entries = match read_saved(&cache.file, whole) {
+        let entries = match read_saved(&cache.file, |bytes| cache.whole(bytes)) {
             Ok((text, copy)) => {
                 if let Some(copy) = copy {
                     warnings.push(format!(
@@ -83,6 +77,15 @@ impl UserCache {
             cache.safe_add(info);
         }
         (cache, warnings)
+    }
+
+    /// `bytes` are a cache every entry of which [`Self::parse`] reads, none skipped: only such a
+    /// copy is taken for a cut-off save.
+    fn whole(&self, bytes: &[u8]) -> bool {
+        let text = read_utf8(bytes);
+        let mut skipped = Vec::new();
+        matches!(json::parse(&text, false), Ok(Json::Array(items))
+            if self.parse(&text, &mut skipped).len() == items.len() && skipped.is_empty())
     }
 
     fn parse(&self, text: &str, warnings: &mut Vec<String>) -> Vec<Info> {
@@ -253,7 +256,9 @@ impl UserCache {
 
     /// `save`: errors are ignored, as vanilla does.
     pub fn save(&self) {
-        let _ = crate::durable::write_in_place(&self.file, self.to_json().as_bytes());
+        let _ = crate::durable::write_in_place(&self.file, self.to_json().as_bytes(), |bytes| {
+            self.whole(bytes)
+        });
     }
 }
 

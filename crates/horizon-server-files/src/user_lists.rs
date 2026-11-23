@@ -463,12 +463,14 @@ impl<E: Entry> UserList<E> {
     pub fn save(&self) -> std::io::Result<()> {
         // An existing list is written in place, so its owner and access controls stay; a new one is
         // created whole.
-        crate::durable::write_in_place(&self.file, self.to_json().as_bytes())
+        crate::durable::write_in_place(&self.file, self.to_json().as_bytes(), |bytes| {
+            Self::whole(&read_utf8(bytes))
+        })
     }
     /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
     /// be read is an error, as vanilla's reader throws before it clears the map.
     pub fn load(&mut self) -> Result<(), String> {
-        match read_saved(&self.file, Self::whole) {
+        match read_saved(&self.file, |bytes| Self::whole(&read_utf8(bytes))) {
             Ok((text, copy)) => {
                 if let Some(copy) = copy {
                     log::warn!(
@@ -517,7 +519,7 @@ pub type IpBanList = UserList<BanEntry<String>>;
 /// A list or cache file as vanilla reads it, through Guava's UTF-8 reader: a byte
 /// sequence that is not UTF-8 becomes U+FFFD, grouped as Java's decoder groups it (`java_utf8`), and the
 /// rest is kept.
-fn read_utf8(bytes: &[u8]) -> String {
+pub(crate) fn read_utf8(bytes: &[u8]) -> String {
     horizon_protocol::buf::java_utf8(bytes)
 }
 
@@ -530,13 +532,13 @@ pub fn read_locked(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 /// A list or cache file's text to load ([`read_utf8`]), and the copy it was read from instead, under
 /// `durable::lock`. A file that is a JSON array is read, and copies left by earlier saves are removed.
-/// Otherwise the newest copy `durable::write_in_place` left is read only when it is the save that cut
-/// this file off (every save removes older copies before it touches the file, and the file is the
-/// start of the copy's bytes) and `valid` takes it whole, every entry included; that save is then
-/// finished (the file gets the copy, the copy goes). Anything else reads the file as it is.
+/// Otherwise the copy of the save that cut this file off (`durable::cut_off_copy`: the file is the
+/// start of its bytes, and `valid` takes it whole, every entry included; every copy is looked at,
+/// newest first) is read, and that save is finished (the file gets the copy, the copy goes). Anything
+/// else reads the file as it is.
 pub(crate) fn read_saved(
     file: &std::path::Path,
-    valid: impl Fn(&str) -> bool,
+    valid: impl Fn(&[u8]) -> bool,
 ) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
     let lock = crate::durable::lock(file)?;
     let raw = std::fs::read(file)?;
@@ -552,18 +554,9 @@ pub(crate) fn read_saved(
         }
         return Ok((text, None));
     }
-    let Some(copy) = copies.into_iter().next() else {
+    let Some((copy, saved)) = crate::durable::cut_off_copy(&raw, &copies, valid) else {
         return Ok((text, None));
     };
-    let Ok(saved) = std::fs::read(&copy) else {
-        return Ok((text, None));
-    };
-    // A rewrite cut off by a crash leaves the start of its bytes, possibly padded with zeros.
-    let start = &raw[..raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)];
-    let saved_text = read_utf8(&saved);
-    if !saved.starts_with(start) || !valid(&saved_text) {
-        return Ok((text, None));
-    }
     if let Err(e) = crate::durable::finish_cut_off_save(file, &copy, &saved) {
         log::warn!(
             "{} could not be rewritten from {}: {e}",
@@ -571,7 +564,7 @@ pub(crate) fn read_saved(
             copy.display()
         );
     }
-    Ok((saved_text, Some(copy)))
+    Ok((read_utf8(&saved), Some(copy)))
 }
 
 #[cfg(test)]
@@ -704,6 +697,37 @@ mod tests {
         assert!(stale.exists());
         newer.save().unwrap();
         assert!(!stale.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save that failed while it rewrote the list left the cut-off list and its copy; a later save
+    /// made its own copy durable and stopped before it removed the first. The load still takes the
+    /// copy the list was cut from, not the newer one.
+    #[test]
+    fn a_cut_off_list_is_recovered_past_a_later_saves_copy() {
+        let dir = std::env::temp_dir().join(format!("horizon-lists-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        let mut first = OpList::new(&file);
+        first.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
+        let mut later = OpList::new(&file);
+        later.load_str(r#"[{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
+        let first_bytes = first.to_json();
+        crate::durable::cut_off_write_in_place(&file, first_bytes.as_bytes());
+        let newer = crate::durable::cut_off_write_in_place(&file, later.to_json().as_bytes());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        // The later save never touched the list: it is still cut from the first save.
+        std::fs::write(&file, &first_bytes[..first_bytes.len() / 2]).unwrap();
+        let mut ops = OpList::new(&file);
+        ops.load().unwrap();
+        assert_eq!(ops.to_json(), first_bytes);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first_bytes);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -219,11 +219,13 @@ pub(crate) fn lock(path: &Path) -> io::Result<ListLock> {
 /// Unix access list and any link to it are untouched, as `fs::write` would leave them; only a file
 /// that does not exist yet is created whole through [`write`].
 ///
-/// With the lock held, the file is only touched once [`stage_copy`] has made the save's copy and
-/// removed the copies of earlier saves; the copy is removed once the file holds the bytes. A save cut
-/// off while the file is rewritten so leaves exactly one copy, its own, for [`kept_copies`]. Without
-/// the lock (see [`ListLock`]) the file is rewritten as before, and no copy is made or removed.
-pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// With the lock held, an earlier save cut off while it rewrote the file is finished first
+/// ([`cut_off_copy`], with `valid` the load's own check of a whole file); a failure to finish it fails
+/// this save. Then the file is only touched once [`stage_copy`] has made this save's copy and removed
+/// the copies of earlier saves; the copy is removed once the file holds the bytes. A save cut off
+/// while the file is rewritten so leaves exactly one copy, its own, for [`kept_copies`]. Without the
+/// lock (see [`ListLock`]) the file is rewritten as before, and no copy is made or removed.
+pub fn write_in_place(path: &Path, bytes: &[u8], valid: impl Fn(&[u8]) -> bool) -> io::Result<()> {
     let lock = lock(path)?;
     let file = match fs::OpenOptions::new().write(true).open(path) {
         Ok(file) => file,
@@ -231,6 +233,13 @@ pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let copy = if lock.held() {
+        let raw = fs::read(path)?;
+        // A file that already holds all of a copy's bytes needs nothing finished.
+        let cut = cut_off_copy(&raw, &kept_copies(path), valid)
+            .filter(|(_, saved)| trimmed(&raw) != saved.as_slice());
+        if let Some((cut, saved)) = cut {
+            finish_cut_off_save(path, &cut, &saved)?;
+        }
         stage_copy(path, bytes)?
     } else {
         None
@@ -284,6 +293,27 @@ fn rewrite(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
     file.set_len(0)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// `raw` without the zero bytes a crash may leave after what was written.
+fn trimmed(raw: &[u8]) -> &[u8] {
+    &raw[..raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)]
+}
+
+/// The copy, and its bytes, of the save that cut off the file now holding `raw`: of `copies` (newest
+/// first), the first whose bytes start with the file's and that `valid` takes whole, every entry
+/// included. Every copy is looked at, so a copy a later save made before it could remove this one
+/// does not hide it.
+pub(crate) fn cut_off_copy(
+    raw: &[u8],
+    copies: &[PathBuf],
+    valid: impl Fn(&[u8]) -> bool,
+) -> Option<(PathBuf, Vec<u8>)> {
+    let start = trimmed(raw);
+    copies.iter().find_map(|copy| {
+        let saved = fs::read(copy).ok()?;
+        (saved.starts_with(start) && valid(&saved)).then(|| (copy.clone(), saved))
+    })
 }
 
 /// Finishes the save that `copy` was written for and that was cut off while it rewrote `path`: the
@@ -449,11 +479,11 @@ mod tests {
         let path = dir.join("ops.json");
         std::fs::write(&path, "old and longer").unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
-        write_in_place(&path, b"new").unwrap();
+        write_in_place(&path, b"new", |_| true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         let fresh = dir.join("fresh.json");
-        write_in_place(&fresh, b"x").unwrap();
+        write_in_place(&fresh, b"x", |_| true).unwrap();
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
         // The two files and their lock files, no copy.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
