@@ -536,6 +536,7 @@ mod flat;
 mod frame_export;
 mod frame_gen;
 pub use frame_export::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT};
+pub mod api_hold;
 pub(crate) mod frame_targets;
 mod frustum;
 mod gpu_culling;
@@ -548,7 +549,6 @@ mod in_flight;
 mod material_animate;
 #[cfg(test)]
 mod material_animation_tests;
-pub mod api_hold;
 pub mod safe_start;
 pub use hdr::{Calibration as HdrCalibration, Output as HdrOutput};
 pub use output::{DisplayReading, EffectiveOutput, FrameConfiguration, FrameRequest};
