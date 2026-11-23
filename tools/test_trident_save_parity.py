@@ -15,12 +15,13 @@ def fields(entity, keys):
 
 
 def spin_cases():
+    trident = ('/item replace entity @s weapon.mainhand with minecraft:trident'
+               '[enchantments={"trident_test:spin":1}]')
     return [
         command('/gamemode survival @s', False),
         command('/fill 7 229 7 9 229 9 stone', False),
         command('/tp @s 8.5 230 8.5 0 0', False),
-        command('/item replace entity @s weapon.mainhand with minecraft:trident'
-                '[enchantments={"trident_test:spin":1}]', False),
+        command(trident, False),
         {'op': 'use_item'},
         {'op': 'player_loop', 'n': 12, 'label': 'hold trident dry'},
         {'op': 'release_item'},
@@ -28,6 +29,7 @@ def spin_cases():
         command('/kill @e[type=trident]', False),
         command('/fill 7 230 7 9 232 9 water', False),
         {'op': 'player_loop', 'n': 2, 'label': 'enter water'},
+        command(trident, False),
         {'op': 'use_item'},
         {'op': 'player_loop', 'n': 12, 'label': 'hold trident wet'},
         {'op': 'release_item'},
