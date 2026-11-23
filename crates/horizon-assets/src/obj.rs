@@ -1,5 +1,10 @@
 //! Wavefront OBJ and MTL text, as obj-loader models use them.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+/// The most faces (after polygons are split into quads) one obj file may have: the same bound
+/// as a registered loader's quads (`MAX_LOADER_QUADS` in horizon-client-render), far above any
+/// block or item model. A file over it is refused whole, never cut.
+pub(crate) const MAX_OBJ_FACES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObjVertex {
@@ -11,10 +16,11 @@ pub struct ObjVertex {
 /// One quad; a triangle repeats its last vertex.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjFace {
-    /// Empty before any `usemtl`.
-    pub material: String,
-    /// The `o` (else `g`) it belongs to, which a model's `visibility` names.
-    pub object: String,
+    /// Empty before any `usemtl`. Shared by every face up to the next `usemtl`.
+    pub material: Arc<str>,
+    /// The `o` (else `g`) it belongs to, which a model's `visibility` names. Shared like
+    /// `material`.
+    pub object: Arc<str>,
     pub vertices: [ObjVertex; 4],
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,8 +46,9 @@ pub fn parse_obj(text: &str) -> Result<ParsedObj, String> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut parsed = ParsedObj::default();
-    let mut material = String::new();
-    let mut object = String::new();
+    // One allocation per statement, so names cost no more than the file's own text.
+    let mut material: Arc<str> = Arc::from("");
+    let mut object: Arc<str> = Arc::from("");
     for (number, line) in text.lines().enumerate() {
         let mut words = line.split_whitespace();
         let Some(keyword) = words.next() else {
@@ -61,8 +68,8 @@ pub fn parse_obj(text: &str) -> Result<ParsedObj, String> {
                 uvs.push([u, v]);
             }
             "mtllib" => parsed.mtllib = words.next().map(str::to_owned),
-            "usemtl" => material = words.next().unwrap_or("").to_owned(),
-            "o" | "g" => object = words.next().unwrap_or("").to_owned(),
+            "usemtl" => material = Arc::from(words.next().unwrap_or("")),
+            "o" | "g" => object = Arc::from(words.next().unwrap_or("")),
             "f" => {
                 let mut corners = Vec::new();
                 for word in words {
@@ -83,10 +90,19 @@ pub fn parse_obj(text: &str) -> Result<ParsedObj, String> {
                 if corners.len() < 3 {
                     return Err(at("face needs three vertices"));
                 }
+                // A polygon of n corners becomes n - 2 faces, so count before pushing.
+                let added = if corners.len() <= 4 {
+                    1
+                } else {
+                    corners.len() - 2
+                };
+                if parsed.faces.len() + added > MAX_OBJ_FACES {
+                    return Err(at(&format!("more than {MAX_OBJ_FACES} faces")));
+                }
                 let mut push = |vertices: [ObjVertex; 4]| {
                     parsed.faces.push(ObjFace {
-                        material: material.clone(),
-                        object: object.clone(),
+                        material: Arc::clone(&material),
+                        object: Arc::clone(&object),
                         vertices,
                     });
                 };
@@ -159,10 +175,10 @@ mod tests {
         let parsed = parse_obj(text).unwrap();
         assert_eq!(parsed.mtllib.as_deref(), Some("a.mtl"));
         assert_eq!(parsed.faces.len(), 2);
-        assert_eq!(parsed.faces[0].material, "first");
+        assert_eq!(&*parsed.faces[0].material, "first");
         assert_eq!(parsed.faces[0].vertices[2].uv, [1.0, 1.0]);
         let triangle = &parsed.faces[1];
-        assert_eq!(triangle.material, "second");
+        assert_eq!(&*triangle.material, "second");
         assert_eq!(triangle.vertices[0].position, [0.0, 0.0, 0.0]);
         assert_eq!(triangle.vertices[3], triangle.vertices[2]);
         assert_eq!(triangle.vertices[2].position, [1.0, 1.0, 0.0]);
@@ -171,6 +187,35 @@ mod tests {
     fn bad_indices_are_errors() {
         assert!(parse_obj("v 0 0 0\nf 1 2 3\n").is_err());
         assert!(parse_obj("v 0 0 0\nv 1 0 0\nf 1 2\n").is_err());
+    }
+    #[test]
+    fn faces_share_their_names_and_too_many_faces_are_an_error() {
+        let name = "m".repeat(4096);
+        let text = format!(
+            "v 0 0 0\no {name}\nusemtl {name}\n{}",
+            "f 1 1 1\n".repeat(1000)
+        );
+        let parsed = parse_obj(&text).unwrap();
+        assert_eq!(parsed.faces.len(), 1000);
+        // One copy of each name however many faces use it (it was one per face).
+        let first = &parsed.faces[0];
+        assert!(
+            parsed
+                .faces
+                .iter()
+                .all(|f| Arc::ptr_eq(&f.material, &first.material)
+                    && Arc::ptr_eq(&f.object, &first.object))
+        );
+        // The limit counts the faces a polygon splits into, and refuses the file whole.
+        let full = format!("v 0 0 0\n{}", "f 1 1 1\n".repeat(MAX_OBJ_FACES));
+        assert_eq!(parse_obj(&full).unwrap().faces.len(), MAX_OBJ_FACES);
+        assert!(parse_obj(&format!("{full}f 1 1 1\n")).is_err());
+        let polygon = format!(
+            "v 0 0 0\n{}f{}\n",
+            "f 1 1 1\n".repeat(MAX_OBJ_FACES - 2),
+            " 1".repeat(6)
+        );
+        assert!(parse_obj(&polygon).is_err());
     }
     #[test]
     fn mtl_maps_slots_and_sprites() {

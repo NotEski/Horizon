@@ -340,8 +340,8 @@ fn bake_obj(
         .render_type
         .as_deref()
         .map(|name| RenderType::by_name(name).unwrap_or(RenderType::Unsupported));
-    for face in obj.faces.iter().filter(|f| !hidden.contains(&f.object)) {
-        let slot = match obj.materials.get(&face.material) {
+    for face in obj.faces.iter().filter(|f| !hidden.contains(&*f.object)) {
+        let slot: &str = match obj.materials.get(&*face.material) {
             Some(MtlTexture::Sprite(sprite)) => {
                 output.push(obj_quad(
                     face,
@@ -627,6 +627,60 @@ mod loader_tests {
         let looping = r#"{"loader":"neoforge:composite","children":{"a":{"parent":"t:loop"}}}"#;
         let library = library(&[("t:loop", looping)], &[]);
         assert!(library.resolve("t:loop").is_err());
+    }
+
+    /// Resolved composite children, all levels.
+    fn children(model: &crate::resolve::ResolvedCuboidModel) -> usize {
+        match model.loader() {
+            Some(ResolvedLoader::Composite(c)) => c.iter().map(|m| 1 + children(m)).sum(),
+            _ => 0,
+        }
+    }
+    #[test]
+    fn composite_children_share_one_budget_per_resolve() {
+        use crate::resolve::MAX_COMPOSITE_WORK;
+        // `levels` files of 6 children, each naming the next file: 6 + 36 + ... children,
+        // each costing itself plus its one inherited slot.
+        let fan_out = |levels: usize| {
+            let mut models: Vec<(String, String)> = (0..levels)
+                .map(|i| {
+                    let child = format!(r#"{{"parent":"t:m{}"}}"#, i + 1);
+                    let children: Vec<String> =
+                        (0..6).map(|c| format!(r#""c{c}":{child}"#)).collect();
+                    let json = format!(
+                        r#"{{"loader":"neoforge:composite","textures":{{"a":"block/a"}},"children":{{{}}}}}"#,
+                        children.join(",")
+                    );
+                    (format!("t:m{i}"), json)
+                })
+                .collect();
+            models.push((format!("t:m{levels}"), "{}".to_owned()));
+            let models: Vec<(&str, &str)> = models
+                .iter()
+                .map(|(n, j)| (n.as_str(), j.as_str()))
+                .collect();
+            library(&models, &[]).resolve("t:m0")
+        };
+        let cost = |levels: u32| (1..=levels).map(|i| 6usize.pow(i)).sum::<usize>() * 2;
+        let over = (1..).find(|&l| cost(l) > MAX_COMPOSITE_WORK).unwrap();
+        let fits = fan_out(over as usize - 1).unwrap();
+        assert_eq!(children(&fits), cost(over - 1) / 2);
+        assert!(fan_out(over as usize).is_err());
+        // One file is enough when every child carries many slots.
+        let wide = |slots: usize| {
+            let textures: Vec<String> =
+                (0..slots).map(|i| format!(r#""s{i}":"block/a""#)).collect();
+            let children: Vec<String> = (0..64).map(|c| format!(r#""c{c}":{{}}"#)).collect();
+            let json = format!(
+                r#"{{"loader":"neoforge:composite","textures":{{{}}},"children":{{{}}}}}"#,
+                textures.join(","),
+                children.join(",")
+            );
+            library(&[("t:wide", &json)], &[]).resolve("t:wide")
+        };
+        let slots = MAX_COMPOSITE_WORK / 64 - 1;
+        assert_eq!(children(&wide(slots).unwrap()), 64);
+        assert!(wide(slots + 1).is_err());
     }
 
     const OBJ: &str = "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nv 0 1 0\n\

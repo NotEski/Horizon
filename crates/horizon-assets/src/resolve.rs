@@ -15,6 +15,11 @@ pub const MISSING_MODEL: &str = "minecraft:builtin/missing";
 pub const GENERATED_MODEL: &str = "minecraft:builtin/generated";
 /// Composite children nest through parents that may name the composite again.
 const MAX_LOADER_DEPTH: u8 = 8;
+/// What one top-level resolve may spend on composite children: each costs one plus the texture
+/// slots it resolves (every child carries a copy of them). Depth alone lets a few files that each
+/// name the next one many times fan out exponentially. Real composites have a handful of
+/// children with a few dozen slots, a few hundred units; a plain model spends nothing.
+pub(crate) const MAX_COMPOSITE_WORK: usize = 1 << 16;
 
 /// Reads asset files that models point at (`namespace:path` is `assets/namespace/path`).
 pub trait AssetReader: Send + Sync {
@@ -237,11 +242,21 @@ impl ModelLibrary {
         child: Option<&BTreeMap<String, TextureSlot>>,
     ) -> Result<ResolvedCuboidModel> {
         let next = Some(identifier(name)?);
-        self.resolve_chain(Vec::new(), Vec::new(), next, &BTreeMap::new(), child, 0)
+        let mut work = 0;
+        self.resolve_chain(
+            Vec::new(),
+            Vec::new(),
+            next,
+            &BTreeMap::new(),
+            child,
+            0,
+            &mut work,
+        )
     }
     /// `chain` and `names` start with models that are not in the library (a
     /// composite child); `next` is the parent to follow. `fallback` slots lose
-    /// to any slot the chain defines.
+    /// to any slot the chain defines. `work` is what composite children have spent so far in
+    /// this top-level resolve ([`MAX_COMPOSITE_WORK`]).
     fn resolve_chain(
         &self,
         mut chain: Vec<Arc<CuboidModel>>,
@@ -250,6 +265,7 @@ impl ModelLibrary {
         fallback: &BTreeMap<String, TextureSlot>,
         child: Option<&BTreeMap<String, TextureSlot>>,
         depth: u8,
+        work: &mut usize,
     ) -> Result<ResolvedCuboidModel> {
         if depth > MAX_LOADER_DEPTH {
             return Err(error("composite models nest too deeply"));
@@ -300,6 +316,12 @@ impl ModelLibrary {
         if let Some(child) = child {
             slots.extend(child.iter().map(|(k, v)| (k.clone(), v)));
         }
+        if depth > 0 {
+            *work += 1 + slots.len();
+            if *work > MAX_COMPOSITE_WORK {
+                return Err(error("composite model resolves too many children"));
+            }
+        }
         let loader = match chain.iter().find_map(|m| m.loader.as_ref()) {
             Some(Loader::Composite {
                 children,
@@ -326,6 +348,7 @@ impl ModelLibrary {
                         &inherited,
                         None,
                         depth + 1,
+                        work,
                     )?);
                 }
                 Some(ResolvedLoader::Composite(resolved))
