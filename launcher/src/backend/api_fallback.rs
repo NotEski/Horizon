@@ -84,7 +84,11 @@ impl Record {
             ["from:auto", "to:dx12", when, build, answer] => switched(when, build, answer),
             _ => None,
         };
-        parsed.unwrap_or_default()
+        // And only byte for byte what the writer makes of it: no control character in the
+        // build, no other spelling of the number.
+        parsed
+            .filter(|record| record.serialize() == text)
+            .unwrap_or_default()
     }
 
     pub fn serialize(&self) -> String {
@@ -310,6 +314,17 @@ mod tests {
             " from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\n",
             "to:dx12\nfrom:auto\nwhen:1\nbuild:v1\ndecided:false\n",
             "decided:true\ndecided:true\n",
+            // Nothing the writer could have written: a control character in the build,
+            // another spelling of the number, a key twice, text after the end.
+            "from:auto\nto:dx12\nwhen:1\nbuild:v\u{0}1\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\tb\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:+1\nbuild:v1\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:01\nbuild:v1\ndecided:false\n",
+            "from:auto\nfrom:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\ndecided:false\n",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\ngarbage",
+            "from:auto\nto:dx12\nwhen:1\nbuild:v1\ndecided:false\n\n",
+            "decided:true\n\u{0}",
         ] {
             fs::write(home.join(FILE), damaged).unwrap();
             assert_eq!(read(&home), Record::default(), "{damaged:?}");
