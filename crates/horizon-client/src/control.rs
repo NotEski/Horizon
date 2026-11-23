@@ -576,6 +576,27 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_drips_bytes_is_closed_at_the_deadline_of_the_whole_line() {
+        // A byte every 100 ms never leaves a 300 ms gap, and never ends the line: only a deadline for
+        // the whole line closes it (a fresh timeout per byte would hold it for the 3 s of dripping).
+        let port = silent_listener(Duration::from_millis(300), 8);
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut dripping = client.try_clone().unwrap();
+        let drip = std::thread::spawn(move || {
+            for _ in 0..30 {
+                if dripping.write_all(b"a").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let start = std::time::Instant::now();
+        assert!(closed_by_game(&mut client));
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        drip.join().unwrap();
+    }
+
+    #[test]
     fn connections_beyond_the_pending_cap_are_closed_at_once() {
         // Two silent clients fill the cap; with a long timeout only the cap can close the third.
         let port = silent_listener(Duration::from_secs(60), 2);
