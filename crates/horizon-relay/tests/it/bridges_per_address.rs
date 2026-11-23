@@ -46,6 +46,11 @@ fn pair(
     nameplate: &str,
     token: &str,
 ) -> (FromRelay, Option<TcpStream>, TcpStream) {
+    let guest = join(address, nameplate);
+    pair_joined(guest, address, control, token)
+}
+
+fn join(address: SocketAddr, nameplate: &str) -> TcpStream {
     let mut guest = connect(address);
     wire::send(
         &mut guest,
@@ -57,6 +62,16 @@ fn pair(
         },
     )
     .unwrap();
+    guest
+}
+
+/// A guest that was let in, and the host attaching.
+fn pair_joined(
+    mut guest: TcpStream,
+    address: SocketAddr,
+    control: &mut BufReader<TcpStream>,
+    token: &str,
+) -> (FromRelay, Option<TcpStream>, TcpStream) {
     let session = loop {
         match wire::recv_buffered::<_, FromRelay>(control).unwrap() {
             FromRelay::Join { session } => break session,
@@ -135,7 +150,33 @@ fn an_address_bridging_to_itself_stops_at_its_cap_and_gets_places_back() {
         assert!(Instant::now() < deadline, "the bridge never ended");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (answer, attach, _guest) = pair(address, &mut control, &nameplate, &token);
+    // The bridge count drops when the bridge returns, a moment before the host's end gives its
+    // address place back, so a join in that gap is refused as full: ask again, within a deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let guest = loop {
+        let mut guest = join(address, &nameplate);
+        guest
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        match wire::recv::<_, FromRelay>(&mut guest) {
+            Ok(FromRelay::Error {
+                code: ErrorCode::Full,
+                ..
+            }) => {
+                assert!(Instant::now() < deadline, "the places never came back");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Nothing yet: the guest was let in and waits for its host.
+            Err(_) => {
+                guest
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                break guest;
+            }
+            Ok(other) => panic!("{other:?}"),
+        }
+    };
+    let (answer, attach, _guest) = pair_joined(guest, address, &mut control, &token);
     assert!(matches!(answer, FromRelay::Bridged { .. }), "{answer:?}");
     drop((attach, bridged));
     settles_to_zero(&relay);
