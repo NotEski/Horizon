@@ -148,6 +148,21 @@ impl Modpack {
             return Err(format!("overrides are over {} MiB", MAX_OVERRIDES >> 20));
         }
         overrides.sort();
+        // A path that is both a file and the folder of another entry cannot be installed; refused
+        // here so staging never creates folders for a pack that fails on it.
+        for name in &overrides {
+            for (at, _) in name.match_indices('/') {
+                if overrides
+                    .binary_search_by(|o| o.as_str().cmp(&name[..at]))
+                    .is_ok()
+                {
+                    return Err(format!(
+                        "overrides/{} is a file and a folder of overrides/{name}",
+                        &name[..at]
+                    ));
+                }
+            }
+        }
         Ok(Modpack {
             manifest,
             overrides,
@@ -203,6 +218,11 @@ impl Modpack {
         let mut failure = None;
         for (i, (temp, target)) in staged.iter().enumerate() {
             let step = (|| {
+                // The replacement keeps the access the player gave the file it replaces.
+                if let Ok(meta) = std::fs::symlink_metadata(target) {
+                    std::fs::set_permissions(temp, meta.permissions())
+                        .map_err(|e| format!("{}: {e}", temp.display()))?;
+                }
                 let kept = if std::fs::symlink_metadata(target).is_ok() {
                     let old = reserve_sibling(target, "hpack-old")?;
                     if let Err(e) = std::fs::rename(target, &old) {
@@ -505,6 +525,43 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
             .collect();
         left.sort();
         assert_eq!(left, ["options.txt", "resourcepacks"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pack_with_a_file_and_its_folder_is_refused_before_anything_is_made() {
+        let dir = scratch("conflict");
+        let base = format!("overrides/horizon-mods/{STORAGE_DIR}/coords_hud");
+        let (file, child) = (format!("{base}/a"), format!("{base}/a/b"));
+        let near = format!("{base}/a-b"); // sorts between `a` and `a/b`
+        let bad = write_pack(&dir, PACK, &[(&file, b"x"), (&near, b"z"), (&child, b"y")]);
+        let home = dir.join("home");
+        let error = Modpack::extract_overrides(&bad, &home).unwrap_err();
+        assert!(error.contains("file and a folder"), "{error}");
+        assert!(!home.exists());
+        // The corrected pack installs on a retry.
+        let good = write_pack(&dir, PACK, &[(&child, b"y")]);
+        Modpack::extract_overrides(&good, &home).unwrap();
+        let stored = home.join(format!("horizon-mods/{STORAGE_DIR}/coords_hud/a/b"));
+        assert_eq!(std::fs::read(stored).unwrap(), b"y");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("private");
+        let path = write_pack(&dir, PACK, &[("overrides/options.txt", b"new")]);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let options = home.join("options.txt");
+        std::fs::write(&options, "old").unwrap();
+        std::fs::set_permissions(&options, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Modpack::extract_overrides(&path, &home).unwrap();
+        assert_eq!(std::fs::read_to_string(&options).unwrap(), "new");
+        let mode = std::fs::metadata(&options).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
