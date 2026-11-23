@@ -104,6 +104,7 @@ fn a_dead_players_crafting_grid_and_cursor_drop_where_it_died() {
         for (keep, ticks) in [(false, 20), (false, 3), (true, 20), (true, 3)] {
             assert!(game.ui.rules.set("keep_inventory", Value::Bool(keep)));
             game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.position = AT;
                 g.inventory[0] = Some(stack("stone", 5));
                 g.craft_grid = std::array::from_fn(|_| Some(stack("oak_planks", 1)));
                 g.craft_result = Some(stack("crafting_table", 1));
@@ -184,6 +185,13 @@ fn a_dead_players_table_and_station_inputs_drop_where_it_died() {
             .chain([(&open[0], true)]);
         for ((block, kind, inputs), broken) in cases {
             let case = format!("{block}, broken {broken}");
+            // Back where it died last: a respawn lands it at the world spawn.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.position = AT);
             assert!(game.run_command(&format!(
                 "setblock {} {} {} minecraft:{block}",
                 table[0], table[1], table[2]
