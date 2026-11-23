@@ -163,6 +163,20 @@ fn attributes_sent_between_login_and_position_reach_the_new_player() {
         }],
     }))
     .unwrap();
+    // More updates of another attribute before the position, past any count of updates a buffer
+    // could keep: each replaces only its own attribute, so the attack speed still arrives.
+    let armor = game.motion.attributes.id("minecraft:armor").unwrap();
+    for points in 1..=25 {
+        game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
+            id: 7,
+            values: vec![AttributeSnapshot {
+                attribute: armor.registry_id(),
+                base: f64::from(points),
+                modifiers: Vec::new(),
+            }],
+        }))
+        .unwrap();
+    }
     game.handle_packet(C::PlayerPosition(play::PlayerPosition {
         teleport: 1,
         position: [0.5, 65.0, 0.5],
@@ -174,4 +188,5 @@ fn attributes_sent_between_login_and_position_reach_the_new_player() {
     .unwrap();
     let player = game.player.as_mut().unwrap();
     assert_eq!(player.attribute("minecraft:attack_speed").unwrap(), 1024.0);
+    assert_eq!(player.attribute("minecraft:armor").unwrap(), 25.0);
 }
