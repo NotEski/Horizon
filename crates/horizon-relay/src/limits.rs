@@ -518,7 +518,7 @@ mod tests {
         l.close_bridge(home);
         l.close_bridge(home);
         assert!(
-            l.bridges.get(&(home, 64)).is_none(),
+            !l.bridges.contains_key(&(home, 64)),
             "nothing is left behind"
         );
         // IPv6: 2 per /64, 8 per /48 however many /64s it spreads over.
