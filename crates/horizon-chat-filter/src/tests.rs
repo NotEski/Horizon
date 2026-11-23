@@ -376,3 +376,38 @@ fn a_punishment_that_lasts_no_time_is_refused() {
     config.tempban_after = 0;
     assert!(config.check().is_ok());
 }
+
+#[test]
+fn invisible_letters_dont_split_a_word() {
+    // The Hangul fillers are letters that render as nothing; the others are no letters at all.
+    let plain = Text::new("nigger");
+    for c in [
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{2800}',
+        '\u{180E}',
+        '\u{34F}',
+        '\u{61C}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{FE0F}',
+        '\u{E0041}',
+    ] {
+        let t = Text::new(&format!("nig{c}ger"));
+        assert_eq!(t.runs, plain.runs, "U+{:X} splits the word", c as u32);
+        assert!(filter().matches(&format!("n{c}igger")), "U+{:X}", c as u32);
+    }
+}
+
+#[test]
+fn an_allowed_prefix_excuses_only_what_it_matches() {
+    let f = filter();
+    // Allowed on its own, but not as the start of a longer word with a listed one after it.
+    assert!(!f.matches("snigger"));
+    assert!(f.matches("sniggernigger"));
+    assert!(f.matches("snigger.nigger"));
+    assert!(f.matches("sniggerrnigger"));
+    assert!(!f.matches("sniggerer"));
+}

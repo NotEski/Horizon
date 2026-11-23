@@ -178,18 +178,8 @@ impl Filter {
         let t = Text::new(text);
         let runs = &t.runs;
         for &(start, end) in t.words.iter().chain(&t.spaced) {
-            let word = &runs[start..end];
-            if self.is_allowed(word) {
-                continue;
-            }
-            for at in 0..word.len() {
-                for &e in &self.by_first[usize::from(word[at].letter)] {
-                    let e = &self.entries[e];
-                    let whole = e.kind == Kind::Whole;
-                    if (!whole || at == 0) && fits(&e.runs, &word[at..], whole) {
-                        return true;
-                    }
-                }
+            if self.word_hits(&runs[start..end]) {
+                return true;
             }
         }
         // Spread entries over the whole text, from the start of a word, across at least two.
@@ -207,15 +197,39 @@ impl Filter {
         false
     }
 
-    fn is_allowed(&self, word: &[Run]) -> bool {
-        self.allowed.iter().any(|(a, prefix)| {
-            if *prefix {
-                // A prefix: its last run may be part of a longer one.
-                word.len() >= a.len() && fits(a, word, false)
-            } else {
-                fits(a, word, true)
+    /// Whether one word holds a slur, after what the allow entries excuse.
+    fn word_hits(&self, word: &[Run]) -> bool {
+        let mut excused = false;
+        for (a, prefix) in &self.allowed {
+            if !*prefix {
+                excused |= fits(a, word, true);
+            } else if word.len() >= a.len() && fits(a, word, false) {
+                // The prefix's last run may be part of a longer one.
+                excused = true;
+                // It excuses only what it matches: a blocked word right after it still counts.
+                let mut rest = word[a.len() - 1..].to_vec();
+                rest[0].count -= a[a.len() - 1].count;
+                if rest[0].count == 0 {
+                    rest.remove(0);
+                }
+                if self.word_hits(&rest) {
+                    return true;
+                }
             }
-        })
+        }
+        if excused {
+            return false;
+        }
+        for at in 0..word.len() {
+            for &e in &self.by_first[usize::from(word[at].letter)] {
+                let e = &self.entries[e];
+                let whole = e.kind == Kind::Whole;
+                if (!whole || at == 0) && fits(&e.runs, &word[at..], whole) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
