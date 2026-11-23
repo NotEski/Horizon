@@ -360,6 +360,10 @@ jobs:
       # This fresh runner has one parity run, which owns the oracle cache alone: tools/parity.py may remove a damaged
       # hash database before the shims start (elsewhere another run in the checkout may have it open).
       PARITY_REPAIR_ORACLE_HASHES: "1"
+      # tools/parity_hosts.json's solo harnesses (game windows) run alone, after the others: their frames are drawn
+      # on the CPU here (lavapipe), and beside 7 other harnesses remote_fireball saw its egg in 1 of 6 samples, twice
+      # (2026-11-23), as on playhorizon. tools/parity.py turns solo off by itself on more than 4 CPUs.
+      PARITY_SOLO: "1"
       DATASET: 26.3-linux-x64
     steps:
       - name: Folders for the data, outside the checkout
