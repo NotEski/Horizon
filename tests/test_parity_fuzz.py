@@ -455,6 +455,35 @@ class StackTests(unittest.TestCase):
             (out / 'slice-72/output.txt').write_text('changed', encoding='utf-8')
             self.assertNotIn(probe.digest(out), output.read_text(encoding='utf-8'))
 
+    def test_a_result_with_the_fuzzers_own_lengths_and_witness_results_is_whole_and_counted(self):
+        from tools import parity_fuzz_probe as probe
+        # What the fuzzer itself gives: two lists' lengths (numbers), a witness's results (lists), a tag's text, a
+        # field only one engine has, and whatever else two values of saved data may be.
+        lengths = fuzz.diff({'Items': ['a', 'b'], 'Air': '300s', 'Tags': ['x']}, {'Items': ['a'], 'Air': '300'})
+        self.assertEqual(lengths, [('Air', '300s', '300'), ('Items[#]', 2, 1), ('Tags', ['x'], None)])
+        guard = {'guard': 'shulker_hit', 'cmd': '/damage'}
+        _, failure = fuzz.witness('shulker', guard, {'results': [[True, 26]]}, {'results': [[False, 30]]})
+        self.assertEqual(failure[2], [('<hit>', [[True, 26]], [[False, 30]])])
+        other = fuzz.diff({'a': True, 'b': 1.5, 'c': {'d': 1}}, {'a': False, 'b': 2, 'c': 'text'})
+        found = {'scenarios': 4, 'invalid': [], 'refused': [], 'groups': [
+            {'signature': 'items|give|live|Air', 'seeds': [3], 'where': [[3, '/give', lengths]]},
+            {'signature': 'items|give|live|Items[#]', 'seeds': [4], 'where': [[4, '/give', lengths[1:]]]},
+            {'signature': failure[0], 'seeds': [5], 'where': [[5, failure[1], failure[2]]]},
+            {'signature': 'items|data|live|a', 'seeds': [6, 7], 'where': [[6, '/data', other], [7, '/data', other[1:]]]}]}
+        found = json.loads(json.dumps(found))  # as read back from found.json: tuples are lists
+        self.assertTrue(probe.complete(found))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'slice-3' / 'found.json'
+            path.parent.mkdir()
+            path.write_text(json.dumps(found), encoding='utf-8')
+            merged = probe.merge([path])
+        self.assertEqual((merged['counted'], merged['lost'], merged['totals']['scenarios']), (1, [], 4))
+        self.assertEqual(sorted(merged['clusters']), [
+            'items|data|a|value', 'items|data|b|value', 'items|give|Air|tag type', 'items|give|Items[#]|value',
+            'shulker|shulker_hit|<hit>|value'])
+        self.assertEqual(probe.cluster('items|give|live|Tags', [8, '/give', [['Tags', ['x'], None]]]),
+                         'items|give|Tags|only vanilla')
+
     def test_only_a_regular_file_reached_through_no_link_is_staged(self):
         import os
         import tempfile
@@ -544,7 +573,7 @@ class StackTests(unittest.TestCase):
             self.assertEqual(merged['counted'], 1)
             # What `cluster` reads of a group is checked too: no such file reaches it.
             place = whole['groups'][0]['where'][0]
-            for differences in (7, {'y': 1}, 'y', [7], [['y', '1']], [['y', 1, None]], [['y', '1', ['2']]]):
+            for differences in (7, {'y': 1}, 'y', [7], [['y', '1']], [[7, '1', '2']], [[None, '1', '2']], [{'y': 1}]):
                 broken = {**whole, 'groups': [{**whole['groups'][0], 'where': [[*place[:2], differences]]}]}
                 self.assertFalse(probe.complete(broken), differences)
                 (folder / 'whole' / 'found.json').write_text(json.dumps(broken), encoding='utf-8')

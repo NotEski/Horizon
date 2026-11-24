@@ -103,12 +103,12 @@ def complete(found):
                     and isinstance(group.get('seeds'), list) and all(type(seed) is int for seed in group['seeds'])
                     and isinstance(group.get('where'), list) and group['where']
                     # One seed's place: the seed, its command, and (what `cluster` reads) its differences, each
-                    # a field with vanilla's value and Horizon's.
+                    # a named field with vanilla's value and Horizon's. The values are of any kind: text of a tag,
+                    # nothing where one engine has no such field, two lists' lengths, a witness's results.
                     and all(isinstance(where, list) and where and type(where[0]) is int
                             and (len(where) < 3 or isinstance(where[2], list)
                                  and all(isinstance(difference, list) and len(difference) >= 3
-                                         and all(value is None or isinstance(value, str) for value in difference[1:3])
-                                         for difference in where[2]))
+                                         and isinstance(difference[0], str) for difference in where[2]))
                             for where in group['where'])
                     for group in found['groups']))
 
@@ -215,7 +215,8 @@ def cluster(signature, where):
         number = re.compile(r'(-?[\d.]+?)(?:\.0)?[bsLfd]?')
         if vanilla is None or horizon is None:
             kind = 'only horizon' if vanilla is None else 'only vanilla'
-        elif isinstance(vanilla, str) and isinstance(horizon, str) and number.fullmatch(vanilla)                 and number.fullmatch(horizon) and number.fullmatch(vanilla)[1] == number.fullmatch(horizon)[1]:
+        elif (isinstance(vanilla, str) and isinstance(horizon, str) and number.fullmatch(vanilla)
+              and number.fullmatch(horizon) and number.fullmatch(vanilla)[1] == number.fullmatch(horizon)[1]):
             kind = 'tag type'
     return f'{family}|{subject}|{re.sub(r"[\[(]\d+[\])]", "[]", str(field))}|{kind}'
 
