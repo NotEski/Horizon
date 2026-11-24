@@ -27,11 +27,12 @@ pub fn ports_dir() -> PathBuf {
     backend::game_home().join("ports")
 }
 
-/// A private staging folder for a browser download, outside either pack root.
+/// Stage downloads in the system temp folder so relocation never copies them.
 pub fn downloads() -> Result<tempfile::TempDir, String> {
-    let dir = backend::data_dir().join("cache").join("modpack-downloads");
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    tempfile::tempdir_in(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+    tempfile::Builder::new()
+        .prefix("horizon-modpack-download-")
+        .tempdir()
+        .map_err(|e| e.to_string())
 }
 
 /// A pack's folder name: its name in lowercase words joined by dashes.
@@ -696,6 +697,19 @@ pub(crate) mod tests {
             "CurseForge  ·  Minecraft 1.21.1  ·  neoforge 21.1.133"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn downloads_use_separate_temporary_folders_and_clean_up_on_drop() {
+        let first = downloads().unwrap();
+        let second = downloads().unwrap();
+        assert_eq!(first.path().parent(), Some(std::env::temp_dir().as_path()));
+        assert_ne!(first.path(), second.path());
+        let finished = first.path().to_owned();
+        fs::write(finished.join("pack.mrpack"), b"download").unwrap();
+        drop(first);
+        assert!(!finished.exists());
+        assert!(second.path().is_dir(), "another download stays active");
     }
 
     #[cfg(unix)]

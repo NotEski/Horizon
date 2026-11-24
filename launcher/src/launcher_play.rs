@@ -493,32 +493,43 @@ impl Launcher {
     /// Starts Play's request after its version was prepared, once nothing else is starting:
     /// a start whose pre-launch command still runs owns the window's Stop (Windows), and the
     /// queued Play waits rather than taking the Stop over.
-    pub(crate) fn start_queued_play(&mut self) {
+    pub(crate) fn start_queued_play(&mut self) -> bool {
         let start_busy = self.preparing
             || self.pre_launch_stoppable()
             || self.starting_client.is_some()
             || self.client.is_some();
-        let Some((tag, instance)) = take_queued_play(&mut self.play_when_prepared, start_busy)
-        else {
-            return;
+        let install_overlaps = |tag: &str| {
+            let base = backend::prepared_in(tag);
+            self.installing
+                .as_ref()
+                .is_some_and(|(install, _)| prepare_overlaps_install(tag, &base, install))
+                || self
+                    .install_queue
+                    .iter()
+                    .any(|request| prepare_overlaps_install(tag, &base, &request.release.tag))
         };
-        // The files Prepare just checked may already be scheduled for replacement.
-        let base = backend::prepared_in(&tag);
-        if self
-            .installing
-            .as_ref()
-            .is_some_and(|(install, _)| prepare_overlaps_install(&tag, &base, install))
-            || self
-                .install_queue
-                .iter()
-                .any(|request| prepare_overlaps_install(&tag, &base, &request.release.tag))
-        {
-            return;
+        match take_queued_play(
+            &mut self.play_when_prepared,
+            start_busy,
+            install_overlaps,
+            backend::check_prepared,
+        ) {
+            None => return false,
+            Some(QueuedPlay::Start(tag, instance)) => {
+                self.starting_pack = None;
+                self.start_client(tag, Some(instance));
+            }
+            Some(QueuedPlay::MissingFiles(tag)) => {
+                if self.version_still_installed(&tag) {
+                    self.prepare_error = Some(trf(
+                        "The prepared files for {version} are missing. Prepare this version again to play.",
+                        &[("version", &self.version_name(&tag))],
+                    ));
+                    self.prepare_fix = None;
+                }
+            }
         }
-        if backend::check_prepared(&tag) {
-            self.starting_pack = None;
-            self.start_client(tag, Some(instance));
-        }
+        true
     }
 
     /// Whether a server's Join starts the selected instance now: a Java instance too, as Play
@@ -802,23 +813,35 @@ fn take_next_install(
     queue.remove(next)
 }
 
-/// Takes the Play that waited for its version to be prepared, unless another start is under
-/// way: then it stays queued for [`Launcher::start_queued_play`] to try again.
+#[derive(Debug, PartialEq)]
+enum QueuedPlay {
+    Start(String, String),
+    MissingFiles(String),
+}
+
+/// Keep the request while another start or an install owns the files it needs.
 fn take_queued_play(
     queued: &mut Option<(String, String)>,
     start_busy: bool,
-) -> Option<(String, String)> {
-    if start_busy {
+    install_overlaps: impl FnOnce(&str) -> bool,
+    check_prepared: impl FnOnce(&str) -> bool,
+) -> Option<QueuedPlay> {
+    if start_busy || install_overlaps(&queued.as_ref()?.0) {
         return None;
     }
-    queued.take()
+    let (tag, instance) = queued.take()?;
+    Some(if check_prepared(&tag) {
+        QueuedPlay::Start(tag, instance)
+    } else {
+        QueuedPlay::MissingFiles(tag)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         clear_install_error_for, enqueue_install, take_next_install, take_queued_play,
-        InstallSource, QueuedInstall, Release, VecDeque,
+        InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
 
     fn queued() -> Option<(String, String)> {
@@ -904,13 +927,37 @@ mod tests {
     #[test]
     fn a_queued_play_waits_for_a_pre_launch_command_to_finish() {
         let mut waiting = queued();
-        assert_eq!(take_queued_play(&mut waiting, true), None);
         assert_eq!(
-            waiting,
-            queued(),
-            "a queued Play is kept while another start holds the Stop"
+            take_queued_play(&mut waiting, true, |_| false, |_| true),
+            None
         );
-        assert_eq!(take_queued_play(&mut waiting, false), queued());
-        assert_eq!(waiting, None, "once no start holds the Stop, it is taken");
+        assert_eq!(waiting, queued());
+        let (tag, instance) = queued().unwrap();
+        assert_eq!(
+            take_queued_play(&mut waiting, false, |_| false, |_| true),
+            Some(QueuedPlay::Start(tag, instance))
+        );
+        assert_eq!(waiting, None);
+    }
+
+    #[test]
+    fn a_queued_play_waits_for_replacement_before_reporting_missing_files() {
+        let mut waiting = queued();
+        let (tag, _) = queued().unwrap();
+        assert_eq!(
+            take_queued_play(
+                &mut waiting,
+                false,
+                |requested| requested == tag,
+                |_| panic!("an install still owns the version's files"),
+            ),
+            None
+        );
+        assert_eq!(waiting, queued());
+        assert_eq!(
+            take_queued_play(&mut waiting, false, |_| false, |_| false),
+            Some(QueuedPlay::MissingFiles(tag))
+        );
+        assert_eq!(waiting, None);
     }
 }
