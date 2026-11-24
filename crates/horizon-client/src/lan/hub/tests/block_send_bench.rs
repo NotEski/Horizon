@@ -9,7 +9,7 @@ fn block_fanout_benchmark() {
         eprintln!("Not measuring: explicitly set HORIZON_BLOCK_FANOUT_BENCH=1 on an idle machine.");
         return;
     }
-    assert!(!cfg!(debug_assertions), "build with --profile fast");
+    const { assert!(!cfg!(debug_assertions), "build with --profile fast") };
     const SENDS: usize = 1000;
     for direct in [1usize, 2, 8, 32] {
         let body = vec![0x2a; 256];

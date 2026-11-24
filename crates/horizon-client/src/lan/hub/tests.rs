@@ -102,7 +102,7 @@ fn block_broadcast_keeps_viewed_level_wrapping_separate() {
     let crate::lan::Out::Packets(direct) = direct_rx.try_recv().unwrap() else {
         panic!("direct holder packet");
     };
-    assert_eq!(direct, [body.clone()]);
+    assert_eq!(direct, std::slice::from_ref(&body));
     let crate::lan::Out::Packets(viewed) = viewed_rx.try_recv().unwrap() else {
         panic!("viewed holder packet");
     };
