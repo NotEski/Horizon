@@ -524,6 +524,7 @@ pub mod capture;
 mod celestial;
 mod census;
 pub mod compositor;
+pub(crate) mod core_lightmap;
 pub(crate) mod core_lines;
 pub(crate) mod core_sky;
 pub(crate) mod core_text;
@@ -566,6 +567,7 @@ mod lod;
 mod looks;
 #[cfg(any(test, feature = "test-support"))]
 pub use looks::PartLooks;
+mod mod_celestial;
 pub mod mod_pipelines;
 pub mod native_entity;
 mod native_executor;
@@ -787,7 +789,8 @@ struct Globals {
     /// The sunrise fan's triangles as the sky shader tests them (`sunrise_fan::normals`).
     sunrise_fan: [[f32; 4]; 2 * sunrise_fan::TRIANGLES],
     /// x: `Options.textureFiltering` (0 none, 1 RGSS, 2 anisotropic); y: the sprite arrays' width;
-    /// z: the mip level at which a sprite is one texel, when the views reach it, else 0.
+    /// z: the mip level at which a sprite is one texel, when the views reach it, else 0;
+    /// w: `log2(y)` for `terrain.wgsl`'s `rotated_grid` and `sample_nearest`.
     filtering: [f32; 4],
     /// x and y unused; z 1 with HDR output on; w the world's writers write light (terrain.wgsl).
     hdr_light: [f32; 4],
@@ -1235,6 +1238,8 @@ pub struct Frame<'a> {
     pub cave_culling: bool,
     /// Title screen: only the dedicated panorama cube map and the HUD.
     pub title: bool,
+    /// Present the HUD and screens over black, without a world or a panorama.
+    pub gui_only: bool,
     /// Lava, powder snow, blindness, darkness or a boss bar's world fog leaves out the sky pass
     /// (`fog::sky_pass_skipped`).
     pub sky_blocked: bool,
@@ -1735,6 +1740,12 @@ pub struct Renderer {
     core_text: Option<core_text::CoreText>,
     /// The packs' `core/sky` and `core/stars`, drawn in place of the native sky and stars.
     core_sky: Option<core_sky::CoreSky>,
+    /// A resource pack's `core/lightmap`, which draws the lightmap texture in place of the
+    /// CPU-built vanilla formula.
+    pack_lightmap: Option<core_lightmap::PackLightmap>,
+    /// Whether the CPU built the lightmap texture last: the pack's shader
+    /// redraws over a fullbright's CPU build even with unchanged inputs.
+    lightmap_from_cpu: bool,
     /// Gizmo lines: opaque ones (`RenderTypes.lines`, which writes depth),
     /// translucent ones (`RenderTypes.linesTranslucentNoDepthWrite`) and the
     /// always-on-top ones.
@@ -1803,6 +1814,7 @@ pub struct Renderer {
     celestial_after_solid_globals: wgpu::Buffer,
     celestial_after_solid_group: wgpu::BindGroup,
     celestial_buffer: wgpu::Buffer,
+    mod_celestial: Option<mod_celestial::Layer>,
     end_sky: end_sky::EndSky,
     stars: stars::Stars,
     /// Custom sky layers (`crate::custom_sky`), and the frame's from the game.
@@ -2154,6 +2166,7 @@ pub struct Renderer {
     /// `draw_frame`'s frames past its early returns, and the one whose statistics are shown.
     frame_serial: u64,
     stats_frame: u64,
+    gui_only: bool,
     pub uploaded_bytes: u64,
     started: Instant,
     /// The next frame to write to a PNG path (control socket, F2, world icon).
@@ -2378,6 +2391,19 @@ fn sprite_sampler_descriptor(anisotropy: u16) -> wgpu::SamplerDescriptor<'static
 /// `Options.maxAnisotropyValue` for a `maxAnisotropyBit`: `1 << bit`, at most wgpu's 16.
 fn sampler_anisotropy(bit: i32) -> u16 {
     1u16 << bit.clamp(0, 4)
+}
+/// Uniform `Globals::filtering` for `terrain.wgsl`: mode, sprite width, single-texel mip level
+/// (or 0 when the views stop before one), and `log2(sprite_width)`.
+fn filtering_uniform(texture_filtering: u32, sprite_width: u32, mipmaps: u32) -> [f32; 4] {
+    let size = sprite_width as f32;
+    // The views' last level (`rebuild_terrain_group`), when a sprite is one texel
+    // there: RGSS takes one tap from it on (terrain.wgsl's `rotated_grid`).
+    let single = if sprite_width.checked_shr(mipmaps) == Some(1) {
+        mipmaps as f32
+    } else {
+        0.0
+    };
+    [texture_filtering as f32, size, single, size.max(1.0).log2()]
 }
 /// terrain.wgsl's group 0.
 #[allow(clippy::too_many_arguments)]
@@ -3597,7 +3623,10 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                // A pack's core/lightmap draws the texture in place (`Lightmap.render`).
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let lightmap_view = lightmap.create_view(&Default::default());
@@ -4372,6 +4401,8 @@ impl Renderer {
             (frame_format, linear_light),
             wgpu::CompareFunction::Equal,
         );
+        let mod_celestial =
+            mod_celestial::Layer::listened(&entity_layout, (frame_format, linear_light));
         drop(entity_step);
         // WorldBorderRenderer: misc/forcefield.png as a MipmappedTexture
         // (repeat, linear minification with mipmaps, nearest magnification).
@@ -4998,6 +5029,8 @@ impl Renderer {
             core_lines: None,
             core_text: None,
             core_sky: None,
+            pack_lightmap: None,
+            lightmap_from_cpu: false,
             debug_lines_opaque,
             debug_lines,
             debug_lines_on_top,
@@ -5044,6 +5077,7 @@ impl Renderer {
             celestial_after_solid_globals,
             celestial_after_solid_group,
             celestial_buffer,
+            mod_celestial,
             end_sky: end_sky::EndSky::default(),
             stars,
             custom_sky,
@@ -5235,6 +5269,7 @@ impl Renderer {
             section_draw_calls: 0,
             frame_serial: 0,
             stats_frame: 0,
+            gui_only: false,
             uploaded_bytes: 0,
             started: Instant::now(),
             screenshot: None,
@@ -5335,6 +5370,16 @@ impl Renderer {
         let (disc, stars) = (disc.filter(|_| keep), stars.filter(|_| keep));
         self.core_sky = core_sky::CoreSky::new(&self.device, self.output.frame.format, disc, stars);
     }
+    /// A resource pack's `core/lightmap` (`HudAtlas::lightmap_shader`), which draws the
+    /// lightmap texture in place of the CPU-built vanilla formula.
+    pub fn set_lightmap_shader(&mut self, program: Option<&crate::core_shader::CoreProgram>) {
+        self.pack_lightmap =
+            program.and_then(|p| core_lightmap::PackLightmap::new(&self.device, p));
+        // The next frame draws the lightmap again, whichever shader won.
+        self.lightmap_uploaded = false;
+        self.lightmap_key = None;
+        self.lightmap_from_cpu = false;
+    }
     /// LevelRenderer.submitBlockOutline: the buffer holds `edges` per stroke, the black
     /// secondary stroke first when high contrast is on.
     #[horizon_mod_api_macros::replaceable]
@@ -5380,6 +5425,7 @@ impl Renderer {
     fn upload_again(&mut self) {
         self.lightmap_uploaded = false;
         self.lightmap_key = None;
+        self.lightmap_from_cpu = false;
         self.static_entity_catalog_revision = 0;
         for section in self.static_entity_sections.values_mut() {
             section.revision = 0;
@@ -7844,6 +7890,13 @@ impl Renderer {
         }
     }
 
+    /// The running `shaders/` pack has found no room in video memory for what it draws into for
+    /// too many frames in a row (`PackPost::out_of_room`): the game turns it off
+    /// (`set_shader_pack` without a pack), which frees what it holds, before the frames given
+    /// up end the game (`frame_given_up`).
+    pub fn shader_pack_out_of_room(&self) -> bool {
+        matches!(&self.pack_post, Some((_, Some(post))) if post.out_of_room())
+    }
     /// The dimension the shader pack was last set for.
     pub fn shader_pack_dimension(&self) -> Option<i32> {
         let loading = self.pack_loading.as_ref().map(|l| l.dimension);
@@ -7980,6 +8033,72 @@ impl Renderer {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         View::screen(yaw, pitch, fov_degrees, aspect, far)
     }
+    /// The vanilla formula's lightmap (`lightmap.fsh`), per (block, sky) level: the texture when
+    /// no pack's core/lightmap runs, and the table the debug lightmap overlay reads either way.
+    fn vanilla_lightmap_pixels(
+        sky: &Sky,
+        darkness: f32,
+        gamma: f32,
+        night_vision: f32,
+        flicker: f32,
+        boss_darken: f32,
+    ) -> [u8; 16 * 16 * 4] {
+        let brightness = |level: f32| level / (4.0 - 3.0 * level);
+        let mut pixels = [0u8; 16 * 16 * 4];
+        for s in 0..16 {
+            for b in 0..16 {
+                let block_level = b as f32 / 15.0;
+                let sky_level = s as f32 / 15.0;
+                let block_brightness = brightness(block_level) * (1.4 + flicker);
+                let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
+                // NightVisionColor defaults to 0x999999.
+                let mut color =
+                    Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
+                color += Vec3::from(sky.sky_light_color) * sky_brightness;
+                let parabolic = (2.0 * block_level - 1.0).powi(2);
+                let block_color = Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
+                color += block_color * block_brightness;
+                // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
+                color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
+                color -= Vec3::splat(darkness);
+                color = color.clamp(Vec3::ZERO, Vec3::ONE);
+                let max = color.max_element().max(1e-6);
+                let inverted = 1.0 - max;
+                let scaled = 1.0 - inverted.powi(4);
+                let not_gamma = color * (scaled / max);
+                color = color.lerp(not_gamma, gamma);
+                let i = (s * 16 + b) * 4;
+                pixels[i] = (color.x * 255.0) as u8;
+                pixels[i + 1] = (color.y * 255.0) as u8;
+                pixels[i + 2] = (color.z * 255.0) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        pixels
+    }
+    /// Whether the pack's lightmap shader redraws the texture this frame:
+    /// nothing drew it yet, or the CPU built it last (a fullbright toggle
+    /// overwrote the pack's draw), or an input changed.
+    fn pack_lightmap_needs_draw(
+        uploaded: bool,
+        from_cpu: bool,
+        key: Option<LightmapKey>,
+        next: &LightmapKey,
+    ) -> bool {
+        !uploaded || from_cpu || key != Some(*next)
+    }
+    /// Whether the CPU-built lightmap re-uploads this frame: it differs from
+    /// the last table, or nothing drew the texture yet. (`lightmap_pixels`
+    /// keeps the vanilla formula's table even while the pack's shader draws
+    /// the texture, so an unchanged table after a pack draw is the CPU back
+    /// at its steady state — the pack's next draw, not the CPU's, reacts.)
+    fn cpu_lightmap_needs_upload(
+        pixels: &[u8; 16 * 16 * 4],
+        table: &[u8; 16 * 16 * 4],
+        uploaded: bool,
+    ) -> bool {
+        pixels != table || !uploaded
+    }
     fn update_lightmap(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -7990,6 +8109,11 @@ impl Renderer {
         flicker: f32,
         boss_darken: f32,
     ) {
+        // A resource pack's core/lightmap draws the texture on the GPU
+        // (`RenderPipelines.LIGHTMAP`, `Lightmap.render`), a fullbright pack's
+        // lightmap shader among them. `lightmap_pixels` stays the vanilla
+        // formula's table: the debug lightmap overlay and the external
+        // lightmap read it, and it is what the CPU path builds.
         let key = LightmapKey::new(
             sky,
             darkness,
@@ -7999,48 +8123,65 @@ impl Renderer {
             boss_darken,
             self.fullbright,
         );
-        if self.lightmap_uploaded && self.lightmap_key == Some(key) {
+        if !self.fullbright {
+            let data =
+                core_lightmap::uniforms(sky, darkness, gamma, night_vision, flicker, boss_darken);
+            if let Some(lightmap) = self.pack_lightmap.as_ref() {
+                if Self::pack_lightmap_needs_draw(
+                    self.lightmap_uploaded,
+                    self.lightmap_from_cpu,
+                    self.lightmap_key,
+                    &key,
+                ) {
+                    lightmap.prepare(&mut self.uploads, encoder, &data);
+                    let view = self.lightmap_view.clone();
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Resource pack lightmap"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
+                        lightmap.draw(&mut pass);
+                    }
+                    self.lightmap_uploaded = true;
+                    self.lightmap_from_cpu = false;
+                    self.lightmap_key = Some(key);
+                    self.lightmap_pixels = Self::vanilla_lightmap_pixels(
+                        sky,
+                        darkness,
+                        gamma,
+                        night_vision,
+                        flicker,
+                        boss_darken,
+                    );
+                }
+                return;
+            }
+        }
+        // Same inputs as the texture the CPU last built: nothing to redo.
+        if self.lightmap_uploaded && self.lightmap_from_cpu && self.lightmap_key == Some(key) {
             return;
         }
-        let mut pixels = [255u8; 16 * 16 * 4];
-        if !self.fullbright {
-            // lightmap.fsh: per (block, sky) level.
-            let brightness = |level: f32| level / (4.0 - 3.0 * level);
-            for s in 0..16 {
-                for b in 0..16 {
-                    let block_level = b as f32 / 15.0;
-                    let sky_level = s as f32 / 15.0;
-                    let block_brightness = brightness(block_level) * (1.4 + flicker);
-                    let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
-                    // NightVisionColor defaults to 0x999999.
-                    let mut color =
-                        Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
-                    color += Vec3::from(sky.sky_light_color) * sky_brightness;
-                    let parabolic = (2.0 * block_level - 1.0).powi(2);
-                    let block_color =
-                        Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
-                    color += block_color * block_brightness;
-                    // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
-                    color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
-                    color -= Vec3::splat(darkness);
-                    color = color.clamp(Vec3::ZERO, Vec3::ONE);
-                    let max = color.max_element().max(1e-6);
-                    let inverted = 1.0 - max;
-                    let scaled = 1.0 - inverted.powi(4);
-                    let not_gamma = color * (scaled / max);
-                    color = color.lerp(not_gamma, gamma);
-                    let i = (s * 16 + b) * 4;
-                    pixels[i] = (color.x * 255.0) as u8;
-                    pixels[i + 1] = (color.y * 255.0) as u8;
-                    pixels[i + 2] = (color.z * 255.0) as u8;
-                    pixels[i + 3] = 255;
-                }
-            }
+        // lightmap.fsh: per (block, sky) level.
+        let mut pixels =
+            Self::vanilla_lightmap_pixels(sky, darkness, gamma, night_vision, flicker, boss_darken);
+        if self.fullbright {
+            pixels.fill(255);
         }
         // The lightmap changes with the time of day, flicker and effects,
         // not every frame: upload only what differs from the texture.
         self.lightmap_key = Some(key);
-        if pixels == self.lightmap_pixels && self.lightmap_uploaded {
+        if !Self::cpu_lightmap_needs_upload(&pixels, &self.lightmap_pixels, self.lightmap_uploaded)
+        {
             return;
         }
         self.uploads.texture(
@@ -8057,6 +8198,7 @@ impl Renderer {
         );
         self.lightmap_pixels = pixels;
         self.lightmap_uploaded = true;
+        self.lightmap_from_cpu = true;
     }
     fn animate(&mut self, encoder: &mut wgpu::CommandEncoder, tick: u64, cull_inactive: bool) {
         let active = cull_inactive.then_some(&self.active_animated_layers[..]);
@@ -8135,7 +8277,10 @@ impl Renderer {
             self.flush_frame_export_uploads();
             return Ok(false);
         }
-        if let Some(request) = self.capture.take() {
+        // A scene capture describes a world, unlike a screenshot of what was presented.
+        if !frame.gui_only
+            && let Some(request) = self.capture.take()
+        {
             let result = self.write_capture(&request, frame);
             self.capture_result = Some(result.map_err(|e| e.to_string()));
         }
@@ -8313,11 +8458,17 @@ impl Renderer {
         if std::mem::take(&mut self.frame_lost) {
             self.upload_again();
         }
+        // A GUI-only interval interrupts world history even if the surface refuses its frame.
+        if frame.gui_only && !self.gui_only {
+            self.world_post.reset_temporal_sequence();
+            self.reset_shader_pack_history();
+        }
+        self.gui_only = frame.gui_only;
         // World frames alone follow the shader pack: the game loads the picked one
         // before it draws one. Title frames draw no terrain and keep the layout
         // through a pack dropped (Shader Options) or not loaded yet (`Renderer::new`),
         // so the next world's sections, which the level loading screen uploads, stay.
-        if !frame.title {
+        if !frame.title && !frame.gui_only {
             self.follow_terrain_looks();
             self.follow_translucent_layout();
             self.follow_packed_layout();
@@ -8424,7 +8575,8 @@ impl Renderer {
         // into frames of its own. Not over menus that blur the frame, a shader pack's own post
         // passes, HDR output without the HUD's layer (or the float frame HDR was started
         // with) or the title screen.
-        let fg = self.frame_export.is_none()
+        let fg = !frame.gui_only
+            && self.frame_export.is_none()
             && self.frame_gen.on
             && !(self.frame_gen.paused || self.frame_gen.refused || self.frame_gen.no_room)
             && (self.hdr.as_ref()).map_or(
@@ -8549,7 +8701,7 @@ impl Renderer {
         };
         // The section copies staged since the last frame, in a command buffer of their own
         // submitted before the frame's: a frame given up (`abandon_frame`) still submits them.
-        let mut copies = self.take_section_copies();
+        let copies = self.take_section_copies();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -8584,6 +8736,66 @@ impl Renderer {
                 );
                 self.last_hud_animated_tick = Some(frame.ticks);
             }
+        }
+        if frame.gui_only {
+            self.frame_serial += 1;
+            self.show_stats(self.frame_serial, [0; 3]);
+            self.hud.prepare(
+                &self.device,
+                &mut self.uploads,
+                &mut encoder,
+                frame.hud,
+                size,
+            );
+            if let Some(timer) = &mut self.gpu_timer {
+                timer.begin(&mut encoder);
+            }
+            let view_target = target_texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.output.frame.format),
+                ..Default::default()
+            });
+            // Clear the actual frame, including the world-light target under the layered
+            // HDR HUD. No previous world pixels can show through.
+            let color_attachments = [Some(wgpu::RenderPassColorAttachment {
+                view: &view_target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })];
+            drop(
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("GUI background"),
+                    timestamp_writes: self
+                        .own_timing
+                        .as_mut()
+                        .and_then(|t| t.writes("GUI background")),
+                    color_attachments: &color_attachments,
+                    ..Default::default()
+                }),
+            );
+            return self.present_frame(PresentFrame {
+                frame,
+                overlay: Overlay {
+                    real: true,
+                    ..Default::default()
+                },
+                target_texture,
+                view_target,
+                encoder,
+                copies,
+                surface_frame,
+                reconfigure,
+                fg_frames,
+                fg_made,
+                checks,
+                backstop,
+                started,
+                laps,
+                world: None,
+            });
         }
         self.update_lightmap(
             &mut encoder,
@@ -8736,18 +8948,11 @@ impl Renderer {
             } else {
                 [[0.0; 4]; 2 * sunrise_fan::TRIANGLES]
             },
-            filtering: [
-                self.texture_filtering as f32,
-                self.sprite_textures[0].width() as f32,
-                // The views' last level (`rebuild_terrain_group`), when a sprite is one texel
-                // there: RGSS takes one tap from it on (terrain.wgsl's `rotated_grid`).
-                if self.sprite_textures[0].width() >> self.mipmaps == 1 {
-                    self.mipmaps as f32
-                } else {
-                    0.0
-                },
-                0.0,
-            ],
+            filtering: filtering_uniform(
+                self.texture_filtering,
+                self.sprite_textures[0].width(),
+                self.mipmaps,
+            ),
             hdr_light: [
                 0.0,
                 0.0,
@@ -11088,6 +11293,29 @@ impl Renderer {
                 vis.fit(&self.device, [depth.width(), depth.height()], flat)
             };
         }
+        // Gather geometry only at the main sky pass's admission point. The pack ownership is
+        // known now, and the upload must be encoded before opening the pass that reads it.
+        let mod_celestial_vertices = if let Some(layer) = &mut self.mod_celestial
+            && !frame.title
+            && sky_visible
+            && frame.skybox
+            && !frame.end_sky
+            && pack_sky_visibility.sky
+            && !pack_draws_sky
+            && !pack_draws_celestial
+            && !native_sky_pass
+            && !self.executor.is_some_and(|pack| pack.replaces_sky)
+        {
+            layer.prepare(
+                &self.device,
+                &mut self.uploads,
+                &mut encoder,
+                jittered,
+                frame.sky.star_angle,
+            )
+        } else {
+            0
+        };
         {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: world_view,
@@ -11154,6 +11382,12 @@ impl Renderer {
                     // sun, moon and stars.
                     if self.custom_sky.is_drawing() {
                         self.custom_sky.draw(&mut pass);
+                        pass.set_bind_group(0, &self.group, &[]);
+                    }
+                    if mod_celestial_vertices > 0
+                        && let Some(layer) = &self.mod_celestial
+                    {
+                        layer.draw(&mut pass, &self.entity_group, mod_celestial_vertices);
                         pass.set_bind_group(0, &self.group, &[]);
                     }
                 }
@@ -12550,7 +12784,7 @@ impl Renderer {
                 indices: self.indices.clone(),
                 quads: cloud_quads,
             }));
-            post.run(
+            let drawn = post.run(
                 &self.device,
                 &self.queue,
                 &mut encoder,
@@ -12568,6 +12802,17 @@ impl Renderer {
             // here until the next shader-pack frame (or forever once the pack is off).
             self.pack_pages.clear();
             self.pack_post = Some((dimension, Some(post)));
+            // No room for what the pack draws into (#13624): it kept nothing that failed, and
+            // makes it on the next frame.
+            if !drawn {
+                return self.abandon_frame(frame_targets::Abandoned::grown(
+                    encoder,
+                    copies,
+                    surface_frame,
+                    fg_frames,
+                    backstop,
+                ));
+            }
         } else if let Some((color, depth)) = &scaled
             && native_post
             && let Some(native) = &mut self.external
@@ -12684,6 +12929,63 @@ impl Renderer {
                 });
             }
         }
+        let overlay = Overlay {
+            hand_quads: hand_quads * u32::from(!pack_draws_hand && !hand_in_world),
+            first_hand_vertex: match fg_made && frame_gen::generated_only() && self.hdr.is_some() {
+                true => made_hand_vertex,
+                false => ((world_quads + additive_quads) * 4) as i32,
+            },
+            crosshair,
+            first_crosshair: debug_depth + debug_top,
+            world_depth: scaled.is_none(),
+            msaa_depth: !fg && self.msaa_samples() > 1,
+            real: true,
+            hand_drawn: !pack_draws_hand,
+            hand_view_proj,
+        };
+        self.present_frame(PresentFrame {
+            frame,
+            overlay,
+            target_texture,
+            view_target,
+            encoder,
+            copies,
+            surface_frame,
+            reconfigure,
+            fg_frames,
+            fg_made,
+            checks,
+            backstop,
+            started,
+            laps,
+            world: Some(DrawnWorld {
+                visible,
+                visible_lods,
+                shadow_visible,
+                culling,
+                gpu_stats: gpu_frame.then_some((serial, cpu)),
+            }),
+        })
+    }
+
+    fn present_frame(&mut self, present: PresentFrame<'_, '_>) -> Result<bool> {
+        let PresentFrame {
+            frame,
+            overlay,
+            target_texture,
+            view_target,
+            mut encoder,
+            mut copies,
+            surface_frame,
+            reconfigure,
+            fg_frames,
+            fg_made,
+            checks,
+            backstop,
+            started,
+            mut laps,
+            world,
+        } = present;
         // A 0.2 pack in SDR: its picture finishes on 8 bits before the hand, the camera overlays
         // and the HUD draw over it (`overlay_format`).
         let finished = (self.output.frame.overlay_format != self.output.frame.format)
@@ -12707,28 +13009,20 @@ impl Renderer {
             }
             None => (target_texture, view_target, self.output.frame.format),
         };
-        let overlay = Overlay {
-            hand_quads: hand_quads * u32::from(!pack_draws_hand && !hand_in_world),
-            first_hand_vertex: match fg_made && frame_gen::generated_only() && self.hdr.is_some() {
-                true => made_hand_vertex,
-                false => ((world_quads + additive_quads) * 4) as i32,
-            },
-            crosshair,
-            first_crosshair: debug_depth + debug_top,
-            world_depth: scaled.is_none(),
-            msaa_depth: !fg && self.msaa_samples() > 1,
-            real: true,
-            hand_drawn: !pack_draws_hand,
-            hand_view_proj,
-        };
         let readback =
             self.draw_overlay(&mut encoder, frame, &view_target, &target_texture, &overlay);
-        if culling && let Some(cull) = &mut self.cull {
-            cull.end(&self.device, &mut encoder);
-        }
-        // GPU culling's counts once its world passes are done (phase 2's too).
-        if gpu_frame && let Some(gpu) = &mut self.gpu_culling {
-            gpu.copy_stats(&mut encoder, serial, cpu);
+        if let Some(world) = &world {
+            if world.culling
+                && let Some(cull) = &mut self.cull
+            {
+                cull.end(&self.device, &mut encoder);
+            }
+            // GPU culling's counts once its world passes are done (phase 2's too).
+            if let Some((serial, cpu)) = world.gpu_stats
+                && let Some(gpu) = &mut self.gpu_culling
+            {
+                gpu.copy_stats(&mut encoder, serial, cpu);
+            }
         }
         if let Some(timer) = &mut self.gpu_timer {
             timer.end(&self.device, &mut encoder, (&view_target, overlay_format));
@@ -12749,7 +13043,7 @@ impl Renderer {
         };
         let readback = readback.or_else(|| {
             self.screenshot
-                .take()
+                .take_if(|request| !frame.gui_only || request.size.is_none())
                 .and_then(|request| self.take_readback(request, &mut encoder, shown_texture))
         });
         let exporting = self
@@ -12881,9 +13175,7 @@ impl Renderer {
                     // The frame's waits for the previous one on the submit thread.
                     self.last_wait += self.queue.take_waited();
                     self.last_encode = started.elapsed().saturating_sub(self.last_wait);
-                    self.visible = visible;
-                    self.visible_lods = visible_lods;
-                    self.shadow_visible = shadow_visible;
+                    self.restore_drawn_world(world);
                     return Ok(true);
                 }
                 Err((back, first)) => {
@@ -12955,7 +13247,13 @@ impl Renderer {
         if checks.is_none() {
             self.given_up = 0;
         }
+        let screenshot = checks.is_some();
         let failed = checks.and_then(GpuChecks::pop);
+        // A pack's image or storage buffer of a size of its own, made in this frame without
+        // scopes of its own, stays invalid where the frame's scopes failed (#13624).
+        if screenshot && let Some((_, Some(post))) = &mut self.pack_post {
+            post.screenshot_checked(failed.is_some());
+        }
         if failed.is_some() {
             // A scaled screenshot's encoder hit a GPU error and may have been rejected:
             // invalidate incremental caches and re-upload on the next frame.
@@ -13040,10 +13338,16 @@ impl Renderer {
         self.queue.take_waited();
         self.last_encode = started.elapsed().saturating_sub(self.last_wait);
         let _ = self.started;
-        self.visible = visible;
-        self.visible_lods = visible_lods;
-        self.shadow_visible = shadow_visible;
+        self.restore_drawn_world(world);
         export_result.map(|()| true)
+    }
+
+    fn restore_drawn_world(&mut self, world: Option<DrawnWorld>) {
+        if let Some(world) = world {
+            self.visible = world.visible;
+            self.visible_lods = world.visible_lods;
+            self.shadow_visible = world.shadow_visible;
+        }
     }
 }
 impl Renderer {
@@ -13068,8 +13372,9 @@ impl Renderer {
         // HDR output's layered frame takes the hand and the camera overlays as light, with the
         // world (`Hdr::layered`).
         let layered = self.hdr.as_ref().is_some_and(|h| h.layered());
+        let world = !frame.title && !frame.gui_only;
         if let Some(hdr) = &self.hdr {
-            hdr.begin_staged(&mut self.uploads, encoder, !frame.title);
+            hdr.begin_staged(&mut self.uploads, encoder, world);
         }
         if overlay.hand_quads > 0 {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -13102,7 +13407,7 @@ impl Renderer {
             pass.draw_indexed(0..overlay.hand_quads * 6, overlay.first_hand_vertex, 0..1);
         }
         // A native mod's turn after the hand, on the real frame only.
-        if overlay.real && !frame.title && native_render::hand_drawn_hooked() {
+        if overlay.real && world && native_render::hand_drawn_hooked() {
             native_render::hand_drawn(&mut native_render::HandDrawn {
                 device: &self.device,
                 queue: &self.queue,
@@ -13119,23 +13424,25 @@ impl Renderer {
             });
         }
         // GameRenderer.render: LevelRenderer.blitEntityOutline after the level and the hand.
-        self.entity_outline.draw(
-            encoder,
-            view_target,
-            &self.entity_group,
-            &self.indices,
-            &self.entity_buffer,
-            timing.as_mut(),
-        );
+        if !frame.gui_only {
+            self.entity_outline.draw(
+                encoder,
+                view_target,
+                &self.entity_group,
+                &self.indices,
+                &self.entity_buffer,
+                timing.as_mut(),
+            );
+        }
         // The world icon grabs here: after the level and the hand, before
         // the effects and the HUD draw over them (`tryTakeScreenshotIfNeeded`
         // runs right after `renderLevel`).
         let readback = self
             .screenshot
-            .take_if(|request| overlay.real && request.size.is_some())
+            .take_if(|request| !frame.gui_only && overlay.real && request.size.is_some())
             .and_then(|request| self.take_readback(request, encoder, target_texture));
         // GameRenderer.render: applyPostEffects, after the level and before the GUI.
-        if !frame.title
+        if world
             && !frame.post_effects.effects.is_empty()
             && target_texture
                 .usage()
@@ -13177,7 +13484,7 @@ impl Renderer {
         // The layered frame's light eases into the peak, before the camera overlays draw on it,
         // unless a 0.2 pack's own `[tonemap]` did.
         let pack_tonemap = self.executor.is_some_and(|c| c.tone_curve);
-        if horizon_tone_curve(layered, !frame.title, pack_tonemap)
+        if horizon_tone_curve(layered, world, pack_tonemap)
             && let Some(hdr) = &self.hdr
         {
             hdr.tonemap(encoder, timing.as_mut());
@@ -13520,7 +13827,35 @@ fn camera_section(camera: DVec3, min_y: i32) -> SectionKey {
 /// The near plane of the world's projection, in blocks.
 const NEAR_PLANE: f32 = 0.05;
 
+/// The inputs shared by world and GUI-only frames after preparing their color target.
+struct PresentFrame<'frame, 'data> {
+    frame: &'frame Frame<'data>,
+    overlay: Overlay,
+    target_texture: wgpu::Texture,
+    view_target: wgpu::TextureView,
+    encoder: wgpu::CommandEncoder,
+    copies: Option<wgpu::CommandBuffer>,
+    surface_frame: Option<wgpu::SurfaceTexture>,
+    reconfigure: bool,
+    fg_frames: Option<(wgpu::Texture, wgpu::Texture)>,
+    fg_made: bool,
+    checks: Option<GpuChecks>,
+    backstop: Option<GpuChecks>,
+    started: Instant,
+    laps: crate::spans::Laps,
+    world: Option<DrawnWorld>,
+}
+
+struct DrawnWorld {
+    visible: Vec<resident::Visible>,
+    visible_lods: Vec<lod::Visible>,
+    shadow_visible: Vec<resident::Visible>,
+    culling: bool,
+    gpu_stats: Option<(u64, [usize; 3])>,
+}
+
 /// Counts and offsets `Renderer::draw_overlay` draws from this frame's buffers.
+#[derive(Default)]
 struct Overlay {
     /// Zero when a shader pack draws the hand.
     hand_quads: u32,
@@ -15261,6 +15596,218 @@ mod tests {
             [2, 4, 8],
             "Options.maxAnisotropyValue is 1 << bit"
         );
+    }
+    #[test]
+    fn filtering_uniform_precomputes_log2_sprite_size() {
+        assert_eq!(super::filtering_uniform(1, 16, 4), [1.0, 16.0, 4.0, 4.0]);
+        assert_eq!(super::filtering_uniform(1, 16, 3), [1.0, 16.0, 0.0, 4.0]);
+        assert_eq!(super::filtering_uniform(2, 32, 5), [2.0, 32.0, 5.0, 5.0]);
+        assert_eq!(super::filtering_uniform(0, 64, 4), [0.0, 64.0, 0.0, 6.0]);
+        assert_eq!(super::filtering_uniform(0, 1, 0), [0.0, 1.0, 0.0, 0.0]);
+        // Zero width or oversized mip count must never panic or produce NaN/infinity.
+        assert_eq!(super::filtering_uniform(1, 0, 4), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(super::filtering_uniform(1, 16, 32), [1.0, 16.0, 0.0, 4.0]);
+        // Non-power-of-two resource pack sprites still store exact f32 log2(width).
+        for width in [24u32, 48, 96] {
+            let f = super::filtering_uniform(1, width, 2);
+            assert_eq!(f[1], width as f32);
+            assert_eq!(f[2], 0.0);
+            assert_eq!(f[3].to_bits(), (width as f32).log2().to_bits());
+        }
+    }
+    #[test]
+    fn packed_corner_shift_div_255_and_axis_unpack_are_bit_exact() {
+        // Exhaustive proof over all 65,536 byte pairs for terrain.wgsl's `mul_div_255`.
+        for g in 0u32..=255 {
+            for ch in 0u32..=255 {
+                let x = g * ch;
+                let fast = (x + 1 + (x >> 8)) >> 8;
+                assert_eq!(fast, x / 255, "g={g} ch={ch}");
+            }
+        }
+        // Exhaustive proof over all 192 (axis, side, start, dir, corner) combinations against
+        // `mesher::packed::packed_vertex` (modulo-free branchless axis & step unpacking).
+        let block = [3u32, 7, 11];
+        for axis in 0u32..3 {
+            for side in 0u32..2 {
+                for start in 0u32..4 {
+                    for dir in 0u32..2 {
+                        let orient = block[0]
+                            | (block[1] << 4)
+                            | (block[2] << 8)
+                            | (axis << 12)
+                            | (side << 14)
+                            | (start << 15)
+                            | (dir << 17);
+                        let words = [0xff80_4020, 0xffff_ffff, 0, 0, 0, orient << 12];
+                        for corner in 0u32..4 {
+                            let step = (start + if dir == 1 { 4 - corner } else { corner }) & 3;
+                            let dw = step >> 1;
+                            let du = (step ^ dw) & 1;
+                            let a0 = axis == 0;
+                            let a1 = axis == 1;
+                            let offset = [
+                                if a0 {
+                                    side
+                                } else if a1 {
+                                    dw
+                                } else {
+                                    du
+                                },
+                                if a0 {
+                                    du
+                                } else if a1 {
+                                    side
+                                } else {
+                                    dw
+                                },
+                                if a0 {
+                                    dw
+                                } else if a1 {
+                                    du
+                                } else {
+                                    side
+                                },
+                            ];
+                            let pos = [
+                                (block[0] + offset[0]) as f32,
+                                (block[1] + offset[1]) as f32,
+                                (block[2] + offset[2]) as f32,
+                            ];
+                            let expected =
+                                crate::mesher::packed::packed_vertex(&words, corner as usize);
+                            assert_eq!(
+                                pos, expected.pos,
+                                "axis={axis} side={side} start={start} dir={dir} corner={corner}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn rgss_zero_sqrt_lod_and_squared_thresholds_match_vanilla() {
+        let dot2 = |a: [f32; 2]| a[0] * a[0] + a[1] * a[1];
+        let smoothstep = |e0: f32, e1: f32, x: f32| {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        // Floor clamp must remain a normal f32 so FTZ GPUs never flush it to 0 before `log2`.
+        let floor = 1e-36_f32;
+        assert!(floor.is_normal() && floor > f32::MIN_POSITIVE);
+        let derivs = [
+            0.0_f32, 1e-12, 1e-6, 1e-4, 0.01, 0.0625, 0.125, 0.5, 1.0, 10.0, 1000.0, -0.37,
+        ];
+        for width in [1u32, 16, 24, 32, 64, 256, 1024] {
+            let f = super::filtering_uniform(1, width, 4);
+            let min_pixel = 1.0 / f[1];
+            let min_sq = min_pixel * min_pixel;
+            let log2_size = f[3];
+            for &dux in &derivs {
+                for &duy in &[0.0_f32, 0.03, -0.5] {
+                    for &dvx in &[0.0_f32, -0.02, 0.4] {
+                        for &dvy in &derivs {
+                            let du = [dux, duy];
+                            let dv = [dvx, dvy];
+                            let du_len = dot2(du).sqrt();
+                            let dv_len = dot2(dv).sqrt();
+                            // Original `rotated_grid` LOD.
+                            let eff = (du_len.min(dv_len) * du_len.max(dv_len)).sqrt();
+                            let ratio = eff / min_pixel;
+                            let orig_rgss = if ratio <= 0.0 {
+                                0.0
+                            } else {
+                                ratio.log2().max(0.0)
+                            };
+                            // Optimized zero-sqrt `rotated_grid` LOD.
+                            let area_sq = dot2(du) * dot2(dv);
+                            let fast_rgss = (0.25 * area_sq.max(1e-36).log2() + log2_size).max(0.0);
+                            assert!(fast_rgss.is_finite(), "NaN/inf for {width} {du:?} {dv:?}");
+                            assert!(
+                                (orig_rgss - fast_rgss).abs() < 1e-5,
+                                "rgss lod mismatch ({width}, {du:?}, {dv:?}): orig={orig_rgss} fast={fast_rgss}"
+                            );
+                            // Original vs zero-sqrt `sample_nearest` tiled LOD.
+                            let tiled_ratio = du_len.max(dv_len) / min_pixel;
+                            let orig_tiled = if tiled_ratio <= 0.0 {
+                                0.0
+                            } else {
+                                tiled_ratio.log2().max(0.0)
+                            };
+                            let max_grad_sq = dot2(du).max(dot2(dv));
+                            let fast_tiled =
+                                (0.5 * max_grad_sq.max(1e-36).log2() + log2_size).max(0.0);
+                            assert!(fast_tiled.is_finite());
+                            assert!(
+                                (orig_tiled - fast_tiled).abs() < 1e-5,
+                                "tiled lod mismatch ({width}, {du:?}, {dv:?}): orig={orig_tiled} fast={fast_tiled}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Squared early-exit thresholds around `min_pixel` and `2 * min_pixel` (±20 ULPs).
+            for target in [min_pixel, 2.0 * min_pixel] {
+                let base_bits = target.to_bits();
+                for delta in -20i32..=20 {
+                    let Some(bits) = base_bits.checked_add_signed(delta) else {
+                        continue;
+                    };
+                    let m = f32::from_bits(bits);
+                    if m < 0.0 {
+                        continue;
+                    }
+                    let sq = m * m;
+                    let orig_blend = smoothstep(min_pixel, 2.0 * min_pixel, sq.sqrt());
+                    let fast_blend = if sq <= min_sq {
+                        0.0
+                    } else if sq >= 4.0 * min_sq {
+                        1.0
+                    } else {
+                        smoothstep(min_pixel, 2.0 * min_pixel, sq.sqrt())
+                    };
+                    assert_eq!(
+                        orig_blend.to_bits(),
+                        fast_blend.to_bits(),
+                        "blend boundary mismatch at width={width}, m={m}: orig={orig_blend} fast={fast_blend}"
+                    );
+                }
+            }
+        }
+        // `terrain_vertex` visibility guard: `vis < 1.0` iff 23-bit mantissa is non-zero.
+        for mantissa in [0u32, 1, 2, 0x003f_ffff, 0x007f_fffe, 0x007f_ffff] {
+            let vis = 1.0 - (mantissa as f32) / 8_388_608.0;
+            assert_eq!(vis < 1.0, mantissa != 0);
+        }
+    }
+    #[test]
+    fn terrain_wgsl_composed_modules_validate() {
+        let terrain = super::terrain_shader();
+        for (name, source) in [
+            ("terrain.wgsl", terrain.clone()),
+            (
+                "terrain.wgsl + visbuffer.wgsl",
+                terrain.clone() + include_str!("visbuffer.wgsl"),
+            ),
+            (
+                "terrain.wgsl + oit.wgsl + oit_world.wgsl",
+                terrain.clone() + include_str!("oit.wgsl") + include_str!("oit_world.wgsl"),
+            ),
+            (
+                "terrain.wgsl + rt_unpack.wgsl",
+                terrain + include_str!("rt_unpack.wgsl"),
+            ),
+        ] {
+            let module =
+                naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
     }
     #[test]
     fn distant_tiles_repeat_their_sprite_under_the_clamped_sampler() {
