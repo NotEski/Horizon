@@ -1306,11 +1306,7 @@ pub(super) fn block_id_table_from(
     layer_names: &HashMap<u32, String>,
     ids: &BlockIds,
 ) -> Vec<i32> {
-    let layers = render
-        .sprite_layers
-        .values()
-        .max()
-        .map_or(0, |l| l + 1) as usize;
+    let layers = render.sprite_layers.values().max().map_or(0, |l| l + 1) as usize;
     let sprite = |name: &str| render.sprite_layers.get(name).copied();
     let fluids = ["water_still", "water_flow", "lava_still", "lava_flow"]
         .map(|f| sprite(&format!("minecraft:block/{f}")));

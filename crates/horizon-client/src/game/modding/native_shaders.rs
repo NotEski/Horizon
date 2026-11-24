@@ -562,7 +562,13 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .is_some_and(|r| r.shader_pack_kind() == Some("native"));
-        remember_look(&context.path, context.stamp, false, manifest_refused, running);
+        remember_look(
+            &context.path,
+            context.stamp,
+            false,
+            manifest_refused,
+            running,
+        );
         // A refused manifest stops its preceding pack; other failed hot reloads keep it.
         // Only a pack that still runs can retain its preceding material-map demand.
         let material_maps = !manifest_refused && running && horizon_client::sprites::labpbr_maps();
@@ -842,10 +848,8 @@ mod tests {
     #[test]
     fn cached_refusal_updates_stamp_so_restoring_cancelled_revision_rebuilds() {
         use super::{NativeShaders, ScanAction, remember};
-        let path = std::env::temp_dir().join(format!(
-            "horizon-cached-refusal-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("horizon-cached-refusal-{}", std::process::id()));
         let now = std::time::Instant::now();
         let stamp_a = Some(1_u64);
         let stamp_b = Some(2_u64);
