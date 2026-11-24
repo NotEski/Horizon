@@ -149,15 +149,24 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         for name in written:
             self.assertIn(name.replace(".", "\\."), fuzz[guard]["run"])
 
-        def guarded(make):
+        self.assertEqual(fuzz[guard]["env"], {"STAGED": "${{ steps.slices.outputs.staged }}"})
+        sys.path.insert(0, str(ROOT))
+        from tools import parity_fuzz_probe as probe
+
+        def guarded(make, staged=None, after=lambda temp, out: None):
+            """The step over what `make` leaves, told the digest `staged` (as the slices step computes it over that,
+            when not given); `after` changes the folder once that digest is taken."""
             with tempfile.TemporaryDirectory() as folder:
                 temp, out = Path(folder), Path(folder) / "parity-fuzz-results"
                 (temp / "outside").mkdir()
                 (temp / "outside/data.txt").write_text("data", encoding="utf-8")
                 (temp / "output").touch()
                 make(temp, out)
+                if staged is None:
+                    staged = probe.digest(out) if out.is_dir() and not out.is_symlink() else "a" * 64
+                after(temp, out)
                 result = subprocess.run([BASH, "-c", fuzz[guard]["run"]], capture_output=True, text=True,
-                                        env={**os.environ, "RUNNER_TEMP": temp.as_posix(),
+                                        env={**os.environ, "RUNNER_TEMP": temp.as_posix(), "STAGED": staged,
                                              "GITHUB_OUTPUT": (temp / "output").as_posix()})
                 return (result.returncode, (temp / "output").read_text(encoding="utf-8").strip(),
                         out.exists() or out.is_symlink(), (temp / "outside/data.txt").exists())
@@ -174,7 +183,17 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
                 make(temp, out)
             return made
 
-        self.assertEqual(guarded(lambda temp, out: None), (0, "has_results=false", False, True))  # nothing staged
+        # The slices step stopped before it had staged: nothing is uploaded, whatever is in the folder.
+        self.assertEqual(guarded(lambda temp, out: None, staged=""), (0, "has_results=false", False, True))
+        self.assertEqual(guarded(results, staged=""), (0, "has_results=false", False, True))
+        # It staged, and the folder is not that any more: another digest, a file changed, one added, one gone.
+        self.assertEqual(guarded(results, staged="0" * 64), (1, "", False, True))
+        self.assertEqual(guarded(results, staged="not a digest"), (1, "", False, True))
+        for change in (lambda temp, out: (out / "slice-1/found.json").write_text("{ }", encoding="utf-8"),
+                       lambda temp, out: (out / "slice-26/found.json").write_text("{}", encoding="utf-8"),
+                       lambda temp, out: (out / "slice-1/report.json").unlink()):
+            self.assertEqual(guarded(results, after=change), (1, "", False, True))
+        self.assertEqual(guarded(lambda temp, out: None), (1, "", False, True))  # staged, and the folder is gone
         self.assertEqual(guarded(lambda temp, out: out.mkdir()), (0, "has_results=false", True, True))
         self.assertEqual(guarded(results), (0, "has_results=true", True, True))  # a lost slice's beside a result
         refused = (1, "", False, True)

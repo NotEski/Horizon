@@ -296,7 +296,7 @@ shrunk). It takes the data by the rules above and adds none:
   and `found.json` and `report.json` (compared values and commands, as hosted parity's logs) parsed as JSON and
   written again. Only regular files are read, through no link (`staged` in `tools/parity_fuzz_probe.py`). A
   step that runs only when the slices step ran checks that folder against the exact names the slices step
-  writes, and the upload runs only when that check passed and found results. The summary job uploads its merged
+  writes, and against the digest the slices step gives as its output once it has staged (also when it then fails for a lost slice); the upload runs only when that check passed and found results, so never a folder the slices step did not finish. The summary job uploads its merged
   table. All are kept 3 days.
 - **Cost.** One 16-vCPU runner per 8 slices, plus one for the build.
 

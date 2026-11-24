@@ -392,17 +392,26 @@ jobs:
       # upload only when this step passed and found results: the folder must hold slice-<seed> folders with the four
       # files the slices step writes and nothing else, each a regular file with one name. Anything else, or a listing
       # that fails, and nothing is uploaded. The results of slices that ended beside a lost one are staged too.
+      #
+      # The folder's shape is not enough: a slices step that stopped before it staged could leave a folder of the right
+      # shape that it never wrote. So the slices step says when it has staged, as its output `staged`: the digest of
+      # what it wrote (also when it then fails for a lost slice). Without that output nothing is uploaded, and with
+      # it only a folder whose files have that digest.
       - name: Only the slices' staged results leave the runner
         id: stage_results
         if: always() && steps.slices.outcome != 'skipped'
+        env:
+          STAGED: ${{ steps.slices.outputs.staged }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/parity-fuzz-results"
           refuse() { rm -rf -- "$out"; echo "::error::$1: nothing is uploaded"; exit 1; }
-          if [ ! -e "$out" ] && [ ! -L "$out" ]; then  # the slices step stopped before it staged anything
+          if [ -z "$STAGED" ]; then  # the slices step stopped before it had staged: whatever is there is not its work
+            rm -rf -- "$out"
             echo "has_results=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          [[ "$STAGED" =~ ^[0-9a-f]{64}$ ]] || refuse "the slices step's digest is no digest"
           [ -d "$out" ] && [ ! -L "$out" ] || refuse "the results folder is no folder"
           find "$out" -mindepth 1 -print0 > "$RUNNER_TEMP/parity-fuzz-results.list" || refuse "the results folder cannot be listed"
           files=0
@@ -417,6 +426,11 @@ jobs:
             fi
             refuse "the results folder holds what the slices step does not write"
           done < "$RUNNER_TEMP/parity-fuzz-results.list"
+          # As `digest` in tools/parity_fuzz_probe.py: each file's sha256 and path, in the paths' byte order (tr: a
+          # sha256sum that marks a binary read with `*` gives the same lines; no name here has one).
+          found=$(cd "$out" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | tr '*' ' ' |
+            sha256sum | cut -c1-64)
+          [ "$found" = "$STAGED" ] || refuse "the results folder is not what the slices step staged"
           if [ "$files" -gt 0 ]; then echo "has_results=true" >> "$GITHUB_OUTPUT"; else echo "has_results=false" >> "$GITHUB_OUTPUT"; fi
       # Each slice's output, found.json and report.json (compared values and commands, as hosted parity's logs),
       # kept 3 days; the two reports parsed as JSON and written again. A slice's output is what the tested game and

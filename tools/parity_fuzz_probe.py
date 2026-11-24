@@ -10,6 +10,7 @@ parity-fuzz.yml needs no probe branch: its fuzz jobs run `slices` (slices of one
 built by another job) and its summary merges their `found.json` files.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -81,12 +82,24 @@ def staged(work, *parts, limit=64 << 20):
         os.close(handle)
 
 
+# The files a step speaks to the runner through: the slices step's own, not for the game it starts.
+STEP_FILES = ('GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY')
+
+
 def emptied(folder):
     """`folder` gone, whatever it was: a link is removed, not followed."""
     if folder.is_symlink() or folder.is_file():
         folder.unlink()
     elif folder.exists():
         shutil.rmtree(folder)  # removes the links it holds, not what they name
+
+
+def digest(folder):
+    """One digest of every file under `folder`: each file's sha256 and path as `sha256sum ./path` prints them, in the
+    paths' byte order (parity-fuzz.yml computes the same over what it is about to upload)."""
+    lines = [f'{hashlib.sha256(path.read_bytes()).hexdigest()}  ./{path.relative_to(folder).as_posix()}\n'
+             for path in folder.rglob('*') if path.is_file()]
+    return hashlib.sha256(''.join(sorted(lines, key=lambda line: line[66:].encode())).encode()).hexdigest()
 
 
 def slices(args):
@@ -96,7 +109,8 @@ def slices(args):
 
     `args.out` is removed first and made new once every slice has ended (a slice runs the tested game, which could
     have put anything there), and gets only what `staged` reads: each slice's output, its two reports parsed as JSON
-    and written again, and the last harness log's tail of a slice without a result."""
+    and written again, and the last harness log's tail of a slice without a result. Once staged, also when a slice
+    was lost, the step's output `staged` is the digest of what was staged ($GITHUB_OUTPUT, which no slice is given)."""
     firsts = args.seeds or [args.seed + index * args.count for index in range(args.slices)]
     if len(set(firsts)) != len(firsts):
         sys.exit(f'a seed is named twice: {firsts}')  # two slices of one seed would share a work folder
@@ -113,7 +127,8 @@ def slices(args):
         log = (work / 'output.txt').open('w', encoding='utf-8')
         # A session of its own: a slice stopped at the limit takes its harness, game and oracle with it.
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                   env={**os.environ, 'HORIZON_HOME': str(work / 'home')})
+                                   env={**{name: value for name, value in os.environ.items() if name not in STEP_FILES},
+                                        'HORIZON_HOME': str(work / 'home')})
         running.append((first, work, log, process))
     deadline, lost, ended = time.monotonic() + args.limit, [], {}
     for first, work, log, process in running:
@@ -146,6 +161,9 @@ def slices(args):
                 (kept / 'harness-tail.txt').write_text(tail[-6000:], encoding='utf-8')
         print(f'slice {first}: {ended[first]}, {len(logs)} harness runs' + ('' if first not in lost else ', NO RESULT'),
               flush=True)
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f'staged={digest(args.out)}\n')
     sys.exit(f'{len(lost)} slices compared nothing: {lost}' if lost else 0)
 
 

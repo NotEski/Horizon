@@ -349,6 +349,58 @@ class StackTests(unittest.TestCase):
                 probe.FUZZER = real
                 shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / 'slice-991', ignore_errors=True)
 
+    def test_slices_say_they_staged_only_once_they_have_and_also_beside_a_lost_slice(self):
+        import argparse
+        import os
+        import tempfile
+        from tools import parity_fuzz_probe as probe
+        # A stand-in fuzzer: a result for every seed but 72; says whether it was given the step's output file.
+        stub = ('import json, os, sys\n'
+                'args = sys.argv[1:]\n'
+                'seed, work = args[args.index("--seed") + 1], args[args.index("--work-dir") + 1]\n'
+                'print("step files", sorted(name for name in os.environ if name.startswith("GITHUB_")))\n'
+                'if seed != "72":\n'
+                '    json.dump({"scenarios": 1}, open(os.path.join(work, "found.json"), "w"))\n')
+        real, real_staged, before = probe.FUZZER, probe.staged, dict(os.environ)
+        with tempfile.TemporaryDirectory() as folder:
+            probe.FUZZER = Path(folder) / 'stub.py'
+            probe.FUZZER.write_text(stub, encoding='utf-8')
+            output, out = Path(folder) / 'step-output', Path(folder) / 'out'
+            output.touch()
+            os.environ.update(GITHUB_OUTPUT=str(output), GITHUB_ENV=str(Path(folder) / 'step-env'))
+            arguments = argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[71, 72], shrink_rounds=0,
+                                           ordinary=True, binary=Path(folder) / 'game', limit=60, out=out)
+            try:
+                # It stops while staging, and a file of an allowed name was in the results folder before it began.
+                (out / 'slice-71').mkdir(parents=True)
+                (out / 'slice-71' / 'found.json').write_text('{"left": "there"}', encoding='utf-8')
+
+                def stops(*parts, **more):
+                    raise RuntimeError('stopped while staging')
+                probe.staged = stops
+                with self.assertRaises(RuntimeError):
+                    probe.slices(arguments)
+                self.assertEqual(output.read_text(encoding='utf-8'), '')
+                self.assertEqual(list(out.rglob('*.json')), [])
+                # It stages, one slice lost: it fails, and has said what it staged.
+                probe.staged = real_staged
+                with self.assertRaises(SystemExit) as lost:
+                    probe.slices(arguments)
+                self.assertIn('[72]', str(lost.exception.code))
+            finally:
+                probe.FUZZER, probe.staged = real, real_staged
+                os.environ.clear()
+                os.environ.update(before)
+                for seed in (71, 72):
+                    shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / f'slice-{seed}', ignore_errors=True)
+            self.assertEqual(output.read_text(encoding='utf-8'), f'staged={probe.digest(out)}\n')
+            self.assertRegex(probe.digest(out), r'^[0-9a-f]{64}$')
+            self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('*') if path.is_file()),
+                             ['slice-71/found.json', 'slice-71/output.txt', 'slice-72/output.txt'])
+            self.assertIn('step files []', (out / 'slice-72/output.txt').read_text(encoding='utf-8'))
+            (out / 'slice-72/output.txt').write_text('changed', encoding='utf-8')
+            self.assertNotIn(probe.digest(out), output.read_text(encoding='utf-8'))
+
     def test_only_a_regular_file_reached_through_no_link_is_staged(self):
         import os
         import tempfile
