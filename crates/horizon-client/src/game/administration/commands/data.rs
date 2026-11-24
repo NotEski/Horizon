@@ -76,7 +76,7 @@ impl Game<'_> {
     /// `NbtPredicate.getEntityTagToCompare`: the entity as saved. An entity
     /// in another level is read in the level that holds it.
     pub(in crate::game) fn command_target_nbt(&mut self, t: Target) -> Option<Tag> {
-        self.in_target_level(t, |g| {
+        self.in_read_target_level(t, |g| {
             let mut body = g.entity_nbt_in_level(t)?;
             if !matches!(
                 t,
@@ -755,7 +755,7 @@ impl Game<'_> {
                 tnt.position = position;
                 tnt.previous = position;
                 tnt.velocity = entity_nbt::motion(&tag);
-                tnt.rotation = entity_nbt::rotation(&tag);
+                tnt.rotation = entity_nbt::loaded_rotation_over(&tag, tnt.rotation);
                 tnt.fuse = super::super::persist::tnt_fuse(&tag);
                 tnt.on_ground = entity_nbt::flag(&tag, "OnGround");
                 tnt.fall_distance =
@@ -763,6 +763,7 @@ impl Game<'_> {
                 tnt.no_gravity = entity_nbt::flag(&tag, "NoGravity");
                 tnt.power = entity_nbt::tnt_power(&tag);
                 tnt.block_state = block_state;
+                self.reload_portal_cooldown(id, &tag);
                 // Runtime id/join, owner binding and guest attribution stay live.
                 set_key(&mut tag, "UUID", Tag::IntArray(uuid.to_vec()));
             }
@@ -790,26 +791,19 @@ impl Game<'_> {
                 orb.health = new.health;
                 orb.no_gravity = new.no_gravity;
                 orb.fall_distance = new.fall_distance;
-                // Entity.load reads portalCooldown and leaves the portal
-                // process as it is.
-                if let Some(portal) = self.portals.entities.get_mut(&id) {
-                    portal.cooldown = tag
-                        .get("PortalCooldown")
-                        .and_then(horizon_client::nbt_path::int_value)
-                        .unwrap_or(0);
-                } else {
-                    self.restore_portal_cooldown(id, &tag);
-                }
+                self.reload_portal_cooldown(id, &tag);
                 set_key(&mut tag, "UUID", Tag::IntArray(uuid.to_vec()));
             }
             Target::Trident(id) => {
                 let loaded = entity_nbt::trident_from_nbt(&tag).ok_or_else(stale)?;
                 let uuid = self.uuid_for(id);
-                self.tridents
+                let trident = self
+                    .tridents
                     .iter_mut()
                     .find(|trident| trident.id == id)
-                    .ok_or_else(stale)?
-                    .load_nbt(loaded, &tag, self.pack.assets.registry);
+                    .ok_or_else(stale)?;
+                trident.load_nbt(loaded, &tag, self.pack.assets.registry);
+                trident.read_loyalty(&world_stations!(self).enchantments, &mut self.world.random);
                 set_key(&mut tag, "UUID", Tag::IntArray(uuid.to_vec()));
             }
             Target::Rocket(id) => {
@@ -980,6 +974,16 @@ impl Game<'_> {
         } else {
             false
         };
+        let structure_mode = match &new {
+            BlockEntity::StructureBlock(b) => Some(b.mode.serialized_name()),
+            _ => None,
+        };
+        if let Some(mode) = structure_mode {
+            // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`
+            // unconditionally, even when the serialized entity tag is unchanged.
+            // State-only sync does not flip `/setblock` into reporting a change.
+            self.set_mode_property(key, "minecraft:structure_block", mode);
+        }
         if after == before && !rolled && !metadata_changed && !name_changed && !cooldown_changed {
             return false;
         }
@@ -1326,6 +1330,10 @@ impl Game<'_> {
                     }
                     self.take_loot_table(key, &tag, &mut new);
                     self.load_block_name(key, &new, &tag);
+                    let structure_mode = match &new {
+                        BlockEntity::StructureBlock(b) => Some(b.mode.serialized_name()),
+                        _ => None,
+                    };
                     if let (Some(BlockEntity::Mod(current)), BlockEntity::Mod(loaded)) =
                         (self.world.block_entities.get_mut(&key), &mut new)
                         && current.id() == loaded.id()
@@ -1337,6 +1345,10 @@ impl Game<'_> {
                         current.items = std::mem::take(&mut loaded.items);
                     } else {
                         self.world.block_entities.insert(key, new);
+                    }
+                    if let Some(mode) = structure_mode {
+                        // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`.
+                        self.set_mode_property(key, "minecraft:structure_block", mode);
                     }
                     self.world.set_block_entity_metadata(key, &tag);
                     self.update_spawner_display(key);
@@ -1501,7 +1513,7 @@ impl Game<'_> {
         if let DataRef::Entity(t) = &target {
             let t = *t;
             let target = target.clone();
-            return match self.in_target_level(t, |g| g.cmd_data_in(id, ctx, target)) {
+            return match self.in_read_target_level(t, |g| g.cmd_data_in(id, ctx, target)) {
                 Some(r) => r,
                 None => Err(err("argument.entity.notfound.entity", &[])),
             };
@@ -1675,6 +1687,54 @@ mod tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_game;
     use horizon_core::geometry::Vec3;
+
+    /// `StructureBlockEntity.loadAdditional` calls `updateBlockState()` even
+    /// when the entity's serialized NBT matches what was already stored (e.g.
+    /// `/setblock ... structure_block[mode=save]{mode:"LOAD"}` over a bare
+    /// structure block).
+    #[test]
+    #[ignore = "daily"]
+    fn structure_block_nbt_load_syncs_mode_property_even_when_nbt_unchanged() {
+        with_game(|game| {
+            let pos = [4, 64, 4];
+            let key = (pos[0], pos[1], pos[2]);
+            let Some(load_state) = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:structure_block")
+            else {
+                return;
+            };
+            let _ = game.world.set(pos[0], pos[1], pos[2], load_state);
+            game.world.block_entities.insert(
+                key,
+                BlockEntity::StructureBlock(Box::new(
+                    horizon_client::structure_block::StructureBlock::new(
+                        horizon_client::structure_block::StructureMode::Load,
+                    ),
+                )),
+            );
+            game.set_mode_property(key, "minecraft:structure_block", "save");
+            let before = game
+                .pack
+                .assets
+                .registry
+                .state(game.world.block(pos[0], pos[1], pos[2]))
+                .and_then(|s| s.properties.get("mode").map(String::as_str));
+            assert_eq!(before, Some("save"));
+            // State-only correction syncs the block state back to `load`
+            // without reporting a serialized entity-tag change.
+            assert!(!game.load_block_entity_nbt(pos, r#"{mode:"LOAD"}"#));
+            let after = game
+                .pack
+                .assets
+                .registry
+                .state(game.world.block(pos[0], pos[1], pos[2]))
+                .and_then(|s| s.properties.get("mode").map(String::as_str));
+            assert_eq!(after, Some("load"));
+        });
+    }
 
     /// `lan_guest_joined`'s placement-only pass, between a forced write and
     /// the tracker pass, must not spend the marks in either dimension.
