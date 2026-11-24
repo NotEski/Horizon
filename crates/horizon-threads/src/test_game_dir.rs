@@ -36,9 +36,17 @@ fn same_directory(a: &Path, b: &Path) -> bool {
 }
 
 fn is_cargo_test_binary(exe: &Path) -> bool {
-    exe.parent()
+    if exe
+        .parent()
         .and_then(Path::file_name)
-        .is_some_and(|name| name == "deps")
+        .is_some_and(|name| name == "examples")
+    {
+        return false;
+    }
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn should_isolate(exe: &Path, cwd: &Path, manifest_dir: Option<&Path>) -> bool {
@@ -147,10 +155,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn isolates_only_cargo_deps_test_binaries_in_manifest_dir() {
+    fn isolates_only_cargo_test_binaries_in_manifest_dir() {
         let manifest = Path::new("/repo/crates/horizon-client");
         assert!(should_isolate(
-            Path::new("/repo/target/debug/deps/horizon_client-abc123"),
+            Path::new("/repo/target/debug/deps/horizon_client-0123456789abcdef"),
+            manifest,
+            Some(manifest),
+        ));
+        assert!(should_isolate(
+            Path::new(
+                "/home/runner/horizon-target/debug/build/horizon-client/c8c62f4a6e80b8cf/out/horizon_client-c8c62f4a6e80b8cf"
+            ),
             manifest,
             Some(manifest),
         ));
@@ -161,13 +176,18 @@ mod tests {
             Some(manifest),
         ));
         assert!(!should_isolate(
+            Path::new("/repo/target/debug/examples/client_probe-0123456789abcdef"),
+            manifest,
+            Some(manifest),
+        ));
+        assert!(!should_isolate(
             Path::new("/repo/target/debug/horizon-ctl"),
             manifest,
             Some(manifest),
         ));
         // Explicit working directory outside CARGO_MANIFEST_DIR is preserved.
         assert!(!should_isolate(
-            Path::new("/repo/target/debug/deps/horizon_client-abc123"),
+            Path::new("/repo/target/debug/deps/horizon_client-0123456789abcdef"),
             Path::new("/tmp/custom-game-dir"),
             Some(manifest),
         ));
