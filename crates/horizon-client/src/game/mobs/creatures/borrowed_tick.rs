@@ -890,7 +890,9 @@ impl Game<'_> {
                 path_writes.append(writes);
             }
             lent = horizon_client::health::LentLevel::take(&mut self.world);
-            resuming = retry_rider.is_none() && !section_yield;
+            // Only a consumption pause stopped a mob mid-tick: a per-entity Pre yields
+            // before the mob's tick starts and a Post after it ends, so neither resumes.
+            resuming = pause.is_some() && retry_rider.is_none() && !section_yield;
             retried_rider = retry_rider;
         }
         laps.lap("creature_loop");

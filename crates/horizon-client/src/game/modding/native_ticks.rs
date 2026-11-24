@@ -280,6 +280,8 @@ mod tests {
         mod_api::testing::with_parts_scope(|| {
             mod_platform::testing::with_mods(mods.clone(), || {
                 let mut game = crate::game::native_machines::tests::server_game();
+                // The rounds run only on an authoritative server.
+                game.options.dedicated = Some(Vec::new());
                 install_parts(&mods).unwrap();
                 assert!(mod_api::__private::entity_tick_each_any());
                 assert!(!mod_api::__private::entity_tick_each_all());
@@ -299,7 +301,16 @@ mod tests {
                     .push(Mob::new(201, zombie.clone(), Vec3::new(2.0, 64.0, 2.0), 0.0));
                 game.mobs
                     .push(Mob::new(202, zombie, Vec3::new(4.0, 64.0, 2.0), 0.0));
+                for m in game.mobs.iter_mut() {
+                    m.invulnerable_time = 5;
+                }
                 game.tick_creatures().unwrap();
+
+                // Both mobs ran their whole tick (its first step counts this down),
+                // not a resumed half-tick after the Pre or Post yield.
+                for m in game.mobs.iter() {
+                    assert_eq!(m.invulnerable_time, 4, "mob {} did not tick", m.id);
+                }
 
                 assert_eq!(
                     *log.lock().unwrap(),
@@ -366,6 +377,8 @@ mod tests {
         mod_api::testing::with_parts_scope(|| {
             mod_platform::testing::with_mods(mods.clone(), || {
                 let mut game = crate::game::native_machines::tests::server_game();
+                // The rounds run only on an authoritative server.
+                game.options.dedicated = Some(Vec::new());
                 install_parts(&mods).unwrap();
                 game.world
                     .chunks
