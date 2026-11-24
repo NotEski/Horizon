@@ -994,7 +994,12 @@ mod death_loot_table_tests {
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = "minecraft:pillager".into();
             kind.species = Species::Pillager;
-            let mut m = Mob::new(1, std::sync::Arc::new(kind), horizon_core::geometry::Vec3::ZERO, 0.0);
+            let mut m = Mob::new(
+                1,
+                std::sync::Arc::new(kind),
+                horizon_core::geometry::Vec3::ZERO,
+                0.0,
+            );
             m.extra.raider = Some(Box::default());
             raider::state_mut(&mut m).patrol_leader = true;
             raider::state_mut(&mut m).raid_id = raid_id;
