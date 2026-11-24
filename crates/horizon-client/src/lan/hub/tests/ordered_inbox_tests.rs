@@ -574,16 +574,17 @@ fn busy_raw_root_keeps_the_head_and_yields_until_the_next_receiving_turn() {
     });
 }
 
-/// `ServerConfigurationPacketListenerImpl.handleConfigurationFinished`: of two sessions of one
-/// profile, the one that finishes configuring second is refused as a duplicate login, and no join is
-/// published for it.
-#[test]
-fn the_session_that_finishes_configuring_second_is_refused() {
-    let (mut hub, _first) = hub_with_a_guest();
-    let uuid = hub.guests[0].uuid;
-    let (tx, second) = std::sync::mpsc::channel();
+/// A session's join, as its connection reports it on reaching play, and what that session is sent.
+fn join_of(
+    conn: u32,
+    uuid: u128,
+) -> (
+    crate::lan::Joined,
+    std::sync::mpsc::Receiver<crate::lan::Out>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
     let joined = crate::lan::Joined {
-        conn: 77,
+        conn,
         uuid,
         name: "Again".into(),
         properties: Vec::new(),
@@ -594,6 +595,25 @@ fn the_session_that_finishes_configuring_second_is_refused() {
         address: "127.0.0.1:25566".parse().unwrap(),
         expected: false,
     };
+    (joined, rx)
+}
+
+/// The reason the session was sent away with, if it was.
+fn disconnect_reason(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Option<Tag> {
+    rx.try_iter().find_map(|out| match out {
+        crate::lan::Out::Disconnect(reason) => Some(reason),
+        _ => None,
+    })
+}
+
+/// `ServerConfigurationPacketListenerImpl.handleConfigurationFinished`: of two sessions of one
+/// profile, the one that finishes configuring second is refused as a duplicate login, and no join is
+/// published for it.
+#[test]
+fn the_session_that_finishes_configuring_second_is_refused() {
+    let (mut hub, _first) = hub_with_a_guest();
+    let uuid = hub.guests[0].uuid;
+    let (joined, second) = join_of(77, uuid);
     hub.lan
         .shared
         .events
@@ -605,8 +625,75 @@ fn the_session_that_finishes_configuring_second_is_refused() {
     });
     assert_eq!(hub.guests.len(), 1);
     assert!(hub.guests.iter().all(|g| g.conn != 77));
-    assert!(
-        second.try_recv().is_ok(),
-        "the refused session is sent away"
+    assert_eq!(
+        disconnect_reason(&second),
+        Some(translatable("multiplayer.disconnect.duplicate_login", &[]))
     );
+}
+
+/// A session that reached play but whose join the hub had not taken yet, while a newer login of its
+/// profile waits for it to go: its join is refused as a duplicate login and never published, and
+/// the waiting login gets its place once the refused connection gives it back.
+#[test]
+fn a_join_a_waiting_login_replaces_is_refused() {
+    let (mut hub, _first) = hub_with_a_guest();
+    let shared = hub.lan.shared.clone();
+    let address = crate::lan::conn::MEMORY_ADDRESS;
+    let incumbent = shared.admit(address, 9, "Again").unwrap();
+    shared.bind_place(incumbent, 77);
+    let waiter = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.admit(address, 9, "Again"))
+    };
+    let (kick, _credit) = hub
+        .lan
+        .events
+        .recv_timeout_owned(std::time::Duration::from_secs(10))
+        .expect("the waiting login kicks the session")
+        .into_parts();
+    assert!(matches!(kick, NetEvent::Duplicate(p) if p == incumbent));
+    let (joined, rx) = join_of(77, 9);
+    shared
+        .events
+        .send(NetEvent::Joined(Box::new(joined)))
+        .unwrap();
+    with_input_context(|ctx| {
+        let events = hub.poll(ctx);
+        assert!(!events.iter().any(|e| matches!(e, HostEvent::Joined(_))));
+    });
+    assert!(hub.guests.iter().all(|g| g.conn != 77));
+    assert_eq!(
+        disconnect_reason(&rx),
+        Some(translatable("multiplayer.disconnect.duplicate_login", &[]))
+    );
+    // The refused connection closes and gives its place back.
+    shared.release_place(incumbent);
+    assert!(waiter.join().unwrap().is_ok());
+}
+
+/// `slow_login`: a login that gave up waiting disconnects only itself. The session it was waiting
+/// for joins, even with its join queued ahead of the stale kick, and is not kicked.
+#[test]
+fn a_login_that_gave_up_leaves_the_session_its_join() {
+    let (mut hub, _first) = hub_with_a_guest();
+    let shared = hub.lan.shared.clone();
+    let address = crate::lan::conn::MEMORY_ADDRESS;
+    let incumbent = shared.admit(address, 9, "Again").unwrap();
+    shared.bind_place(incumbent, 77);
+    let (joined, rx) = join_of(77, 9);
+    shared
+        .events
+        .send(NetEvent::Joined(Box::new(joined)))
+        .unwrap();
+    assert_eq!(
+        shared.admit_within(address, 9, "Again", std::time::Duration::ZERO),
+        Err(translatable("multiplayer.disconnect.slow_login", &[]))
+    );
+    assert!(!shared.conn_superseded(77));
+    with_input_context(|ctx| {
+        let events = hub.poll(ctx);
+        assert!(events.iter().any(|e| matches!(e, HostEvent::Joined(_))));
+    });
+    assert!(hub.guests.iter().any(|g| g.conn == 77));
+    assert_eq!(disconnect_reason(&rx), None);
 }

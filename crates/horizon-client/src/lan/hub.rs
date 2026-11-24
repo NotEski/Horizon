@@ -2444,7 +2444,7 @@ impl Hub {
                         let guest = self.guests.remove(i);
                         events.push(self.leave_event(guest));
                     }
-                    // One session per profile: a join the login waiting for it has replaced, or that
+                    // One session per profile: a join a login still waits to replace, or that
                     // finished configuring after another session of the profile (vanilla's
                     // `handleConfigurationFinished`), is refused as a duplicate login and never
                     // published. The connection's own close gives its place back.
@@ -2481,8 +2481,10 @@ impl Hub {
                 NetEvent::Duplicate(place) => {
                     credits.push(credit);
                     // The session that held `place`, and no other of the profile: a newer one
-                    // that has joined since is the one the login is waiting for.
+                    // that has joined since is the one the login is waiting for. A login that
+                    // gave up before this came through no longer waits, and kicks nobody.
                     if let Some(conn) = self.lan.shared.place_conn(place)
+                        && self.lan.shared.conn_superseded(conn)
                         && self
                             .guests
                             .iter()
