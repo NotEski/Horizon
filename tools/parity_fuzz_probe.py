@@ -74,7 +74,7 @@ def staged(work, *parts, limit=64 << 20):
         return None
     try:
         status = os.fstat(handle)
-        if not stat.S_ISREG(status.st_mode) or status.st_size > limit:
+        if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1 or status.st_size > limit:
             return None
         with os.fdopen(os.dup(handle), 'rb') as file:
             return file.read(limit + 1)[:limit].decode('utf-8', 'replace')
@@ -92,6 +92,18 @@ def emptied(folder):
         folder.unlink()
     elif folder.exists():
         shutil.rmtree(folder)  # removes the links it holds, not what they name
+
+
+def complete(found):
+    """Whether `found` is a found.json with all that `merge` and its printing read: a slice whose file lacks any of it
+    compared nothing that can be counted."""
+    return (isinstance(found, dict) and type(found.get('scenarios')) is int
+            and all(isinstance(found.get(key), list) for key in ('invalid', 'refused', 'groups'))
+            and all(isinstance(group, dict) and isinstance(group.get('signature'), str)
+                    and isinstance(group.get('seeds'), list) and all(type(seed) is int for seed in group['seeds'])
+                    and isinstance(group.get('where'), list) and group['where']
+                    and all(isinstance(where, list) and where and type(where[0]) is int for where in group['where'])
+                    for group in found['groups']))
 
 
 def digest(folder):
@@ -112,6 +124,12 @@ def slices(args):
     and written again, and the last harness log's tail of a slice without a result. Once staged, also when a slice
     was lost, the step's output `staged` is the digest of what was staged ($GITHUB_OUTPUT, which no slice is given)."""
     firsts = args.seeds or [args.seed + index * args.count for index in range(args.slices)]
+    if not firsts:
+        sys.exit('no slice to run: nothing would be fuzzed')
+    # `args.out` is removed, with all it holds: never the checkout, a folder above it, or the slices' work folders.
+    out, works = args.out.resolve(), (ROOT / '.local' / 'parity-fuzz').resolve()
+    if out == works or out in works.parents or works in out.parents:
+        sys.exit(f'--out {args.out} is the checkout, above it or the slices\' work folder: it would be removed')
     if len(set(firsts)) != len(firsts):
         sys.exit(f'a seed is named twice: {firsts}')  # two slices of one seed would share a work folder
     emptied(args.out)
@@ -151,7 +169,7 @@ def slices(args):
                 report = json.loads(staged(work, name) or '')
             except ValueError:
                 continue
-            if isinstance(report, dict):
+            if complete(report) if name == 'found.json' else isinstance(report, dict):
                 (kept / name).write_text(json.dumps(report), encoding='utf-8')
         logs = sorted(work.glob('batch-*/harness.log'))
         if not (kept / 'found.json').exists():
@@ -219,7 +237,7 @@ def merge(paths):
                            if section(t, 'found.json') is not None or smoke_passed(t)),
                           (logs[-1], texts[-1]))
         found = section(text, 'found.json')
-        if found is None:
+        if not complete(found):  # none, or one that lacks what is counted below
             if not smoke_passed(text):
                 lost.append(Path(path).name)
             continue

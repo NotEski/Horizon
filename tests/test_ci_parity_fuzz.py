@@ -219,6 +219,30 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         except OSError:
             self.skipTest("this account cannot make links")
 
+    def test_the_summary_fails_for_a_download_that_failed_or_a_planned_slice_without_a_result(self):
+        self.assertEqual(self.fuzz["jobs"]["plan"]["outputs"]["slices"], "${{ steps.slices.outputs.slices }}")
+        summary = steps(self.fuzz, "summary")
+        download = [step for step in summary if "download-artifact" in str(step.get("uses", ""))]
+        self.assertEqual([(step.get("id"), step.get("continue-on-error")) for step in download], [("download", True)])
+        merge = named(self.fuzz, "summary", "The slices' groups as one")
+        self.assertEqual(merge["env"], {"FUZZ": "${{ needs.fuzz.result }}", "DOWNLOAD": "${{ steps.download.outcome }}",
+                                        "PLANNED": "${{ needs.plan.outputs.slices }}"})
+        # The verdict alone (the step's end, after the table is written), over a number of results found.
+        verdict = merge["run"][merge["run"].index("bad=0"):]
+
+        def ended(found, **given):
+            script = f"found=({' '.join('x' * found)})\n" + verdict
+            env = {**os.environ, "FUZZ": "success", "DOWNLOAD": "success", "PLANNED": "16", **given}
+            return subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True).returncode
+
+        self.assertEqual(ended(16), 0)
+        self.assertEqual(ended(15), 1)  # a planned slice's result is missing
+        self.assertEqual(ended(17), 1)
+        self.assertEqual(ended(16, DOWNLOAD="failure"), 1)
+        self.assertEqual(ended(16, FUZZ="failure"), 1)
+        self.assertEqual(ended(16, PLANNED=""), 1)
+        self.assertEqual(ended(0, PLANNED="0"), 1)
+
     def test_every_action_is_pinned_to_a_commit(self):
         for job in self.fuzz["jobs"]:
             for step in steps(self.fuzz, job):
@@ -246,9 +270,17 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         code, output = planned()
         self.assertEqual(code, 0)
         self.assertIn('{"runner":2,"of":2,"first":1608,"seeds":""}', output)
+        self.assertIn("\nslices=16\n", output)
         code, output = planned(SEEDS="7,010,9,1,2,3,4,5,6")
         self.assertEqual(code, 0)
         self.assertIn('"seeds":"7,10,9,1,2,3,4,5"},{"runner":2,"of":2,"first":0,"seeds":"6"}', output)
+        self.assertIn("\nslices=9\n", output)
+        # With seeds given, seed, count and runners do not count, whatever they hold.
+        code, output = planned(SEEDS="3", SEED="x", COUNT="9999", RUNNERS="")
+        self.assertEqual(code, 0)
+        self.assertIn('"seeds":"3"}', output)
+        self.assertEqual(planned(SEEDS="3", SHRINK="7"), (1, ""))
+        self.assertEqual(planned(SEEDS="3", FAMILY="x"), (1, ""))
         for bad in ({"SEEDS": "1,01"}, {"SEEDS": "5,7,5"}, {"SEEDS": "1,2;x"}, {"FAMILY": "commands; id"},
                     {"COUNT": "401"}, {"COUNT": "0"}, {"RUNNERS": "9"}, {"SHRINK": "7"}, {"SEED": "-1"}):
             code, output = planned(**bad)

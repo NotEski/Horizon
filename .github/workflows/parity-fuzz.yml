@@ -66,6 +66,7 @@ jobs:
       java: ${{ steps.keys.outputs.java }}
       trusted: ${{ steps.trusted.outputs.sha }}
       matrix: ${{ steps.slices.outputs.matrix }}
+      slices: ${{ steps.slices.outputs.slices }}
     steps:
       # The file has one trigger. Checked in the shell too, so a trigger added later runs nothing until this job and
       # its review say what that event may reach.
@@ -151,9 +152,7 @@ jobs:
             commands|items|blockdata|persist|spawn|shulker|retype) ;;
             *) echo "::error::no such family"; exit 1 ;;
           esac
-          [[ "$SEED" =~ ^[0-9]{1,8}$ && "$COUNT" =~ ^[1-9][0-9]{0,2}$ && "$RUNNERS" =~ ^[1-8]$ && "$SHRINK" =~ ^[0-6]$ ]] ||
-            { echo "::error::seed, count (1 to 400), runners (1 to 8) or shrink_rounds (0 to 6) is not a number in its range"; exit 1; }
-          [ "$COUNT" -le 400 ] || { echo "::error::at most 400 seeds a slice"; exit 1; }
+          [[ "$SHRINK" =~ ^[0-6]$ ]] || { echo "::error::shrink_rounds is not a number from 0 to 6"; exit 1; }
           [[ -z "$SEEDS" || "$SEEDS" =~ ^[0-9]{1,8}(,[0-9]{1,8}){0,63}$ ]] ||
             { echo "::error::seeds is not a list of at most 64 numbers"; exit 1; }
           include=""
@@ -171,8 +170,14 @@ jobs:
               chunk=$(IFS=,; echo "${list[*]:at:8}")
               include+="${include:+,}{\"runner\":$(( at / 8 + 1 )),\"of\":$of,\"first\":0,\"seeds\":\"$chunk\"}"
             done
+            total=${#list[@]}
             echo "$FAMILY: ${#list[@]} seeds again, one slice each, on $of runners" | tee -a "$GITHUB_STEP_SUMMARY"
           else
+            # Only here: with seeds given, seed, count and runners do not count, whatever they hold.
+            [[ "$SEED" =~ ^[0-9]{1,8}$ && "$COUNT" =~ ^[1-9][0-9]{0,2}$ && "$RUNNERS" =~ ^[1-8]$ ]] ||
+              { echo "::error::seed, count (1 to 400) or runners (1 to 8) is not a number in its range"; exit 1; }
+            [ "$COUNT" -le 400 ] || { echo "::error::at most 400 seeds a slice"; exit 1; }
+            total=$(( RUNNERS * 8 ))
             for runner in $(seq "$RUNNERS"); do
               first=$(( 10#$SEED + (runner - 1) * 8 * COUNT ))
               include+="${include:+,}{\"runner\":$runner,\"of\":$RUNNERS,\"first\":$first,\"seeds\":\"\"}"
@@ -180,7 +185,7 @@ jobs:
             echo "$FAMILY: seeds $(( 10#$SEED )) to $(( 10#$SEED + RUNNERS * 8 * COUNT - 1 )), $COUNT a slice, on $RUNNERS runners" |
               tee -a "$GITHUB_STEP_SUMMARY"
           fi
-          echo "matrix={\"include\":[$include]}" >> "$GITHUB_OUTPUT"
+          { echo "matrix={\"include\":[$include]}"; echo "slices=$total"; } >> "$GITHUB_OUTPUT"
 
   # Everything Cargo builds, once, from the tested commit: the game and the preparer (horizon-prepare, which makes the
   # prepared resources from the data). No secret, no data, no cache: its build scripts run here, where there is
@@ -459,7 +464,9 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.head }}
           persist-credentials: false
+      # May fail and leave some: what it left is still merged and shown, and the step below then fails the run.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: download
         continue-on-error: true
         with:
           pattern: parity-fuzz-results-*
@@ -467,6 +474,8 @@ jobs:
       - name: The slices' groups as one
         env:
           FUZZ: ${{ needs.fuzz.result }}
+          DOWNLOAD: ${{ steps.download.outcome }}
+          PLANNED: ${{ needs.plan.outputs.slices }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/merged"
@@ -479,7 +488,13 @@ jobs:
           # Values come from the tested tree and the game: shown as an indented block, no line of it Markdown.
           { echo "The first 200 lines; all of it is in the parity-fuzz-merged artifact."; echo
             head -200 "$RUNNER_TEMP/merged/merged.txt" | cut -c1-300 | sed 's/^/    /'; } >> "$GITHUB_STEP_SUMMARY"
-          [ "$FUZZ" = success ] || { echo "::error::the fuzz jobs ended $FUZZ: a slice compared nothing, see its job"; exit 1; }
+          # The table above may be of a part only: the run is good when every planned slice's result is in it.
+          bad=0
+          [ "$FUZZ" = success ] || { echo "::error::the fuzz jobs ended $FUZZ: a slice compared nothing, see its job"; bad=1; }
+          [ "$DOWNLOAD" = success ] || { echo "::error::the results' download ended $DOWNLOAD: the table is incomplete"; bad=1; }
+          [[ "$PLANNED" =~ ^[1-9][0-9]*$ ]] && [ "${#found[@]}" -eq "$PLANNED" ] ||
+            { echo "::error::${#found[@]} of the $PLANNED planned slices left a result: the table is incomplete"; bad=1; }
+          exit "$bad"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

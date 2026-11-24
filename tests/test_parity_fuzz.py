@@ -1,11 +1,31 @@
+import contextlib
 import json
 import random
 import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
 from tools import parity_fuzz as fuzz
 from tools import parity_fuzz_scenarios as families
+
+
+@contextlib.contextmanager
+def stand_in(stub=''):
+    """The slices runner with a stand-in fuzzer and a checkout of its own: (the module, a new folder). Its slices'
+    work folders are in that folder, never in this checkout's .local/."""
+    from tools import parity_fuzz_probe as probe
+    real = probe.ROOT, probe.FUZZER
+    with tempfile.TemporaryDirectory() as folder:
+        probe.ROOT, probe.FUZZER = Path(folder) / 'checkout', Path(folder) / 'stub.py'
+        probe.FUZZER.write_text(stub, encoding='utf-8')
+        try:
+            yield probe, Path(folder)
+        finally:
+            probe.ROOT, probe.FUZZER = real
+
+
+FOUND = '{"scenarios": 1, "invalid": [], "refused": [], "groups": []}'
 
 
 def record(text):
@@ -271,8 +291,6 @@ class StackTests(unittest.TestCase):
 
     def test_slices_run_side_by_side_each_with_its_own_home_and_a_lost_one_fails_the_run(self):
         import argparse
-        import tempfile
-        from tools import parity_fuzz_probe as probe
         # A stand-in fuzzer: writes found.json into its work folder, but for seed 30; says which game home it got.
         stub = ('import json, os, sys\n'
                 'args = sys.argv[1:]\n'
@@ -281,105 +299,115 @@ class StackTests(unittest.TestCase):
                 'if seed != "30":\n'
                 '    json.dump({"scenarios": int(args[args.index("--count") + 1]), "invalid": [], "refused": [],\n'
                 '               "groups": []}, open(os.path.join(work, "found.json"), "w"))\n')
-        real = probe.FUZZER
-        with tempfile.TemporaryDirectory() as folder:
-            probe.FUZZER = Path(folder) / 'stub.py'
-            probe.FUZZER.write_text(stub, encoding='utf-8')
+        with stand_in(stub) as (probe, out):
             base = dict(family='commands', seed=10, count=10, slices=3, seeds=None, shrink_rounds=0, ordinary=True,
-                        binary=Path(folder) / 'game', limit=60)
-            try:
-                with self.assertRaises(SystemExit) as lost:
-                    probe.slices(argparse.Namespace(**base, out=Path(folder) / 'a'))
-                self.assertIn('[30]', str(lost.exception.code))
-                with self.assertRaises(SystemExit) as fine:
-                    probe.slices(argparse.Namespace(**{**base, 'seeds': [7, 9]}, out=Path(folder) / 'b'))
-                self.assertEqual(fine.exception.code, 0)
-            finally:
-                probe.FUZZER = real
-                for name in ('slice-10', 'slice-20', 'slice-30', 'slice-7', 'slice-9'):
-                    shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / name, ignore_errors=True)
-            out = Path(folder)
+                        binary=out / 'game', limit=60)
+            with self.assertRaises(SystemExit) as lost:
+                probe.slices(argparse.Namespace(**base, out=out / 'a'))
+            self.assertIn('[30]', str(lost.exception.code))
+            with self.assertRaises(SystemExit) as fine:
+                probe.slices(argparse.Namespace(**{**base, 'seeds': [7, 9]}, out=out / 'b'))
+            self.assertEqual(fine.exception.code, 0)
             self.assertEqual(sorted(path.name for path in (out / 'a').iterdir()), ['slice-10', 'slice-20', 'slice-30'])
             self.assertTrue((out / 'a/slice-20/found.json').exists() and not (out / 'a/slice-30/found.json').exists())
             self.assertIn('home slice-20 args commands --seed 20 --count 10 --batch 25',
                           (out / 'a/slice-20/output.txt').read_text(encoding='utf-8'))
             self.assertIn('--seed 9 --count 1 ', (out / 'b/slice-9/output.txt').read_text(encoding='utf-8'))
             self.assertEqual(probe.merge(sorted(out.glob('*/*/found.json')))['totals']['scenarios'], 22)
+            # The slices' work folders are the stand-in checkout's.
+            self.assertEqual(sorted(path.name for path in (out / 'checkout/.local/parity-fuzz').iterdir()),
+                             ['slice-10', 'slice-20', 'slice-30', 'slice-7', 'slice-9'])
 
-    def test_slices_refuse_a_seed_twice_and_make_the_results_folder_new(self):
-        import os
+    def test_slices_refuse_a_seed_twice_no_slice_and_a_results_folder_they_must_not_remove(self):
         import argparse
-        import tempfile
-        from tools import parity_fuzz_probe as probe
-        real = probe.FUZZER
-        with tempfile.TemporaryDirectory() as folder:
-            probe.FUZZER = Path(folder) / 'stub.py'
-            probe.FUZZER.write_text('', encoding='utf-8')
+        import os
+        with stand_in() as (probe, folder):
             base = dict(family='commands', seed=1, count=1, slices=1, shrink_rounds=0, ordinary=True,
-                        binary=Path(folder) / 'game', limit=60)
+                        binary=folder / 'game', limit=60)
+            with self.assertRaises(SystemExit) as twice:
+                probe.slices(argparse.Namespace(**base, seeds=[5, 7, 5], out=folder / 'a'))
+            self.assertIn('named twice', str(twice.exception.code))
+            with self.assertRaises(SystemExit) as none:
+                probe.slices(argparse.Namespace(**{**base, 'slices': 0}, seeds=None, out=folder / 'a'))
+            self.assertIn('no slice to run', str(none.exception.code))
+            # --out is removed with all it holds: not the checkout, a folder above it or the slices' work folders.
+            (probe.ROOT / '.local' / 'parity-fuzz').mkdir(parents=True)
+            (probe.ROOT / 'kept.txt').write_text('kept', encoding='utf-8')
+            here = Path.cwd()
+            os.chdir(probe.ROOT)
             try:
-                with self.assertRaises(SystemExit) as twice:
-                    probe.slices(argparse.Namespace(**base, seeds=[5, 7, 5], out=Path(folder) / 'a'))
-                self.assertIn('named twice', str(twice.exception.code))
-                self.assertFalse((probe.ROOT / '.local' / 'parity-fuzz' / 'slice-5').exists())  # nothing started
-                # A results folder someone left, with a file and (where links can be made) a link out of it.
-                planted, outside = Path(folder) / 'b', Path(folder) / 'outside'
-                planted.mkdir()
-                outside.mkdir()
-                (outside / 'kept.txt').write_text('kept', encoding='utf-8')
-                (planted / 'planted.txt').write_text('planted', encoding='utf-8')
-                try:
-                    os.symlink(outside, planted / 'link', target_is_directory=True)
-                except OSError:
-                    pass
-                with self.assertRaises(SystemExit):
-                    probe.slices(argparse.Namespace(**base, seeds=[991], out=planted))
-                self.assertEqual([path.name for path in planted.iterdir()], ['slice-991'])
-                self.assertEqual((outside / 'kept.txt').read_text(encoding='utf-8'), 'kept')
-                try:
-                    shutil.rmtree(planted)
-                    os.symlink(outside, planted, target_is_directory=True)
-                except OSError:
-                    return
-                with self.assertRaises(SystemExit):
-                    probe.slices(argparse.Namespace(**base, seeds=[991], out=planted))
-                self.assertFalse(planted.is_symlink())
-                self.assertEqual(sorted(path.name for path in outside.iterdir()), ['kept.txt'])
+                for out in (Path('.'), probe.ROOT, folder, probe.ROOT.parent.parent, probe.ROOT / '.local',
+                            Path('.local/parity-fuzz'), probe.ROOT / '.local/parity-fuzz/slice-5'):
+                    with self.assertRaises(SystemExit) as refused:
+                        probe.slices(argparse.Namespace(**base, seeds=[5], out=out))
+                    self.assertIn('would be removed', str(refused.exception.code), out)
             finally:
-                probe.FUZZER = real
-                shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / 'slice-991', ignore_errors=True)
+                os.chdir(here)
+            self.assertEqual((probe.ROOT / 'kept.txt').read_text(encoding='utf-8'), 'kept')
+            self.assertEqual(list((probe.ROOT / '.local' / 'parity-fuzz').iterdir()), [])  # and nothing started
+            # A folder of its own under the checkout is fine.
+            with self.assertRaises(SystemExit):
+                probe.slices(argparse.Namespace(**base, seeds=[5], out=probe.ROOT / 'results'))
+            self.assertEqual([path.name for path in (probe.ROOT / 'results').iterdir()], ['slice-5'])
+
+    def test_slices_make_the_results_folder_new(self):
+        import argparse
+        import os
+        with stand_in() as (probe, folder):
+            base = dict(family='commands', seed=1, count=1, slices=1, shrink_rounds=0, ordinary=True,
+                        binary=folder / 'game', limit=60)
+            # A results folder someone left, with a file and (where links can be made) a link out of it.
+            planted, outside = folder / 'b', folder / 'outside'
+            planted.mkdir()
+            outside.mkdir()
+            (outside / 'kept.txt').write_text('kept', encoding='utf-8')
+            (planted / 'planted.txt').write_text('planted', encoding='utf-8')
+            try:
+                os.symlink(outside, planted / 'link', target_is_directory=True)
+            except OSError:
+                pass
+            with self.assertRaises(SystemExit):
+                probe.slices(argparse.Namespace(**base, seeds=[991], out=planted))
+            self.assertEqual([path.name for path in planted.iterdir()], ['slice-991'])
+            self.assertEqual((outside / 'kept.txt').read_text(encoding='utf-8'), 'kept')
+            try:
+                shutil.rmtree(planted)
+                os.symlink(outside, planted, target_is_directory=True)
+            except OSError:
+                return
+            with self.assertRaises(SystemExit):
+                probe.slices(argparse.Namespace(**base, seeds=[991], out=planted))
+            self.assertFalse(planted.is_symlink())
+            self.assertEqual(sorted(path.name for path in outside.iterdir()), ['kept.txt'])
 
     def test_slices_say_they_staged_only_once_they_have_and_also_beside_a_lost_slice(self):
         import argparse
         import os
-        import tempfile
-        from tools import parity_fuzz_probe as probe
         # A stand-in fuzzer: a result for every seed but 72; says which of the runner's variables it was given.
-        stub = ('import json, os, sys\n'
+        stub = ('import os, sys\n'
                 'args = sys.argv[1:]\n'
                 'seed, work = args[args.index("--seed") + 1], args[args.index("--work-dir") + 1]\n'
                 'print("given", sorted(name for name in os.environ if name.startswith("GITHUB_")))\n'
                 'if seed != "72":\n'
-                '    json.dump({"scenarios": 1}, open(os.path.join(work, "found.json"), "w"))\n')
-        real, real_staged, before = probe.FUZZER, probe.staged, dict(os.environ)
-        with tempfile.TemporaryDirectory() as folder:
-            probe.FUZZER = Path(folder) / 'stub.py'
-            probe.FUZZER.write_text(stub, encoding='utf-8')
-            output, out = Path(folder) / 'step-output', Path(folder) / 'out'
+                '    open(os.path.join(work, "found.json"), "w").write(\'FOUND\')\n').replace('FOUND', FOUND)
+        before = dict(os.environ)
+        with stand_in(stub) as (probe, folder):
+            real_staged = probe.staged
+            output, out = folder / 'step-output', folder / 'out'
             output.touch()
             # As on a runner: the five files a step speaks to the runner through, and what only describes the run.
             for name in [name for name in os.environ if name.startswith('GITHUB_')]:
                 del os.environ[name]
-            os.environ.update({name: str(Path(folder) / name.lower()) for name in probe.STEP_FILES},
+            os.environ.update({name: str(folder / name.lower()) for name in probe.STEP_FILES},
                               GITHUB_OUTPUT=str(output), GITHUB_ACTIONS='true', GITHUB_REPOSITORY='horizon-rust/horizon')
             self.assertEqual(sorted(probe.STEP_FILES), ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE',
                                                         'GITHUB_STEP_SUMMARY'])
             arguments = argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[71, 72], shrink_rounds=0,
-                                           ordinary=True, binary=Path(folder) / 'game', limit=60, out=out)
+                                           ordinary=True, binary=folder / 'game', limit=60, out=out)
             try:
                 # It stops while staging, and a file of an allowed name was in the results folder before it began.
                 (out / 'slice-71').mkdir(parents=True)
-                (out / 'slice-71' / 'found.json').write_text('{"left": "there"}', encoding='utf-8')
+                (out / 'slice-71' / 'found.json').write_text(FOUND, encoding='utf-8')
 
                 def stops(*parts, **more):
                     raise RuntimeError('stopped while staging')
@@ -394,11 +422,9 @@ class StackTests(unittest.TestCase):
                     probe.slices(arguments)
                 self.assertIn('[72]', str(lost.exception.code))
             finally:
-                probe.FUZZER, probe.staged = real, real_staged
+                probe.staged = real_staged
                 os.environ.clear()
                 os.environ.update(before)
-                for seed in (71, 72):
-                    shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / f'slice-{seed}', ignore_errors=True)
             self.assertEqual(output.read_text(encoding='utf-8'), f'staged={probe.digest(out)}\n')
             self.assertRegex(probe.digest(out), r'^[0-9a-f]{64}$')
             self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('*') if path.is_file()),
@@ -426,6 +452,14 @@ class StackTests(unittest.TestCase):
             self.assertIsNone(probe.staged(work, 'batch-1'))  # a folder
             self.assertIsNone(probe.staged(work, 'report.json'))  # missing
             try:
+                os.link(outside / 'harness.log', work / 'batch-1' / 'second-name.log')
+                os.link(work / 'found.json', outside / 'found.json')
+            except OSError:
+                pass
+            else:  # a file with a second name, here or elsewhere
+                self.assertIsNone(probe.staged(work, 'batch-1', 'second-name.log'))
+                self.assertIsNone(probe.staged(work, 'found.json'))
+            try:
                 os.symlink(outside / 'harness.log', work / 'report.json')
                 os.symlink(outside, work / 'batch-2', target_is_directory=True)
                 os.symlink(work, Path(folder) / 'linked', target_is_directory=True)
@@ -435,45 +469,62 @@ class StackTests(unittest.TestCase):
             self.assertIsNone(probe.staged(work, 'batch-2', 'harness.log'))  # a link on the way
             self.assertIsNone(probe.staged(Path(folder) / 'linked', 'found.json'))  # the slice's folder is one
 
-    def test_a_slices_report_that_is_no_json_object_or_is_a_link_is_not_kept(self):
+    def test_a_slices_found_file_is_kept_only_whole_and_a_merge_counts_no_other(self):
         import argparse
         import os
-        import tempfile
-        from tools import parity_fuzz_probe as probe
-        # A stand-in fuzzer whose found.json is not JSON (seed 61), a list (62) or a link to a file elsewhere (63).
-        stub = ('import os, sys\n'
+        # A stand-in fuzzer whose found.json is not JSON (seed 61), a list (62), a link to a file elsewhere (63), whole
+        # (64), or an object that lacks what a merge counts (65, 66); each leaves a report.json that is an object.
+        stub = ('import json, os, sys\n'
                 'args = sys.argv[1:]\n'
                 'seed, work = args[args.index("--seed") + 1], args[args.index("--work-dir") + 1]\n'
                 'found = os.path.join(work, "found.json")\n'
+                'open(os.path.join(work, "report.json"), "w").write(json.dumps({"seed": seed}))\n'
                 'if seed == "63":\n'
                 '    try:\n'
                 '        os.symlink(os.environ["ELSEWHERE"], found)\n'
                 '    except OSError:\n'
                 '        pass\n'
                 'else:\n'
-                '    open(found, "w").write({"61": "{not json", "62": "[1]", "64": "{\\"scenarios\\": 1}"}[seed])\n')
-        real = probe.FUZZER
-        with tempfile.TemporaryDirectory() as folder:
-            probe.FUZZER = Path(folder) / 'stub.py'
-            probe.FUZZER.write_text(stub, encoding='utf-8')
-            elsewhere = Path(folder) / 'elsewhere.json'
-            elsewhere.write_text('{"scenarios": 9}', encoding='utf-8')
-            os.environ['ELSEWHERE'] = str(elsewhere)
+                '    open(found, "w").write(json.load(open(os.environ["SHAPES"]))[seed])\n')
+        whole = {'scenarios': 3, 'invalid': [], 'refused': [[4, '/x']], 'groups': [
+            {'signature': 'commands|cmd/x|live|y', 'seeds': [4], 'where': [[4, '/x', [['y', '1', None]]]]}]}
+        partly = {'scenarios': 1, 'invalid': [], 'refused': [], 'groups': [{'signature': 'a', 'seeds': [1], 'where': []}]}
+        with stand_in(stub) as (probe, folder):
+            elsewhere = folder / 'elsewhere.json'
+            elsewhere.write_text(json.dumps(whole), encoding='utf-8')
+            (folder / 'shapes.json').write_text(json.dumps({
+                '61': '{not json', '62': '[1]', '64': json.dumps(whole), '65': '{"scenarios": 1}',
+                '66': json.dumps(partly)}), encoding='utf-8')
+            os.environ.update(ELSEWHERE=str(elsewhere), SHAPES=str(folder / 'shapes.json'))
             try:
                 with self.assertRaises(SystemExit) as lost:
-                    probe.slices(argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[61, 62, 63, 64],
-                                                    shrink_rounds=0, ordinary=True, binary=Path(folder) / 'game',
-                                                    limit=60, out=Path(folder) / 'out'))
+                    probe.slices(argparse.Namespace(family='commands', seed=1, count=1, slices=1, shrink_rounds=0,
+                                                    seeds=[61, 62, 63, 64, 65, 66], ordinary=True,
+                                                    binary=folder / 'game', limit=60, out=folder / 'out'))
             finally:
-                probe.FUZZER = real
-                del os.environ['ELSEWHERE']
-                for seed in (61, 62, 63, 64):
-                    shutil.rmtree(probe.ROOT / '.local' / 'parity-fuzz' / f'slice-{seed}', ignore_errors=True)
-            self.assertIn('[61, 62, 63]', str(lost.exception.code))
-            kept = sorted(path.relative_to(folder).as_posix() for path in (Path(folder) / 'out').rglob('*.json'))
-            self.assertEqual(kept, ['out/slice-64/found.json'])
-            for path in (Path(folder) / 'out').rglob('*'):
+                del os.environ['ELSEWHERE'], os.environ['SHAPES']
+            self.assertIn('[61, 62, 63, 65, 66]', str(lost.exception.code))
+            out = folder / 'out'
+            self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('found.json')),
+                             ['slice-64/found.json'])
+            # A lost slice keeps what says why: its output and its report.
+            self.assertEqual(sorted(path.name for path in (out / 'slice-65').iterdir()), ['output.txt', 'report.json'])
+            for path in out.rglob('*'):
                 self.assertFalse(path.is_symlink(), path)
+            # A merge given such files all the same counts the whole one and names the others lost.
+            given = []
+            for name, text in (('whole', json.dumps(whole)), ('bare', '{"scenarios": 1}'), ('partly', json.dumps(partly)),
+                               ('list', '[1]'), ('broken', '{not json')):
+                (folder / name).mkdir()
+                (folder / name / 'found.json').write_text(text, encoding='utf-8')
+                given.append(folder / name / 'found.json')
+            merged = probe.merge(given)
+            self.assertEqual(merged['totals'], {'scenarios': 3, 'invalid': 0, 'refused': 1})
+            self.assertEqual(len(merged['lost']), 4)
+            self.assertFalse(probe.complete({**whole, 'scenarios': True}))
+            self.assertFalse(probe.complete({**whole, 'invalid': None}))
+            self.assertFalse(probe.complete({**whole, 'groups': [{**whole['groups'][0], 'where': [[]]}]}))
+            self.assertTrue(probe.complete(whole))
 
     def test_a_merge_takes_the_retry_when_the_first_run_stopped_without_a_result(self):
         import tempfile
