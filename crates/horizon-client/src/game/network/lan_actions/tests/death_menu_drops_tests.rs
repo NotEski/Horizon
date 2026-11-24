@@ -125,7 +125,8 @@ fn a_dead_players_crafting_grid_and_cursor_drop_where_it_died() {
                 dropped.insert("minecraft:stone".into(), 5);
                 BTreeMap::new()
             };
-            // The grid's result is not an item of its own: it is nowhere.
+            // The grid's result is not an item of its own (a copy of what the grid would
+            // make): `InventoryMenu.removed` clears it and drops nothing for it, on purpose.
             assert_eq!(held(game), kept, "{case}");
             assert_eq!(ground(game, since), dropped, "{case}");
             game.lan
@@ -256,7 +257,8 @@ fn a_dead_players_table_and_station_inputs_drop_where_it_died() {
 
 /// A chest open at death (`Guest::menu`, the hub's container menu) closes as the other menus
 /// do: its cursor stack drops where the guest died, its slots stay in the chest, and the
-/// guest has no menu left when it respawns.
+/// guest has no menu left when it respawns. Both when the body is removed (20 ticks) and
+/// when the respawn comes first (`PlayerList.respawn` removes it then).
 #[test]
 #[ignore = "daily"]
 fn a_dead_players_chest_closes_and_its_cursor_drops_where_it_died() {
@@ -271,30 +273,48 @@ fn a_dead_players_chest_closes_and_its_cursor_drops_where_it_died() {
             "item replace block {} {} {} container.0 with minecraft:gold_ingot 3",
             chest.0, chest.1, chest.2
         )));
-        assert!(game.lan_open_container(CONN, chest));
-        assert!(game.lan.as_ref().unwrap().hub.guests[0].menu.is_some());
-        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-            g.inventory[0] = Some(stack("coal", 2));
-            g.carried = Some(stack("apple", 1));
-        });
-        let since = game.dropped.len();
-        die_and_respawn(game, 20);
-        assert!(game.lan.as_ref().unwrap().hub.guests[0].menu.is_none());
-        assert_eq!(held(game), BTreeMap::new());
-        assert_eq!(
-            ground(game, since),
-            counts(&[("coal", 2), ("apple", 1)])
-        );
-        // The chest keeps its own slot.
-        let Some(horizon_client::containers::BlockEntity::Chest(items)) =
-            game.world.block_entities.get(&chest)
-        else {
-            panic!("the chest has no block entity");
-        };
-        assert!(
-            items[0]
-                .as_ref()
-                .is_some_and(|s| s.matches(&stack("gold_ingot", 3)))
-        );
+        for ticks in [20, 3] {
+            let case = format!("body for {ticks} ticks");
+            // Back where it died last: a respawn lands it at the world spawn.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.position = AT);
+            assert!(game.lan_open_container(CONN, chest), "{case}");
+            assert!(
+                game.lan.as_ref().unwrap().hub.guests[0].menu.is_some(),
+                "{case}"
+            );
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.inventory[0] = Some(stack("coal", 2));
+                g.carried = Some(stack("apple", 1));
+            });
+            let since = game.dropped.len();
+            die_and_respawn(game, ticks);
+            assert!(
+                game.lan.as_ref().unwrap().hub.guests[0].menu.is_none(),
+                "{case}"
+            );
+            assert_eq!(held(game), BTreeMap::new(), "{case}");
+            assert_eq!(
+                ground(game, since),
+                counts(&[("coal", 2), ("apple", 1)]),
+                "{case}"
+            );
+            // The chest keeps its own slot.
+            let Some(horizon_client::containers::BlockEntity::Chest(items)) =
+                game.world.block_entities.get(&chest)
+            else {
+                panic!("the chest has no block entity");
+            };
+            assert!(
+                items[0]
+                    .as_ref()
+                    .is_some_and(|s| s.matches(&stack("gold_ingot", 3))),
+                "{case}"
+            );
+        }
     });
 }
