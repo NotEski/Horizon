@@ -560,6 +560,7 @@ horizon-client game::end::tests::a_pearl_reads_its_end_gateway_cooldown_and_refu
 horizon-client game::end::tests::an_entity_keeps_its_motion_through_a_gateway lib daily resources
 horizon-client game::end::ticking_tests::a_ticking_gateway_counts_its_age_in_its_block_entity lib daily resources
 horizon-client game::end::ticking_tests::items_past_the_simulation_distance_enter_no_end_gateway lib daily resources
+horizon-client game::end::pending_gateway_tests::a_queued_gateway_survives_a_save_and_is_placed_whole_only_in_the_end lib daily resources
 horizon-client game::enderman::occupancy_tests::a_carried_block_is_not_placed_into_an_entity lib daily resources
 horizon-client game::enderman_hurt_teleport_tests::a_shulker_bullets_hit_teleports_an_open_shulker_before_it_returns lib daily resources
 horizon-client game::enderman_hurt_teleport_tests::a_teleporting_shulker_leaves_its_rider_behind lib daily resources
@@ -1103,6 +1104,7 @@ horizon-client game::native_block_entity_refs::tests::a_level_hook_set_block_rep
 horizon-client game::native_block_entity_refs::tests::an_abort_puts_back_the_lock_and_the_loot_table_roll lib daily resources
 horizon-client game::native_block_entity_refs::tests::block_entities_in_a_box_are_listed_by_position lib daily resources
 horizon-client game::native_block_entity_refs::tests::player_opens_provider_and_refuses_non_provider lib daily resources
+horizon-client game::native_block_entity_refs::tests::removing_a_block_entity_keeps_its_block lib daily resources
 horizon-client game::native_block_entity_refs::tests::retained_handles_reject_replacements_and_rollback_restores_identity lib daily resources
 horizon-client game::native_block_entity_refs::tests::viewers_follow_open_menus_per_level_and_leave_out_fake_players lib daily resources
 horizon-client game::native_block_entity_refs::tests::writes_merge_data_name_and_roll_back_with_a_transaction lib daily resources
@@ -1692,6 +1694,7 @@ horizon-client game::native_level_refs::tests::block_state_reads_stored_ids_and_
 horizon-client game::native_level_refs::tests::block_transform_preview_preserves_state_and_marks_simulation lib daily resources
 horizon-client game::native_level_refs::tests::bounds_reads_follow_the_level_without_loading_chunks lib daily resources
 horizon-client game::native_level_refs::tests::check_light_queues_the_cell_with_the_light_edits lib daily resources
+horizon-client game::native_level_refs::tests::chunk_ticket_diagnostics_distinguish_direct_sources_and_propagated_status lib daily resources
 horizon-client game::native_level_refs::tests::fluid_flow_reads_the_current_that_pushes_entities lib daily resources
 horizon-client game::native_level_refs::tests::fluid_queries_answer_vanilla_values_at_a_position lib daily resources
 horizon-client game::native_level_refs::tests::forced_chunk_changes_the_ticket_sources_and_the_saved_set lib daily resources
@@ -2702,3 +2705,4 @@ horizon-client game::xp_repair_ratio_tests::the_ratio_a_part_answers_scales_the_
 horizon-client game::zombie_villagers::tests::conversions_preserve_body_equipment lib daily resources
 horizon-client game::runtime_levels_tests::a_reset_of_the_vanilla_levels_is_refused_until_the_mod_can_hold_the_place_and_nobody_is_inside lib daily resources
 horizon-client game::runtime_levels_tests::a_reset_regenerates_the_vanilla_levels_from_the_new_seed_and_keeps_the_world_border lib daily resources
+horizon-client game::control::tests::benchmark_smoke_counts_each_burst_before_the_particle_tick lib daily resources

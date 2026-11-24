@@ -68,9 +68,9 @@ impl SaveDir {
             } else {
                 0
             };
-            self.outstanding.chunks.fetch_add(chunks, Ordering::Relaxed);
+            self.outstanding.chunks.fetch_add(chunks, Ordering::Release);
             if writer.send.send((folder, batch)).is_err() {
-                self.outstanding.chunks.fetch_sub(chunks, Ordering::Relaxed);
+                self.outstanding.chunks.fetch_sub(chunks, Ordering::Release);
                 *self
                     .outstanding
                     .error
@@ -100,6 +100,7 @@ impl SaveDir {
         );
         let pending = self.pending.clone();
         let outstanding = self.outstanding.clone();
+        let backend = self.backend.clone();
         // Encoding a record can enter a wasm mod, which needs the guest stack.
         let thread = horizon_guest_stack::spawn("horizon-region-writer".into(), move || {
             let mut buffer: std::collections::VecDeque<WriteBatch> =
@@ -134,10 +135,13 @@ impl SaveDir {
                 let resolved: Vec<_> = batch
                     .iter()
                     .filter(|(k, _, seq)| newest(k, *seq))
-                    .filter_map(|(k, r, _)| Some((*k, resolve_poi(&root, cache, *k, r)?)))
+                    .filter_map(|(k, r, _)| {
+                        Some((*k, resolve_poi(&root, cache, backend.as_deref(), *k, r)?))
+                    })
                     .collect();
                 let records: Vec<_> = resolved.iter().map(|(k, r)| (*k, r)).collect();
-                let (persisted, result) = write_region_records_kept(&root, cache, folder, &records);
+                let (persisted, result) =
+                    write_region_records_kept(&root, cache, folder, backend.as_deref(), &records);
                 // The chunks of the batch that did not reach the disk: a record that fails
                 // leaves the batch's others written.
                 let persisted: std::collections::HashSet<_> = persisted.into_iter().collect();
@@ -167,7 +171,7 @@ impl SaveDir {
                     }
                 }
                 if kind == Folder::Region {
-                    outstanding.chunks.fetch_sub(batch.len(), Ordering::Relaxed);
+                    outstanding.chunks.fetch_sub(batch.len(), Ordering::Release);
                 }
                 if let Ok(mut count) = outstanding.count.lock() {
                     *count -= batch_count;
@@ -194,9 +198,25 @@ impl SaveDir {
         }
         self.write_result()
     }
+    /// Wait until queued chunk writes drop below `limit` (or all writes finish).
+    pub(super) fn wait_for_chunk_writes_below(&self, limit: usize) -> Result<()> {
+        let mut count = self
+            .outstanding
+            .count
+            .lock()
+            .map_err(|_| "writer poisoned")?;
+        while *count > 0 && self.outstanding.chunks.load(Ordering::Acquire) >= limit {
+            count = self
+                .outstanding
+                .done
+                .wait(count)
+                .map_err(|_| "writer poisoned")?;
+        }
+        self.write_result()
+    }
     /// `ChunkMap.activeChunkWrites`: chunk records, excluding entity/POI IO.
     pub fn active_chunk_writes(&self) -> usize {
-        self.outstanding.chunks.load(Ordering::Relaxed)
+        self.outstanding.chunks.load(Ordering::Acquire)
     }
     /// Poll durability without holding up the event loop. Errors remain visible
     /// to every waiter, including a later synchronous shutdown.

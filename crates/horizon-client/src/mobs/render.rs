@@ -1507,6 +1507,8 @@ fn draw_normals(
     let normals = normals.part(p);
     // `skips` is a name lookup: ask once per part, not once per polygon. A part
     // hidden this way still draws its children, so only the polygons are gated.
+    let core =
+        scroll == 0.0 && matches!(overlay, 0 | 1 | 5 | 16..=31) && uv[0] < uv[2] && uv[1] < uv[3];
     if !poses.skips(part) {
         for poly in &part.polygons {
             let normal = poly.vertex_normal(normals);
@@ -1516,6 +1518,10 @@ fn draw_normals(
                 // the item path already passed its transformed UV.
                 let glint_uv = if overlay == ARMOR_GLINT {
                     [v[3], v[4]]
+                } else if core {
+                    // Its signed V tags the source rect for the resource-pack model
+                    // pass. Native rendering ignores glint_uv on these materials.
+                    [uv[0], -uv[1]]
                 } else {
                     [0.0, 0.0]
                 };
@@ -3008,6 +3014,19 @@ pub fn held_item_transform(
     if !super::illager::shows_item(m) {
         return None;
     }
+    // Species whose vanilla renderer adds no held-item layer (EndermanRenderer,
+    // IronGolemRenderer, SnowGolemRenderer, WardenRenderer, CreakingRenderer)
+    // never draw held items (#20924).
+    if matches!(
+        m.species(),
+        Species::Enderman
+            | Species::IronGolem
+            | Species::SnowGolem
+            | Species::Warden
+            | Species::Creaking
+    ) {
+        return None;
+    }
     let base = base_transform(m, alpha, camera);
     let s = anim::state(m, alpha);
     let (model, poses, anchors) = posed_body(m, alpha, data);
@@ -3842,6 +3861,44 @@ mod tests {
             assert!(held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, !main).is_none());
         }
     }
+
+    /// Mobs without an `ItemInHandLayer` in vanilla (endermen, iron golems,
+    /// snow golems, wardens, creakings) never draw a held item (#20924).
+    #[test]
+    fn mobs_without_item_in_hand_layer_never_draw_held_items() {
+        let (mut mob, data) = humanoid_zombie();
+        mob.extra.set_slot_id(
+            horizon_items::equipment::MAINHAND,
+            Some("minecraft:diamond_sword".into()),
+        );
+        mob.extra.set_slot_id(
+            horizon_items::equipment::OFFHAND,
+            Some("minecraft:shield".into()),
+        );
+        // Humanoids with ItemInHandLayer draw held items.
+        assert!(held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, false).is_some());
+        assert!(held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, true).is_some());
+
+        for species in [
+            Species::Enderman,
+            Species::IronGolem,
+            Species::SnowGolem,
+            Species::Warden,
+            Species::Creaking,
+        ] {
+            let mut kind = (*mob.kind).clone();
+            kind.species = species;
+            mob.kind = std::sync::Arc::new(kind);
+            assert!(
+                held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, false).is_none(),
+                "{species:?} main hand has no ItemInHandLayer"
+            );
+            assert!(
+                held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, true).is_none(),
+                "{species:?} off hand has no ItemInHandLayer"
+            );
+        }
+    }
     /// PhantomRenderer.scale moves the model down into its 0.5-high box:
     /// the model's origin ends 1.501 - 1.3125 blocks above the feet (times
     /// the size's scale), not 1.501 like other mobs (#3008).
@@ -3949,7 +4006,8 @@ mod tests {
                     assert!((v.glint_uv[0] - (v.uv[0] - 0.5) * 4.0).abs() < 1e-4);
                     assert!((v.glint_uv[1] - (v.uv[1] - 0.5) * 4.0).abs() < 1e-4);
                 } else {
-                    assert_eq!(v.glint_uv, [0.0, 0.0]);
+                    // The source rect's tag for the resource-pack model pass.
+                    assert_eq!(v.glint_uv, [0.5, -0.5]);
                 }
             }
         }
