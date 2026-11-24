@@ -3964,6 +3964,7 @@ impl Game<'_> {
                         component_nbt(&name.component()),
                         component_nbt(&message.component()),
                         None,
+                        &[],
                     );
                 }
                 if self.is_dedicated_server() {
