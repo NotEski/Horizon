@@ -48,7 +48,9 @@ COUNCIL = ".github/council.txt"
 CODEOWNERS = ".github/CODEOWNERS"
 # What CODEOWNERS guards today, refused even if the file moved: what builds, signs and checks releases.
 ALWAYS_GUARDED = ["/.github/", "/tools/ci/", "/crates/horizon-release-sign/", "/crates/horizon-server/src/update.rs",
-                  "/launcher/src/backend.rs", "/launcher/links.json"]
+                  "/launcher/src/backend.rs", "/launcher/links.json", "/launcher/src/backend/release_selection.rs",
+                  "/launcher/src/update_handoff.rs", "/launcher/src/native_mods/sdk_cache.rs",
+                  "/crates/cargo-horizon-mod/src/sdk_fetch.rs", "/xtask/", "/.cargo/"]
 # `pulls/N/files` stops here however many files the pull request changes.
 LISTING_CAP = 3000
 STATE_BRANCH = "nightly-state"
@@ -278,7 +280,7 @@ def check(pr: PullRequest | None, number: int, patterns: list[str]) -> str | Non
     if pr.base != "main":
         return f"#{number} targets `{safe(pr.base)}`, not main"
     if not pr.complete:
-        return f"#{number} changes more files than GitHub lists ({LISTING_CAP}), so the guarded paths can't be checked"
+        return f"#{number}: GitHub listed only part of its changed files, so the guarded paths can't be checked"
     bad = [f for f in pr.files if guarded(f, patterns)]
     if bad:
         more = f" and {len(bad) - 1} more" if len(bad) > 1 else ""
