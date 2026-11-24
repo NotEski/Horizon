@@ -122,9 +122,8 @@ fn install_version_in(
         sha1: None,
         primary: true,
     };
-    let path = fetch(&file, &work.join("downloads"), local, &|f| {
-        progress(&line, f)
-    })?;
+    let downloads = crate::modpacks::downloads()?;
+    let path = fetch(&file, downloads.path(), local, &|f| progress(&line, f))?;
     idx::check_file(index, p, v, &path).inspect_err(|_| {
         let _ = fs::remove_file(&path);
     })?;
@@ -160,7 +159,14 @@ fn install_version_in(
         Modpack::extract_overrides(&path, &home)?;
     }
     let kept = work.join(&v.file.name);
-    fs::rename(&path, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    // The launcher cache and the game home can be on different drives.
+    let keep = || -> std::io::Result<()> {
+        let mut pending = tempfile::NamedTempFile::new_in(work)?;
+        std::io::copy(&mut fs::File::open(&path)?, pending.as_file_mut())?;
+        pending.persist(&kept)?;
+        Ok(())
+    };
+    keep().map_err(|e| format!("{}: {e}", kept.display()))?;
     let record = Installed {
         id: p.id.clone(),
         name: p.name.clone(),
@@ -169,8 +175,14 @@ fn install_version_in(
         mods,
         work: work.to_path_buf(),
     };
-    let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
-    fs::write(work.join(RECORD), text).map_err(|e| e.to_string())?;
+    let manifest = work.join(RECORD);
+    let write_record = || -> std::io::Result<()> {
+        let mut pending = tempfile::NamedTempFile::new_in(work)?;
+        serde_json::to_writer_pretty(pending.as_file_mut(), &record)?;
+        pending.persist(&manifest)?;
+        Ok(())
+    };
+    write_record().map_err(|e| format!("{}: {e}", manifest.display()))?;
     Ok(record)
 }
 
@@ -276,6 +288,9 @@ mod tests {
         let packs = dir.join("horizon-packs");
         let pack = install_in(&index, true, "cozy", &packs, &|_, _| {}).unwrap();
         assert_eq!(pack.mods, ["coords_hud 0.1.0"]);
+        let kept = pack.work.join("cozy-1.0.0.hpack");
+        assert_eq!(idx::sha256_file(&kept).unwrap(), pack.sha256);
+        assert!(!pack.work.join("downloads").exists());
         let home = home(&packs.join("cozy"));
         assert!(home.join("horizon-mods/coords_hud.hmod").is_file());
         assert!(

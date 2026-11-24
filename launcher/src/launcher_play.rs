@@ -274,6 +274,27 @@ impl Launcher {
         }
     }
 
+    pub(super) fn prepare_and_play(&mut self) {
+        if self.play_blocked_by_migration() {
+            return;
+        }
+        let Some((tag, instance)) = self
+            .selected()
+            .cloned()
+            .zip(self.selected_instance().map(|i| i.id.clone()))
+        else {
+            return;
+        };
+        self.client_error = None;
+        if self.prepare_version(tag.clone(), backend::MinecraftFrom::Install) {
+            self.play_when_prepared = Some((tag, instance));
+        } else if !self.preparing && self.prepare_error.is_none() {
+            self.client_error = Some(
+                tr("Wait for the version's download to finish, then press Play again.").into(),
+            );
+        }
+    }
+
     /// [`Self::prepare`] for `tag` rather than the selected version. False when it didn't start:
     /// another job owns the preparation or its files, or the version is gone.
     pub(crate) fn prepare_version(&mut self, tag: String, from: backend::MinecraftFrom) -> bool {
@@ -363,6 +384,9 @@ impl Launcher {
             self.start_java(instance, server);
             return;
         }
+        if self.play_blocked_by_migration() {
+            return;
+        }
         let tag = match instance.resolve_version(None) {
             Ok(tag) => tag,
             Err(e) => {
@@ -370,7 +394,14 @@ impl Launcher {
                 return;
             }
         };
-        if !self.version_still_installed(&tag) || !self.can_start(&tag) {
+        if !self.version_still_installed(&tag) {
+            return;
+        }
+        if !self.can_start(&tag) {
+            if !self.preparing && self.client.is_none() && self.starting_client.is_none() {
+                self.client_error =
+                    Some(tr("This version needs to be prepared before it can play.").into());
+            }
             return;
         }
         self.starting_pack = None;
@@ -499,11 +530,21 @@ impl Launcher {
         }
     }
 
+    /// If migration could not save a pin, starting Latest could upgrade a held world.
+    pub(super) fn play_blocked_by_migration(&mut self) -> bool {
+        if self.settings.instance_versions_migrated {
+            return false;
+        }
+        self.settings_save_error.get_or_insert_with(|| {
+            tr("Retry saving the instance settings before playing Horizon.").into()
+        });
+        true
+    }
+
     /// Starts the game: the session first (a network round trip when the token needs
     /// renewing), then `drain` starts the process when it arrives.
     pub(crate) fn start_client(&mut self, tag: String, instance_id: Option<String>) {
-        // If the migration could not save a pin, starting Latest could upgrade a held world.
-        if !self.settings.instance_versions_migrated || !self.version_still_installed(&tag) {
+        if self.play_blocked_by_migration() || !self.version_still_installed(&tag) {
             self.starting_pack = None;
             self.joining = None;
             self.quick_play = None;
