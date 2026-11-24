@@ -3211,6 +3211,27 @@ mod tests {
             ),
             &inline_trim
         ));
+        let inline_trim_num_decal = stack_with(
+            "minecraft:diamond_sword",
+            1,
+            Some(
+                r#"{"minecraft:trim":{material:{palette_id:"minecraft:gold",description:"Inline material"},pattern:{asset_id:"minecraft:coast",description:"Inline pattern",decal:1}}}"#,
+            ),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:trim={material:{palette_id:"gold",description:"Inline material"},pattern:{asset_id:"coast",description:"Inline pattern",decal:true}}]"#
+            ),
+            &inline_trim_num_decal
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:trim={material:{palette_id:"gold",description:"Inline material"},pattern:{asset_id:"coast",description:"Inline pattern",decal:false}}]"#
+            ),
+            &inline_trim_num_decal
+        ));
 
         // 26.3 compound pot_decorations with ItemStackTemplate sides.
         let pot = stack_with(
@@ -3244,6 +3265,27 @@ mod tests {
             &env,
             &pred(r#"[minecraft:firework_explosion={shape:"star",colors:[1,-1],fade_colors:[2]}]"#),
             &byte_array_star
+        ));
+
+        // Firework explosion numeric list colors (`[1.0f]`) and float boolean flags (`has_trail:1.0f`).
+        let float_star = stack_with(
+            "minecraft:firework_star",
+            1,
+            Some(
+                r#"{"minecraft:firework_explosion":{shape:"star",colors:[1.0f],fade_colors:[2.0d],has_trail:1.0f,has_twinkle:1}}"#,
+            ),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:firework_explosion={shape:"star",colors:[1],fade_colors:[2],has_trail:true,has_twinkle:true}]"#
+            ),
+            &float_star
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:firework_explosion~{shape:"star",has_trail:true,has_twinkle:true}]"#),
+            &float_star
         ));
     }
 }
