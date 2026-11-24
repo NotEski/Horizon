@@ -18,6 +18,7 @@ pub(super) const PENDING: usize = 4096;
 pub(super) const PER_TICK: usize = 64;
 
 /// A batch waiting to run.
+#[derive(Default)]
 pub(super) struct QuietBatch {
     conn: u32,
     mod_id: String,
@@ -179,11 +180,8 @@ impl Game<'_> {
 pub(super) struct QuietLog {
     last: Option<std::time::Instant>,
     batches: usize,
-    ran: usize,
-    failed: usize,
-    dropped: usize,
-    /// The first folded batch's mod.
-    mod_id: String,
+    /// The folded batches' counts, under the first one's mod.
+    folded: QuietBatch,
     /// Another mod's batch was folded into the same line.
     several_mods: bool,
 }
@@ -196,15 +194,16 @@ impl QuietLog {
     /// Adds a finished batch; the line to log when the last one is a second old, else None
     /// (the batch is counted in the next line).
     fn finish(&mut self, now: std::time::Instant, name: &str, b: &QuietBatch) -> Option<String> {
+        let f = &mut self.folded;
         if self.batches == 0 {
-            self.mod_id.clone_from(&b.mod_id);
-        } else if self.mod_id != b.mod_id {
+            f.mod_id.clone_from(&b.mod_id);
+        } else if f.mod_id != b.mod_id {
             self.several_mods = true;
         }
         self.batches += 1;
-        self.ran += b.ran;
-        self.failed += b.failed;
-        self.dropped += b.dropped;
+        f.ran += b.ran;
+        f.failed += b.failed;
+        f.dropped += b.dropped;
         if self.last.is_some_and(|t| now.duration_since(t) < Self::EVERY) {
             return None;
         }
@@ -219,23 +218,30 @@ impl QuietLog {
 
     /// The folded batches' line in the server's log.
     fn summary(&self, name: &str) -> String {
-        let source = if self.several_mods {
-            "several mods".to_string()
+        let f = &self.folded;
+        let mut line = if self.several_mods {
+            log_line(name, "several mods", f.ran, f.failed, f.dropped)
         } else {
-            format!("mod {}", self.mod_id)
+            summary(name, f)
         };
-        let mut line = format!(
-            "{name} ran {} quiet command(s) from {source}: {} failed",
-            self.ran, self.failed
-        );
-        if self.dropped > 0 {
-            line += &format!(", {} dropped (more than {PENDING} waiting)", self.dropped);
-        }
         if self.batches > 1 {
             line += &format!(" ({} batches)", self.batches);
         }
         line
     }
+}
+
+/// The batch's line in the server's log.
+fn summary(name: &str, b: &QuietBatch) -> String {
+    log_line(name, &format!("mod {}", b.mod_id), b.ran, b.failed, b.dropped)
+}
+
+fn log_line(name: &str, source: &str, ran: usize, failed: usize, dropped: usize) -> String {
+    let mut line = format!("{name} ran {ran} quiet command(s) from {source}: {failed} failed");
+    if dropped > 0 {
+        line += &format!(", {dropped} dropped (more than {PENDING} waiting)");
+    }
+    line
 }
 
 #[cfg(test)]
