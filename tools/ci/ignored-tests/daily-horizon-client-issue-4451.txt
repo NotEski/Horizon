@@ -2190,6 +2190,7 @@ horizon-client game::perspective::preview_tests::player_render_transform_uses_va
 horizon-client game::piglin_admire_tests::piglin_admire_hit_keeps_baby_gold_and_cancels_adult_barter lib daily resources
 horizon-client game::piglin_admire_tests::piglin_admire_preserves_components_on_death_and_finish lib daily resources
 horizon-client game::piglins::tests::a_throw_swings_the_off_hand_once lib daily resources
+horizon-client game::piston_carry::tests::a_restored_carried_chest_lands_with_world_item_stacks lib daily resources
 horizon-client game::piston_carry::tests::a_save_mid_move_keeps_the_carried_block_entity_and_a_bad_key_is_left_out lib daily resources
 horizon-client game::piston_push::h255_mob_piston_ground_tests::a_stuck_arrow_whose_push_a_wall_stops_falls_when_nothing_holds_it lib daily resources
 horizon-client game::piston_push::h255_mob_piston_ground_tests::h255_added_blocked_request_updates_ground_before_tiny_return lib daily resources
