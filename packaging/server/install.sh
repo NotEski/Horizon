@@ -71,7 +71,7 @@ else
   if [ "$VERSION" = latest ]; then
     # Fall back to the newest tagged release only when there is no Nightly (404); a rate limit or an outage must
     # not quietly install an older build.
-    CODE=$(api_status tags/nightly)
+    CODE=$(api_status tags/nightly); CODE=${CODE:-000}
     if [ "$CODE" = 200 ]; then JSON=$(cat "$TMP/api.json")
     elif [ "$CODE" = 404 ]; then
       echo "Note: there is no Nightly, installing GitHub's latest release instead."

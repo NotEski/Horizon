@@ -46,8 +46,22 @@ public static class FakeEnvironment {
 }
 "@
 
-# The fakes: the API answers with the case's release, any download with the case's file of that name.
-function Invoke-RestMethod { param($Uri, $Headers) $global:HorizonTestRel.Release }
+# The fakes: the API answers with the case's release, any download with the case's file of that name. While
+# HorizonTestNightly is set, the Nightly lookup fails instead: with that HTTP status, or with no answer ("none").
+# install.ps1 reads only Exception.Response.StatusCode, so an exception carrying a Response object stands in for
+# Invoke-RestMethod's own.
+Add-Type -TypeDefinition 'public class FakeHttpError : System.Exception { public FakeHttpError(string m) : base(m) {} public object Response; }'
+$global:HorizonTestNightly = $null
+function Invoke-RestMethod {
+    param($Uri, $Headers)
+    if ($null -ne $global:HorizonTestNightly -and $Uri -like "*/releases/tags/nightly") {
+        if ($global:HorizonTestNightly -eq "none") { throw "Unable to connect to the remote server" }
+        $e = New-Object FakeHttpError "HTTP $($global:HorizonTestNightly)"
+        $e.Response = [pscustomobject]@{ StatusCode = $global:HorizonTestNightly }
+        throw $e
+    }
+    $global:HorizonTestRel.Release
+}
 function Invoke-WebRequest {
     param($Uri, $OutFile, [switch]$UseBasicParsing)
     $Source = Join-Path $global:HorizonTestRel.Files ($Uri -split "/")[-1]
@@ -206,7 +220,22 @@ try {
     $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "unsigned release refused by default" $false "has no signed checksums: not installed" $r
     $r = Invoke-Case $d $P @("-Version", "v1.2.3", "-AllowUnsigned"); Test-Case "unsigned release: installs with -AllowUnsigned, says so" $true "no signed checksums, so the signature was not checked" $r
 
-    # 10. OpenSSL found in Git for Windows, not on the PATH: git.exe in Git\cmd, OpenSSL in Git\usr\bin (or
+    # 10. No Nightly (404): GitHub's latest release is installed, still signature-checked, and the script says so.
+    $d = Join-Path $W "nonightly"; New-Release $d "v1.2.3"
+    $global:HorizonTestNightly = 404
+    $r = Invoke-Case $d $P; Test-Case "no Nightly (404): falls back to the latest release, says so" $true "no Nightly, installing GitHub's latest" $r
+    Test-That "the fallback release was not checked" ($r.Out.Contains("Release signature OK"))
+
+    # 11. The Nightly lookup fails for another reason (rate limit, outage, no answer): nothing older is installed.
+    foreach ($Code in 403, 503, "none") {
+        $d = Join-Path $W "outage$Code"; New-Release $d "v1.2.3"
+        $global:HorizonTestNightly = $Code
+        $r = Invoke-Case $d $P; Test-Case "Nightly lookup $($Code): refuses, no silent fallback" $false "not installing an older release" $r
+        Test-That "Nightly lookup $Code installed an older release" (-not (Test-Path (Join-Path $d "inst\current")))
+    }
+    $global:HorizonTestNightly = $null
+
+    # 12. OpenSSL found in Git for Windows, not on the PATH: git.exe in Git\cmd, OpenSSL in Git\usr\bin (or
     # Git\mingw64\bin). Only when this machine's OpenSSL is such a copy, which the fake Git folder links to.
     $Up = Split-Path $P
     if ((Split-Path $P -Leaf) -eq "bin" -and (Split-Path $Up -Leaf) -in "usr", "mingw64") {
@@ -220,6 +249,7 @@ try {
         Write-Output "skip OpenSSL from Git for Windows (this OpenSSL isn't Git's)"
     }
 } finally {
+    $global:HorizonTestNightly = $null
     $env:PATH = $SavedPath
     Remove-Item -Recurse -Force $W -ErrorAction SilentlyContinue
 }
