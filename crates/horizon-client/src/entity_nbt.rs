@@ -4123,7 +4123,7 @@ fn put_memories(map: &mut Compound, m: &Mob) {
 }
 fn read_villager(m: &mut Mob, tag: &Tag) {
     use crate::{merchant::Trader, mobs::render::VILLAGER_TYPES};
-    if let Some(data) = tag.get("VillagerData") {
+    if let Some(data @ Tag::Compound(_)) = tag.get("VillagerData") {
         let name = |key| text(data.get(key)).map(|s| s.trim_start_matches("minecraft:").to_owned());
         if let Some(t) = name("type").and_then(|t| VILLAGER_TYPES.iter().position(|v| *v == t)) {
             m.extra.variant = t as u8;
