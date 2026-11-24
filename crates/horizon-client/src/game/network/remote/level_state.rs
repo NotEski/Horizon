@@ -24,7 +24,7 @@ impl Game<'_> {
             Ok(table) => table.map(Arc::new),
             Err(error) => {
                 log::warn!("Horizon: refused enchantment registry: {error}");
-                return;
+                None
             }
         };
         // The server's biomes the game lacks (a world data pack's) join the

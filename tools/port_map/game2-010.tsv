@@ -50,7 +50,7 @@ EnchantmentHelper.modifyCrossbowChargingTime	port	crates/horizon-client/src/game
 EnchantmentHelper.getTridentSpinAttackStrength	port	crates/horizon-gameplay/src/trident.rs::spin_attack_strength	trident_spin_attack_strength from the equipped stack, with the holder random
 EnchantmentHelper.hasTag	port	crates/horizon-items/src/enchant.rs::Enchantments::in_tag	per enchantment id; callers loop over the stack
 EnchantmentHelper.has	port	crates/horizon-items/src/enchant.rs::Enchantments::has_component	any enchantment on the stack with the component
-EnchantmentHelper.pickHighestLevel	port	crates/horizon-client/src/game/items/crossbow.rs::Game::charging_sounds	gap: minor: Quick Charge sounds only; the trident sound is hard-coded in release_trident (riptide_N)
+EnchantmentHelper.pickHighestLevel	port	crates/horizon-items/src/enchant.rs::Enchantments::pick_highest_level	level-indexed sound selection from the stack enchantment component
 EnchantmentHelper.getHighestLevel	inline	crates/horizon-client/src/game/items/crossbow.rs::Game::charging_sounds	reads the quick_charge level directly
 EnchantmentHelper.filterCompatibleEnchantments	inline	crates/horizon-items/src/enchant.rs::Enchantments::select	exclusivity filter folded into the selection loop
 EnchantmentHelper.isEnchantmentCompatible	port	crates/horizon-items/src/enchant.rs::Enchantments::compatible	pair check; the /enchant command loops over the existing ones

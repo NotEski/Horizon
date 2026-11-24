@@ -258,7 +258,8 @@ impl Game<'_> {
             }
             return;
         }
-        // The server throws the trident.
+        // Vanilla throws only at exactly zero strength. Negative strength
+        // can wear the trident without throwing it or starting a spin.
         if server_client || strength != 0.0 {
             return;
         }

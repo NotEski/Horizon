@@ -514,7 +514,8 @@ impl Enchantments {
     }
 
     /// Overlay explicit registry definitions sent by the server. A payload
-    /// for a known ID can replace its vanilla effects.
+    /// for a known ID can replace its vanilla effects. Unreadable definitions
+    /// leave the local entry in place.
     pub fn with_synced_entries<'a>(
         &self,
         entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
@@ -532,6 +533,14 @@ impl Enchantments {
             if !replace && self.index.contains_key(id) {
                 continue;
             }
+            let e = match parse_entry(id, v, &self.tags, &self.lang) {
+                Ok(entry) => entry,
+                Err(error) if replace => {
+                    eprintln!("synced enchantment {id}: {error}; keeping the local definition");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let nodes = match resolve_damage_effects(
                 &v["effects"],
                 DAMAGE_EFFECT_IDS.get().map_or(&[], Vec::as_slice),
@@ -543,7 +552,6 @@ impl Enchantments {
                 }
             };
             let t = table.get_or_insert_with(|| self.clone());
-            let e = parse_entry(id, v, &t.tags, &t.lang)?;
             if let Some(nodes) = nodes {
                 t.custom_damage.insert(e.id.clone(), nodes);
             } else {
@@ -940,6 +948,7 @@ impl Enchantments {
 
     /// `EnchantmentHelper.pickHighestLevel`: choose the highest-level
     /// enchantment providing the component, then clamp the level to its list.
+    /// The lookup reads the stack's own enchantment component.
     pub fn pick_highest_level(&self, stack: &ItemStack, component: &str) -> Option<&Value> {
         let mut highest = None;
         for (id, level) in stack.enchantments() {
@@ -1315,26 +1324,42 @@ pub mod tests {
     }
 
     #[test]
-    fn synced_enchantment_effects_replace_the_local_definition() {
-        let id = "minecraft:riptide";
+    fn synced_enchantments_skip_an_invalid_entry_and_apply_valid_overrides() {
+        let retained = "minecraft:riptide";
+        let replaced = "minecraft:loyalty";
         let component = "minecraft:trident_spin_attack_strength";
-        let local = json!({"effects": {component: {"type": "minecraft:set", "value": 1.5}}});
-        let server = json!({"effects": {component: {"type": "minecraft:set", "value": 4.0}}});
+        let definition = |strength| {
+            json!({
+                "description": {"translate": "enchantment.minecraft.riptide"},
+                "supported_items": "#minecraft:enchantable/trident",
+                "weight": 2, "max_level": 3, "anvil_cost": 4,
+                "min_cost": {"base": 17, "per_level_above_first": 7},
+                "max_cost": {"base": 67, "per_level_above_first": 7},
+                "slots": ["hand"],
+                "effects": {component: {"type": "minecraft:set", "value": strength}}
+            })
+        };
+        let local = definition(1.5);
+        let server = definition(4.0);
+        let mut invalid = definition(9.0);
+        invalid["supported_items"] = json!({"unresolved_holder_set": true});
         let local_table = Enchantments::default()
-            .with_entries([(id, &local)])
+            .with_entries([(retained, &local), (replaced, &local)])
             .unwrap()
             .unwrap();
         let synced = local_table
-            .with_synced_entries([(id, &server)])
+            .with_synced_entries([(retained, &invalid), (replaced, &server)])
             .unwrap()
             .unwrap();
-        let mut stack = ItemStack::new("minecraft:trident", 1);
-        stack.data_mut().enchantments.push((id.into(), 1));
         let mut random = horizon_core::random::EntityRandom::own(LegacyRandom::new(17));
-        assert_eq!(
-            synced.modify_unfiltered_value(&stack, component, &mut random, 0.0),
-            4.0
-        );
+        for (id, strength) in [(retained, 1.5), (replaced, 4.0)] {
+            let mut stack = ItemStack::new("minecraft:trident", 1);
+            stack.data_mut().enchantments.push((id.into(), 1));
+            assert_eq!(
+                synced.modify_unfiltered_value(&stack, component, &mut random, 0.0),
+                strength
+            );
+        }
     }
 
     #[test]

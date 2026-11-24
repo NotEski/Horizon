@@ -156,7 +156,7 @@ def main():
     cases = work / 'groups.json'
     groups_to_run = [('trident spin from its item', spin_cases())] if args.spin_only else groups()
     cases.write_text(json.dumps(groups_to_run), encoding='utf-8')
-    run = [sys.argv[0], '--groups-file', str(cases), '--work-dir', str(work)]
+    run = [str(root / 'tools/test_command_exec_parity.py'), '--groups-file', str(cases), '--work-dir', str(work)]
     if args.binary:
         run.extend(['--binary', str(args.binary.resolve())])
     if args.prepare:
