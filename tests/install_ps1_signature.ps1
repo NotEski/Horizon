@@ -127,7 +127,8 @@ function Set-Installer([string]$Dir, [string]$Key) {
 }
 
 # Runs the case's install.ps1 with PATH set to Path; returns @{ Ok; Out }.
-function Invoke-Case([string]$Dir, [string]$Path, [string[]]$Arguments = @()) {
+# Arguments is a hashtable: an array splat binds by position, so "-AllowUnsigned" in one would never set the switch.
+function Invoke-Case([string]$Dir, [string]$Path, [hashtable]$Arguments = @{}) {
     $global:HorizonTestRel = [pscustomobject]@{ Release = $script:Releases[$Dir]; Files = Join-Path $Dir "files" }
     $env:PATH = $Path
     $Ok = $true
@@ -179,46 +180,46 @@ try {
 
     # 2. Good signature, a normal tag.
     $d = Join-Path $W "tag"; New-Release $d "v1.2.3"
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "good signature installs (release tag)" $true "Release signature OK" $r
+    $r = Invoke-Case $d $P @{ Version = "v1.2.3" }; Test-Case "good signature installs (release tag)" $true "Release signature OK" $r
 
     # 3. Tampered archive: GitHub's digest is made to agree with the swapped archive, only SHA256SUMS catches it.
     $d = Join-Path $W "arc"; New-Release $d "v1.2.3"
     Add-Content -LiteralPath (Join-Path $d "files\$Asset") -Value "x"; Set-Release $d "v1.2.3" $true
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "tampered archive refused" $false "doesn't match its SHA-256" $r
+    $r = Invoke-Case $d $P @{ Version = "v1.2.3" }; Test-Case "tampered archive refused" $false "doesn't match its SHA-256" $r
     Test-That "tampered archive was installed" (-not (Test-Path (Join-Path $d "inst\current")))
 
     # 4. Tampered SHA256SUMS (the archive's line swapped for the hash of the tampered archive).
     $d = Join-Path $W "sums"; New-Release $d "v1.2.3"
     Add-Content -LiteralPath (Join-Path $d "files\$Asset") -Value "x"
     Write-Ascii (Join-Path $d "files\SHA256SUMS") "$(Get-Sha (Join-Path $d "files\$Asset"))  $Asset`n"; Set-Release $d "v1.2.3" $true
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "tampered SHA256SUMS refused" $false "signature doesn't match" $r
+    $r = Invoke-Case $d $P @{ Version = "v1.2.3" }; Test-Case "tampered SHA256SUMS refused" $false "signature doesn't match" $r
 
     # 5. A signature made for another tag does not pass (a release's list replayed under another tag).
     $d = Join-Path $W "replay"; New-Release $d "v1.2.3"; Set-Release $d "v9.9.9" $true
-    $r = Invoke-Case $d $P @("-Version", "v9.9.9"); Test-Case "signature replayed under another tag refused" $false "signature doesn't match" $r
+    $r = Invoke-Case $d $P @{ Version = "v9.9.9" }; Test-Case "signature replayed under another tag refused" $false "signature doesn't match" $r
 
     # 6. Signed by a key that is not the release key.
     $d = Join-Path $W "wrong"; New-Release $d "v1.2.3"; Set-Installer $d $RealKey
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "wrong key refused" $false "signature doesn't match" $r
+    $r = Invoke-Case $d $P @{ Version = "v1.2.3" }; Test-Case "wrong key refused" $false "signature doesn't match" $r
 
     # 7. No OpenSSL: says so, keeps the SHA-256 check.
     $d = Join-Path $W "none"; New-Release $d "v1.2.3"
-    $r = Invoke-Case $d $Empty @("-Version", "v1.2.3"); Test-Case "no OpenSSL: installs, says it was not checked" $true "OpenSSL isn't installed" $r
+    $r = Invoke-Case $d $Empty @{ Version = "v1.2.3" }; Test-Case "no OpenSSL: installs, says it was not checked" $true "OpenSSL isn't installed" $r
     $d = Join-Path $W "none2"; New-Release $d "v1.2.3"; $script:Releases[$d].assets[0].digest = "sha256:0000"
-    $r = Invoke-Case $d $Empty @("-Version", "v1.2.3"); Test-Case "no OpenSSL: a wrong GitHub SHA-256 still refused" $false "doesn't match its SHA-256" $r
+    $r = Invoke-Case $d $Empty @{ Version = "v1.2.3" }; Test-Case "no OpenSSL: a wrong GitHub SHA-256 still refused" $false "doesn't match its SHA-256" $r
 
     # 8. Old OpenSSL and LibreSSL: says so, keeps the SHA-256 check.
     foreach ($v in "OpenSSL 1.1.1w  11 Sep 2023", "LibreSSL 3.3.6") {
         $d = Join-Path $W ("old-" + $v.Split(" ")[0]); New-Release $d "v1.2.3"
         $Bin = Join-Path $d "old-bin"; New-Item -ItemType Directory -Path $Bin | Out-Null
         Write-Ascii (Join-Path $Bin "openssl.cmd") "@echo $v`r`n"
-        $r = Invoke-Case $d $Bin @("-Version", "v1.2.3"); Test-Case "$($v.Split(' ')[0]): installs, says it can't check signatures" $true "can't check Ed25519" $r
+        $r = Invoke-Case $d $Bin @{ Version = "v1.2.3" }; Test-Case "$($v.Split(' ')[0]): installs, says it can't check signatures" $true "can't check Ed25519" $r
     }
 
     # 9. A release without SHA256SUMS while OpenSSL 3 is there: refused, and installed only with -AllowUnsigned.
     $d = Join-Path $W "legacy"; New-Release $d "v1.2.3"; Set-Release $d "v1.2.3" $false
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3"); Test-Case "unsigned release refused by default" $false "has no signed checksums: not installed" $r
-    $r = Invoke-Case $d $P @("-Version", "v1.2.3", "-AllowUnsigned"); Test-Case "unsigned release: installs with -AllowUnsigned, says so" $true "no signed checksums, so the signature was not checked" $r
+    $r = Invoke-Case $d $P @{ Version = "v1.2.3" }; Test-Case "unsigned release refused by default" $false "has no signed checksums: not installed" $r
+    $r = Invoke-Case $d $P @{ Version = "v1.2.3"; AllowUnsigned = $true }; Test-Case "unsigned release: installs with -AllowUnsigned, says so" $true "no signed checksums, so the signature was not checked" $r
 
     # 10. No Nightly (404): GitHub's latest release is installed, still signature-checked, and the script says so.
     $d = Join-Path $W "nonightly"; New-Release $d "v1.2.3"
@@ -243,7 +244,7 @@ try {
         $GitDir = Join-Path $d "Git"; New-Item -ItemType Directory -Path (Join-Path $GitDir "cmd") | Out-Null
         Write-Ascii (Join-Path $GitDir "cmd\git.exe") ""
         New-Item -ItemType Junction -Path (Join-Path $GitDir (Split-Path $Up -Leaf)) -Target $Up | Out-Null
-        $r = Invoke-Case $d (Join-Path $GitDir "cmd") @("-Version", "v1.2.3"); Test-Case "OpenSSL from Git for Windows checks the signature" $true "Release signature OK" $r
+        $r = Invoke-Case $d (Join-Path $GitDir "cmd") @{ Version = "v1.2.3" }; Test-Case "OpenSSL from Git for Windows checks the signature" $true "Release signature OK" $r
         (Get-Item (Join-Path $GitDir (Split-Path $Up -Leaf))).Delete()
     } else {
         Write-Output "skip OpenSSL from Git for Windows (this OpenSSL isn't Git's)"
