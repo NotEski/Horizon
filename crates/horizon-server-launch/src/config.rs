@@ -12,7 +12,7 @@ use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 pub const FILE: &str = "server.toml";
 
@@ -1243,44 +1243,68 @@ fn replace_with(path: &Path, text: &str, mut before_publish: impl FnMut()) -> st
     }
 }
 
-/// Puts the staged file `tmp` at `path` only if nothing is there yet: `Ok(false)` when something
-/// is, and `tmp` is left for the caller to remove. A hard link fails when its name exists, where a
-/// rename would replace it. A file system without hard links gets the file created at `path` only
-/// if it is absent (`create_new`) and `tmp`'s text copied into it, so nothing there is replaced.
-fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<bool> {
-    match std::fs::hard_link(tmp, path) {
+/// Publishes the complete staged file at `path` only if the name is free. If a file appeared
+/// there, returns `Ok(false)` and leaves `tmp` for the caller to remove.
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
+    let link_error = match std::fs::hard_link(tmp, path) {
         Ok(()) => {
             let _ = std::fs::remove_file(tmp);
-            Ok(true)
+            return Ok(true);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            let copied = std::fs::File::open(tmp)
-                .and_then(|mut src| std::io::copy(&mut src, &mut file))
-                .and_then(|_| file.sync_all());
-            drop(file);
-            match copied {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(tmp);
-                    Ok(true)
-                }
-                // Only the file this call created is removed.
-                Err(e) => {
-                    let _ = std::fs::remove_file(path);
-                    Err(e)
-                }
-            }
-        }
+        Err(e) => e,
+    };
+    if link_error.kind() == io::ErrorKind::AlreadyExists {
+        return Ok(false);
     }
+
+    // Some filesystems lack hard links. The fallback must still introduce the complete file in
+    // one step, since even a briefly empty server.toml can be read as defaults.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let published = {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    };
+    #[cfg(windows)]
+    let published = move_new(tmp, path);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let published: io::Result<()> = Err(link_error);
+
+    match published {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Moves between two names in the same directory, including on filesystems without hard links.
+#[cfg(windows)]
+fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    // Canonicalize the parent for the extended-length path prefix, even when the target is absent.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent)?;
+    let wide_path = |file: &Path| {
+        let name = file.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut wide: Vec<_> = parent.join(name).as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let from = wide_path(tmp)?;
+    let to = wide_path(path)?;
+    // SAFETY: both buffers are NUL-terminated and live for the call. Zero flags forbid
+    // replacement and cross-volume copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Sets one typed setting in `server.toml` (`whitelist on`), keeping the owner's comments.
@@ -1454,6 +1478,39 @@ mod tests {
         // No temporary file of either attempt stays.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_publication_never_exposes_the_destination() {
+        use rustix::fs::inotify;
+        use std::mem::MaybeUninit;
+
+        let dir =
+            std::env::temp_dir().join(format!("horizon-publish-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(
+            &watch,
+            &dir,
+            inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO,
+        )
+        .unwrap();
+
+        // A missing staged file forces both the hard link and the fallback to fail.
+        let path = dir.join(FILE);
+        let error = publish_new(&dir.join("missing.tmp"), &path).unwrap_err();
+        let mut buffer = [MaybeUninit::uninit(); 256];
+        let mut events = inotify::Reader::new(&watch, &mut buffer);
+        let event = events.next();
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        // A directory listing alone misses a file briefly created and then removed on error.
+        assert!(
+            matches!(event, Err(rustix::io::Errno::WOULDBLOCK)),
+            "{event:?}"
+        );
     }
 
     /// `server.toml` is checked as `config set` checks `backups.keep`: 0 would make the supervisor delete
