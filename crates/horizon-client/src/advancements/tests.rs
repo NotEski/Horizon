@@ -1008,7 +1008,8 @@ fn a_display_icon_keeps_its_components() {
 #[test]
 fn vanilla_refuses_advancements_its_codec_rejects() {
     let tick = serde_json::json!({"a": {"trigger": "minecraft:tick"}});
-    let shown = serde_json::json!({"icon": {"id": "minecraft:stone"}, "title": "t", "description": "d"});
+    let shown =
+        serde_json::json!({"icon": {"id": "minecraft:stone"}, "title": "t", "description": "d"});
     let mut backed = shown.clone();
     backed["background"] = "minecraft:gui/advancements/backgrounds/stone".into();
     let refused = [

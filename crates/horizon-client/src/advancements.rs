@@ -521,11 +521,15 @@ fn parse(id: &str, v: &Value) -> Option<Advancement> {
     let background = display.as_ref().is_some_and(|d| d.background.is_some());
     match (&parent, &display) {
         (None, Some(_)) if !background => {
-            log::warn!("Couldn't parse data file '{id}': Visible advancement roots must have background");
+            log::warn!(
+                "Couldn't parse data file '{id}': Visible advancement roots must have background"
+            );
             return None;
         }
         (Some(_), _) if background => {
-            log::warn!("Couldn't parse data file '{id}': Only advancement roots can have background");
+            log::warn!(
+                "Couldn't parse data file '{id}': Only advancement roots can have background"
+            );
             return None;
         }
         _ => {}
