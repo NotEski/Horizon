@@ -72,13 +72,24 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
         Engine, alphabet,
         engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
     };
-    const JAVA_DECODER: GeneralPurpose = GeneralPurpose::new(
+    const JAVA_DECODER_PADDED: GeneralPurpose = GeneralPurpose::new(
         &alphabet::STANDARD,
         GeneralPurposeConfig::new()
             .with_decode_allow_trailing_bits(true)
-            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+            .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
     );
-    JAVA_DECODER.decode(text).ok()
+    const JAVA_DECODER_NO_PAD: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+    );
+    let engine = if text.contains('=') {
+        &JAVA_DECODER_PADDED
+    } else {
+        &JAVA_DECODER_NO_PAD
+    };
+    engine.decode(text).ok()
 }
 
 // Limit owned string allocations as well as table entries: obsolete, rejected profile
@@ -2787,6 +2798,9 @@ mod download_bound_tests {
             Some(b"f".as_slice())
         );
         assert_eq!(super::base64_decode("Zv").as_deref(), Some(b"f".as_slice()));
+        // Java rejects incomplete padding whenever '=' is present.
+        assert_eq!(super::base64_decode("Zv="), None);
+        assert_eq!(super::base64_decode("Zg="), None);
 
         // A real textures JSON payload whose trailing bits are nonzero still unpacks the skin URL.
         let json =
