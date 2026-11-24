@@ -1285,17 +1285,26 @@ pub mod tests {
         use horizon_core::random::{EntityRandom, LevelRandom};
 
         let component = "minecraft:projectile_count";
-        let definition = json!({"effects":{component:[{
-            "requirements":{"type":"minecraft:random_chance","chance":1.0},
+        // Seed 42 draws about 0.728 and 0.055. Both requirements pass in this
+        // order, but the removal requirement would fail if checked first.
+        let add = json!({"effects":{component:[{
+            "requirements":{"condition":"minecraft:random_chance","chance":0.8},
+            "effect":{"type":"minecraft:add","value":2}
+        }]}});
+        let remove = json!({"effects":{component:[{
+            "requirements":{"condition":"minecraft:random_chance","chance":0.1},
             "effect":{"type":"minecraft:remove_binomial","chance":1.0}
         }]}});
-        let id = "test:volley";
         let enchantments = Enchantments::default()
-            .with_entries([(id, &definition)])
+            .with_entries([("test:add", &add), ("test:remove", &remove)])
             .unwrap()
             .unwrap();
         let mut stack = ItemStack::new("minecraft:crossbow", 1);
-        stack.data_mut().enchantments.push((id.into(), 1));
+        stack.data_mut().enchantments.extend([
+            ("test:add".into(), 1),
+            ("test:unresolved".into(), 1),
+            ("test:remove".into(), 1),
+        ]);
         let mut level = LevelRandom::for_level(LegacyRandom::new(42));
         let mut entity = EntityRandom::own(LegacyRandom::new(17));
         assert_eq!(
@@ -1310,9 +1319,11 @@ pub mod tests {
             0.0
         );
         let mut expected_level = LegacyRandom::new(42);
-        expected_level.next_float();
+        for _ in 0..2 {
+            expected_level.next_float();
+        }
         let mut expected_entity = LegacyRandom::new(17);
-        for _ in 0..3 {
+        for _ in 0..5 {
             expected_entity.next_float();
         }
         assert_eq!(level.state(), expected_level.state());
