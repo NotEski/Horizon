@@ -522,7 +522,7 @@ fn decode_component_depth(id: &str, t: &Tag, reg: &Registries, depth: usize) -> 
         // SuspiciousStewEffects / BannerPatternLayers / PotDecorations / ArmorTrim.
         "minecraft:suspicious_stew_effects" => suspicious_stew_component(t, reg),
         "minecraft:banner_patterns" => banner_patterns_component(t),
-        "minecraft:pot_decorations" => pot_decorations_component(t, reg),
+        "minecraft:pot_decorations" => pot_decorations_component(t, reg, depth + 1),
         "minecraft:trim" => trim_component(t, reg),
         // Sound / Jukebox / Instrument / Map color / Interact animation / Repairable / Villager.
         "minecraft:break_sound" => sound_event_value(t),
@@ -1451,18 +1451,54 @@ fn banner_patterns_component(t: &Tag) -> Result<(), String> {
     Ok(())
 }
 
-fn pot_decorations_component(t: &Tag, reg: &Registries) -> Result<(), String> {
-    let items = list_elements(t, "Not a string")?;
-    if items.len() > 4 {
-        return Err(format!(
-            "List is too long: {}, expected range [0-4]",
-            items.len()
-        ));
-    }
-    for item in items {
-        registry_id(item, "minecraft:item", reg)?;
+fn pot_decorations_component(t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    for side in ["back", "left", "right", "front"] {
+        if let Some(item) = c.get(&side.into()) {
+            item_template_component(item, reg, depth)?;
+        }
     }
     Ok(())
+}
+
+fn trim_material_holder(t: &Tag, reg: &Registries) -> Result<(), String> {
+    match t {
+        Tag::String(_) => registry_id(t, "minecraft:trim_material", reg),
+        Tag::Compound(c) => {
+            let palette = c
+                .get(&"palette_id".into())
+                .ok_or_else(|| format!("No key palette_id in {}", snbt(t)))?;
+            identifier_value(palette)?;
+            let desc = c
+                .get(&"description".into())
+                .ok_or_else(|| format!("No key description in {}", snbt(t)))?;
+            super::component::decode(desc)
+        }
+        _ => Err(either("Not a string".into(), not_map(t))),
+    }
+}
+
+fn trim_pattern_holder(t: &Tag, reg: &Registries) -> Result<(), String> {
+    match t {
+        Tag::String(_) => registry_id(t, "minecraft:trim_pattern", reg),
+        Tag::Compound(c) => {
+            let asset = c
+                .get(&"asset_id".into())
+                .ok_or_else(|| format!("No key asset_id in {}", snbt(t)))?;
+            identifier_value(asset)?;
+            let desc = c
+                .get(&"description".into())
+                .ok_or_else(|| format!("No key description in {}", snbt(t)))?;
+            super::component::decode(desc)?;
+            if let Some(decal) = c.get(&"decal".into()) {
+                bool_value(decal)?;
+            }
+            Ok(())
+        }
+        _ => Err(either("Not a string".into(), not_map(t))),
+    }
 }
 
 fn trim_component(t: &Tag, reg: &Registries) -> Result<(), String> {
@@ -1472,11 +1508,11 @@ fn trim_component(t: &Tag, reg: &Registries) -> Result<(), String> {
     let material = c
         .get(&"material".into())
         .ok_or_else(|| format!("No key material in {}", snbt(t)))?;
-    registry_id(material, "minecraft:trim_material", reg)?;
+    trim_material_holder(material, reg)?;
     let pattern = c
         .get(&"pattern".into())
         .ok_or_else(|| format!("No key pattern in {}", snbt(t)))?;
-    registry_id(pattern, "minecraft:trim_pattern", reg)
+    trim_pattern_holder(pattern, reg)
 }
 
 fn instrument_component(t: &Tag, reg: &Registries) -> Result<(), String> {

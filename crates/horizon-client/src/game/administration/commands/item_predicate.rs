@@ -1133,21 +1133,8 @@ fn exact_component_equals(
         "minecraft:banner_patterns" => {
             matches!((norm_banner_patterns(have), norm_banner_patterns(want)), (Some(a), Some(b)) if a == b)
         }
-        "minecraft:pot_decorations" => {
-            matches!((norm_pot_decorations(have), norm_pot_decorations(want)), (Some(a), Some(b)) if a == b)
-        }
-        "minecraft:trim" => {
-            let norm = |tag: &Tag| -> Option<(String, String)> {
-                let Tag::Compound(c) = tag else {
-                    return None;
-                };
-                Some((
-                    canonical_id(&c.get(&"material".into()).and_then(tag_str)?),
-                    canonical_id(&c.get(&"pattern".into()).and_then(tag_str)?),
-                ))
-            };
-            matches!((norm(have), norm(want)), (Some(a), Some(b)) if a == b)
-        }
+        "minecraft:pot_decorations" => pot_decorations_equal(env, have, want, depth + 1),
+        "minecraft:trim" => trim_equal(have, want),
         "minecraft:break_sound" => sound_event_equal(have, want),
         "minecraft:jukebox_playable" => {
             matches!((tag_str(have), tag_str(want)), (Some(a), Some(b)) if canonical_id(&a) == canonical_id(&b))
@@ -1477,10 +1464,9 @@ fn norm_text_contents(c: &Compound, depth: usize) -> Option<NormContents> {
                 ("block", tag_str(v)?)
             } else if let Some(v) = c.get(&"entity".into()) {
                 ("entity", tag_str(v)?)
-            } else if let Some(v) = c.get(&"storage".into()) {
-                ("storage", canonical_id(&tag_str(v)?))
             } else {
-                return None;
+                let v = c.get(&"storage".into())?;
+                ("storage", canonical_id(&tag_str(v)?))
             };
             Some(NormContents::Nbt {
                 path,
@@ -1721,7 +1707,7 @@ struct NormExplosion {
 fn int_list(tag: &Tag) -> Option<Vec<i32>> {
     Some(match tag {
         Tag::IntArray(v) => v.clone(),
-        Tag::ByteArray(v) => v.iter().map(|&b| i32::from(b)).collect(),
+        Tag::ByteArray(v) => v.iter().map(|&b| i32::from(b as i8)).collect(),
         Tag::LongArray(v) => v.iter().map(|&l| l as i32).collect(),
         Tag::List(items) => items
             .iter()
@@ -2446,35 +2432,79 @@ fn norm_banner_patterns(tag: &Tag) -> Option<Vec<(Tag, String)>> {
         .collect()
 }
 
-fn norm_pot_decorations(tag: &Tag) -> Option<[String; 4]> {
-    let brick = || "minecraft:brick".to_owned();
+#[derive(PartialEq, Eq)]
+enum NormTrimMaterial {
+    Named(String),
+    Direct {
+        palette_id: String,
+        description: NormComponent,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum NormTrimPattern {
+    Named(String),
+    Direct {
+        asset_id: String,
+        description: NormComponent,
+        decal: bool,
+    },
+}
+
+fn norm_trim_material(tag: &Tag) -> Option<NormTrimMaterial> {
     match tag {
-        Tag::List(items) => {
-            if items.len() > 4 {
-                return None;
-            }
-            let mut out = [brick(), brick(), brick(), brick()];
-            for (slot, item) in out.iter_mut().zip(items) {
-                *slot = canonical_id(&tag_str(item)?);
-            }
-            Some(out)
-        }
+        Tag::String(s) => Some(NormTrimMaterial::Named(canonical_id(&s.to_string_lossy()))),
+        Tag::Compound(c) => Some(NormTrimMaterial::Direct {
+            palette_id: canonical_id(&tag_str(c.get(&"palette_id".into())?)?),
+            description: norm_text_component(c.get(&"description".into())?, 0)?,
+        }),
+        _ => None,
+    }
+}
+
+fn norm_trim_pattern(tag: &Tag) -> Option<NormTrimPattern> {
+    match tag {
+        Tag::String(s) => Some(NormTrimPattern::Named(canonical_id(&s.to_string_lossy()))),
         Tag::Compound(c) => {
-            let mut out = [brick(), brick(), brick(), brick()];
-            for (slot, key) in out.iter_mut().zip(["back", "left", "right", "front"]) {
-                if let Some(v) = c.get(&JavaString::from(key)) {
-                    let id = match v {
-                        Tag::String(s) => s.to_string_lossy(),
-                        Tag::Compound(m) => tag_str(m.get(&"id".into())?)?,
-                        _ => return None,
-                    };
-                    *slot = canonical_id(&id);
-                }
-            }
-            Some(out)
+            let decal = match c.get(&"decal".into()) {
+                Some(v) => component_bool(v)?,
+                None => false,
+            };
+            Some(NormTrimPattern::Direct {
+                asset_id: canonical_id(&tag_str(c.get(&"asset_id".into())?)?),
+                description: norm_text_component(c.get(&"description".into())?, 0)?,
+                decal,
+            })
         }
         _ => None,
     }
+}
+
+fn trim_equal(a: &Tag, b: &Tag) -> bool {
+    let norm = |tag: &Tag| -> Option<(NormTrimMaterial, NormTrimPattern)> {
+        let Tag::Compound(c) = tag else {
+            return None;
+        };
+        Some((
+            norm_trim_material(c.get(&"material".into())?)?,
+            norm_trim_pattern(c.get(&"pattern".into())?)?,
+        ))
+    };
+    matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+}
+
+fn pot_decorations_equal(env: &PredicateEnv<'_>, a: &Tag, b: &Tag, depth: usize) -> bool {
+    let (Tag::Compound(ca), Tag::Compound(cb)) = (a, b) else {
+        return false;
+    };
+    ["back", "left", "right", "front"].iter().all(|side| {
+        let key = JavaString::from(*side);
+        match (ca.get(&key), cb.get(&key)) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => item_template_equal(env, sa, sb, depth + 1),
+            _ => false,
+        }
+    })
 }
 
 fn norm_holder_set(tag: &Tag) -> Option<Vec<String>> {
@@ -3133,7 +3163,7 @@ mod tests {
         );
         assert!(stack_matches_in(
             &env,
-            &pred(r#"[minecraft:written_book_content~{pages:{contains:["Page 1",{text:"Hi",color:"#ff5555",bold:1b,extra:["!"]}]}}]"#),
+            &pred(r##"[minecraft:written_book_content~{pages:{contains:["Page 1",{text:"Hi",color:"#ff5555",bold:1b,extra:["!"]}]}}]"##),
             &book_list_page
         ));
         assert!(stack_matches_in(
@@ -3157,6 +3187,63 @@ mod tests {
             &env,
             &pred(r#"[minecraft:custom_name="Page 1",minecraft:item_name={text:"Blade"},minecraft:lore=["Line 1",{text:"A",italic:0b,extra:["B"]}]]"#),
             &named
+        ));
+
+        // Inline armor trim holders (vanilla 26.3) match identically across decoded forms.
+        let inline_trim = stack_with(
+            "minecraft:diamond_sword",
+            1,
+            Some(
+                r#"{"minecraft:trim":{material:{palette_id:"minecraft:gold",description:"Inline material"},pattern:{asset_id:"minecraft:coast",description:"Inline pattern",decal:0b}}}"#,
+            ),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:trim={material:{palette_id:"gold",description:["Inline material"]},pattern:{asset_id:"coast",description:{text:"Inline pattern"}}}]"#
+            ),
+            &inline_trim
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:trim={material:{palette_id:"gold",description:"Inline material"},pattern:{asset_id:"coast",description:"Inline pattern",decal:true}}]"#
+            ),
+            &inline_trim
+        ));
+
+        // 26.3 compound pot_decorations with ItemStackTemplate sides.
+        let pot = stack_with(
+            "minecraft:stone",
+            1,
+            Some(r#"{"minecraft:pot_decorations":{back:{id:"minecraft:brick"}}}"#),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:pot_decorations={back:{id:"brick",count:1}}]"#),
+            &pot
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred("[minecraft:pot_decorations={}]"),
+            &pot
+        ));
+
+        // Firework explosion color byte/long arrays survive stack decode and match `=`.
+        let byte_array_star = stack_with(
+            "minecraft:firework_star",
+            1,
+            Some(r#"{"minecraft:firework_explosion":{shape:"star",colors:[B;1b,-1b],fade_colors:[L;2L]}}"#),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:firework_explosion={shape:"star",colors:[B;1b,-1b],fade_colors:[L;2L]}]"#),
+            &byte_array_star
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:firework_explosion={shape:"star",colors:[1,-1],fade_colors:[2]}]"#),
+            &byte_array_star
         ));
     }
 }

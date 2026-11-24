@@ -1324,6 +1324,8 @@ fn explosion_tag(e: &crate::firework::FireworkExplosion) -> Tag {
 fn explosion_from(e: &Tag) -> crate::firework::FireworkExplosion {
     let ints = |t: Option<&Tag>| match t {
         Some(Tag::IntArray(v)) => v.iter().map(|c| *c as u32).collect(),
+        Some(Tag::ByteArray(v)) => v.iter().map(|&c| i32::from(c as i8) as u32).collect(),
+        Some(Tag::LongArray(v)) => v.iter().map(|&c| c as i32 as u32).collect(),
         Some(Tag::List(v)) => v.iter().filter_map(int).map(|c| c as u32).collect(),
         _ => Vec::new(),
     };

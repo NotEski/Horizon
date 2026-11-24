@@ -972,6 +972,8 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         "minecraft:container",
         "minecraft:bundle_contents",
         "minecraft:bees",
+        "minecraft:trim",
+        "minecraft:pot_decorations",
     ];
     reg.persistent_components = comps.iter().map(|s| (*s).to_owned()).collect();
     reg.by_registry.insert(
@@ -1063,6 +1065,11 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         "*[minecraft:tool={rules:[],unknown:1}]",
         r#"*[minecraft:written_book_content={title:"T",author:"A",pages:[["Page 1"]],unknown:1}]"#,
         r#"*[minecraft:lore=[["Line 1"],"Line 2"]]"#,
+        // Inline armor trim holders (vanilla 26.3) and 26.3 compound pot_decorations.
+        r#"*[minecraft:trim={material:{palette_id:"minecraft:gold",description:"Inline material"},pattern:{asset_id:"minecraft:coast",description:"Inline pattern",decal:0b}}]"#,
+        r#"*[minecraft:trim={material:"minecraft:iron",pattern:{asset_id:"minecraft:coast",description:["Coast"]}}]"#,
+        r#"*[minecraft:pot_decorations={back:{id:"minecraft:stone"},front:{id:"minecraft:stone",count:1},unknown:1}]"#,
+        r#"*[minecraft:firework_explosion={shape:"star",colors:[B;1b,-1b],fade_colors:[L;2L]}]"#,
     ] {
         let mut reader = Reader::new(valid);
         assert!(
@@ -1117,6 +1124,10 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         "*[minecraft:repairable={items:1}]",
         r#"*[minecraft:container=[{slot:300,item:{id:"minecraft:stone"}}]]"#,
         r#"*[minecraft:bees=[{entity_data:1,ticks_in_hive:0,min_ticks_in_hive:0}]]"#,
+        r#"*[minecraft:trim={material:{description:"missing palette"},pattern:"minecraft:coast"}]"#,
+        r#"*[minecraft:trim={material:"minecraft:iron",pattern:{asset_id:"minecraft:coast",description:"P",decal:"bad"}}]"#,
+        r#"*[minecraft:pot_decorations=["minecraft:stone"]]"#,
+        "*[minecraft:pot_decorations={back:1}]",
     ] {
         let err = parse_predicate(&mut Reader::new(invalid), &reg).expect_err(invalid);
         assert!(
