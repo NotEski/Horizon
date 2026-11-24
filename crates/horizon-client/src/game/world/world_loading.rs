@@ -1045,7 +1045,9 @@ pub(super) fn make_streaming(
         shape,
     );
     save.enable_trusted_fluid_load();
-    if let Some(registry) =
+    if let Some(tables) = same_world.and_then(|open| open.tables.get()) {
+        let _ = save.tables.set(Arc::clone(tables));
+    } else if let Some(registry) =
         super::chat::command_export(&options.resources, options.dedicated.is_none())
     {
         let pack_items = res.core.item_data.defaults().entries().keys().cloned();

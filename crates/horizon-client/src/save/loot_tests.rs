@@ -579,3 +579,72 @@ fn stored_container_slots_resolve_item_ids_on_chunk_load() {
     );
     assert_eq!(queried.get("components"), Some(&expected));
 }
+
+#[test]
+fn stored_lock_resolves_item_tags_and_decodes_subpredicates_on_command_and_reload() {
+    let (registry, biomes) = fixture();
+    let pos = (1, 64, 2);
+    let chest = registry.default_state("minecraft:chest").unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(pos.0, pos.1, pos.2, chest.0);
+    let mut saved = encode(&chunk, &registry, &biomes);
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let item_registry = Arc::new(horizon_client_core::registries::Registries::from_export(
+        &serde_json::json!({
+            "persistent_components": ["minecraft:lock"],
+            "by_registry": {
+                "minecraft:item": {"tags": ["minecraft:logs"]},
+                "minecraft:data_component_type": {"ids": ["minecraft:lock", "minecraft:rarity"]}
+            }
+        }),
+    ));
+    let tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[]))
+        .with_component_registry(Arc::clone(&item_registry), []);
+    tables.install_component_item_tags(item_registry.tags("minecraft:item"));
+
+    // Expected values from ItemPredicate and DataComponentPredicate in vanilla 26.3.
+    for (lock, expected) in [
+        (
+            r##"{items:"#minecraft:no_such_item_tag",count:1.9f,predicates:{custom_data:7,damage:{durability:1,unrecognized:3},unknown:{x:1}}}"##,
+            r#"{"minecraft:lock":{count:1,predicates:{"minecraft:damage":{durability:1}}}}"#,
+        ),
+        (
+            r##"{items:"#logs",predicates:{custom_data:{key:1b},rarity:{}}}"##,
+            r##"{"minecraft:lock":{items:"#minecraft:logs",predicates:{"minecraft:custom_data":"{key:1b}","minecraft:rarity":{}}}}"##,
+        ),
+        (
+            r#"{predicates:{enchantments:[7,{}],stored_enchantments:[I;2],container:{bad:1},potion_contents:7,"villager/variant":"plains"}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:container":{},"minecraft:enchantments":[{}],"minecraft:stored_enchantments":[],"minecraft:villager/variant":"minecraft:plains"}}}"#,
+        ),
+    ] {
+        let raw = read(&format!(
+            r#"{{id:"minecraft:chest",x:1,y:64,z:2,components:{{lock:{lock}}}}}"#
+        ));
+        let expected = read(expected);
+
+        let mut command = raw.clone();
+        normalize_block_entity_components(&mut command, &item_registry);
+        assert_eq!(command.get("components"), Some(&expected));
+
+        let Tag::Compound(fields) = &mut saved.tag else {
+            panic!("saved chunk must be a compound");
+        };
+        fields.insert("block_entities".into(), Tag::List(vec![raw]));
+        let loaded = decode_with(
+            &saved,
+            &registry,
+            &biomes,
+            Some(&tables),
+            ColumnLayout::VANILLA,
+        )
+        .expect("load chunk");
+        let [(loaded_pos, entity)] = loaded.block_entities.as_slice() else {
+            panic!("expected one loaded chest");
+        };
+        assert_eq!(*loaded_pos, pos);
+        let source = &loaded.saved.as_ref().unwrap().block_entity_sources[0].1;
+        let queried =
+            full_block_entity_data(pos, entity, "minecraft:chest", Some(source), None, None);
+        assert_eq!(queried.get("components"), Some(&expected));
+    }
+}

@@ -516,6 +516,8 @@ pub struct SaveTables {
     poi: Vec<Option<(&'static str, i32)>>,
     component_registry: Option<Arc<horizon_client_core::registries::Registries>>,
     component_items: HashSet<String>,
+    // The world publishes its bound tags once its active packs are loaded.
+    component_item_tags: std::sync::RwLock<Option<Arc<HashSet<String>>>>,
 }
 impl SaveTables {
     pub fn new(assets: &crate::assets::Assets) -> Self {
@@ -544,6 +546,7 @@ impl SaveTables {
             block_entity: Vec::new(),
             component_registry: None,
             component_items: HashSet::new(),
+            component_item_tags: Default::default(),
             heightmaps: assets.properties.clone(),
             air: registry.default_state("minecraft:air").map_or(0, |s| s.0),
             poi: (0..registry.len())
@@ -565,6 +568,7 @@ impl SaveTables {
             block_entity: Vec::new(),
             component_registry: None,
             component_items: HashSet::new(),
+            component_item_tags: Default::default(),
             heightmaps,
             air: 0,
             poi: Vec::new(),
@@ -583,6 +587,14 @@ impl SaveTables {
             .collect();
         self.component_registry = Some(registry);
         self
+    }
+    /// Publish the live tag table for chunk reads in this world.
+    pub fn install_component_item_tags(&self, tags: &[String]) {
+        *self
+            .component_item_tags
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(tags.iter().cloned().collect()));
     }
     /// Which states carry a block entity (`BlockFacts`), to drop entries for
     /// unknown block entities whose block is gone.
@@ -721,10 +733,14 @@ pub fn normalize_block_entity_components(
     } else {
         &registry.items
     };
+    let tags = registry.tags("minecraft:item");
     normalize_block_entity_component_map(
         tag,
-        &registry.persistent_components,
-        &|id| items.is_empty() || items.iter().any(|item| item == id),
+        Some(registry),
+        &|id| match id.strip_prefix('#') {
+            Some(tag) => tags.iter().any(|id| id == tag),
+            None => items.is_empty() || items.iter().any(|item| item == id),
+        },
         |id, value| {
             if !id.starts_with("minecraft:") {
                 return true;
@@ -742,15 +758,22 @@ pub fn normalize_block_entity_components(
 
 fn normalize_block_entity_component_map(
     tag: &mut Tag,
-    persistent: &[String],
-    known_item: &dyn Fn(&str) -> bool,
+    registry: Option<&horizon_client_core::registries::Registries>,
+    known_item_or_tag: &dyn Fn(&str) -> bool,
     mut decode_value: impl FnMut(&str, &mut Tag) -> bool,
 ) {
     let Tag::Compound(tag) = tag else { return };
     let Some(input) = tag.get_mut(&"components".into()) else {
         return;
     };
-    let mut components = crate::block_entity_nbt::stored_components(Some(input), known_item);
+    let persistent = registry.map_or(&[][..], |registry| {
+        registry.persistent_components.as_slice()
+    });
+    let component_types = registry.map_or(&[][..], |registry| {
+        registry.ids("minecraft:data_component_type")
+    });
+    let mut components =
+        crate::block_entity_nbt::stored_components(Some(input), known_item_or_tag, component_types);
     components.retain(|key, value| {
         let id = key.to_string_lossy();
         (persistent.is_empty()
@@ -1753,22 +1776,28 @@ fn decode_column(
         ..ChunkExtras::default()
     };
     if let Some(Tag::List(entities)) = tag.get("block_entities") {
-        let persistent = tables
-            .and_then(|tables| tables.component_registry.as_deref())
-            .map_or(&[][..], |registry| &registry.persistent_components);
-        let known_item = |id: &str| {
-            tables.is_none_or(|tables| {
+        let components = tables.and_then(|tables| tables.component_registry.as_deref());
+        let item_tags = tables.and_then(|tables| {
+            tables
+                .component_item_tags
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+        let known_item_or_tag = |id: &str| match id.strip_prefix('#') {
+            Some(tag) => item_tags.as_ref().is_none_or(|tags| tags.contains(tag)),
+            None => tables.is_none_or(|tables| {
                 tables.component_items.is_empty() || tables.component_items.contains(id)
-            })
+            }),
         };
         for mut entry in entities.iter().cloned() {
             if crate::block_entity_nbt::id(&entry).is_some_and(|id| id.starts_with("minecraft:")) {
-                // Check stable registry ids here. Other codecs can require
-                // dynamic world data, which the region reader does not have.
+                // Check registry ids here. Other codecs can require
+                // dynamic world data beyond the chunk reader's tables.
                 normalize_block_entity_component_map(
                     &mut entry,
-                    persistent,
-                    &known_item,
+                    components,
+                    &known_item_or_tag,
                     |_, _| true,
                 );
             }
