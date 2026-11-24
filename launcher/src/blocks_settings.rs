@@ -353,11 +353,8 @@ impl Launcher {
                 .children(horizon_launcher::rust_toolchain::installed().is_none().then(|| trf("Horizon will first download a compiler ({size}) to build them.", &[("size", &size)])))
                 .children(bytes.is_some().then(|| {
                     div().flex().flex_col().gap(px(4.))
-                        .child(trf(
-                            "Build data: {path}",
-                            &[("path", &backend::build_dir().display().to_string())],
-                        ))
-                        .child(tr("To move these files, see Settings > Data folder."))
+                        .child(crate::location_page::data_path(tr("Build data"), &backend::build_dir()))
+                        .children(crate::location_page::move_hint())
                 }))
                 .child(tr("You can take this permission back in Settings > Storage."))
                 .children(self.consent_error.clone().map(|error| div().text_color(t.danger).child(error)))
