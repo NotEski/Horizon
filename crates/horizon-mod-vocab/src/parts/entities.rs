@@ -197,12 +197,14 @@ impl dyn Registrar + '_ {
     /// Request that `entity_tick_pre` and `entity_tick_post` fire right around each ticking
     /// entity of type `entity` (for example `"minecraft:zombie"` or `"minecraft:item"`),
     /// matching NeoForge's `EntityTickEvent.Pre`/`.Post` ordering instead of the family-wide
-    /// batch order.
+    /// batch order. Applies to entity families that deliver `entity_tick_pre`/`entity_tick_post`
+    /// (projectiles do not currently fire these hooks).
     pub fn entity_tick_each(&mut self, entity: &str) {
         self.request_entity_tick_each(entity);
     }
     /// Request that `entity_tick_pre` and `entity_tick_post` fire right around every ticking
-    /// entity's own tick across all entity families.
+    /// entity's own tick across all entity families that deliver `entity_tick_pre`/`entity_tick_post`
+    /// (projectiles do not currently fire these hooks).
     pub fn entity_tick_each_entity(&mut self) {
         self.request_entity_tick_each_entity();
     }

@@ -308,4 +308,87 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn entity_tick_each_fires_post_when_burning_item_dies_on_early_exit() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use crate::game::api_values::install_parts;
+        use horizon_client::chunk::Chunk;
+        use horizon_client::entities::ItemEntity;
+        use horizon_client::items::ItemStack;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{
+            EntityTickListenedEvent, EntityTickPostEvent, EntityTickPreEvent, Flow, Hooks,
+            ModEntry, Mods, Registrar, RegistrationContext, ServerHost,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct ItemOrderMod {
+            log: Arc<Mutex<Vec<(u32, &'static str)>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for ItemOrderMod {
+            fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+                r.entity_tick_each("minecraft:item");
+            }
+            fn entity_tick_listened(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickListenedEvent,
+            ) {
+                event.listened = true;
+            }
+            fn entity_tick_pre(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickPreEvent<'_>,
+            ) -> Flow {
+                self.log.lock().unwrap().push((event.entity, "pre"));
+                Flow::Continue
+            }
+            fn entity_tick_post(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickPostEvent<'_>,
+            ) {
+                self.log.lock().unwrap().push((event.entity, "post"));
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mods: Mods = vec![ModEntry::new(
+            "item_burn_post_test",
+            Box::new(ItemOrderMod { log: log.clone() }),
+        )]
+        .into();
+        mod_api::testing::with_parts_scope(|| {
+            mod_platform::testing::with_mods(mods.clone(), || {
+                let mut game = crate::game::native_machines::tests::server_game();
+                install_parts(&mods).unwrap();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let mut item = ItemEntity::new(
+                    301,
+                    ItemStack::new("minecraft:stick", 1),
+                    Vec3::new(2.0, 64.0, 2.0),
+                    Vec3::ZERO,
+                    0.0,
+                );
+                item.health = 1;
+                item.fire_ticks = 20;
+                game.dropped.push(item);
+
+                game.tick_items();
+
+                assert!(
+                    game.dropped.iter().all(|it| it.id != 301),
+                    "burning item should be destroyed"
+                );
+                assert_eq!(*log.lock().unwrap(), vec![(301, "pre"), (301, "post")]);
+            });
+        });
+    }
 }

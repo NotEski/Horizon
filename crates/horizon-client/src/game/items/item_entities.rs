@@ -148,6 +148,18 @@ impl Game<'_> {
                 continue;
             }
             let tick_item_id = items[i].id;
+            macro_rules! finish_each_item {
+                () => {
+                    if each_item {
+                        self.put_back_dropped(items);
+                        self.native_entity_tick_post(self.dim.id(), tick_item_id, "minecraft:item");
+                        items = self.dropped.lift();
+                        if items.len() > removed.len() {
+                            removed.resize(items.len(), false);
+                        }
+                    }
+                };
+            }
             if each_item {
                 self.put_back_dropped(items);
                 let mut canceled = false;
@@ -238,11 +250,13 @@ impl Game<'_> {
                 removed[i] = true;
                 cells.remove(i, item.previous);
                 destroyed.extend(burning.spilled.into_iter().map(|s| (s, start)));
+                finish_each_item!();
                 continue;
             }
             if discarded {
                 removed[i] = true;
                 cells.remove(i, item.previous);
+                finish_each_item!();
                 continue;
             }
             if merging && !no_physics {
@@ -282,6 +296,7 @@ impl Game<'_> {
                 if !live {
                     removed[i] = true;
                     cells.remove(i, to);
+                    finish_each_item!();
                     continue;
                 }
             }
@@ -312,6 +327,7 @@ impl Game<'_> {
                     removed[i] = true;
                     cells.remove(i, at);
                     destroyed.extend(environment.spilled.into_iter().map(|s| (s, at)));
+                    finish_each_item!();
                     continue;
                 }
             }
@@ -357,27 +373,13 @@ impl Game<'_> {
             if !alive || removed[i] {
                 removed[i] = true;
                 cells.remove(i, item.position);
-                if each_item {
-                    self.put_back_dropped(items);
-                    self.native_entity_tick_post(self.dim.id(), tick_item_id, "minecraft:item");
-                    items = self.dropped.lift();
-                    if items.len() > removed.len() {
-                        removed.resize(items.len(), false);
-                    }
-                }
+                finish_each_item!();
                 continue;
             }
             if merging && let Some(original) = original {
                 original_moves.insert(item.id, original);
             }
-            if each_item {
-                self.put_back_dropped(items);
-                self.native_entity_tick_post(self.dim.id(), tick_item_id, "minecraft:item");
-                items = self.dropped.lift();
-                if items.len() > removed.len() {
-                    removed.resize(items.len(), false);
-                }
-            }
+            finish_each_item!();
         }
         for pos in bubble_tops {
             self.bubble_column_particles(pos);
