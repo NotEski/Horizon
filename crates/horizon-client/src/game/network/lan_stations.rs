@@ -32,6 +32,22 @@ pub(super) struct GuestStation {
     last_sound: u64,
 }
 
+#[cfg(test)]
+impl GuestStation {
+    /// A loom's menu open in `window`, for tests that only ask which windows are open.
+    pub(super) fn open_for_test(window: i32) -> Self {
+        Self {
+            window,
+            state: 0,
+            kind: StationKind::Loom,
+            pos: [0, 64, 0],
+            menu: Box::new(Menu::new(Kind::Loom)),
+            sent_data: Vec::new(),
+            last_sound: 0,
+        }
+    }
+}
+
 /// A guest's open lectern: `LecternMenu` over the block entity, made on the
 /// menu engine for each click (`Game::lectern_menu`).
 pub(super) struct GuestLectern {
@@ -40,6 +56,19 @@ pub(super) struct GuestLectern {
     pub(super) key: (i32, i32, i32),
     /// The book and page the client was last sent (`broadcastChanges`).
     sent: Option<(Option<ItemStack>, i32)>,
+}
+
+#[cfg(test)]
+impl GuestLectern {
+    /// A lectern open in `window`, for tests that only ask which windows are open.
+    pub(super) fn open_for_test(window: i32) -> Self {
+        Self {
+            window,
+            state: 0,
+            key: (0, 64, 0),
+            sent: None,
+        }
+    }
 }
 
 /// The `MenuType`, the engine's menu and the input slots

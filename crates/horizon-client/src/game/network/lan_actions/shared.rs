@@ -1060,13 +1060,19 @@ mod tests {
 
     /// A viewer transfer (`horizon:recipe_transfer`) asks `stillValid` first,
     /// as the menu packets do: the table's block is gone, so the table closes
-    /// and the transfer moves nothing out of the inventory.
+    /// and the transfer moves nothing out of the inventory. The client is told
+    /// to close the table first, as `ServerPlayer.tick`'s close tells a vanilla
+    /// client; the reply that follows names that closed window and says nothing
+    /// fits (`NotIntoMenu`), so the viewer, whose window is the inventory by
+    /// then, drops it.
     #[test]
     #[ignore = "daily"]
     fn a_recipe_transfer_into_a_broken_table_moves_nothing() {
         use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
-        use std::sync::Arc;
+        use horizon_client::lan::{Out, PlayerSender, recipes};
+        use horizon_protocol::packets::play::Clientbound;
+        use std::sync::{Arc, mpsc};
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1091,6 +1097,10 @@ mod tests {
                 .unwrap()
                 .0;
             game.world.set(1, 64, 1, air).unwrap();
+            let (tx, rx) = mpsc::channel();
+            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                guest.sender = PlayerSender::new(tx, Arc::default());
+            });
             game.guest_recipe_transfer(12, &{
                 let mut w = horizon_protocol::buf::Writer::new();
                 w.varint(window);
@@ -1105,6 +1115,37 @@ mod tests {
                 "the table closed"
             );
             assert_eq!(host.hub.guests[0].inventory[0], Some(planks));
+            let sent: Vec<Clientbound> = rx
+                .try_iter()
+                .flat_map(|out| match out {
+                    Out::Packet(body) => vec![body],
+                    Out::Packets(more) => more,
+                    Out::Disconnect(_) => panic!("unexpected disconnect"),
+                })
+                .map(|body| {
+                    let mut r = horizon_protocol::buf::Reader::new(&body);
+                    let id = r.varint().unwrap();
+                    Clientbound::decode(id, r.rest()).unwrap()
+                })
+                .collect();
+            let close = sent.iter().position(
+                |p| matches!(p, Clientbound::ContainerClose(c) if c.container == window),
+            );
+            let reply = sent.iter().position(
+                |p| matches!(p, Clientbound::CustomPayload(c) if c.channel == recipes::TRANSFER_CHANNEL),
+            );
+            let (Some(close), Some(reply)) = (close, reply) else {
+                panic!("expected the table's close and the reply, got {sent:?}");
+            };
+            assert!(close < reply, "the close comes first: {sent:?}");
+            let Clientbound::CustomPayload(reply) = &sent[reply] else {
+                unreachable!()
+            };
+            assert_eq!(
+                recipes::decode_transfer_reply(&reply.data).unwrap(),
+                Some((window, 3)),
+                "the closed window, not into this menu"
+            );
         });
     }
 

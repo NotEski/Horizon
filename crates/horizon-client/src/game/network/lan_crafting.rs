@@ -874,7 +874,10 @@ impl Game<'_> {
         // a table walked away from or broken closes on the spot, and the transfer
         // finds no window to fill. Vanilla's handlers only ignore such a packet and
         // leave the close to `ServerPlayer.tick`, which Horizon runs for `Guest::menu`
-        // only, not for a crafting table. Vanilla compares the window id with the
+        // only, not for a crafting table. What the client sees is vanilla's: the
+        // window's close (sent by the validation, before the reply) and nothing
+        // placed; the `NotIntoMenu` reply names a window the client has closed by
+        // then, and its viewer drops it. Vanilla compares the window id with the
         // current menu before `stillValid`, so a request for the 2x2 grid made while
         // another window was open is refused even when that window is the one
         // validation closes.
@@ -919,6 +922,10 @@ impl Game<'_> {
     /// (`GuestPlay::recipe_checks`); more go unanswered.
     pub(super) fn guest_recipe_check(&mut self, conn: u32, data: &[u8]) {
         use horizon_protocol::buf::{Reader, Writer};
+        // Unlike a transfer, a check doesn't ask `stillValid`: it is a dry run that
+        // writes nothing, a menu's close included. A stale table closes on the
+        // guest's next menu packet or transfer, and that transfer's answer is the
+        // one that moves items.
         let window_open = self.guest_window_open(conn);
         let Some(host) = self.lan.as_mut() else {
             return;

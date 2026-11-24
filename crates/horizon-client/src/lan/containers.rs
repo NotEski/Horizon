@@ -726,7 +726,10 @@ impl Hub {
         let in_menu = p.container != 0;
         // handleContainerClick acts only on the player's current menu: the open
         // container's window, or the inventory (window 0) while none is open. A
-        // click on the inventory behind an open chest changes nothing.
+        // click on the inventory behind an open chest changes nothing. The hub sees
+        // only `Guest::menu`; the windows the game runs (a table, a station, a
+        // lectern, a trade, a mount) are refused before a click gets here, by the
+        // game's `open_windows` list.
         let window_ok = match self.guests[i].menu.as_ref() {
             Some(m) => m.window == p.container,
             None => !in_menu,

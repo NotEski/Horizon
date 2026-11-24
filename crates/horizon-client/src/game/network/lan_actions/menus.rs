@@ -614,23 +614,7 @@ impl Game<'_> {
     /// then every menu the guest has open closes through `guest_close_all` (the lid,
     /// stand-ins, the cursor stack back to the inventory, `PlayerContainerEvent.Close`), once.
     pub(in crate::game) fn guest_close_menus_and_tell(&mut self, conn: u32) {
-        let Some(host) = self.lan.as_ref() else {
-            return;
-        };
-        let mut windows: Vec<i32> = host
-            .hub
-            .guest(conn)
-            .and_then(|g| g.menu.as_ref().map(|m| m.window))
-            .into_iter()
-            .collect();
-        if let Some(p) = host.play.get(&conn) {
-            let menus = host.menus.get(&conn);
-            windows.extend(menus.and_then(|m| m.crafting.table.as_ref()).map(|t| t.0));
-            windows.extend(menus.and_then(|m| m.station.as_ref()).map(|s| s.window));
-            windows.extend(p.lectern.as_ref().map(|l| l.window));
-            windows.extend(p.merchant.as_ref().map(|m| m.window));
-            windows.extend(p.mount_window.as_ref().map(|m| m.window));
-        }
+        let windows = self.guest_open_windows(conn);
         if let Some(host) = self.lan.as_mut() {
             for container in windows {
                 host.hub
@@ -640,52 +624,38 @@ impl Game<'_> {
         self.guest_close_all(conn);
     }
 
-    /// Whether the guest's current menu (`Player.containerMenu`) is another window
-    /// than its inventory: a container, vehicle or mod menu, a trade, a crafting
-    /// table, a station, a lectern or a mount's inventory, the windows
-    /// `guest_close_menus_and_tell` closes. A packet naming window 0 meanwhile does
-    /// not name the current menu, and vanilla's handlers ignore it.
-    pub(in crate::game) fn guest_window_open(&self, conn: u32) -> bool {
+    /// The windows other than the inventory the guest has open (`open_windows`
+    /// over the host's state): what `guest_close_menus_and_tell` closes and what
+    /// `guest_window_open` and `guest_window_is_current` compare a packet with.
+    pub(in crate::game) fn guest_open_windows(&self, conn: u32) -> Vec<i32> {
         let Some(host) = self.lan.as_ref() else {
-            return false;
+            return Vec::new();
         };
-        if host.hub.guest(conn).is_some_and(|g| g.menu.is_some()) {
-            return true;
-        }
-        let menus = host.menus.get(&conn);
-        menus.is_some_and(|m| m.crafting.table.is_some() || m.station.is_some())
-            || host.play.get(&conn).is_some_and(|p| {
-                p.lectern.is_some() || p.merchant.is_some() || p.mount_window.is_some()
-            })
+        let container = host
+            .hub
+            .guest(conn)
+            .and_then(|g| g.menu.as_ref().map(|m| m.window));
+        open_windows(container, host.menus.get(&conn), host.play.get(&conn))
     }
 
-    /// Whether `container` names the guest's current menu: the id of the window
-    /// `guest_window_open` finds, or 0 (the inventory) while none is open. Vanilla's
+    /// Whether the guest's current menu (`Player.containerMenu`) is another window
+    /// than its inventory. A packet naming window 0 meanwhile does not name the
+    /// current menu, and vanilla's handlers ignore it.
+    pub(in crate::game) fn guest_window_open(&self, conn: u32) -> bool {
+        !self.guest_open_windows(conn).is_empty()
+    }
+
+    /// Whether `container` names the guest's current menu: one of the windows
+    /// `guest_open_windows` finds, or 0 (the inventory) while none is open. Vanilla's
     /// menu handlers compare `containerId` with `player.containerMenu` and ignore any
     /// other id.
     pub(in crate::game) fn guest_window_is_current(&self, conn: u32, container: i32) -> bool {
+        let windows = self.guest_open_windows(conn);
         if container == 0 {
-            return !self.guest_window_open(conn);
+            windows.is_empty()
+        } else {
+            windows.contains(&container)
         }
-        let Some(host) = self.lan.as_ref() else {
-            return false;
-        };
-        let menus = host.menus.get(&conn);
-        host.hub
-            .guest(conn)
-            .and_then(|g| g.menu.as_ref())
-            .is_some_and(|m| m.window == container)
-            || menus
-                .and_then(|m| m.crafting.table.as_ref())
-                .is_some_and(|t| t.0 == container)
-            || menus
-                .and_then(|m| m.station.as_ref())
-                .is_some_and(|s| s.window == container)
-            || host.play.get(&conn).is_some_and(|p| {
-                p.lectern.as_ref().is_some_and(|l| l.window == container)
-                    || p.merchant.as_ref().is_some_and(|m| m.window == container)
-                    || p.mount_window.as_ref().is_some_and(|m| m.window == container)
-            })
     }
 
     /// `ContainerEntity.isChestVehicleStillValid`: the chest minecart or chest
@@ -710,3 +680,29 @@ impl Game<'_> {
         bounds.is_some_and(|b| guest_within_entity_range(g, &b, 4.0))
     }
 }
+
+/// The windows other than the inventory a guest has open, by window id: the hub's
+/// container, vehicle or mod menu (`Guest::menu`, as `container`), a crafting table,
+/// a station (portable ones included), a lectern, a trade and a mount's inventory.
+/// The one list every "has the guest a window open" question reads, so closing a
+/// window and refusing a click behind one can't disagree. A table or station counts
+/// with no `GuestPlay` entry: their owners live in `GuestMenus`.
+pub(super) fn open_windows(
+    container: Option<i32>,
+    menus: Option<&super::super::lan_menus::GuestMenus>,
+    play: Option<&GuestPlay>,
+) -> Vec<i32> {
+    let mut windows: Vec<i32> = container.into_iter().collect();
+    windows.extend(menus.and_then(|m| m.crafting.table.as_ref()).map(|t| t.0));
+    windows.extend(menus.and_then(|m| m.station.as_ref()).map(|s| s.window));
+    if let Some(p) = play {
+        windows.extend(p.lectern.as_ref().map(|l| l.window));
+        windows.extend(p.merchant.as_ref().map(|m| m.window));
+        windows.extend(p.mount_window.as_ref().map(|m| m.window));
+    }
+    windows
+}
+
+#[cfg(test)]
+#[path = "tests/open_windows_tests.rs"]
+mod open_windows_tests;
