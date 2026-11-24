@@ -354,11 +354,11 @@ class StackTests(unittest.TestCase):
         import os
         import tempfile
         from tools import parity_fuzz_probe as probe
-        # A stand-in fuzzer: a result for every seed but 72; says whether it was given the step's output file.
+        # A stand-in fuzzer: a result for every seed but 72; says which of the runner's variables it was given.
         stub = ('import json, os, sys\n'
                 'args = sys.argv[1:]\n'
                 'seed, work = args[args.index("--seed") + 1], args[args.index("--work-dir") + 1]\n'
-                'print("step files", sorted(name for name in os.environ if name.startswith("GITHUB_")))\n'
+                'print("given", sorted(name for name in os.environ if name.startswith("GITHUB_")))\n'
                 'if seed != "72":\n'
                 '    json.dump({"scenarios": 1}, open(os.path.join(work, "found.json"), "w"))\n')
         real, real_staged, before = probe.FUZZER, probe.staged, dict(os.environ)
@@ -367,7 +367,13 @@ class StackTests(unittest.TestCase):
             probe.FUZZER.write_text(stub, encoding='utf-8')
             output, out = Path(folder) / 'step-output', Path(folder) / 'out'
             output.touch()
-            os.environ.update(GITHUB_OUTPUT=str(output), GITHUB_ENV=str(Path(folder) / 'step-env'))
+            # As on a runner: the five files a step speaks to the runner through, and what only describes the run.
+            for name in [name for name in os.environ if name.startswith('GITHUB_')]:
+                del os.environ[name]
+            os.environ.update({name: str(Path(folder) / name.lower()) for name in probe.STEP_FILES},
+                              GITHUB_OUTPUT=str(output), GITHUB_ACTIONS='true', GITHUB_REPOSITORY='horizon-rust/horizon')
+            self.assertEqual(sorted(probe.STEP_FILES), ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE',
+                                                        'GITHUB_STEP_SUMMARY'])
             arguments = argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[71, 72], shrink_rounds=0,
                                            ordinary=True, binary=Path(folder) / 'game', limit=60, out=out)
             try:
@@ -397,7 +403,9 @@ class StackTests(unittest.TestCase):
             self.assertRegex(probe.digest(out), r'^[0-9a-f]{64}$')
             self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('*') if path.is_file()),
                              ['slice-71/found.json', 'slice-71/output.txt', 'slice-72/output.txt'])
-            self.assertIn('step files []', (out / 'slice-72/output.txt').read_text(encoding='utf-8'))
+            # No slice is given a step file; the rest stays.
+            self.assertIn("given ['GITHUB_ACTIONS', 'GITHUB_REPOSITORY']",
+                          (out / 'slice-72/output.txt').read_text(encoding='utf-8'))
             (out / 'slice-72/output.txt').write_text('changed', encoding='utf-8')
             self.assertNotIn(probe.digest(out), output.read_text(encoding='utf-8'))
 
