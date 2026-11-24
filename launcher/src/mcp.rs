@@ -334,15 +334,16 @@ impl Session {
                 // launcher error is the launcher's own text.
                 if !error
                     && matches!(
-                    name,
-                    "server"
-                        | "server_stop"
-                        | "play"
-                        | "server_log"
-                        | "server_command"
-                        | "mods_search"
-                        | "logs"
-                ) {
+                        name,
+                        "server"
+                            | "server_stop"
+                            | "play"
+                            | "server_log"
+                            | "server_command"
+                            | "mods_search"
+                            | "logs"
+                    )
+                {
                     horizon_mcp::mark_untrusted(&mut result);
                 }
                 Ok(result)
