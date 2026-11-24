@@ -210,10 +210,10 @@ class Api:
         owner, name = self.repo.split("/")
         held, cursor = 0, None
         while True:
-            args = ["api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"login={login}",
+            args = ["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"login={login}",
                     "-f", f"query={CLAIMED_ISSUES}"]
             if cursor:
-                args += ["-F", f"cursor={cursor}"]
+                args += ["-f", f"cursor={cursor}"]
             page = json.loads(gh(*args))["data"]["repository"]["issues"]
             held += sum(not self.fixed_by(node, login) for node in page["nodes"])
             if not page["pageInfo"]["hasNextPage"]:
@@ -230,8 +230,8 @@ class Api:
                 return True
             if not connection["pageInfo"]["hasNextPage"]:
                 return False
-            raw = gh("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={issue['number']}",
-                     "-F", f"cursor={connection['pageInfo']['endCursor']}", "-f", f"query={CLOSING_PRS}")
+            raw = gh("api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={issue['number']}",
+                     "-f", f"cursor={connection['pageInfo']['endCursor']}", "-f", f"query={CLOSING_PRS}")
             connection = json.loads(raw)["data"]["repository"]["issue"]["closedByPullRequestsReferences"]
 
     def react(self, comment_id: int) -> None:
@@ -244,9 +244,9 @@ class Api:
         owner, name = self.repo.split("/")
         out, cursor = [], None
         while True:
-            args = ["api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-f", f"query={ASSIGNED_ISSUES}"]
+            args = ["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={ASSIGNED_ISSUES}"]
             if cursor:
-                args += ["-F", f"cursor={cursor}"]
+                args += ["-f", f"cursor={cursor}"]
             page = json.loads(gh(*args))["data"]["repository"]["issues"]
             out += page["nodes"]
             if not page["pageInfo"]["hasNextPage"]:
