@@ -605,6 +605,18 @@ fn stored_lock_resolves_item_tags_and_decodes_subpredicates_on_command_and_reloa
     // Expected values from ItemPredicate and DataComponentPredicate in vanilla 26.3.
     for (lock, expected) in [
         (
+            r#"{predicates:{written_book_content:{pages:{contains:[{text:7},{text:"hi",bold:"bad"}]}}}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:["hi"]}}}}}"#,
+        ),
+        (
+            r#"{predicates:{written_book_content:{pages:{contains:[{}, {text:7},{text:"hi",bold:"bad"},{translate:7},{translate:"key",fallback:7},{keybind:"abc"},[],["one",7,"three"],{type:"text",text:"typed"},{type:"bad",text:"a"},{text:"yes",extra:[7,"no"]}]}}}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:["hi",{translate:"key"},{keybind:"abc"},{extra:["three"],text:"one"},"typed",{extra:["no"],text:"yes"}]}}}}}"#,
+        ),
+        (
+            r##"{predicates:{written_book_content:{pages:{contains:[{text:"style",shadow_color:[1.0,0.0,0.0,1.0]},{text:"style",click_event:{action:"bad"}},{text:"style",click_event:{action:"run_command",command:7}},{text:"style",hover_event:{action:"show_text",value:{text:"tip",bold:"bad"}}},{text:"style",shadow_color:12.3f},{text:"style",color:"#abc",font:"uniform"}]}}}}"##,
+            r##"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:[{shadow_color:-65536,text:"style"},"style","style",{hover_event:{action:"show_text",value:"tip"},text:"style"},{shadow_color:12,text:"style"},{color:"#000ABC",font:"minecraft:uniform",text:"style"}]}}}}}"##,
+        ),
+        (
             r#"{predicates:{enchantments:[{levels:"bad"}],stored_enchantments:[{enchantments:"sharpness",levels:2}]}}"#,
             r#"{"minecraft:lock":{predicates:{"minecraft:enchantments":[{}],"minecraft:stored_enchantments":[{enchantments:"minecraft:sharpness",levels:2}]}}}"#,
         ),

@@ -14,6 +14,7 @@
 //! survive and only what the game changed is replaced.
 use horizon_core::nbt::{Compound, Tag};
 
+mod book_page;
 mod item_predicate;
 
 fn string(s: &str) -> Tag {

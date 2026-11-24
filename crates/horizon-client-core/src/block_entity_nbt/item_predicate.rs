@@ -1,5 +1,5 @@
 //! LockCode's ItemPredicate and the component predicates it stores.
-use super::{component, decode_component_entries, stored_components, string, text};
+use super::{book_page, decode_component_entries, stored_components, string, text};
 use crate::{component_codec::nbt_bool, identifier::normalize_id};
 use horizon_core::nbt::{Compound, Tag};
 use horizon_world::datafix::dynamic::{Number, as_number};
@@ -110,7 +110,7 @@ impl Decoder<'_> {
             "minecraft:written_book_content" => record(
                 tag,
                 [
-                    ("pages", collection("pages", &component)),
+                    ("pages", collection("pages", &book_page::decode)),
                     ("author", tag.get("author").and_then(string_tag)),
                     ("title", tag.get("title").and_then(string_tag)),
                     ("generation", range("generation")),
