@@ -1870,7 +1870,7 @@ impl GameLevel<'_> {
             return block_entity_for_block(self.registry, self.facts, name, nbt?);
         }
         let mut entity = self.new_block_entity(name)?;
-        entity.apply_state_properties(&state_info.properties);
+        entity.apply_state_mode(state_info.properties.get("mode").map(String::as_str));
         Some(entity)
     }
     /// Replaces the block at `pos` with `state` through `Level.setBlock`, as

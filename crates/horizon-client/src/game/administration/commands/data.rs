@@ -984,18 +984,27 @@ impl Game<'_> {
         } else {
             false
         };
-        if after == before && !rolled && !lock_changed && !name_changed && !cooldown_changed {
-            return false;
-        }
         let structure_mode = match &new {
             BlockEntity::StructureBlock(b) => Some(b.mode.serialized_name()),
             _ => None,
         };
-        self.world.block_entities.insert(key, new);
+        let state_before = self.world.block(pos[0], pos[1], pos[2]);
         if let Some(mode) = structure_mode {
-            // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`.
+            // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`
+            // unconditionally, even when the serialized entity tag is unchanged.
             self.set_mode_property(key, "minecraft:structure_block", mode);
         }
+        let state_changed = self.world.block(pos[0], pos[1], pos[2]) != state_before;
+        if after == before
+            && !rolled
+            && !lock_changed
+            && !name_changed
+            && !cooldown_changed
+            && !state_changed
+        {
+            return false;
+        }
+        self.world.block_entities.insert(key, new);
         self.world.set_block_lock(key, &tag);
         self.update_spawner_display(key);
         self.command_block_loaded(key, was_auto);
@@ -1660,6 +1669,52 @@ mod tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_game;
     use horizon_core::geometry::Vec3;
+
+    /// `StructureBlockEntity.loadAdditional` calls `updateBlockState()` even
+    /// when the entity's serialized NBT matches what was already stored (e.g.
+    /// `/setblock ... structure_block[mode=save]{mode:"LOAD"}` over a bare
+    /// structure block).
+    #[test]
+    #[ignore = "daily"]
+    fn structure_block_nbt_load_syncs_mode_property_even_when_nbt_unchanged() {
+        with_game(|game| {
+            let pos = [4, 64, 4];
+            let key = (pos[0], pos[1], pos[2]);
+            let Some(load_state) = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:structure_block")
+            else {
+                return;
+            };
+            let _ = game.world.set(pos[0], pos[1], pos[2], load_state);
+            game.world.block_entities.insert(
+                key,
+                BlockEntity::StructureBlock(Box::new(
+                    horizon_client::structure_block::StructureBlock::new(
+                        horizon_client::structure_block::StructureMode::Load,
+                    ),
+                )),
+            );
+            game.set_mode_property(key, "minecraft:structure_block", "save");
+            let before = game
+                .pack
+                .assets
+                .registry
+                .state(game.world.block(pos[0], pos[1], pos[2]))
+                .and_then(|s| s.properties.get("mode").map(String::as_str));
+            assert_eq!(before, Some("save"));
+            assert!(game.load_block_entity_nbt(pos, r#"{mode:"LOAD"}"#));
+            let after = game
+                .pack
+                .assets
+                .registry
+                .state(game.world.block(pos[0], pos[1], pos[2]))
+                .and_then(|s| s.properties.get("mode").map(String::as_str));
+            assert_eq!(after, Some("load"));
+        });
+    }
 
     /// `lan_guest_joined`'s placement-only pass, between a forced write and
     /// the tracker pass, must not spend the marks in either dimension.

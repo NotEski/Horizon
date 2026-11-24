@@ -261,7 +261,15 @@ impl Game<'_> {
 
 /// `Mob.convertTo` (`ConversionType.SINGLE`, keeping equipment and the
 /// pick-up-loot flag): what any converted mob carries over.
-fn carry_over(from: &Mob, to: &mut Mob) {
+///
+/// `copy_unfinalized_data` distinguishes vanilla's two conversion directions:
+/// - Zombification (`Zombie.killedEntity`) copies `VillagerData` and
+///   `VillagerDataFinalized` *after* `finalizeSpawn`, so an unfinalized
+///   villager keeps its own biome type and unfinalized flag.
+/// - Curing (`ZombieVillager.finishConversion`) copies them *before*
+///   `finalizeSpawn(CONVERSION)`, so an unfinalized zombie villager keeps the
+///   curing biome's finalized type already chosen on `to`.
+fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
     to.position = from.position;
     to.previous = from.position;
     to.velocity = from.velocity;
@@ -307,12 +315,11 @@ fn carry_over(from: &Mob, to: &mut Mob) {
     }
 
     // VillagerData and the trades, experience and gossip.
-    // `ZombieVillager.finishConversion` / `Zombie.killedEntity` copy
-    // `VillagerData` and `VillagerDataFinalized` before `finalizeSpawn`:
-    // a finalized source keeps its biome type, while an unfinalized source
-    // keeps the biome type `finalizeSpawn(Conversion)` just chose on `to`.
     let from_finalized = villager::ext(from).is_some_and(|e| e.data_finalized);
-    if from_finalized {
+    if copy_unfinalized_data {
+        to.extra.variant = from.extra.variant;
+        villager::ext_mut(to).data_finalized = from_finalized;
+    } else if from_finalized {
         to.extra.variant = from.extra.variant;
         villager::ext_mut(to).data_finalized = true;
     }
@@ -326,13 +333,13 @@ fn carry_over(from: &Mob, to: &mut Mob) {
 /// A villager rises as a zombie villager (never as an adult-age baby: a baby
 /// stays a baby for good).
 pub(super) fn convert_to_zombie_villager(from: &Mob, to: &mut Mob) {
-    carry_over(from, to);
+    carry_over(from, to, true);
     to.extra.age = if from.is_baby() { i32::MIN / 2 } else { 0 };
 }
 /// A cured zombie villager becomes a villager again, queasy for 10 seconds
 /// when `nausea` (the `canBeAffected` ask on the fresh villager) allows it.
 pub(super) fn convert_to_villager(from: &Mob, to: &mut Mob, nausea: bool) -> Vec<ItemStack> {
-    carry_over(from, to);
+    carry_over(from, to, false);
     let mut drops_out = Vec::new();
     // `EquipmentSlot.VALUES` order: main hand, off hand, feet, legs, chest, head.
     for (slot, name) in drops::SLOTS.iter().take(6).enumerate() {
@@ -550,5 +557,16 @@ mod tests {
         convert_to_villager(&finalized_zv, &mut swamp_cured, true);
         assert_eq!(swamp_cured.extra.variant, 5);
         assert!(villager::ext(&swamp_cured).is_some_and(|e| e.data_finalized));
+
+        // Zombifying an unfinalized plains villager in a desert keeps its
+        // plains type and unfinalized flag (`Zombie.killedEntity` copies
+        // `VillagerData` and `VillagerDataFinalized` after `finalizeSpawn`).
+        let unfinalized_villager = mob(10, Species::Villager, "minecraft:villager");
+        let mut desert_zv = mob(11, Species::ZombieVillager, "minecraft:zombie_villager");
+        desert_zv.extra.variant = 1; // desert, chosen by finalizeSpawn(Conversion)
+        villager::ext_mut(&mut desert_zv).data_finalized = true;
+        convert_to_zombie_villager(&unfinalized_villager, &mut desert_zv);
+        assert_eq!(desert_zv.extra.variant, 0);
+        assert!(!villager::ext(&desert_zv).is_some_and(|e| e.data_finalized));
     }
 }

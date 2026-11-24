@@ -466,17 +466,13 @@ impl BlockEntity {
         Self::for_factory(factory)
     }
 
-    /// `BlockEntity.<init>(pos, state)`: applies block-state properties that a
-    /// block entity's constructor reads from the placed `BlockState` (such as
-    /// `StructureBlock.MODE`).
-    pub fn apply_state_properties(
-        &mut self,
-        properties: &std::collections::BTreeMap<String, String>,
-    ) {
+    /// `BlockEntity.<init>(pos, state)`: applies a block-state `mode` property
+    /// that a block entity's constructor reads from the placed `BlockState`
+    /// (`StructureBlock.MODE`).
+    pub fn apply_state_mode(&mut self, mode: Option<&str>) {
         if let Self::StructureBlock(b) = self
-            && let Some(mode) = properties
-                .get("mode")
-                .and_then(|m| crate::structure_block::StructureMode::of_serialized_name(m))
+            && let Some(mode) =
+                mode.and_then(crate::structure_block::StructureMode::of_serialized_name)
         {
             b.mode = mode;
         }
@@ -1139,8 +1135,7 @@ mod tests {
         let mode = saved.iter().find(|(k, _)| *k == "mode").map(|(_, v)| v);
         assert_eq!(mode, Some(&horizon_core::nbt::Tag::String("LOAD".into())));
 
-        let save_props = std::collections::BTreeMap::from([("mode".into(), "save".into())]);
-        entity.apply_state_properties(&save_props);
+        entity.apply_state_mode(Some("save"));
         let BlockEntity::StructureBlock(block) = &entity else {
             panic!("expected structure block entity");
         };
