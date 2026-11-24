@@ -1172,7 +1172,8 @@ fn replace_with(path: &Path, text: &str, mut before_publish: impl FnMut()) -> st
 
 /// Puts the staged file `tmp` at `path` only if nothing is there yet: `Ok(false)` when something
 /// is, and `tmp` is left for the caller to remove. A hard link fails when its name exists, where a
-/// rename would replace it. A file system without hard links gets the rename, as before.
+/// rename would replace it. A file system without hard links gets the file created at `path` only
+/// if it is absent (`create_new`) and `tmp`'s text copied into it, so nothing there is replaced.
 fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<bool> {
     match std::fs::hard_link(tmp, path) {
         Ok(()) => {
@@ -1180,7 +1181,32 @@ fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<bool> {
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => std::fs::rename(tmp, path).map(|()| true),
+        Err(_) => {
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let copied = std::fs::File::open(tmp)
+                .and_then(|mut src| std::io::copy(&mut src, &mut file))
+                .and_then(|_| file.sync_all());
+            drop(file);
+            match copied {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(tmp);
+                    Ok(true)
+                }
+                // Only the file this call created is removed.
+                Err(e) => {
+                    let _ = std::fs::remove_file(path);
+                    Err(e)
+                }
+            }
+        }
     }
 }
 
