@@ -1259,13 +1259,8 @@ fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
 
     // Some filesystems lack hard links. The fallback must still introduce the complete file in
     // one step, since even a briefly empty server.toml can be read as defaults.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let published = {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
-    };
-    #[cfg(windows)]
-    let published = move_new(tmp, path);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let published = rename_new(tmp, path);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let published: io::Result<()> = Err(link_error);
 
@@ -1276,35 +1271,52 @@ fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
 /// Moves between two names in the same directory, including on filesystems without hard links.
 #[cfg(windows)]
-fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
-    // Canonicalize the parent for the extended-length path prefix, even when the target is absent.
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = std::fs::canonicalize(parent)?;
-    let wide_path = |file: &Path| {
-        let name = file.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut wide: Vec<_> = parent.join(name).as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        wide.push(0);
-        Ok(wide)
-    };
-    let from = wide_path(tmp)?;
-    let to = wide_path(path)?;
+    let from = windows_rename_path(tmp)?;
+    let to = windows_rename_path(path)?;
     // SAFETY: both buffers are NUL-terminated and live for the call. Zero flags forbid
     // replacement and cross-volume copying.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_rename_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    // Canonicalization can require access to every ancestor on an SMB share, even when a rename
+    // in the target directory is permitted. Resolve the path lexically instead.
+    let path = std::path::absolute(path)?;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // The legacy limit counts the terminating NUL. Existing verbatim paths already bypass it.
+    if wide.len() >= MAX_PATH as usize
+        && let Some(Component::Prefix(prefix)) = path.components().next()
+    {
+        match prefix.kind() {
+            Prefix::Disk(_) => drop(wide.splice(..0, r"\\?\".encode_utf16())),
+            Prefix::UNC(..) => drop(wide.splice(..2, r"\\?\UNC\".encode_utf16())),
+            _ => {}
+        }
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// Sets one typed setting in `server.toml` (`whitelist on`), keeping the owner's comments.
@@ -1478,6 +1490,48 @@ mod tests {
         // No temporary file of either attempt stays.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn exclusive_rename_publishes_the_staged_file_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!("horizon-rename-new-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let staged = dir.join("staged.tmp");
+        let path = dir.join(FILE);
+        let first = b"[server]\nport = 25570\n";
+        let second = b"[server]\nport = 25571\n";
+
+        std::fs::write(&staged, first).unwrap();
+        rename_new(&staged, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(!staged.try_exists().unwrap());
+
+        std::fs::write(&staged, second).unwrap();
+        let error = rename_new(&staged, &path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(std::fs::read(&staged).unwrap(), second);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_paths_support_long_drive_and_unc_paths() {
+        let suffix = format!("{}server.toml", r"directory\".repeat(30));
+        for (path, expected) in [
+            (r"C:\", r"\\?\C:\"),
+            (r"\\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+        ] {
+            let path = format!("{path}{suffix}");
+            let expected: Vec<_> = format!("{expected}{suffix}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            assert_eq!(windows_rename_path(Path::new(&path)).unwrap(), expected);
+        }
     }
 
     #[cfg(target_os = "linux")]
