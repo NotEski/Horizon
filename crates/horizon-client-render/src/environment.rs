@@ -976,6 +976,7 @@ impl Environment {
         let tags = std::cell::RefCell::new(HashMap::new());
         for namespace in root.namespaces("data") {
             if !horizon_core::level_id::valid_level_namespace(&namespace) {
+                log::debug!("skipping biome namespace with invalid id: {namespace}");
                 continue;
             }
             let prefix = format!("data/{namespace}/worldgen/biome/");
@@ -987,9 +988,23 @@ impl Environment {
                     continue;
                 };
                 if !horizon_core::level_id::valid_level_path(path) {
+                    log::debug!("skipping biome with invalid path: {file}");
                     continue;
                 }
-                let biome: Json = serde_json::from_slice(&root.read(&file)?)?;
+                let bytes = match root.read(&file) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        log::warn!("biome {file}: {e}");
+                        continue;
+                    }
+                };
+                let biome: Json = match serde_json::from_slice(&bytes) {
+                    Ok(biome) => biome,
+                    Err(e) => {
+                        log::warn!("biome {file}: {e}");
+                        continue;
+                    }
+                };
                 let name = format!("{namespace}:{path}");
                 let mut map = match AttributeMap::parse(&biome["attributes"]) {
                     Ok(map) => map,
@@ -1701,10 +1716,18 @@ mod tests {
                 file(r##"{"attributes": {"minecraft:visual/sky_color": "#404040"}}"##),
             ),
             (
+                "data/minecraft/worldgen/biome/sub/x.json".into(),
+                file(r##"{"attributes": {"minecraft:visual/sky_color": "#202020"}}"##),
+            ),
+            (
                 "data/custom/worldgen/biome/sub/grove.json".into(),
                 file(
                     r##"{"attributes": {"minecraft:visual/sky_color": "#00ff00", "minecraft:visual/fog_color": "#0000ff"}}"##,
                 ),
+            ),
+            (
+                "data/custom/worldgen/biome/broken.json".into(),
+                file("{not valid json"),
             ),
             (
                 "data/BadNS/worldgen/biome/ignored.json".into(),
@@ -1725,12 +1748,54 @@ mod tests {
         let env = Environment::load_dimension_with(&world, "overworld", &modifiers).unwrap();
 
         assert!(env.biome("minecraft:plains").is_some());
+        assert!(env.biome("minecraft:sub/x").is_some());
         assert!(env.biome("custom:sub/grove").is_some());
+        assert!(env.biome("custom:broken").is_none());
         assert!(env.biome("BadNS:ignored").is_none());
         assert!(env.biome("custom:BadPath").is_none());
 
         let grove = sky_at(&env, "custom:sub/grove", 0.0);
         assert_eq!(grove.sky_color, [0.0, 1.0, 0.0]);
         assert_eq!(grove.fog_color, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn directory_backed_biomes_enumerate_namespaces_and_skip_malformed() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-env-biome-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(
+            "data/minecraft/dimension_type/overworld.json",
+            r##"{"has_skylight": true, "has_ceiling": false,
+                "attributes": {"minecraft:visual/sky_color": "#808080"}}"##,
+        );
+        write(
+            "data/minecraft/worldgen/biome/plains.json",
+            r##"{"attributes": {"minecraft:visual/sky_color": "#404040"}}"##,
+        );
+        write(
+            "data/minecraft/worldgen/biome/sub/x.json",
+            r##"{"attributes": {"minecraft:visual/sky_color": "#202020"}}"##,
+        );
+        write(
+            "data/custom/worldgen/biome/sub/grove.json",
+            r##"{"attributes": {"minecraft:visual/sky_color": "#00ff00"}}"##,
+        );
+        write("data/custom/worldgen/biome/broken.json", "{not valid json");
+
+        let root = ResourceSource::directory(dir.clone());
+        let env = Environment::load_dimension_with(&root, "overworld", &PackModifiers::default())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(env.biome("minecraft:plains").is_some());
+        assert!(env.biome("minecraft:sub/x").is_some());
+        assert!(env.biome("custom:sub/grove").is_some());
+        assert!(env.biome("custom:broken").is_none());
     }
 }
