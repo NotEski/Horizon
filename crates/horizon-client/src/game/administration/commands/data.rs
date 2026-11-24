@@ -76,7 +76,7 @@ impl Game<'_> {
     /// `NbtPredicate.getEntityTagToCompare`: the entity as saved. An entity
     /// in another level is read in the level that holds it.
     pub(in crate::game) fn command_target_nbt(&mut self, t: Target) -> Option<Tag> {
-        self.in_target_level(t, |g| {
+        self.in_read_target_level(t, |g| {
             let mut body = g.entity_nbt_in_level(t)?;
             if !matches!(
                 t,
@@ -988,20 +988,13 @@ impl Game<'_> {
             BlockEntity::StructureBlock(b) => Some(b.mode.serialized_name()),
             _ => None,
         };
-        let state_before = self.world.block(pos[0], pos[1], pos[2]);
         if let Some(mode) = structure_mode {
             // `StructureBlockEntity.loadAdditional` calls `updateBlockState()`
             // unconditionally, even when the serialized entity tag is unchanged.
+            // State-only sync does not flip `/setblock` into reporting a change.
             self.set_mode_property(key, "minecraft:structure_block", mode);
         }
-        let state_changed = self.world.block(pos[0], pos[1], pos[2]) != state_before;
-        if after == before
-            && !rolled
-            && !lock_changed
-            && !name_changed
-            && !cooldown_changed
-            && !state_changed
-        {
+        if after == before && !rolled && !lock_changed && !name_changed && !cooldown_changed {
             return false;
         }
         self.world.block_entities.insert(key, new);
@@ -1495,7 +1488,7 @@ impl Game<'_> {
         if let DataRef::Entity(t) = &target {
             let t = *t;
             let target = target.clone();
-            return match self.in_target_level(t, |g| g.cmd_data_in(id, ctx, target)) {
+            return match self.in_read_target_level(t, |g| g.cmd_data_in(id, ctx, target)) {
                 Some(r) => r,
                 None => Err(err("argument.entity.notfound.entity", &[])),
             };
@@ -1705,7 +1698,9 @@ mod tests {
                 .state(game.world.block(pos[0], pos[1], pos[2]))
                 .and_then(|s| s.properties.get("mode").map(String::as_str));
             assert_eq!(before, Some("save"));
-            assert!(game.load_block_entity_nbt(pos, r#"{mode:"LOAD"}"#));
+            // State-only correction syncs the block state back to `load`
+            // without reporting a serialized entity-tag change.
+            assert!(!game.load_block_entity_nbt(pos, r#"{mode:"LOAD"}"#));
             let after = game
                 .pack
                 .assets

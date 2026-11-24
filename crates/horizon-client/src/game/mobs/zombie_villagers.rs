@@ -11,6 +11,7 @@ use horizon_client::{
     mobs::{Mob, Species, drops, finalize, villager, zombie_villager},
 };
 use horizon_core::random::RandomSource;
+use horizon_items::enchant::Enchantments;
 use horizon_world::food::Difficulty;
 
 /// The `Zombie` subclasses that convert the villagers they kill.
@@ -169,7 +170,7 @@ impl Game<'_> {
         let Some(v) = self.mobs.iter_mut().find(|m| m.id == vid) else {
             return;
         };
-        let drops = convert_to_villager(&old, v, nausea);
+        let drops = convert_to_villager(&old, v, nausea, &world_stations!(self).enchantments);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);
@@ -263,10 +264,11 @@ impl Game<'_> {
 /// pick-up-loot flag): what any converted mob carries over.
 ///
 /// `copy_unfinalized_data` distinguishes vanilla's two conversion directions:
-/// - Zombification (`Zombie.killedEntity`) copies `VillagerData` and
-///   `VillagerDataFinalized` *after* `finalizeSpawn`, so an unfinalized
-///   villager keeps its own biome type and unfinalized flag.
-/// - Curing (`ZombieVillager.finishConversion`) copies them *before*
+/// - Zombification (`Zombie.killedEntity`) copies `VillagerDataFinalized`
+///   before `finalizeSpawn` (which sets it to `true` for an unfinalized source)
+///   and copies `VillagerData` *after*, so an unfinalized villager keeps its
+///   own biome type with `data_finalized = true`.
+/// - Curing (`ZombieVillager.finishConversion`) copies both *before*
 ///   `finalizeSpawn(CONVERSION)`, so an unfinalized zombie villager keeps the
 ///   curing biome's finalized type already chosen on `to`.
 fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
@@ -316,10 +318,7 @@ fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
 
     // VillagerData and the trades, experience and gossip.
     let from_finalized = villager::ext(from).is_some_and(|e| e.data_finalized);
-    if copy_unfinalized_data {
-        to.extra.variant = from.extra.variant;
-        villager::ext_mut(to).data_finalized = from_finalized;
-    } else if from_finalized {
+    if copy_unfinalized_data || from_finalized {
         to.extra.variant = from.extra.variant;
         villager::ext_mut(to).data_finalized = true;
     }
@@ -338,7 +337,12 @@ pub(super) fn convert_to_zombie_villager(from: &Mob, to: &mut Mob) {
 }
 /// A cured zombie villager becomes a villager again, queasy for 10 seconds
 /// when `nausea` (the `canBeAffected` ask on the fresh villager) allows it.
-pub(super) fn convert_to_villager(from: &Mob, to: &mut Mob, nausea: bool) -> Vec<ItemStack> {
+pub(super) fn convert_to_villager(
+    from: &Mob,
+    to: &mut Mob,
+    nausea: bool,
+    enchantments: &Enchantments,
+) -> Vec<ItemStack> {
     carry_over(from, to, false);
     let mut drops_out = Vec::new();
     // `EquipmentSlot.VALUES` order: main hand, off hand, feet, legs, chest, head.
@@ -347,7 +351,7 @@ pub(super) fn convert_to_villager(from: &Mob, to: &mut Mob, nausea: bool) -> Vec
             continue;
         };
         drops::clear_slot(to, name);
-        if stack.enchantment_level("minecraft:binding_curse") > 0 {
+        if enchantments.prevents_armor_change(&stack) {
             // `getIndex() + 300`: hands 0..1, then feet, legs, chest, head 0..3.
             let index = if slot < 2 { slot } else { slot - 2 };
             let inventory = &mut villager::ext_mut(to).inventory;
@@ -397,7 +401,7 @@ mod tests {
         assert_eq!(zombie.extra.body_damage(), 7);
         assert_eq!(zombie.extra.body_stack(), source.extra.body_stack());
         let mut cured = mob(3, "minecraft:villager");
-        convert_to_villager(&zombie, &mut cured, true);
+        convert_to_villager(&zombie, &mut cured, true, &Enchantments::default());
         assert_eq!(cured.extra.body_id(), Some("minecraft:wolf_armor"));
         assert_eq!(cured.extra.body_damage(), 7);
         assert_eq!(cured.extra.body_stack(), source.extra.body_stack());
@@ -507,7 +511,7 @@ mod tests {
         assert_eq!(zombie.extra.mount, Some(99));
         assert!(zombie.extra.passenger);
         let mut cured = mob(3, Species::Villager, "minecraft:villager");
-        convert_to_villager(&zombie, &mut cured, true);
+        convert_to_villager(&zombie, &mut cured, true, &Enchantments::default());
         assert!(cured.silent);
         assert!(cured.no_ai);
         assert!(cured.no_gravity);
@@ -528,7 +532,12 @@ mod tests {
         boots.set_crafting_enchantments(vec![("minecraft:binding_curse".into(), 1)]);
         set_item_stack(&mut gear, FEET, boots);
         let mut bare = mob(5, Species::Villager, "minecraft:villager");
-        let drops = convert_to_villager(&gear, &mut bare, true);
+        let definition = serde_json::json!({"effects":{"minecraft:prevent_armor_change":{}}});
+        let enchantments = Enchantments::default()
+            .with_entries([("minecraft:binding_curse", &definition)])
+            .unwrap()
+            .unwrap();
+        let drops = convert_to_villager(&gear, &mut bare, true, &enchantments);
         assert_eq!(drops.len(), 1);
         assert_eq!(drops[0].item.as_ref(), "minecraft:iron_sword");
         for slot in 0..=5 {
@@ -544,7 +553,12 @@ mod tests {
         let mut desert_cured = mob(7, Species::Villager, "minecraft:villager");
         desert_cured.extra.variant = 1; // desert, chosen by finalizeSpawn(Conversion)
         villager::ext_mut(&mut desert_cured).data_finalized = true;
-        convert_to_villager(&unfinalized_zv, &mut desert_cured, true);
+        convert_to_villager(
+            &unfinalized_zv,
+            &mut desert_cured,
+            true,
+            &Enchantments::default(),
+        );
         assert_eq!(desert_cured.extra.variant, 1);
         assert!(villager::ext(&desert_cured).is_some_and(|e| e.data_finalized));
 
@@ -554,19 +568,24 @@ mod tests {
         let mut swamp_cured = mob(9, Species::Villager, "minecraft:villager");
         swamp_cured.extra.variant = 1; // desert
         villager::ext_mut(&mut swamp_cured).data_finalized = true;
-        convert_to_villager(&finalized_zv, &mut swamp_cured, true);
+        convert_to_villager(
+            &finalized_zv,
+            &mut swamp_cured,
+            true,
+            &Enchantments::default(),
+        );
         assert_eq!(swamp_cured.extra.variant, 5);
         assert!(villager::ext(&swamp_cured).is_some_and(|e| e.data_finalized));
 
-        // Zombifying an unfinalized plains villager in a desert keeps its
-        // plains type and unfinalized flag (`Zombie.killedEntity` copies
-        // `VillagerData` and `VillagerDataFinalized` after `finalizeSpawn`).
+        // Zombifying an unfinalized plains villager in a desert preserves its
+        // plains type while finalizing `VillagerDataFinalized` (`Zombie.killedEntity`
+        // runs `finalizeSpawn` before copying `VillagerData`).
         let unfinalized_villager = mob(10, Species::Villager, "minecraft:villager");
         let mut desert_zv = mob(11, Species::ZombieVillager, "minecraft:zombie_villager");
         desert_zv.extra.variant = 1; // desert, chosen by finalizeSpawn(Conversion)
         villager::ext_mut(&mut desert_zv).data_finalized = true;
         convert_to_zombie_villager(&unfinalized_villager, &mut desert_zv);
         assert_eq!(desert_zv.extra.variant, 0);
-        assert!(!villager::ext(&desert_zv).is_some_and(|e| e.data_finalized));
+        assert!(villager::ext(&desert_zv).is_some_and(|e| e.data_finalized));
     }
 }
