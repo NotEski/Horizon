@@ -50,7 +50,7 @@ EnchantmentHelper.modifyCrossbowChargingTime	port	crates/horizon-client/src/game
 EnchantmentHelper.getTridentSpinAttackStrength	inline	crates/horizon-client/src/game/items/trident.rs::Game::release_trident	Riptide's strength 1.5 + 0.75 per level above the first, folded into the release
 EnchantmentHelper.hasTag	port	crates/horizon-items/src/enchant.rs::Enchantments::in_tag	per enchantment id; callers loop over the stack
 EnchantmentHelper.has	port	crates/horizon-items/src/enchant.rs::Enchantments::has_component	any enchantment on the stack with the component
-EnchantmentHelper.pickHighestLevel	port	crates/horizon-items/src/enchant.rs::Enchantments::pick_highest_level	level-indexed sound selection
+EnchantmentHelper.pickHighestLevel	port	crates/horizon-items/src/enchant.rs::Enchantments::pick_highest_level	level-indexed sound selection from the stack enchantment component
 EnchantmentHelper.getHighestLevel	inline	crates/horizon-items/src/enchant.rs::Enchantments::pick_highest_level	selects the highest-level enchantment providing the component
 EnchantmentHelper.filterCompatibleEnchantments	inline	crates/horizon-items/src/enchant.rs::Enchantments::select	exclusivity filter folded into the selection loop
 EnchantmentHelper.isEnchantmentCompatible	port	crates/horizon-items/src/enchant.rs::Enchantments::compatible	pair check; the /enchant command loops over the existing ones

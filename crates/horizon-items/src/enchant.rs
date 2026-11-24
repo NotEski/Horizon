@@ -961,6 +961,7 @@ impl Enchantments {
 
     /// `EnchantmentHelper.pickHighestLevel`: choose the highest-level
     /// enchantment providing the component, then clamp the level to its list.
+    /// The lookup reads the stack's own enchantment component.
     pub fn pick_highest_level(&self, stack: &ItemStack, component: &str) -> Option<&Value> {
         let mut highest = None;
         for (id, level) in stack.enchantments() {

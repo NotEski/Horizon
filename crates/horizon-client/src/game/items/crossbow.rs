@@ -20,6 +20,12 @@ const CROSSBOW: &str = "minecraft:crossbow";
 const FIREWORK_ROCKET: &str = "minecraft:firework_rocket";
 const ARROW: &str = "minecraft:arrow";
 
+const DEFAULT_CROSSBOW_CHARGE_SECONDS: f32 = 1.25;
+pub(super) const DEFAULT_CROSSBOW_CHARGE_TICKS: i32 = (DEFAULT_CROSSBOW_CHARGE_SECONDS * 20.0) as i32;
+
+/// `ChargedProjectiles.ofNonEmpty` caps the stored volley before it is shot.
+const MAX_CHARGED_PROJECTILES: i32 = 1024;
+
 /// What `getProjectile` returned: the ammunition and, while it is still the
 /// stack found in the inventory, the slot it is taken from.
 pub(super) struct Ammo {
@@ -78,39 +84,40 @@ fn charge_sounds(
 }
 
 impl Game<'_> {
-/// `CrossbowItem.getChargeDuration` and `EnchantmentHelper.modifyCrossbowChargingTime`.
-fn charge_ticks(enchantments: &Enchantments, stack: &ItemStack, random: &mut EntityRandom) -> i32 {
-    let seconds = enchantments.modify_unfiltered_value(
-        stack,
-        "minecraft:crossbow_charge_time",
-        random,
-        1.25,
-    );
-    (seconds.max(0.0) * 20.0).floor() as i32
-}
+    /// `CrossbowItem.getChargeDuration` and `EnchantmentHelper.modifyCrossbowChargingTime`.
+    fn charge_ticks(enchantments: &Enchantments, stack: &ItemStack, random: &mut EntityRandom) -> i32 {
+        let seconds = enchantments.modify_unfiltered_value(
+            stack,
+            "minecraft:crossbow_charge_time",
+            random,
+            DEFAULT_CROSSBOW_CHARGE_SECONDS,
+        );
+        (seconds.max(0.0) * 20.0).floor() as i32
+    }
 
-/// `CrossbowItem.getChargingSounds`: a selected set can omit individual sounds.
-fn charging_sounds<'a>(enchantments: &'a Enchantments, stack: &ItemStack) -> [Option<&'a str>; 3] {
-    enchantments
-        .pick_highest_level(stack, "minecraft:crossbow_charging_sounds")
-        .map_or(
-            [
-                Some("minecraft:item.crossbow.loading_start"),
-                Some("minecraft:item.crossbow.loading_middle"),
-                Some("minecraft:item.crossbow.loading_end"),
-            ],
-            |entry| {
-                ["start", "mid", "end"].map(|phase| {
-                    let sound = &entry[phase];
-                    sound.as_str().or_else(|| sound["sound_id"].as_str())
-                })
-            },
-        )
-}
+    /// `CrossbowItem.getChargingSounds`: a selected set can omit individual sounds.
+    fn charging_sounds<'a>(enchantments: &'a Enchantments, stack: &ItemStack) -> [Option<&'a str>; 3] {
+        enchantments
+            .pick_highest_level(stack, "minecraft:crossbow_charging_sounds")
+            .map_or(
+                [
+                    Some("minecraft:item.crossbow.loading_start"),
+                    Some("minecraft:item.crossbow.loading_middle"),
+                    Some("minecraft:item.crossbow.loading_end"),
+                ],
+                |entry| {
+                    ["start", "mid", "end"].map(|phase| {
+                        let sound = &entry[phase];
+                        sound.as_str().or_else(|| sound["sound_id"].as_str())
+                    })
+                },
+            )
+    }
 
-    /// Read the duration for a pose, model or controller without changing the holder's random.
+    /// Pose, model and controller reads sample the holder's random without
+    /// advancing it. Vanilla advances the client entity's random on render reads.
     pub(super) fn crossbow_charge_preview(&self, stack: &ItemStack, random: &EntityRandom) -> i32 {
-        Self::charge_ticks(self.item_enchantments(), stack, &mut random.clone()).max(1)
+        Self::charge_ticks(self.item_enchantments(), stack, &mut random.clone())
     }
 
     /// `CrossbowItem.releaseUsing` checks the duration again before applying use side effects.
@@ -308,6 +315,7 @@ fn charging_sounds<'a>(enchantments: &'a Enchantments, stack: &ItemStack) -> [Op
                 &mut player.random,
                 1.0,
             ) as i32;
+            let shots = shots.min(MAX_CHARGED_PROJECTILES);
             if shots <= 0 {
                 return;
             }
@@ -479,6 +487,41 @@ fn charging_sounds<'a>(enchantments: &'a Enchantments, stack: &ItemStack) -> [Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossbow_charge_and_sounds_use_a_custom_enchantment() {
+        let id = "test:crossbow_charge";
+        let definition = serde_json::json!({"effects": {
+            "minecraft:crossbow_charge_time": {
+                "type": "minecraft:set",
+                "value": {"type": "minecraft:lookup", "values": [0.125, 0.025], "fallback": 0.025}
+            },
+            "minecraft:crossbow_charging_sounds": [
+                {"start": "minecraft:item.crossbow.quick_charge_1"},
+                {"end": "minecraft:item.crossbow.loading_end"}
+            ]
+        }});
+        let enchantments = Enchantments::default()
+            .with_entries([(id, &definition)])
+            .unwrap()
+            .unwrap();
+        let mut stack = ItemStack::new(CROSSBOW, 1);
+        let mut random = EntityRandom::own(horizon_core::random::LegacyRandom::new(17));
+
+        stack.data_mut().enchantments.push((id.into(), 1));
+        assert_eq!(Game::charge_ticks(&enchantments, &stack, &mut random), 2);
+        assert_eq!(
+            Game::charging_sounds(&enchantments, &stack),
+            [Some("minecraft:item.crossbow.quick_charge_1"), None, None]
+        );
+
+        stack.data_mut().enchantments[0].1 = 2;
+        assert_eq!(Game::charge_ticks(&enchantments, &stack, &mut random), 0);
+        assert_eq!(
+            Game::charging_sounds(&enchantments, &stack),
+            [None, None, Some("minecraft:item.crossbow.loading_end")]
+        );
+    }
 
     /// A game on the prepared resources with a creative player.
     fn game_with_player<'a>(
