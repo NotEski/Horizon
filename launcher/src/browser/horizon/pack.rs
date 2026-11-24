@@ -130,6 +130,17 @@ fn install_version_in(
     let pack = Modpack::read(&path)?;
     let home = home(work);
     fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+    // System temp and the game home may be on different drives. Finish writing the archive
+    // on the profile's drive before changing any installed mods.
+    let kept = work.join(&v.file.name);
+    let stage_archive = || -> std::io::Result<tempfile::NamedTempFile> {
+        let mut pending = tempfile::NamedTempFile::new_in(work)?;
+        std::io::copy(&mut fs::File::open(&path)?, pending.as_file_mut())?;
+        pending.as_file().sync_all()?;
+        Ok(pending)
+    };
+    let archive = stage_archive().map_err(|e| format!("{}: {e}", kept.display()))?;
+
     // A mod the pack's last version listed keeps the player's on/off choice from the Mods
     // page; a mod this version adds starts at the pack's `on`. `install_version` turns a mod
     // on, so the choice is read before it and written back after.
@@ -158,15 +169,9 @@ fn install_version_in(
     if first {
         Modpack::extract_overrides(&path, &home)?;
     }
-    let kept = work.join(&v.file.name);
-    // The launcher cache and the game home can be on different drives.
-    let keep = || -> std::io::Result<()> {
-        let mut pending = tempfile::NamedTempFile::new_in(work)?;
-        std::io::copy(&mut fs::File::open(&path)?, pending.as_file_mut())?;
-        pending.persist(&kept)?;
-        Ok(())
-    };
-    keep().map_err(|e| format!("{}: {e}", kept.display()))?;
+    archive
+        .persist(&kept)
+        .map_err(|e| format!("{}: {e}", kept.display()))?;
     let record = Installed {
         id: p.id.clone(),
         name: p.name.clone(),
@@ -353,6 +358,36 @@ mod tests {
         install_in(&third, true, "cozy", &packs, &|_, _| {}).unwrap();
         assert!(java::is_enabled(&home, "coords_hud"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_staging_failure_leaves_existing_mods_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("horizon-packs");
+        let first = registry(dir.path(), true, "");
+        let pack = install_in(&first, true, "cozy", &packs, &|_, _| {}).unwrap();
+        let module = home(&pack.work).join("horizon-mods/coords_hud.hmod");
+        fs::remove_file(&module).unwrap();
+
+        let second = registry_at(dir.path(), "1.1.0", true, "");
+        let permissions = fs::metadata(&pack.work).unwrap().permissions();
+        fs::set_permissions(&pack.work, fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = tempfile::NamedTempFile::new_in(&pack.work).is_err();
+        let update = refused.then(|| install_in(&second, true, "cozy", &packs, &|_, _| {}));
+        fs::set_permissions(&pack.work, permissions).unwrap();
+
+        if let Some(result) = update {
+            let error = result.unwrap_err();
+            assert!(error.contains("cozy-1.1.0.hpack"), "{error}");
+            assert_eq!(read_record(&pack.work).unwrap(), pack);
+            assert!(
+                !module.exists(),
+                "the failed update must not reinstall the mod"
+            );
+        }
     }
 
     #[test]
