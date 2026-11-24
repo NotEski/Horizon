@@ -227,21 +227,32 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         merge = named(self.fuzz, "summary", "The slices' groups as one")
         self.assertEqual(merge["env"], {"FUZZ": "${{ needs.fuzz.result }}", "DOWNLOAD": "${{ steps.download.outcome }}",
                                         "PLANNED": "${{ needs.plan.outputs.slices }}"})
-        # The verdict alone (the step's end, after the table is written), over a number of results found.
+        # The count is the merge's, of results it could count, not of files named found.json.
+        self.assertIn('merge "${expect[@]}" "${found[@]}"', merge["run"])
+        self.assertNotIn('"${#found[@]}" -eq "$PLANNED"', merge["run"])
         verdict = merge["run"][merge["run"].index("bad=0"):]
 
-        def ended(found, **given):
-            script = f"found=({' '.join('x' * found)})\n" + verdict
-            env = {**os.environ, "FUZZ": "success", "DOWNLOAD": "success", "PLANNED": "16", **given}
-            return subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True).returncode
+        def ended(merged=0, **given):
+            """The step from the merge on, with a merge that ends `merged` (3: not as many whole results as planned)."""
+            with tempfile.TemporaryDirectory() as folder:
+                (Path(folder) / "merged").mkdir()
+                script = ('python3() { echo "$*" > "$RUNNER_TEMP/asked"; echo table; return "$MERGED"; }\n'
+                          'found=(a/found.json b/found.json)\n' + verdict)
+                env = {**os.environ, "FUZZ": "success", "DOWNLOAD": "success", "PLANNED": "16", "MERGED": str(merged),
+                       "RUNNER_TEMP": Path(folder).as_posix(), "GITHUB_STEP_SUMMARY": (Path(folder) / "summary").as_posix(),
+                       **given}
+                code = subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], env=env, capture_output=True,
+                                      text=True).returncode
+                return code, (Path(folder) / "asked").read_text(encoding="utf-8").strip(), \
+                    (Path(folder) / "summary").read_text(encoding="utf-8").count("table")
 
-        self.assertEqual(ended(16), 0)
-        self.assertEqual(ended(15), 1)  # a planned slice's result is missing
-        self.assertEqual(ended(17), 1)
-        self.assertEqual(ended(16, DOWNLOAD="failure"), 1)
-        self.assertEqual(ended(16, FUZZ="failure"), 1)
-        self.assertEqual(ended(16, PLANNED=""), 1)
-        self.assertEqual(ended(0, PLANNED="0"), 1)
+        asked = "tools/parity_fuzz_probe.py merge --expect 16 a/found.json b/found.json"
+        self.assertEqual(ended(), (0, asked, 1))
+        self.assertEqual(ended(merged=3), (1, asked, 1))  # a planned slice without a whole result: shown, and failed
+        self.assertEqual(ended(DOWNLOAD="failure"), (1, asked, 1))
+        self.assertEqual(ended(FUZZ="failure"), (1, asked, 1))
+        for planned in ("", "0", "x"):
+            self.assertEqual(ended(PLANNED=planned), (1, "tools/parity_fuzz_probe.py merge a/found.json b/found.json", 1))
 
     def test_every_action_is_pinned_to_a_commit(self):
         for job in self.fuzz["jobs"]:

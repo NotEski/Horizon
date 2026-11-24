@@ -102,7 +102,14 @@ def complete(found):
             and all(isinstance(group, dict) and isinstance(group.get('signature'), str)
                     and isinstance(group.get('seeds'), list) and all(type(seed) is int for seed in group['seeds'])
                     and isinstance(group.get('where'), list) and group['where']
-                    and all(isinstance(where, list) and where and type(where[0]) is int for where in group['where'])
+                    # One seed's place: the seed, its command, and (what `cluster` reads) its differences, each
+                    # a field with vanilla's value and Horizon's.
+                    and all(isinstance(where, list) and where and type(where[0]) is int
+                            and (len(where) < 3 or isinstance(where[2], list)
+                                 and all(isinstance(difference, list) and len(difference) >= 3
+                                         and all(value is None or isinstance(value, str) for value in difference[1:3])
+                                         for difference in where[2]))
+                            for where in group['where'])
                     for group in found['groups']))
 
 
@@ -127,8 +134,9 @@ def slices(args):
     if not firsts:
         sys.exit('no slice to run: nothing would be fuzzed')
     # `args.out` is removed, with all it holds: never the checkout, a folder above it, or the slices' work folders.
-    out, works = args.out.resolve(), (ROOT / '.local' / 'parity-fuzz').resolve()
-    if out == works or out in works.parents or works in out.parents:
+    # Each on its own: .local may be a link to a folder elsewhere, and then the work folders are not in the checkout.
+    out, root, works = args.out.resolve(), ROOT.resolve(), (ROOT / '.local' / 'parity-fuzz').resolve()
+    if out == root or out in root.parents or out == works or out in works.parents or works in out.parents:
         sys.exit(f'--out {args.out} is the checkout, above it or the slices\' work folder: it would be removed')
     if len(set(firsts)) != len(firsts):
         sys.exit(f'a seed is named twice: {firsts}')  # two slices of one seed would share a work folder
@@ -220,7 +228,7 @@ def smoke_passed(text):
 def merge(paths):
     """The shards' groups as one: per signature its seeds and one seed's first difference. A log without found.json
     is a shard that compared nothing (it hung or crashed): lost, not clean."""
-    groups, clusters, totals, lost = {}, {}, {'scenarios': 0, 'invalid': 0, 'refused': 0}, []
+    groups, clusters, totals, lost, counted = {}, {}, {'scenarios': 0, 'invalid': 0, 'refused': 0}, [], 0
     # The artifact holds a shard that failed twice as `NAME.first-run.log` and the retry's `NAME.log`. One counts:
     # the retry when it has a result (the first run may have stopped before its own), else the first run. A smoke
     # slice that passed is a result too.
@@ -241,6 +249,7 @@ def merge(paths):
             if not smoke_passed(text):
                 lost.append(Path(path).name)
             continue
+        counted += 1
         for key in totals:
             totals[key] += found[key] if key == 'scenarios' else len(found[key])
         for group in found['groups']:
@@ -248,14 +257,16 @@ def merge(paths):
             entry['seeds'] += group['seeds']
             for where in group['where']:
                 clusters.setdefault(cluster(group['signature'], where), []).append(where)
-    return {'totals': totals, 'lost': lost, 'clusters': dict(sorted(clusters.items(), key=lambda item: -len(item[1]))),
+    return {'totals': totals, 'lost': lost, 'counted': counted, 'clusters': dict(sorted(clusters.items(), key=lambda item: -len(item[1]))),
             'groups': dict(sorted(groups.items(), key=lambda item: -len(item[1]['seeds'])))}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('merge').add_argument('logs', nargs='+', type=Path)
+    merging = commands.add_parser('merge')
+    merging.add_argument('logs', nargs='+', type=Path)
+    merging.add_argument('--expect', type=int, help='exit 3, after the table, unless this many shards had a whole result')
     run_slices = commands.add_parser('slices')
     run_slices.add_argument('--family', required=True,
                             choices=['blockdata', 'commands', 'items', 'persist', 'retype', 'shulker', 'spawn'])
@@ -273,7 +284,8 @@ def main():
     if args.command == 'slices':
         slices(args)
     merged = merge(args.logs)
-    print(json.dumps({'totals': merged['totals'], 'lost': merged['lost'], 'distinct': len(merged['groups'])}))
+    print(json.dumps({'totals': merged['totals'], 'counted': merged['counted'], 'lost': merged['lost'],
+                      'distinct': len(merged['groups'])}))
     print('clusters (family, step, field, how it differs): seeds, then one seed with its command, vanilla, Horizon')
     for key, members in merged['clusters'].items():
         print(f'{len(members):5d}  {key}  seeds {sorted({m[0] for m in members})[:6]}')
@@ -282,6 +294,8 @@ def main():
     for signature, entry in merged['groups'].items():
         print(f'{len(entry["seeds"]):5d}  {signature}  seeds {sorted(entry["seeds"])[:6]}')
         print(f'         {json.dumps(entry["where"])[:400]}')
+    if args.expect is not None and merged['counted'] != args.expect:
+        sys.exit(3)  # the table above is of a part: a slice is missing or its result is not whole
 
 
 if __name__ == '__main__':

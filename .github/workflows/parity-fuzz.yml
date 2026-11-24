@@ -484,16 +484,23 @@ jobs:
             echo "::error::no slice left a result (the fuzz jobs ended $FUZZ)"
             exit 1
           fi
-          python3 tools/parity_fuzz_probe.py merge "${found[@]}" > "$RUNNER_TEMP/merged/merged.txt"
+          # The table may be of a part only: the run is good when every planned slice has a whole result in it. The
+          # merge counts those (a found.json it cannot count is a lost slice) and fails when they are not as planned.
+          bad=0
+          expect=()
+          if [[ "$PLANNED" =~ ^[1-9][0-9]*$ ]]; then
+            expect=(--expect "$PLANNED")
+          else
+            echo "::error::the plan gave no number of slices"
+            bad=1
+          fi
+          python3 tools/parity_fuzz_probe.py merge "${expect[@]}" "${found[@]}" > "$RUNNER_TEMP/merged/merged.txt" ||
+            { echo "::error::not every one of the $PLANNED planned slices has a whole result: the table is incomplete"; bad=1; }
           # Values come from the tested tree and the game: shown as an indented block, no line of it Markdown.
           { echo "The first 200 lines; all of it is in the parity-fuzz-merged artifact."; echo
             head -200 "$RUNNER_TEMP/merged/merged.txt" | cut -c1-300 | sed 's/^/    /'; } >> "$GITHUB_STEP_SUMMARY"
-          # The table above may be of a part only: the run is good when every planned slice's result is in it.
-          bad=0
           [ "$FUZZ" = success ] || { echo "::error::the fuzz jobs ended $FUZZ: a slice compared nothing, see its job"; bad=1; }
           [ "$DOWNLOAD" = success ] || { echo "::error::the results' download ended $DOWNLOAD: the table is incomplete"; bad=1; }
-          [[ "$PLANNED" =~ ^[1-9][0-9]*$ ]] && [ "${#found[@]}" -eq "$PLANNED" ] ||
-            { echo "::error::${#found[@]} of the $PLANNED planned slices left a result: the table is incomplete"; bad=1; }
           exit "$bad"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -345,6 +345,26 @@ class StackTests(unittest.TestCase):
                 os.chdir(here)
             self.assertEqual((probe.ROOT / 'kept.txt').read_text(encoding='utf-8'), 'kept')
             self.assertEqual(list((probe.ROOT / '.local' / 'parity-fuzz').iterdir()), [])  # and nothing started
+            # .local as a link to a folder elsewhere: the work folders are then outside the checkout, which is no
+            # less the checkout.
+            elsewhere = folder / 'elsewhere'
+            (elsewhere / 'parity-fuzz').mkdir(parents=True)
+            shutil.rmtree(probe.ROOT / '.local')
+            try:
+                os.symlink(elsewhere, probe.ROOT / '.local', target_is_directory=True)
+            except OSError:
+                self.skipTest('this account cannot make links')
+            os.chdir(probe.ROOT)
+            try:
+                for out in (Path('.'), Path('..'), probe.ROOT, folder, elsewhere, elsewhere / 'parity-fuzz',
+                            Path('.local/parity-fuzz/slice-5')):
+                    with self.assertRaises(SystemExit) as refused:
+                        probe.slices(argparse.Namespace(**base, seeds=[5], out=out))
+                    self.assertIn('would be removed', str(refused.exception.code), out)
+            finally:
+                os.chdir(here)
+            self.assertEqual((probe.ROOT / 'kept.txt').read_text(encoding='utf-8'), 'kept')
+            self.assertEqual(list((elsewhere / 'parity-fuzz').iterdir()), [])
             # A folder of its own under the checkout is fine.
             with self.assertRaises(SystemExit):
                 probe.slices(argparse.Namespace(**base, seeds=[5], out=probe.ROOT / 'results'))
@@ -521,6 +541,33 @@ class StackTests(unittest.TestCase):
             merged = probe.merge(given)
             self.assertEqual(merged['totals'], {'scenarios': 3, 'invalid': 0, 'refused': 1})
             self.assertEqual(len(merged['lost']), 4)
+            self.assertEqual(merged['counted'], 1)
+            # What `cluster` reads of a group is checked too: no such file reaches it.
+            place = whole['groups'][0]['where'][0]
+            for differences in (7, {'y': 1}, 'y', [7], [['y', '1']], [['y', 1, None]], [['y', '1', ['2']]]):
+                broken = {**whole, 'groups': [{**whole['groups'][0], 'where': [[*place[:2], differences]]}]}
+                self.assertFalse(probe.complete(broken), differences)
+                (folder / 'whole' / 'found.json').write_text(json.dumps(broken), encoding='utf-8')
+                self.assertEqual(probe.merge(given)['counted'], 0, differences)
+            for differences in ([], [['y', None, '1b'], ['z', '1', '2', 'more']]):
+                fine = {**whole, 'groups': [{**whole['groups'][0], 'where': [[*place[:2], differences]]}]}
+                self.assertTrue(probe.complete(fine), differences)
+                self.assertIsInstance(probe.cluster('commands|cmd/x|live|y', fine['groups'][0]['where'][0]), str)
+            self.assertTrue(probe.complete({**whole, 'groups': [{**whole['groups'][0], 'where': [place[:2]]}]}))
+            # The command says whether as many shards as planned had a whole result, after it has printed the table.
+            (folder / 'whole' / 'found.json').write_text(json.dumps(whole), encoding='utf-8')
+            import subprocess
+            import sys
+
+            def merging(expect, paths):
+                return subprocess.run([sys.executable, str(Path(probe.__file__)), 'merge', '--expect', str(expect), *paths],
+                                      capture_output=True, text=True)
+            self.assertEqual(merging(1, given[:1]).returncode, 0)
+            self.assertEqual(merging(2, given[:1]).returncode, 3)  # a planned slice's file is not there
+            partial = merging(2, given[:2])  # there, and not whole
+            self.assertEqual(partial.returncode, 3)
+            self.assertIn('"counted": 1', partial.stdout.splitlines()[0])
+            self.assertIn('commands|cmd/x|y|only vanilla', partial.stdout)
             self.assertFalse(probe.complete({**whole, 'scenarios': True}))
             self.assertFalse(probe.complete({**whole, 'invalid': None}))
             self.assertFalse(probe.complete({**whole, 'groups': [{**whole['groups'][0], 'where': [[]]}]}))
