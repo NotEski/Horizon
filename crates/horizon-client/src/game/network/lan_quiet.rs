@@ -182,7 +182,10 @@ pub(super) struct QuietLog {
     ran: usize,
     failed: usize,
     dropped: usize,
+    /// The first folded batch's mod.
     mod_id: String,
+    /// Another mod's batch was folded into the same line.
+    several_mods: bool,
 }
 
 impl QuietLog {
@@ -193,11 +196,15 @@ impl QuietLog {
     /// Adds a finished batch; the line to log when the last one is a second old, else None
     /// (the batch is counted in the next line).
     fn finish(&mut self, now: std::time::Instant, name: &str, b: &QuietBatch) -> Option<String> {
+        if self.batches == 0 {
+            self.mod_id.clone_from(&b.mod_id);
+        } else if self.mod_id != b.mod_id {
+            self.several_mods = true;
+        }
         self.batches += 1;
         self.ran += b.ran;
         self.failed += b.failed;
         self.dropped += b.dropped;
-        self.mod_id.clone_from(&b.mod_id);
         if self.last.is_some_and(|t| now.duration_since(t) < Self::EVERY) {
             return None;
         }
@@ -210,33 +217,25 @@ impl QuietLog {
         Some(line)
     }
 
+    /// The folded batches' line in the server's log.
     fn summary(&self, name: &str) -> String {
-        let total = QuietBatch {
-            conn: 0,
-            mod_id: self.mod_id.clone(),
-            lines: VecDeque::new(),
-            ran: self.ran,
-            failed: self.failed,
-            dropped: self.dropped,
+        let source = if self.several_mods {
+            "several mods".to_string()
+        } else {
+            format!("mod {}", self.mod_id)
         };
-        let mut line = summary(name, &total);
+        let mut line = format!(
+            "{name} ran {} quiet command(s) from {source}: {} failed",
+            self.ran, self.failed
+        );
+        if self.dropped > 0 {
+            line += &format!(", {} dropped (more than {PENDING} waiting)", self.dropped);
+        }
         if self.batches > 1 {
             line += &format!(" ({} batches)", self.batches);
         }
         line
     }
-}
-
-/// The batch's line in the server's log.
-fn summary(name: &str, b: &QuietBatch) -> String {
-    let mut line = format!(
-        "{name} ran {} quiet command(s) from mod {}: {} failed",
-        b.ran, b.mod_id, b.failed
-    );
-    if b.dropped > 0 {
-        line += &format!(", {} dropped (more than {PENDING} waiting)", b.dropped);
-    }
-    line
 }
 
 #[cfg(test)]
@@ -286,6 +285,24 @@ mod tests {
         assert_eq!(
             line,
             "Alex ran 10 quiet command(s) from mod orbital: 1 failed (10 batches)"
+        );
+    }
+
+    /// A line folded from two mods' batches credits neither alone.
+    #[test]
+    fn batches_of_two_mods_make_a_line_from_several_mods() {
+        let start = std::time::Instant::now();
+        let mut log = QuietLog::default();
+        assert!(log.finish(start, "Alex", &batch(1, 0, 0)).is_some());
+        let other = QuietBatch {
+            mod_id: "minimap".into(),
+            ..batch(2, 0, 0)
+        };
+        assert!(log.finish(start, "Alex", &other).is_none());
+        let later = start + std::time::Duration::from_secs(2);
+        assert_eq!(
+            log.finish(later, "Alex", &batch(1, 0, 0)).unwrap(),
+            "Alex ran 3 quiet command(s) from several mods: 0 failed (2 batches)"
         );
     }
 
