@@ -5,11 +5,12 @@ use horizon_core::nbt::{Compound, Tag};
 use horizon_world::datafix::dynamic::{Number, as_number};
 
 /// ComponentSerialization keeps partial lists and styles, but requires valid contents.
-pub(super) fn decode(tag: &Tag) -> Option<Tag> {
+pub(super) fn decode(tag: &Tag, valid_nbt_source: &dyn Fn(&str, &str) -> bool) -> Option<Tag> {
+    let child = |tag: &Tag| decode(tag, valid_nbt_source);
     let mut fields = match tag {
         Tag::String(_) => return Some(tag.clone()),
         Tag::List(entries) => {
-            let mut entries = entries.iter().filter_map(decode);
+            let mut entries = entries.iter().filter_map(child);
             let first = entries.next()?;
             let extra: Vec<_> = entries.collect();
             if extra.is_empty() {
@@ -30,7 +31,7 @@ pub(super) fn decode(tag: &Tag) -> Option<Tag> {
         }
         Tag::Compound(_) => {
             let mut fields = if let Some(kind) = tag.get("type") {
-                contents(tag, &text(Some(kind))?)?
+                contents(tag, &text(Some(kind))?, valid_nbt_source)?
             } else {
                 [
                     "text",
@@ -42,11 +43,11 @@ pub(super) fn decode(tag: &Tag) -> Option<Tag> {
                     "object",
                 ]
                 .into_iter()
-                .find_map(|kind| contents(tag, kind))?
+                .find_map(|kind| contents(tag, kind, valid_nbt_source))?
             };
-            style(tag, &mut fields);
+            style(tag, &mut fields, &child);
             if let Some(Tag::List(extra)) = tag.get("extra") {
-                let extra: Vec<_> = extra.iter().filter_map(decode).collect();
+                let extra: Vec<_> = extra.iter().filter_map(child).collect();
                 if !extra.is_empty() {
                     fields.insert("extra".into(), Tag::List(extra));
                 }
@@ -63,7 +64,12 @@ pub(super) fn decode(tag: &Tag) -> Option<Tag> {
     Some(Tag::Compound(fields))
 }
 
-fn contents(tag: &Tag, kind: &str) -> Option<Compound> {
+fn contents(
+    tag: &Tag,
+    kind: &str,
+    valid_nbt_source: &dyn Fn(&str, &str) -> bool,
+) -> Option<Compound> {
+    let child = |tag: &Tag| decode(tag, valid_nbt_source);
     let string_field = |key| tag.get(key).and_then(string_tag);
     let mut fields = Compound::new();
     match kind {
@@ -82,7 +88,7 @@ fn contents(tag: &Tag, kind: &str) -> Option<Compound> {
                         if as_number(arg).is_some() {
                             Some(arg.clone())
                         } else {
-                            decode(arg)
+                            child(arg)
                         }
                     })
                     .collect();
@@ -104,15 +110,7 @@ fn contents(tag: &Tag, kind: &str) -> Option<Compound> {
             let path = string_field("nbt")?;
             crate::nbt_path::NbtPath::parse(&text(Some(&path))?).ok()?;
             fields.insert("nbt".into(), path);
-            let (source, value) = ["entity", "block", "storage"].into_iter().find_map(|key| {
-                let value = string_field(key)?;
-                let value = if key == "storage" {
-                    identifier(&value)?
-                } else {
-                    value
-                };
-                Some((key, value))
-            })?;
+            let (source, value) = nbt_source(tag, valid_nbt_source)?;
             fields.insert(source.into(), value);
             let interpret = tag.get("interpret").and_then(nbt_bool).unwrap_or(false);
             let plain = tag.get("plain").and_then(nbt_bool).unwrap_or(false);
@@ -155,21 +153,48 @@ fn contents(tag: &Tag, kind: &str) -> Option<Compound> {
             } else {
                 return None;
             }
-            if let Some(fallback) = tag.get("fallback").and_then(decode) {
+            if let Some(fallback) = tag.get("fallback").and_then(child) {
                 fields.insert("fallback".into(), fallback);
             }
         }
         _ => return None,
     }
     if matches!(kind, "selector" | "nbt")
-        && let Some(separator) = tag.get("separator").and_then(decode)
+        && let Some(separator) = tag.get("separator").and_then(child)
     {
         fields.insert("separator".into(), separator);
     }
     Some(fields)
 }
 
-fn style(tag: &Tag, fields: &mut Compound) {
+fn nbt_source(
+    tag: &Tag,
+    valid_nbt_source: &dyn Fn(&str, &str) -> bool,
+) -> Option<(&'static str, Tag)> {
+    let decode = |source| {
+        let value = tag.get(source)?;
+        match source {
+            "entity" | "block" => {
+                valid_nbt_source(source, &text(Some(value))?).then(|| value.clone())
+            }
+            "storage" => identifier(value),
+            _ => None,
+        }
+    };
+    // DataSources uses the explicit type when present, and tries the legacy
+    // fields in order otherwise. Only the selected field is written back.
+    let sources = ["entity", "block", "storage"];
+    if let Some(kind) = tag.get("source") {
+        let kind = text(Some(kind))?;
+        let source = sources.into_iter().find(|&source| source == kind)?;
+        return Some((source, decode(source)?));
+    }
+    sources
+        .into_iter()
+        .find_map(|source| Some((source, decode(source)?)))
+}
+
+fn style(tag: &Tag, fields: &mut Compound, child: &dyn Fn(&Tag) -> Option<Tag>) {
     for key in [
         "bold",
         "italic",
@@ -193,11 +218,16 @@ fn style(tag: &Tag, fields: &mut Compound) {
         ("insertion", string_tag),
         ("shadow_color", shadow_color),
         ("click_event", click_event),
-        ("hover_event", hover_event),
     ] {
         if let Some(value) = tag.get(key).and_then(decode) {
             fields.insert(key.into(), value);
         }
+    }
+    if let Some(value) = tag
+        .get("hover_event")
+        .and_then(|value| hover_event(value, child))
+    {
+        fields.insert("hover_event".into(), value);
     }
 }
 
@@ -255,12 +285,12 @@ fn click_event(tag: &Tag) -> Option<Tag> {
     ]))
 }
 
-fn hover_event(tag: &Tag) -> Option<Tag> {
+fn hover_event(tag: &Tag, child: &dyn Fn(&Tag) -> Option<Tag>) -> Option<Tag> {
     let action = text(tag.get("action"))?;
     match action.as_str() {
         "show_text" => Some(Tag::compound([
             ("action", string(&action)),
-            ("value", decode(tag.get("value")?)?),
+            ("value", child(tag.get("value")?)?),
         ])),
         "show_item" => {
             let mut event = Compound::from([
@@ -296,7 +326,7 @@ fn hover_event(tag: &Tag) -> Option<Tag> {
                 ("id".into(), id),
                 ("uuid".into(), uuid),
             ]);
-            if let Some(name) = tag.get("name").and_then(decode) {
+            if let Some(name) = tag.get("name").and_then(child) {
                 event.insert("name".into(), name);
             }
             Some(Tag::Compound(event))

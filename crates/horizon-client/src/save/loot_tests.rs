@@ -605,6 +605,18 @@ fn stored_lock_resolves_item_tags_and_decodes_subpredicates_on_command_and_reloa
     // Expected values from ItemPredicate and DataComponentPredicate in vanilla 26.3.
     for (lock, expected) in [
         (
+            r#"{predicates:{written_book_content:{pages:{contains:[{nbt:"a",source:"block",block:"foo"},{nbt:"a",block:"0 64 -2"},{nbt:"a",block:"~ ~1.5 ~"},{nbt:"a",block:"^ ^.5 ^-2"},{nbt:"a",block:"^ ~ ^"},{nbt:"a",block:"0 64 2 extra"}]}}}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:[{block:"0 64 -2",nbt:"a"},{block:"~ ~1.5 ~",nbt:"a"},{block:"^ ^.5 ^-2",nbt:"a"}]}}}}}"#,
+        ),
+        (
+            r#"{predicates:{written_book_content:{pages:{contains:[{nbt:"a",source:"entity",entity:"@q"},{nbt:"a",entity:"@e[limit=]"},{nbt:"a",entity:"@s"},{nbt:"a",entity:"@e[type=pig,limit=1]"},{nbt:"a",entity:"Steve"},{nbt:"a",storage:"example:test"},{nbt:"a",storage:"unqualified"},{nbt:"a",storage:"invalid storage"}]}}}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:[{entity:"@s",nbt:"a"},{entity:"@e[type=pig,limit=1]",nbt:"a"},{entity:"Steve",nbt:"a"},{nbt:"a",storage:"example:test"},{nbt:"a",storage:"minecraft:unqualified"}]}}}}}"#,
+        ),
+        (
+            r#"{predicates:{written_book_content:{pages:{contains:[{nbt:"a",source:"block",block:"foo",storage:"valid"},{nbt:"a",source:"storage",block:"0 0 0",storage:"valid"},{nbt:"a",source:"bad",storage:"valid"},{nbt:"a",source:7,storage:"valid"},{nbt:"a",block:"0 0 0",entity:"@s",storage:"valid"},{nbt:"a",block:"foo",entity:"@q",storage:"valid"},{nbt:"a",block:"0 0 0",storage:"valid"},{nbt:"a",entity:"@s",storage:"valid"}]}}}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:[{nbt:"a",storage:"minecraft:valid"},{entity:"@s",nbt:"a"},{nbt:"a",storage:"minecraft:valid"},{block:"0 0 0",nbt:"a"},{entity:"@s",nbt:"a"}]}}}}}"#,
+        ),
+        (
             r#"{predicates:{written_book_content:{pages:{contains:[{text:7},{text:"hi",bold:"bad"}]}}}}"#,
             r#"{"minecraft:lock":{predicates:{"minecraft:written_book_content":{pages:{contains:["hi"]}}}}}"#,
         ),

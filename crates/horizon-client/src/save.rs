@@ -784,14 +784,41 @@ fn normalize_block_entity_component_map(
     let component_types = registry.map_or(&[][..], |registry| {
         registry.ids("minecraft:data_component_type")
     });
-    let mut components =
-        crate::block_entity_nbt::stored_components(Some(input), known_holder, component_types);
+    let mut components = crate::block_entity_nbt::stored_components(
+        Some(input),
+        known_holder,
+        component_types,
+        &|source, input| valid_block_entity_nbt_source(source, input, registry),
+    );
     components.retain(|key, value| {
         let id = key.to_string_lossy();
         known_block_entity_holder(registry, "minecraft:data_component_type", &id)
             && decode_value(&id, value)
     });
     *input = Tag::Compound(components);
+}
+
+fn valid_block_entity_nbt_source(
+    source: &str,
+    input: &str,
+    registry: Option<&horizon_client_core::registries::Registries>,
+) -> bool {
+    use horizon_command::{ArgType, Reader};
+    let empty_registry;
+    let registry = match registry {
+        Some(registry) => registry,
+        None => {
+            empty_registry = horizon_client_core::registries::Registries::default();
+            &empty_registry
+        }
+    };
+    let mut reader = Reader::new(input);
+    let valid = match source {
+        "block" => ArgType::BlockPos.parse(&mut reader, registry).is_ok(),
+        "entity" => horizon_command::selector::parse(&mut reader, registry, true).is_ok(),
+        _ => false,
+    };
+    valid && !reader.can_read()
 }
 
 fn known_block_entity_holder(

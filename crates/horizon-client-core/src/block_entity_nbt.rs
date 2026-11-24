@@ -221,11 +221,13 @@ pub fn component(tag: &Tag) -> Option<Tag> {
 }
 
 /// The persistent `DataComponentMap` in a block entity's NBT. A failed
-/// entry leaves the other entries intact.
+/// entry leaves the other entries intact. The caller supplies the parser for
+/// the block and entity sources used by NBT text components in stored locks.
 pub fn stored_components(
     tag: Option<&Tag>,
     known_holder: &dyn Fn(&str, &str) -> bool,
     component_types: &[String],
+    valid_nbt_source: &dyn Fn(&str, &str) -> bool,
 ) -> Compound {
     decode_component_entries(tag, |id, value| match id {
         "minecraft:rarity" => matches!(
@@ -235,7 +237,9 @@ pub fn stored_components(
         .then(|| value.clone()),
         "minecraft:custom_name" | "minecraft:item_name" => component(value),
         "minecraft:custom_data" => matches!(value, Tag::Compound(_)).then(|| value.clone()),
-        "minecraft:lock" => item_predicate::decode(value, known_holder, component_types),
+        "minecraft:lock" => {
+            item_predicate::decode(value, known_holder, component_types, valid_nbt_source)
+        }
         "minecraft:container" => stored_container(value, &|id| known_holder("minecraft:item", id)),
         _ => Some(value.clone()),
     })
@@ -890,7 +894,13 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     out.insert("keepPacked".into(), Tag::Byte(0));
     out.insert(
         "components".into(),
-        Tag::Compound(stored_components(tag.get("components"), &|_, _| true, &[])),
+        // Command and chunk readers validate source strings before this save pass.
+        Tag::Compound(stored_components(
+            tag.get("components"),
+            &|_, _| true,
+            &[],
+            &|_, _| true,
+        )),
     );
     Some(Tag::Compound(out))
 }

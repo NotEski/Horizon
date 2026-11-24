@@ -1,17 +1,19 @@
 //! LockCode's ItemPredicate and the component predicates it stores.
 use super::{book_page, decode_component_entries, stored_components, string, text};
 use crate::{component_codec::nbt_bool, identifier::normalize_id};
-use horizon_core::nbt::{Compound, Tag};
+use horizon_core::nbt::Tag;
 use horizon_world::datafix::dynamic::{Number, as_number};
 
 pub(super) fn decode(
     tag: &Tag,
     known_holder: &dyn Fn(&str, &str) -> bool,
     component_types: &[String],
+    valid_nbt_source: &dyn Fn(&str, &str) -> bool,
 ) -> Option<Tag> {
     Decoder {
         known_holder,
         component_types,
+        valid_nbt_source,
     }
     .item(tag)
 }
@@ -19,6 +21,7 @@ pub(super) fn decode(
 struct Decoder<'a> {
     known_holder: &'a dyn Fn(&str, &str) -> bool,
     component_types: &'a [String],
+    valid_nbt_source: &'a dyn Fn(&str, &str) -> bool,
 }
 
 impl Decoder<'_> {
@@ -27,6 +30,7 @@ impl Decoder<'_> {
             tag.get("components"),
             self.known_holder,
             self.component_types,
+            self.valid_nbt_source,
         );
         components.retain(|id, _| {
             (self.known_holder)("minecraft:data_component_type", &id.to_string_lossy())
@@ -110,7 +114,12 @@ impl Decoder<'_> {
             "minecraft:written_book_content" => record(
                 tag,
                 [
-                    ("pages", collection("pages", &book_page::decode)),
+                    (
+                        "pages",
+                        collection("pages", &|page| {
+                            book_page::decode(page, self.valid_nbt_source)
+                        }),
+                    ),
                     ("author", tag.get("author").and_then(string_tag)),
                     ("title", tag.get("title").and_then(string_tag)),
                     ("generation", range("generation")),
