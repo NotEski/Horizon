@@ -558,6 +558,7 @@ mod data_folder_tests {
         // The location is cached per process. CI also sets home overrides for other tests.
         let result = Command::new(env::current_exe().unwrap())
             .args([
+                "--include-ignored",
                 "--exact",
                 "setup_page::data_folder_tests::setup_reads_distinct_configured_data_roots",
             ])
