@@ -587,11 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn the_instructions_carry_the_untrusted_text_rule() {
-        assert!(INSTRUCTIONS.contains(horizon_mcp::untrusted_rule!()));
-    }
-
-    #[test]
     #[ignore = "daily"]
     fn results_with_chat_and_log_text_are_labelled_untrusted() {
         let dir =

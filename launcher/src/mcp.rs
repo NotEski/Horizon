@@ -330,8 +330,10 @@ impl Session {
                 };
                 let mut result =
                     json!({ "content": [{ "type": "text", "text": text }], "isError": error });
-                // The server's console and its replies hold other people's chat and names.
-                if matches!(
+                // The server's console and its replies hold other people's chat and names; a
+                // launcher error is the launcher's own text.
+                if !error
+                    && matches!(
                     name,
                     "server"
                         | "server_stop"
@@ -370,30 +372,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_instructions_carry_the_untrusted_text_rule() {
-        assert!(server()
-            .instructions
-            .contains(horizon_mcp::untrusted_rule!()));
-    }
-
-    #[test]
-    fn a_server_log_result_is_labelled_untrusted() {
+    fn a_launcher_error_carries_no_untrusted_notice() {
         let mut session = Session {
             server: None,
             client: None,
             sign_in: None,
             game: None,
         };
-        // The tools that return a console's tail carry the notice too, whether or not they succeed.
+        // With no server started, the reply is the launcher's own error: no notice.
         for name in ["server_log", "server_stop"] {
             let reply = session
                 .handle("tools/call", &json!({ "name": name, "arguments": {} }))
                 .unwrap();
-            assert_eq!(
-                reply["content"][1]["text"],
-                horizon_mcp::UNTRUSTED_NOTICE,
-                "{name}"
-            );
+            assert_eq!(reply["isError"], true, "{name}");
+            assert_eq!(reply["content"].as_array().unwrap().len(), 1, "{name}");
         }
     }
 

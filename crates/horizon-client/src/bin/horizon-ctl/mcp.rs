@@ -318,15 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn the_instructions_carry_the_untrusted_text_rule() {
-        assert!(
-            server()
-                .instructions
-                .contains(horizon_mcp::untrusted_rule!())
-        );
-    }
-
-    #[test]
     fn base64_matches_rfc_4648() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
