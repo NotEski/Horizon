@@ -1289,7 +1289,7 @@ mod tests {
             gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
             let dimension = game.dim.id().to_owned();
             game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.dimension = dimension.into();
+                g.dimension = dimension;
                 g.carried = Some(ItemStack::new("minecraft:apple", 3));
                 g.health = 0.0;
                 g.dead = true;
