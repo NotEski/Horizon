@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file} não é um jogo do Horizon para este computador.",
   "{file} is on your desktop: it plays {name}.": "{file} está na sua área de trabalho: ele roda {name}.",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file} descompacta para mais de {limit}: ele não é importado.",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file} e os arquivos que ele lista para baixar ocupam mais de {limit}: ele não é importado.",
   "{first} or {last}": "{first} ou {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "Os mundos, as opções e os pacotes de {from} são copiados; {from} fica como está.",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host} não aceitou sua chave SSH. Configure uma chave uma vez com ssh-copy-id {host} (ou o painel de controle do seu host) e tente de novo.",

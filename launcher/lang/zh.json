@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file} 不是适用于这台电脑的 Horizon 游戏。",
   "{file} is on your desktop: it plays {name}.": "{file} 已在桌面上：可直接启动 {name}。",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file} 解压后超过 {limit}：未导入。",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file} 及其列出的待下载文件合计超过 {limit}：未导入。",
   "{first} or {last}": "{first} 或 {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "将复制 {from} 的世界、选项和包；{from} 本身保持不变。",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host} 未接受你的 SSH 密钥。请先用 ssh-copy-id {host}（或你的主机控制面板）配置一次，然后再试。",

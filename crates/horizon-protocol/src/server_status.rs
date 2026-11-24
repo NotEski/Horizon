@@ -6,7 +6,7 @@
 //! the background.
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The port a server address without one means.
 pub const DEFAULT_PORT: u16 = 25565;
@@ -46,8 +46,10 @@ pub fn split_address(address: &str) -> Option<(String, u16)> {
     }
 }
 
-/// Asks `address` for its status within `timeout` (to connect, and again for each read and
-/// write), and returns its player count.
+/// Asks `address` for its status within `timeout`, the whole exchange together (connecting, the
+/// request and every read of the answer), and returns its player count. A server that sends its
+/// answer a byte at a time can't keep the call longer. Resolving the name comes before and isn't
+/// counted: the system's resolver has its own timeout.
 pub fn players(address: &str, timeout: Duration) -> Result<Players, String> {
     let (host, port) = split_address(address).ok_or("not a server address")?;
     players_at(address, (&host, port), timeout)
@@ -66,16 +68,46 @@ pub fn players_at(
         .map_err(|e| e.to_string())?
         .next()
         .ok_or("the name has no address")?;
+    let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let left = left(deadline).map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .set_write_timeout(Some(left))
+        .and_then(|()| stream.write_all(&request(&host, port)))
         .map_err(|e| e.to_string())?;
-    stream
-        .write_all(&request(&host, port))
-        .map_err(|e| e.to_string())?;
-    let json = read_answer(&mut stream)?;
+    let json = read_answer(&mut DeadlineReader { stream, deadline })?;
     parse_players(&json)
+}
+
+/// The error of an exchange that ran out of time.
+fn too_late() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time")
+}
+
+/// The time left until `deadline`, or a timeout error once it has passed.
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(too_late)
+}
+
+/// A stream whose every read waits at most until `deadline`, not a fresh timeout per read.
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(left(self.deadline)?))?;
+        // A read the socket's timeout ended (WouldBlock on Unix, TimedOut on Windows) is the
+        // deadline too: one error for either way of running out of time.
+        self.stream.read(buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => too_late(),
+            _ => e,
+        })
+    }
 }
 
 /// The handshake (next state: status) and the status request, each framed with its length.

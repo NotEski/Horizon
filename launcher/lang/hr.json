@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file} nije Horizon igra za ovo računalo.",
   "{file} is on your desktop: it plays {name}.": "{file} je na vašoj radnoj površini: pokreće {name}.",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file} se raspakirava na više od {limit}: nije uvezen.",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file} i datoteke koje navodi za preuzimanje zauzimaju više od {limit}: nije uvezen.",
   "{first} or {last}": "{first} ili {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "Svijeti, opcije i paketi iz {from} se kopiraju; {from} ostaje kakav jest.",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host} nije prihvatio vaš SSH ključ. Postavite ga jednom pomoću ssh-copy-id {host} (ili upravljačke ploče vašeg hosta), pa pokušajte ponovno.",

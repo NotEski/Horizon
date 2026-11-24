@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file} — не гра Horizon для цього комп'ютера.",
   "{file} is on your desktop: it plays {name}.": "{file} на робочому столі: він запускає {name}.",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file} після розпакування перевищує {limit}: його не імпортовано.",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file} разом із файлами, які він перелічує для завантаження, займає понад {limit}: його не імпортовано.",
   "{first} or {last}": "{first} або {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "Світи, налаштування та набори з {from} буде скопійовано; {from} залишиться без змін.",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host} не прийняв ваш ключ SSH. Налаштуйте його один раз командою ssh-copy-id {host} (або в панелі керування хостингу), потім спробуйте ще раз.",

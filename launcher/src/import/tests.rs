@@ -488,6 +488,11 @@ fn a_mrpacks_listed_files_count_against_the_limit_before_any_download() {
         &[("overrides/config/a.toml", &[1u8; 8 << 10])],
     );
     assert!(both.contains("more than 16 KiB"), "{both}");
+    // The refusal names the pack, not the override that happened to cross the limit.
+    assert!(
+        both.contains("both.mrpack") && !both.contains("a.toml"),
+        "{both}"
+    );
     // Within the limit, the download is tried (and refused for its host).
     let fits = import("fits", listed("fits", &[Some(4 << 10), Some(4 << 10)]), &[]);
     assert!(fits.contains("example.com"), "{fits}");

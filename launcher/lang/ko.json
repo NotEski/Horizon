@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file}은(는) 이 컴퓨터용 Horizon 게임이 아닙니다.",
   "{file} is on your desktop: it plays {name}.": "{file}이(가) 바탕화면에 있습니다: {name}을(를) 실행합니다.",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file}의 압축을 풀면 {limit}를 초과하므로 가져오지 않습니다.",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file}과(와) 다운로드하도록 나열된 파일이 {limit}를 초과하므로 가져오지 않습니다.",
   "{first} or {last}": "{first} 또는 {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "{from}의 월드, 옵션, 팩이 복사되며, {from}은(는) 변경되지 않습니다.",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host}이(가) SSH 키를 허용하지 않았습니다. ssh-copy-id {host}(또는 호스트의 제어판)로 한 번 설정한 후 다시 시도하세요.",

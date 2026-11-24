@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file} はこのコンピューター用の Horizon のゲームではありません。",
   "{file} is on your desktop: it plays {name}.": "{file}がデスクトップにあります。{name}をプレイできます。",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file}を展開すると{limit}を超えます。インポートされません。",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file}とダウンロード対象として記載されたファイルの合計が{limit}を超えます。インポートされません。",
   "{first} or {last}": "{first} または {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "{from}のワールド、設定、パックをコピーします。{from}自体は変更されません。",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host}がSSHキーを受け付けませんでした。ssh-copy-id {host}（またはホストのコントロールパネル）で一度設定してから、もう一度お試しください。",

@@ -93,12 +93,17 @@ pub fn players_at(
     parse_players(&json)
 }
 
+/// The error of an exchange that ran out of time.
+fn too_late() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time")
+}
+
 /// The time left until `deadline`, or a timeout error once it has passed.
 fn left(deadline: Instant) -> std::io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time"))
+        .ok_or_else(too_late)
 }
 
 /// A stream whose every read waits at most until `deadline`, not a fresh timeout per read.
@@ -110,7 +115,12 @@ struct DeadlineReader {
 impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stream.set_read_timeout(Some(left(self.deadline)?))?;
-        self.stream.read(buf)
+        // A read the socket's timeout ended (WouldBlock on Unix, TimedOut on Windows) is the
+        // deadline too: one error for either way of running out of time.
+        self.stream.read(buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => too_late(),
+            _ => e,
+        })
     }
 }
 
@@ -284,33 +294,24 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_trickling_answer_stops_at_the_deadline() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        const LENGTH: usize = 100;
+        // A well-formed answer of 100 bytes (packet id, text length, text): read whole, it
+        // would succeed, so only the deadline can make the call fail.
+        let json = format!("{:<98}", r#"{"players":{"online":1,"max":2}}"#);
+        let whole = answer(&json);
+        assert_eq!(whole.len(), 101, "a length byte and 100 bytes of packet");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let sent = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&sent);
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut length = Vec::new();
-            write_varint(&mut length, LENGTH as i32);
-            socket.write_all(&length).unwrap();
-            for _ in 0..LENGTH {
+            for byte in whole {
                 std::thread::sleep(Duration::from_millis(20));
-                if socket.write_all(&[0]).is_err() {
+                if socket.write_all(&[byte]).is_err() {
                     return;
                 }
-                counted.fetch_add(1, Ordering::SeqCst);
             }
         });
         let answer = players(&format!("127.0.0.1:{port}"), Duration::from_millis(200));
-        let sent_by_then = sent.load(Ordering::SeqCst);
-        assert!(answer.is_err());
-        assert!(
-            sent_by_then < LENGTH / 2,
-            "the call waited for {sent_by_then} of {LENGTH} bytes"
-        );
+        assert_eq!(answer, Err("no answer in time".to_string()));
         server.join().unwrap();
     }
 

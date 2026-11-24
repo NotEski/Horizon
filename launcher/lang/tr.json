@@ -1251,6 +1251,7 @@
   "{file} is not a Horizon game for this computer.": "{file}, bu bilgisayar için bir Horizon oyunu değil.",
   "{file} is on your desktop: it plays {name}.": "{file} masaüstünüzde: {name} oyununu oynatır.",
   "{file} unpacks to more than {limit}: it isn't imported.": "{file} açıldığında {limit} sınırını aşıyor: içe aktarılmadı.",
+  "{file} and the files it lists for download take more than {limit}: it isn't imported.": "{file} ve indirilmek üzere listelediği dosyalar {limit} sınırını aşıyor: içe aktarılmadı.",
   "{first} or {last}": "{first} veya {last}",
   "{from}'s worlds, options and packs are copied; {from} stays as it is.": "{from} dünyaları, seçenekleri ve paketleri kopyalanır; {from} olduğu gibi kalır.",
   "{host} didn't accept your SSH key. Set one up once with ssh-copy-id {host} (or your host's control panel), then try again.": "{host} SSH anahtarınızı kabul etmedi. Bir kez ssh-copy-id {host} (ya da sunucunuzun kontrol paneli) ile bir anahtar tanımlayın, sonra tekrar deneyin.",
