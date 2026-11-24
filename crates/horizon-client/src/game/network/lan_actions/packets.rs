@@ -1308,8 +1308,14 @@ impl Game<'_> {
 impl Game<'_> {
     /// `ServerGamePacketListenerImpl.handleContainerClick` for a player who
     /// `isDeadOrDying`: no click, only `AbstractContainerMenu.sendAllDataToRemote`
-    /// of the menu open now, when the click names it. The
-    /// inventory menu (window 0) is the one open when no other is.
+    /// of the menu open now, when the click names it. The inventory menu
+    /// (window 0) is the one open when no other is.
+    ///
+    /// Sent again here: the inventory menu (`send_inventory`) and a block
+    /// container's or a native mod's menu (`resend_menu`). A crafting table,
+    /// station, trade, lectern or mount window gets nothing. Every menu but the
+    /// inventory closes on the tick after the death (`lan_containers_tick`), so
+    /// that gap is a click that lands in the death tick itself.
     fn dead_guest_resync(&mut self, conn: u32, gi: usize, window: i32) {
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -1332,7 +1338,8 @@ impl Game<'_> {
 enum DeadPacket {
     /// As from a living player: the handler's own checks decide.
     Handle,
-    /// `handleContainerClick`: the menu is sent again and nothing is clicked.
+    /// `handleContainerClick`: nothing is clicked, and the menu the click names
+    /// is sent again if `dead_guest_resync` can send that kind.
     Resync,
     /// Nothing happens.
     Ignore,
@@ -1385,18 +1392,30 @@ fn dead_player_packet(packet: &S) -> DeadPacket {
         S::Unknown(id, _) if *id == horizon_protocol::ids::play::serverbound::COMMAND_SUGGESTION => {
             DeadPacket::Handle
         }
-        // handleSetCreativeModeSlot: a slot of the inventory menu is set; a stack
-        // thrown out of the creative screen would be dropped by a body that is
-        // gone, which a dead guest here does not model.
+        // handleSetCreativeModeSlot: a slot of the inventory menu is set. A slot
+        // below 0 is a stack thrown out of the creative screen, which vanilla drops
+        // from the dead body (LivingEntity.drop checks neither death nor removal).
+        // It is not handled here: the drop runs `player_drop` in the dead guest's
+        // turn, which also swings and counts statistics, and that was not checked
+        // for a dead guest. The stack is lost instead.
         S::SetCreativeModeSlot(p) if p.slot >= 0 => DeadPacket::Handle,
         // hasClientLoaded: PlayerAction, UseItemOn, UseItem, PlayerCommand, Attack,
         // Interact, SpectatorAction and MoveVehicle. Not modelled for a dead guest:
         // a swing (handlePunch), a spectator's teleport and a boat's paddles.
         // CustomPayload: vanilla's handler does nothing; Horizon's own channels
-        // wait for the respawn. ContainerClose: vanilla's doCloseContainer puts the
-        // cursor stack back into the dead inventory, which the respawn here would
-        // keep (vanilla's new player starts empty without keep_inventory), where
-        // the body's removal now drops it.
+        // wait for the respawn.
+        // ContainerClose: vanilla's doCloseContainer puts the cursor stack back into
+        // the dead inventory while the body is there, and so would the close here
+        // (`guest_carried_back`). But the respawn here keeps that inventory, where
+        // vanilla's new player starts empty unless keep_inventory is on
+        // (ServerPlayer.restoreFrom). Ignored, the stack stays on the cursor. With
+        // only the inventory open, it drops when the body is removed
+        // (`guest_drop_carried`), as in vanilla when no close comes: the death
+        // screen replaces the client's screen without sending one
+        // (AbstractContainerScreen.removed). Any other menu closes on the tick
+        // after the death anyway (`lan_containers_tick`), and that close puts the
+        // stack back. With keep_inventory on, vanilla keeps a stack its close put
+        // back, and here it drops.
         _ => DeadPacket::Ignore,
     }
 }
@@ -1414,3 +1433,7 @@ fn creative_stack_limit(stack_max: u32) -> u32 {
 #[cfg(test)]
 #[path = "tests/creative_stack_bound_tests.rs"]
 mod creative_stack_bound_tests;
+
+#[cfg(test)]
+#[path = "tests/dead_player_packet_tests.rs"]
+mod dead_player_packet_tests;

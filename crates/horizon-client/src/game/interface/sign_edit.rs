@@ -466,7 +466,10 @@ impl Game<'_> {
     }
     /// `SignBlockEntity.playerIsTooFarAwayToEdit`: a player who left is no
     /// player at all (`Level.getPlayerByUUID` finds nobody), and neither is a
-    /// dead one whose body was removed (`LivingEntity.tickDeath`).
+    /// dead one whose body was removed (`LivingEntity.tickDeath`). A server's
+    /// players are the hub's guests, the owner of a world opened to LAN
+    /// included; the first branch is for a `Game` with a player of its own,
+    /// which a server thread does not have.
     fn sign_editor_in_range(&self, who: u128, pos: (i32, i32, i32)) -> bool {
         let at = [pos.0, pos.1, pos.2];
         let me = self

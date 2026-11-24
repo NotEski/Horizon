@@ -338,6 +338,30 @@ fn a_sign_lets_its_editor_go_once_their_dead_body_is_removed() {
     assert!(w.opened(B), "the sign stayed A's after A's body was removed");
 }
 
+/// The same for the world's owner, who hosts it on LAN: on the server thread
+/// the owner is one of the hub's players, so its sign goes once its dead body
+/// is removed and another player may edit it.
+#[test]
+#[ignore = "daily"]
+fn a_sign_lets_the_owner_go_once_their_dead_body_is_removed() {
+    let mut w = Edits::new(&[oak_sign()]);
+    w.game.level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(A_UUID));
+    w.click(A, SIGN);
+    assert!(w.opened(A));
+    w.host()
+        .hub
+        .guests
+        .update_connection(A, |guest| {
+            guest.health = 0.0;
+            guest.dead = true;
+            guest.death_time = 20;
+        })
+        .unwrap();
+    w.tick();
+    w.click(B, SIGN);
+    assert!(w.opened(B), "the sign stayed the owner's after its body was removed");
+}
+
 /// `SignBlock.useItemOn`: `otherPlayerIsEditingSign` refuses a dye while
 /// somebody edits the sign, so nothing is coloured and no dye is used up.
 #[test]
