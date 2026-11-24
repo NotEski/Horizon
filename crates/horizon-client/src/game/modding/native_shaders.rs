@@ -137,12 +137,42 @@ impl NativeShaders {
         self.looked = None;
     }
 
+    /// Reconciles a due fingerprint scan for `path` against the last recorded stamp.
+    /// Records `stamp` on cached refusals as well as new builds so reverting to a previously
+    /// refused revision while another revision is building, then restoring the cancelled revision,
+    /// triggers a fresh build instead of hitting `stamp == self.stamp`.
+    fn reconcile_stamp(&mut self, path: &Path, stamp: Option<u64>, now: Instant) -> ScanAction {
+        self.looked = Some(now);
+        if stamp == self.stamp {
+            return ScanAction::Poll {
+                empty_stamp: stamp.is_none(),
+            };
+        }
+        if refused(path, stamp) {
+            self.stamp = stamp;
+            return ScanAction::CachedRefusal;
+        }
+        let reload = self.stamp.is_some();
+        self.stamp = stamp;
+        ScanAction::Build { stamp, reload }
+    }
+
     pub fn picking(name: &str) -> Self {
         Self {
             picked: name.to_owned(),
             ..Self::default()
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanAction {
+    /// Fingerprint unchanged since the last scan: keep polling any in-flight build.
+    Poll { empty_stamp: bool },
+    /// The requested revision is already in the refusal cache: cancel any superseded build.
+    CachedRefusal,
+    /// A new unrefused revision should be submitted for compilation.
+    Build { stamp: Option<u64>, reload: bool },
 }
 
 impl Game<'_> {
@@ -203,16 +233,19 @@ impl Game<'_> {
     }
 
     /// Polls any completed background native shader pack build and installs/reports its outcome.
-    pub(in crate::game) fn poll_native_shader_pack(&mut self) {
+    /// Returns `true` if a finished build was discarded as stale (renderer state changed
+    /// mid-compile) and needs a rebuild.
+    pub(in crate::game) fn poll_native_shader_pack(&mut self) -> bool {
         if self.screenshot_sequence.is_some() {
-            return;
+            return false;
         }
         let outcome = self
             .renderer
             .as_mut()
             .and_then(|r| r.poll_native_shader_pack::<NativePackJobContext, NativePackBuiltMeta>());
-        if let Some(outcome) = outcome {
-            self.apply_native_pack_outcome(outcome);
+        match outcome {
+            Some(outcome) => self.apply_native_pack_outcome(outcome),
+            None => false,
         }
     }
 
@@ -265,16 +298,15 @@ impl Game<'_> {
         if native {
             for _ in 0..2 {
                 self.native_shaders.check_now();
-                self.tick_native_shader_pack(&path);
-                let stale = if self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(|r| r.native_pack_loading())
+                let mut stale = self.tick_native_shader_pack(&path);
+                if !stale
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.native_pack_loading())
                 {
-                    self.wait_native_shader_pack()
-                } else {
-                    false
-                };
+                    stale = self.wait_native_shader_pack();
+                }
                 if !stale {
                     break;
                 }
@@ -290,11 +322,12 @@ impl Game<'_> {
 
     /// Builds the pack at `path` on a background worker thread when its files changed since it was
     /// last read, while the currently running pack keeps drawing. Under `HORIZON_STILL`, waits for
-    /// the build synchronously so every frame stays deterministic.
-    pub(in crate::game) fn tick_native_shader_pack(&mut self, path: &Path) {
+    /// the build synchronously so every frame stays deterministic. Returns `true` if a finished
+    /// build was discarded as stale and needs a rebuild.
+    pub(in crate::game) fn tick_native_shader_pack(&mut self, path: &Path) -> bool {
         // A reload would replace the pack a `screenshot-sequence` draws: it waits for the reply.
         if self.screenshot_sequence.is_some() {
-            return;
+            return false;
         }
         let now = Instant::now();
         let scan_due = self
@@ -305,36 +338,35 @@ impl Game<'_> {
         // revision supersedes and discards a just-finished build of an older revision rather than
         // installing it for one frame and resetting TAA history needlessly.
         if !scan_due {
-            self.poll_native_shader_pack();
-            return;
+            return self.poll_native_shader_pack();
         }
-        self.native_shaders.looked = Some(now);
         let stamp = fingerprint(path);
-        if stamp == self.native_shaders.stamp {
-            self.poll_native_shader_pack();
-            // A pack gone (no stamp) is never read: a renderer made again holds the world for
-            // nothing (`release_world`, which leaves a running pack's alone).
-            if stamp.is_none()
-                && let Some(renderer) = &mut self.renderer
-                && !renderer.native_pack_loading()
-            {
-                renderer.release_world();
+        let (stamp, reload) = match self.native_shaders.reconcile_stamp(path, stamp, now) {
+            ScanAction::Poll { empty_stamp } => {
+                let stale = self.poll_native_shader_pack();
+                // A pack gone (no stamp) is never read: a renderer made again holds the world for
+                // nothing (`release_world`, which leaves a running pack's alone).
+                if empty_stamp
+                    && let Some(renderer) = &mut self.renderer
+                    && !renderer.native_pack_loading()
+                {
+                    renderer.release_world();
+                }
+                return stale;
             }
-            return;
-        }
-        if refused(path, stamp) {
-            // The requested revision is already known to fail: cancel any in-flight build for an
-            // older revision so it cannot install over this refusal.
-            if let Some(renderer) = &mut self.renderer {
-                renderer.cancel_native_shader_pack();
-                renderer.release_world();
+            ScanAction::CachedRefusal => {
+                // The requested revision is already known to fail: cancel any in-flight build for
+                // an older revision so it cannot install over this refusal.
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.cancel_native_shader_pack();
+                    renderer.release_world();
+                }
+                return false;
             }
-            return;
-        }
-        let reload = self.native_shaders.stamp.is_some();
-        self.native_shaders.stamp = stamp;
+            ScanAction::Build { stamp, reload } => (stamp, reload),
+        };
         if self.renderer.is_none() {
-            return;
+            return false;
         }
         let manifest_refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let context = NativePackJobContext {
@@ -465,11 +497,12 @@ impl Game<'_> {
             });
         if let Err((context, why)) = submit {
             self.apply_native_pack_refusal(context, vec![why], false);
-            return;
+            return false;
         }
         if self.clock.still() {
-            self.wait_native_shader_pack();
+            return self.wait_native_shader_pack();
         }
+        false
     }
 
     fn apply_native_pack_outcome(
@@ -799,12 +832,52 @@ mod tests {
             assert!(refused.contains(why), "{api} {extra}: {refused}");
             let (err, refused_manifest) =
                 super::validate_pack_snapshot(&pack, horizon_shader_api::Pack::read(&pack))
-                    .err()
-                    .expect("manifest refusal");
+                    .expect_err("manifest refusal");
             assert!(refused_manifest, "{api} {extra} must stop running pack");
             assert!(err.contains(why), "{api} {extra}: {err}");
         }
         std::fs::remove_dir_all(pack).unwrap();
+    }
+
+    #[test]
+    fn cached_refusal_updates_stamp_so_restoring_cancelled_revision_rebuilds() {
+        use super::{NativeShaders, ScanAction, remember};
+        let path = std::env::temp_dir().join(format!(
+            "horizon-cached-refusal-{}",
+            std::process::id()
+        ));
+        let now = std::time::Instant::now();
+        let stamp_a = Some(1_u64);
+        let stamp_b = Some(2_u64);
+        // Revision B was previously refused.
+        remember(&path, stamp_b, false);
+        let mut state = NativeShaders::picking(&path.to_string_lossy());
+        // Revision A starts building.
+        assert_eq!(
+            state.reconcile_stamp(&path, stamp_a, now),
+            ScanAction::Build {
+                stamp: stamp_a,
+                reload: false,
+            }
+        );
+        // Reverting to cached-refused revision B cancels A and records B's stamp.
+        assert_eq!(
+            state.reconcile_stamp(&path, stamp_b, now),
+            ScanAction::CachedRefusal
+        );
+        // Remaining on B does not loop rebuilds or cancellations.
+        assert_eq!(
+            state.reconcile_stamp(&path, stamp_b, now),
+            ScanAction::Poll { empty_stamp: false }
+        );
+        // Restoring revision A must trigger a fresh build rather than hitting the cancelled A stamp.
+        assert_eq!(
+            state.reconcile_stamp(&path, stamp_a, now),
+            ScanAction::Build {
+                stamp: stamp_a,
+                reload: true,
+            }
+        );
     }
 
     #[test]

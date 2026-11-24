@@ -1203,9 +1203,10 @@ mod tests {
         assert_eq!(applied, [CLICK, Output::Event(Event::NativePackOptions(0))]);
         assert!(!is_pending(&mut shell, &s));
         // A further edit left unapplied flushes cleanly when leaving the screen.
-        shell.set_focus(Some(Target::Row(Item::Option(0))));
-        shell.key(&mut s, K::Enter, None, false, SIZE);
-        shell.key(&mut s, K::ArrowLeft, None, false, SIZE);
+        assert!(press(&mut shell, &mut s, Item::Option(0)).is_empty());
+        let stepped = shell.key(&mut s, K::ArrowLeft, None, false, SIZE);
+        assert_eq!(stepped, [Output::Event(Event::SliderDrag)]);
+        assert!((s.shader_packs[0].values[0] - 0.8).abs() < 1e-6);
         assert!(is_pending(&mut shell, &s));
         assert_eq!(shell.screen.flush_native(&s), [Event::NativePackOptions(0)]);
         assert!(!is_pending(&mut shell, &s));
@@ -1219,9 +1220,9 @@ mod tests {
             shell.foot_at(s, SIZE).iter().any(|f| f.0 == target)
         };
         // Open at 0.5, step to 0.6 and Apply (disk now holds 0.6).
-        shell.set_focus(Some(Target::Row(Item::Option(0))));
-        shell.key(&mut s, K::Enter, None, false, SIZE);
-        shell.key(&mut s, K::ArrowRight, None, false, SIZE);
+        assert!(press(&mut shell, &mut s, Item::Option(0)).is_empty());
+        let stepped = shell.key(&mut s, K::ArrowRight, None, false, SIZE);
+        assert_eq!(stepped, [Output::Event(Event::SliderDrag)]);
         assert!((s.shader_packs[0].values[0] - 0.6).abs() < 1e-6);
         let apply = shell
             .foot_at(&s, SIZE)
@@ -1239,9 +1240,9 @@ mod tests {
         );
         assert_eq!(applied, [CLICK, Output::Event(Event::NativePackOptions(0))]);
         // Edit back to opening value 0.5 without applying: disk still differs from opening 0.5.
-        shell.set_focus(Some(Target::Row(Item::Option(0))));
-        shell.key(&mut s, K::Enter, None, false, SIZE);
-        shell.key(&mut s, K::ArrowLeft, None, false, SIZE);
+        assert!(press(&mut shell, &mut s, Item::Option(0)).is_empty());
+        let stepped = shell.key(&mut s, K::ArrowLeft, None, false, SIZE);
+        assert_eq!(stepped, [Output::Event(Event::SliderDrag)]);
         assert!((s.shader_packs[0].values[0] - 0.5).abs() < 1e-6);
         assert!(
             has_foot(&mut shell, &s, Target::Undo),
