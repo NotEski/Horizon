@@ -3418,6 +3418,12 @@ impl Game<'_> {
     pub(super) fn stack_matches(&self, predicate: &ItemInput, stack: &ItemStack) -> bool {
         item_predicate::stack_matches(self, predicate, stack)
     }
+    /// `ItemPredicateArgument.createComponentExistencePredicate`: the stack's
+    /// effective component presence, with its patch ahead of its prototype.
+    #[allow(dead_code)]
+    fn stack_component_present(&self, stack: &ItemStack, id: &str) -> bool {
+        item_predicate::stack_component_present(self, stack, id)
+    }
     fn cmd_clear(&mut self, ctx: &Context) -> R<i32> {
         let targets = if ctx.get("targets").is_some() {
             self.entities(ctx, "targets", true)?

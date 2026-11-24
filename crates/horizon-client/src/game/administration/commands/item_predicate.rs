@@ -91,6 +91,16 @@ fn int_of(tag: &Tag) -> Option<i64> {
     })
 }
 
+/// Vanilla `ExtraCodecs.UNSIGNED_BYTE` (`0..=255`).
+/// Horizon serializes `u8` fields like `flight_duration` as `Tag::Byte(v as i8)`,
+/// so `128..=255` arrives as negative `i8` bytes and must be read unsigned (`*b as u8`).
+fn unsigned_byte_of(tag: &Tag) -> Option<u8> {
+    match tag {
+        Tag::Byte(b) => Some(*b as u8),
+        other => u8::try_from(int_of(other)?).ok(),
+    }
+}
+
 /// Java `Number.doubleValue` conversion used by `Codec.DOUBLE` via `NbtOps`.
 fn double_of(tag: &Tag) -> Option<f64> {
     Some(match tag {
@@ -306,6 +316,12 @@ pub(super) fn stack_matches(game: &Game<'_>, predicate: &ItemInput, stack: &Item
     stack_matches_in(&env, predicate, stack)
 }
 
+pub(super) fn stack_component_present(game: &Game<'_>, stack: &ItemStack, id: &str) -> bool {
+    let lookup = |reg: &str, tag: &str| game.tag_entries(reg, tag);
+    let env = PredicateEnv::from_game(game, &lookup);
+    component_present_in(&env, stack, id)
+}
+
 fn stack_matches_in(env: &PredicateEnv<'_>, predicate: &ItemInput, stack: &ItemStack) -> bool {
     if !env.item_matches(predicate, &stack.item) {
         return false;
@@ -427,10 +443,15 @@ fn eval_sub_predicate(
                 },
                 _ => return false,
             };
-            let actual = components
-                .get(&"minecraft:custom_data".into())
-                .cloned()
-                .unwrap_or_else(|| Tag::Compound(Compound::new()));
+            let actual = match components.get(&"minecraft:custom_data".into()) {
+                None => Tag::Compound(Compound::new()),
+                Some(c @ Tag::Compound(_)) => c.clone(),
+                Some(Tag::String(s)) => match parse_fully(&s.to_string_lossy()) {
+                    Ok(c @ Tag::Compound(_)) => c,
+                    _ => return false,
+                },
+                Some(_) => return false,
+            };
             compare_nbt(&pattern, Some(&actual))
         }
         // `DamagePredicate.matches(DataComponentGetter)`:
@@ -534,10 +555,13 @@ fn eval_sub_predicate(
             let (Tag::Compound(pc), Tag::Compound(hc)) = (pred, &have) else {
                 return false;
             };
-            let flight = hc
-                .get(&"flight_duration".into())
-                .and_then(int_of)
-                .unwrap_or(0);
+            let flight = match hc.get(&"flight_duration".into()) {
+                Some(v) => match unsigned_byte_of(v) {
+                    Some(n) => i64::from(n),
+                    None => return false,
+                },
+                None => 0,
+            };
             let explosions = hc
                 .get(&"explosions".into())
                 .and_then(list_slice)
@@ -775,7 +799,10 @@ fn extract_potion_contents(have: &Tag) -> (Option<String>, Vec<EffectInstance>) 
         };
         effects.push(EffectInstance {
             id: canonical_id(&eid),
-            amplifier: ec.get(&"amplifier".into()).and_then(int_of).unwrap_or(0),
+            amplifier: ec
+                .get(&"amplifier".into())
+                .and_then(unsigned_byte_of)
+                .map_or(0, i64::from),
             duration: ec.get(&"duration".into()).and_then(int_of).unwrap_or(0),
             ambient: ec
                 .get(&"ambient".into())
@@ -1121,19 +1148,20 @@ fn exact_component_equals(
             };
             matches!((norm(have), norm(want)), (Some(a), Some(b)) if a == b)
         }
-        "minecraft:break_sound" | "minecraft:jukebox_playable" | "minecraft:instrument" => {
+        "minecraft:break_sound" => sound_event_equal(have, want),
+        "minecraft:jukebox_playable" => {
             matches!((tag_str(have), tag_str(want)), (Some(a), Some(b)) if canonical_id(&a) == canonical_id(&b))
         }
+        "minecraft:instrument" => instrument_equal(have, want),
         "minecraft:map_color" => matches!((int_of(have), int_of(want)), (Some(a), Some(b)) if a == b),
         "minecraft:interact_animation" => {
             matches!((SwingAnimation::decode(have), SwingAnimation::decode(want)), (Some(a), Some(b)) if a == b)
         }
         "minecraft:repairable" => {
-            let items_field = |tag: &Tag| match tag {
-                Tag::Compound(c) => c.get(&"items".into()),
-                _ => None,
-            };
-            matches!((items_field(have), items_field(want)), (Some(a), Some(b)) if holder_set_equal(a, b))
+            matches!(
+                (repairable_items(have), repairable_items(want)),
+                (Some(a), Some(b)) if holder_set_equal(a, b)
+            )
         }
         "minecraft:use_remainder" => item_template_equal(env, have, want, depth + 1),
         "minecraft:container" => container_equal(env, have, want, depth + 1),
@@ -1180,31 +1208,505 @@ fn exact_component_equals(
     }
 }
 
-fn text_component_equal(a: &Tag, b: &Tag) -> bool {
-    let norm = |tag: &Tag| -> Tag {
-        match tag {
-            Tag::Compound(c) if c.len() == 1 => match c.get(&"text".into()) {
-                Some(s @ Tag::String(_)) => s.clone(),
-                _ => tag.clone(),
-            },
-            _ => tag.clone(),
+fn repairable_items(tag: &Tag) -> Option<&Tag> {
+    match tag {
+        Tag::Compound(c) => c.get(&"items".into()),
+        _ => None,
+    }
+}
+
+fn parse_text_color(raw: &str) -> Option<u32> {
+    if let Some(hex) = raw.strip_prefix('#') {
+        let digits = hex.strip_prefix(['+', '-']).unwrap_or(hex);
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = i64::from_str_radix(hex, 16).ok()?;
+        (0..=0xFF_FFFF).contains(&value).then_some(value as u32)
+    } else {
+        horizon_client_core::text::named_color(raw)
+    }
+}
+
+fn parse_shadow_color(tag: &Tag) -> Option<u32> {
+    if let Some(packed) = int_of(tag) {
+        return i32::try_from(packed).ok().map(|n| n as u32);
+    }
+    let items = list_slice(tag)?;
+    if items.len() != 4 {
+        return None;
+    }
+    let mut rgba = [0u32; 4];
+    for (slot, item) in rgba.iter_mut().zip(items) {
+        let f = float_of(item)?;
+        if !f.is_finite() {
+            return None;
+        }
+        *slot = (f.clamp(0.0, 1.0) * 255.0).floor() as u32;
+    }
+    Some((rgba[3] << 24) | (rgba[0] << 16) | (rgba[1] << 8) | rgba[2])
+}
+
+#[derive(PartialEq, Eq)]
+enum NormArg {
+    String(String),
+    Component(NormComponent),
+    Primitive(Tag),
+}
+
+#[derive(PartialEq, Eq)]
+enum NormContents {
+    Plain(String),
+    Translatable {
+        key: String,
+        fallback: Option<String>,
+        args: Vec<NormArg>,
+    },
+    Keybind(String),
+    Score {
+        name: String,
+        objective: String,
+    },
+    Selector {
+        pattern: String,
+        separator: Option<Box<NormComponent>>,
+    },
+    Nbt {
+        path: String,
+        interpret: bool,
+        separator: Option<Box<NormComponent>>,
+        source_kind: &'static str,
+        source: String,
+    },
+    Object {
+        kind: &'static str,
+        primary: Tag,
+        secondary: Option<String>,
+        hat: bool,
+        fallback: Option<Box<NormComponent>>,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum NormHover {
+    ShowText(Box<NormComponent>),
+    Other(Tag),
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct NormStyle {
+    color: Option<u32>,
+    shadow_color: Option<u32>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
+    font: Option<String>,
+    insertion: Option<String>,
+    click_event: Option<Tag>,
+    hover_event: Option<NormHover>,
+}
+
+#[derive(PartialEq, Eq)]
+struct NormComponent {
+    contents: NormContents,
+    siblings: Vec<NormComponent>,
+    style: NormStyle,
+}
+
+fn norm_click_event(tag: &Tag) -> Option<Tag> {
+    let Tag::Compound(c) = tag else {
+        return None;
+    };
+    let action = tag_str(c.get(&"action".into())?)?;
+    let mut out = Compound::new();
+    out.insert("action".into(), Tag::String(action.as_str().into()));
+    match action.as_str() {
+        "open_url" => {
+            let url = tag_str(c.get(&"url".into())?)?;
+            out.insert("url".into(), Tag::String(url.as_str().into()));
+        }
+        "open_file" => {
+            let path = tag_str(c.get(&"path".into())?)?;
+            out.insert("path".into(), Tag::String(path.as_str().into()));
+        }
+        "run_command" | "suggest_command" => {
+            let cmd = tag_str(c.get(&"command".into())?)?;
+            out.insert("command".into(), Tag::String(cmd.as_str().into()));
+        }
+        "change_page" => {
+            let page = int_of(c.get(&"page".into())?)? as i32;
+            out.insert("page".into(), Tag::Int(page));
+        }
+        "copy_to_clipboard" => {
+            let value = tag_str(c.get(&"value".into())?)?;
+            out.insert("value".into(), Tag::String(value.as_str().into()));
+        }
+        "show_dialog" => {
+            let dialog = c.get(&"dialog".into())?;
+            out.insert("dialog".into(), dialog.clone());
+        }
+        "custom" => {
+            let id = canonical_id(&tag_str(c.get(&"id".into())?)?);
+            out.insert("id".into(), Tag::String(id.as_str().into()));
+            if let Some(payload) = c.get(&"payload".into()) {
+                out.insert("payload".into(), payload.clone());
+            }
+        }
+        _ => return None,
+    }
+    Some(Tag::Compound(out))
+}
+
+fn norm_hover_event(tag: &Tag, depth: usize) -> Option<NormHover> {
+    let Tag::Compound(c) = tag else {
+        return None;
+    };
+    let action = tag_str(c.get(&"action".into())?)?;
+    match action.as_str() {
+        "show_text" => {
+            let value = norm_text_component(c.get(&"value".into())?, depth + 1)?;
+            Some(NormHover::ShowText(Box::new(value)))
+        }
+        "show_item" => {
+            let mut out = c.clone();
+            let id = canonical_id(&tag_str(c.get(&"id".into())?)?);
+            out.insert("id".into(), Tag::String(id.as_str().into()));
+            Some(NormHover::Other(Tag::Compound(out)))
+        }
+        "show_entity" => {
+            let mut out = c.clone();
+            let id = canonical_id(&tag_str(c.get(&"id".into())?)?);
+            out.insert("id".into(), Tag::String(id.as_str().into()));
+            Some(NormHover::Other(Tag::Compound(out)))
+        }
+        _ => None,
+    }
+}
+
+fn norm_text_contents(c: &Compound, depth: usize) -> Option<NormContents> {
+    let kind = match c.get(&"type".into()) {
+        Some(v) => Some(tag_str(v)?),
+        None => None,
+    };
+    let kind_name = match kind.as_deref() {
+        Some(
+            k @ ("text" | "translatable" | "keybind" | "score" | "selector" | "nbt" | "object"),
+        ) => k,
+        Some(_) => return None,
+        None => {
+            if c.contains_key(&"text".into()) {
+                "text"
+            } else if c.contains_key(&"translate".into()) {
+                "translatable"
+            } else if c.contains_key(&"keybind".into()) {
+                "keybind"
+            } else if c.contains_key(&"score".into()) {
+                "score"
+            } else if c.contains_key(&"selector".into()) {
+                "selector"
+            } else if c.contains_key(&"nbt".into()) {
+                "nbt"
+            } else if c.contains_key(&"sprite".into())
+                || c.contains_key(&"player".into())
+                || c.contains_key(&"object".into())
+            {
+                "object"
+            } else {
+                return None;
+            }
         }
     };
-    norm(a) == norm(b)
+    match kind_name {
+        "text" => Some(NormContents::Plain(tag_str(c.get(&"text".into())?)?)),
+        "translatable" => {
+            let key = tag_str(c.get(&"translate".into())?)?;
+            let fallback = match c.get(&"fallback".into()) {
+                Some(v) => Some(tag_str(v)?),
+                None => None,
+            };
+            let args = match c.get(&"with".into()) {
+                Some(v) => list_slice(v)?
+                    .iter()
+                    .map(|arg| match arg {
+                        Tag::String(s) => Some(NormArg::String(s.to_string_lossy())),
+                        Tag::Compound(_) | Tag::List(_) => {
+                            Some(NormArg::Component(norm_text_component(arg, depth + 1)?))
+                        }
+                        other => Some(NormArg::Primitive(other.clone())),
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            Some(NormContents::Translatable {
+                key,
+                fallback,
+                args,
+            })
+        }
+        "keybind" => Some(NormContents::Keybind(tag_str(c.get(&"keybind".into())?)?)),
+        "score" => {
+            let Tag::Compound(sc) = c.get(&"score".into())? else {
+                return None;
+            };
+            Some(NormContents::Score {
+                name: tag_str(sc.get(&"name".into())?)?,
+                objective: tag_str(sc.get(&"objective".into())?)?,
+            })
+        }
+        "selector" => {
+            let pattern = tag_str(c.get(&"selector".into())?)?;
+            let separator = match c.get(&"separator".into()) {
+                Some(v) => Some(Box::new(norm_text_component(v, depth + 1)?)),
+                None => None,
+            };
+            Some(NormContents::Selector { pattern, separator })
+        }
+        "nbt" => {
+            let path = tag_str(c.get(&"nbt".into())?)?;
+            let interpret = match c.get(&"interpret".into()) {
+                Some(v) => component_bool(v)?,
+                None => false,
+            };
+            let separator = match c.get(&"separator".into()) {
+                Some(v) => Some(Box::new(norm_text_component(v, depth + 1)?)),
+                None => None,
+            };
+            let (source_kind, source) = if let Some(v) = c.get(&"block".into()) {
+                ("block", tag_str(v)?)
+            } else if let Some(v) = c.get(&"entity".into()) {
+                ("entity", tag_str(v)?)
+            } else if let Some(v) = c.get(&"storage".into()) {
+                ("storage", canonical_id(&tag_str(v)?))
+            } else {
+                return None;
+            };
+            Some(NormContents::Nbt {
+                path,
+                interpret,
+                separator,
+                source_kind,
+                source,
+            })
+        }
+        "object" => {
+            let obj_kind = match c.get(&"object".into()) {
+                Some(v) => Some(tag_str(v)?),
+                None => None,
+            };
+            let fallback = match c.get(&"fallback".into()) {
+                Some(v) => Some(Box::new(norm_text_component(v, depth + 1)?)),
+                None => None,
+            };
+            match obj_kind.as_deref() {
+                Some("atlas") | None if c.contains_key(&"sprite".into()) => {
+                    let sprite = canonical_id(&tag_str(c.get(&"sprite".into())?)?);
+                    let atlas = match c.get(&"atlas".into()) {
+                        Some(v) => canonical_id(&tag_str(v)?),
+                        None => "minecraft:blocks".to_owned(),
+                    };
+                    Some(NormContents::Object {
+                        kind: "atlas",
+                        primary: Tag::String(sprite.as_str().into()),
+                        secondary: Some(atlas),
+                        hat: false,
+                        fallback,
+                    })
+                }
+                Some("player") | None if c.contains_key(&"player".into()) => {
+                    let profile = c.get(&"player".into())?.clone();
+                    let hat = match c.get(&"hat".into()) {
+                        Some(v) => component_bool(v)?,
+                        None => true,
+                    };
+                    Some(NormContents::Object {
+                        kind: "player",
+                        primary: profile,
+                        secondary: None,
+                        hat,
+                        fallback,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Normalize any `ComponentSerialization.CODEC` NBT form (bare string, non-empty
+/// list `[first, sib...]`, or full compound `{...}`) into vanilla's decoded
+/// `MutableComponent(contents, siblings, style)` representation.
+fn norm_text_component(tag: &Tag, depth: usize) -> Option<NormComponent> {
+    if depth > MAX_NESTING_DEPTH {
+        return None;
+    }
+    match tag {
+        Tag::String(s) => Some(NormComponent {
+            contents: NormContents::Plain(s.to_string_lossy()),
+            siblings: Vec::new(),
+            style: NormStyle::default(),
+        }),
+        Tag::List(items) => {
+            let (first, rest) = items.split_first()?;
+            let mut base = norm_text_component(first, depth + 1)?;
+            for sib in rest {
+                base.siblings.push(norm_text_component(sib, depth + 1)?);
+            }
+            Some(base)
+        }
+        Tag::Compound(c) => {
+            let contents = norm_text_contents(c, depth)?;
+            let siblings = match c.get(&"extra".into()) {
+                Some(v) => list_slice(v)?
+                    .iter()
+                    .map(|child| norm_text_component(child, depth + 1))
+                    .collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            let color = match c.get(&"color".into()) {
+                Some(v) => Some(parse_text_color(&tag_str(v)?)?),
+                None => None,
+            };
+            let shadow_color = match c.get(&"shadow_color".into()) {
+                Some(v) => Some(parse_shadow_color(v)?),
+                None => None,
+            };
+            let opt_bool = |key: &str| -> Option<Option<bool>> {
+                match c.get(&JavaString::from(key)) {
+                    Some(v) => Some(Some(component_bool(v)?)),
+                    None => Some(None),
+                }
+            };
+            let font = match c.get(&"font".into()) {
+                Some(v) => Some(canonical_id(&tag_str(v)?)),
+                None => None,
+            };
+            let insertion = match c.get(&"insertion".into()) {
+                Some(v) => Some(tag_str(v)?),
+                None => None,
+            };
+            let click_event = match c.get(&"click_event".into()) {
+                Some(v) => Some(norm_click_event(v)?),
+                None => None,
+            };
+            let hover_event = match c.get(&"hover_event".into()) {
+                Some(v) => Some(norm_hover_event(v, depth)?),
+                None => None,
+            };
+            Some(NormComponent {
+                contents,
+                siblings,
+                style: NormStyle {
+                    color,
+                    shadow_color,
+                    bold: opt_bool("bold")?,
+                    italic: opt_bool("italic")?,
+                    underlined: opt_bool("underlined")?,
+                    strikethrough: opt_bool("strikethrough")?,
+                    obfuscated: opt_bool("obfuscated")?,
+                    font,
+                    insertion,
+                    click_event,
+                    hover_event,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+fn text_component_equal(a: &Tag, b: &Tag) -> bool {
+    matches!(
+        (norm_text_component(a, 0), norm_text_component(b, 0)),
+        (Some(x), Some(y)) if x == y
+    )
+}
+
+#[derive(PartialEq, Eq)]
+struct NormSoundEvent {
+    id: String,
+    range_bits: Option<u32>,
+}
+
+fn norm_sound_event(tag: &Tag) -> Option<NormSoundEvent> {
+    match tag {
+        Tag::String(s) => Some(NormSoundEvent {
+            id: canonical_id(&s.to_string_lossy()),
+            range_bits: None,
+        }),
+        Tag::Compound(c) => {
+            let id = canonical_id(&tag_str(c.get(&"sound_id".into())?)?);
+            let range_bits = match c.get(&"range".into()) {
+                Some(v) => {
+                    let f = float_of(v)?;
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    Some(f32_bits_key(f))
+                }
+                None => None,
+            };
+            Some(NormSoundEvent { id, range_bits })
+        }
+        _ => None,
+    }
+}
+
+fn sound_event_equal(a: &Tag, b: &Tag) -> bool {
+    matches!((norm_sound_event(a), norm_sound_event(b)), (Some(x), Some(y)) if x == y)
+}
+
+fn instrument_equal(a: &Tag, b: &Tag) -> bool {
+    match (a, b) {
+        (Tag::String(sa), Tag::String(sb)) => {
+            canonical_id(&sa.to_string_lossy()) == canonical_id(&sb.to_string_lossy())
+        }
+        (Tag::Compound(ca), Tag::Compound(cb)) => {
+            let sound_ok = match (ca.get(&"sound_event".into()), cb.get(&"sound_event".into())) {
+                (Some(sa), Some(sb)) => sound_event_equal(sa, sb),
+                _ => false,
+            };
+            let dur_ok = match (
+                ca.get(&"use_duration".into()).and_then(float_of),
+                cb.get(&"use_duration".into()).and_then(float_of),
+            ) {
+                (Some(da), Some(db)) if da.is_finite() && da > 0.0 && db.is_finite() && db > 0.0 => {
+                    f32_bits_key(da) == f32_bits_key(db)
+                }
+                _ => false,
+            };
+            let range_ok = match (
+                ca.get(&"range".into()).and_then(float_of),
+                cb.get(&"range".into()).and_then(float_of),
+            ) {
+                (Some(ra), Some(rb)) if ra.is_finite() && ra > 0.0 && rb.is_finite() && rb > 0.0 => {
+                    f32_bits_key(ra) == f32_bits_key(rb)
+                }
+                _ => false,
+            };
+            let desc_ok = match (ca.get(&"description".into()), cb.get(&"description".into())) {
+                (Some(da), Some(db)) => text_component_equal(da, db),
+                _ => false,
+            };
+            sound_ok && dur_ok && range_ok && desc_ok
+        }
+        _ => false,
+    }
 }
 
 fn typed_entity_data_equal(a: &Tag, b: &Tag) -> bool {
     let (Tag::Compound(ca), Tag::Compound(cb)) = (a, b) else {
         return false;
     };
-    let norm = |c: &Compound| {
+    let norm = |c: &Compound| -> Option<Compound> {
+        let id = tag_str(c.get(&"id".into())?)?;
         let mut out = c.clone();
-        if let Some(id) = c.get(&"id".into()).and_then(tag_str) {
-            out.insert("id".into(), Tag::String(canonical_id(&id).as_str().into()));
-        }
-        out
+        out.insert("id".into(), Tag::String(canonical_id(&id).as_str().into()));
+        Some(out)
     };
-    norm(ca) == norm(cb)
+    matches!((norm(ca), norm(cb)), (Some(x), Some(y)) if x == y)
 }
 
 #[derive(PartialEq, Eq)]
@@ -1234,6 +1736,12 @@ fn norm_firework_explosion(tag: &Tag) -> Option<NormExplosion> {
         return None;
     };
     let shape = c.get(&"shape".into()).and_then(tag_str)?;
+    if !matches!(
+        shape.as_str(),
+        "small_ball" | "large_ball" | "star" | "creeper" | "burst"
+    ) {
+        return None;
+    }
     let colors = match c.get(&"colors".into()) {
         Some(v) => int_list(v)?,
         None => Vec::new(),
@@ -1264,10 +1772,7 @@ fn norm_fireworks(tag: &Tag) -> Option<(u8, Vec<NormExplosion>)> {
         return None;
     };
     let flight = match c.get(&"flight_duration".into()) {
-        Some(v) => {
-            let n = int_of(v)?;
-            u8::try_from(n).ok()?
-        }
+        Some(v) => unsigned_byte_of(v)?,
         None => 0,
     };
     let explosions = match c.get(&"explosions".into()) {
@@ -1285,7 +1790,10 @@ fn norm_filterable_str(tag: &Tag) -> Option<(String, Option<String>)> {
         Tag::String(s) => Some((s.to_string_lossy(), None)),
         Tag::Compound(c) => {
             let raw = c.get(&"raw".into()).and_then(tag_str)?;
-            let filtered = c.get(&"filtered".into()).and_then(tag_str);
+            let filtered = match c.get(&"filtered".into()) {
+                Some(v) => Some(tag_str(v)?),
+                None => None,
+            };
             Some((raw, filtered))
         }
         _ => None,
@@ -1305,60 +1813,70 @@ fn norm_writable_book(tag: &Tag) -> Option<Vec<(String, Option<String>)>> {
     }
 }
 
-fn written_book_equal(a: &Tag, b: &Tag) -> bool {
-    let (Tag::Compound(ca), Tag::Compound(cb)) = (a, b) else {
-        return false;
+#[derive(PartialEq, Eq)]
+struct NormWrittenBook {
+    title: (String, Option<String>),
+    author: String,
+    generation: i64,
+    resolved: bool,
+    pages: Vec<(NormComponent, Option<NormComponent>)>,
+}
+
+fn norm_written_book(tag: &Tag) -> Option<NormWrittenBook> {
+    let Tag::Compound(c) = tag else {
+        return None;
     };
-    let title_a = ca.get(&"title".into()).and_then(norm_filterable_str);
-    let title_b = cb.get(&"title".into()).and_then(norm_filterable_str);
-    if title_a.is_none() || title_a != title_b {
-        return false;
-    }
-    let author_a = ca.get(&"author".into()).and_then(tag_str);
-    let author_b = cb.get(&"author".into()).and_then(tag_str);
-    if author_a.is_none() || author_a != author_b {
-        return false;
-    }
-    let gen_a = ca.get(&"generation".into()).and_then(int_of).unwrap_or(0);
-    let gen_b = cb.get(&"generation".into()).and_then(int_of).unwrap_or(0);
-    if gen_a != gen_b {
-        return false;
-    }
-    let res_a = ca
-        .get(&"resolved".into())
-        .and_then(component_bool)
-        .unwrap_or(false);
-    let res_b = cb
-        .get(&"resolved".into())
-        .and_then(component_bool)
-        .unwrap_or(false);
-    if res_a != res_b {
-        return false;
-    }
-    let pages_a = ca.get(&"pages".into()).and_then(list_slice).unwrap_or(&[]);
-    let pages_b = cb.get(&"pages".into()).and_then(list_slice).unwrap_or(&[]);
-    if pages_a.len() != pages_b.len() {
-        return false;
-    }
-    pages_a.iter().zip(pages_b).all(|(pa, pb)| {
-        let split = |p: &Tag| -> (Tag, Option<Tag>) {
-            match p {
-                Tag::Compound(c) => match c.get(&"raw".into()) {
-                    Some(raw) => (raw.clone(), c.get(&"filtered".into()).cloned()),
-                    None => (p.clone(), None),
-                },
-                _ => (p.clone(), None),
-            }
-        };
-        let (ra, fa) = split(pa);
-        let (rb, fb) = split(pb);
-        text_component_equal(&ra, &rb)
-            && match (fa, fb) {
-                (None, None) => true,
-                (Some(x), Some(y)) => text_component_equal(&x, &y),
-                _ => false,
-            }
+    let title = norm_filterable_str(c.get(&"title".into())?)?;
+    let author = tag_str(c.get(&"author".into())?)?;
+    let generation = match c.get(&"generation".into()) {
+        Some(v) => {
+            let n = int_of(v)?;
+            (0..=3).contains(&n).then_some(n)?
+        }
+        None => 0,
+    };
+    let resolved = match c.get(&"resolved".into()) {
+        Some(v) => component_bool(v)?,
+        None => false,
+    };
+    let pages = match c.get(&"pages".into()) {
+        Some(v) => list_slice(v)?
+            .iter()
+            .map(|p| {
+                if let Tag::Compound(pc) = p
+                    && let Some(raw) = pc.get(&"raw".into())
+                {
+                    let raw_c = norm_text_component(raw, 0)?;
+                    let filt_c = match pc.get(&"filtered".into()) {
+                        Some(f) => Some(norm_text_component(f, 0)?),
+                        None => None,
+                    };
+                    Some((raw_c, filt_c))
+                } else {
+                    Some((norm_text_component(p, 0)?, None))
+                }
+            })
+            .collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    Some(NormWrittenBook {
+        title,
+        author,
+        generation,
+        resolved,
+        pages,
     })
+}
+
+fn written_book_equal(a: &Tag, b: &Tag) -> bool {
+    matches!((norm_written_book(a), norm_written_book(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[derive(PartialEq, Eq)]
+enum NormAttrDisplay {
+    Default,
+    Hidden,
+    Override(Box<NormComponent>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -1368,7 +1886,7 @@ struct NormAttrEntry {
     amount_bits: u64,
     operation: String,
     slot: String,
-    display: Tag,
+    display: NormAttrDisplay,
 }
 
 fn norm_attribute_modifiers(tag: &Tag) -> Option<Vec<NormAttrEntry>> {
@@ -1386,14 +1904,48 @@ fn norm_attribute_modifiers(tag: &Tag) -> Option<Vec<NormAttrEntry>> {
             let id = canonical_id(&c.get(&"id".into()).and_then(tag_str)?);
             let amount_bits = f64_bits_key(double_of(c.get(&"amount".into())?)?);
             let operation = c.get(&"operation".into()).and_then(tag_str)?;
-            let slot = c
-                .get(&"slot".into())
-                .and_then(tag_str)
-                .unwrap_or_else(|| "any".to_owned());
-            let display = c
-                .get(&"display".into())
-                .cloned()
-                .unwrap_or_else(|| Tag::compound([("type", Tag::String("default".into()))]));
+            if !matches!(
+                operation.as_str(),
+                "add_value" | "add_multiplied_base" | "add_multiplied_total"
+            ) {
+                return None;
+            }
+            let slot = match c.get(&"slot".into()) {
+                Some(v) => {
+                    let s = tag_str(v)?;
+                    if !matches!(
+                        s.as_str(),
+                        "any"
+                            | "mainhand"
+                            | "offhand"
+                            | "hand"
+                            | "feet"
+                            | "legs"
+                            | "chest"
+                            | "head"
+                            | "armor"
+                            | "body"
+                            | "saddle"
+                    ) {
+                        return None;
+                    }
+                    s
+                }
+                None => "any".to_owned(),
+            };
+            let display = match c.get(&"display".into()) {
+                Some(Tag::Compound(dc)) => match tag_str(dc.get(&"type".into())?)?.as_str() {
+                    "default" => NormAttrDisplay::Default,
+                    "hidden" => NormAttrDisplay::Hidden,
+                    "override" => NormAttrDisplay::Override(Box::new(norm_text_component(
+                        dc.get(&"value".into())?,
+                        0,
+                    )?)),
+                    _ => return None,
+                },
+                Some(_) => return None,
+                None => NormAttrDisplay::Default,
+            };
             Some(NormAttrEntry {
                 attr,
                 id,
@@ -1406,249 +1958,438 @@ fn norm_attribute_modifiers(tag: &Tag) -> Option<Vec<NormAttrEntry>> {
         .collect()
 }
 
-fn death_protection_equal(a: &Tag, b: &Tag) -> bool {
-    let (Tag::Compound(ca), Tag::Compound(cb)) = (a, b) else {
-        return false;
-    };
-    let ea = ca
-        .get(&"death_effects".into())
-        .and_then(list_slice)
-        .unwrap_or(&[]);
-    let eb = cb
-        .get(&"death_effects".into())
-        .and_then(list_slice)
-        .unwrap_or(&[]);
-    ea == eb
+#[derive(PartialEq, Eq)]
+enum NormConsumeEffect {
+    ApplyEffects {
+        effects: Vec<NormMobEffect>,
+        probability_bits: u32,
+    },
+    RemoveEffects(Vec<String>),
+    ClearAllEffects,
+    TeleportRandomly(u32),
+    PlaySound(NormSoundEvent),
 }
 
-fn consumable_equal(a: &Tag, b: &Tag) -> bool {
-    let norm = |tag: &Tag| -> Option<(u32, String, String, bool, Vec<Tag>)> {
+fn norm_consume_effect(tag: &Tag) -> Option<NormConsumeEffect> {
+    let Tag::Compound(c) = tag else {
+        return None;
+    };
+    let ty = canonical_id(&tag_str(c.get(&"type".into())?)?);
+    match ty.as_str() {
+        "minecraft:apply_effects" => {
+            let effects = list_slice(c.get(&"effects".into())?)?
+                .iter()
+                .map(norm_mob_effect)
+                .collect::<Option<Vec<_>>>()?;
+            let prob = match c.get(&"probability".into()) {
+                Some(v) => {
+                    let p = float_of(v)?;
+                    if p.is_sign_negative() || !(0.0..=1.0).contains(&p) {
+                        return None;
+                    }
+                    p
+                }
+                None => 1.0_f32,
+            };
+            Some(NormConsumeEffect::ApplyEffects {
+                effects,
+                probability_bits: f32_bits_key(prob),
+            })
+        }
+        "minecraft:remove_effects" => {
+            let effects = norm_holder_set(c.get(&"effects".into())?)?;
+            Some(NormConsumeEffect::RemoveEffects(effects))
+        }
+        "minecraft:clear_all_effects" => Some(NormConsumeEffect::ClearAllEffects),
+        "minecraft:teleport_randomly" => {
+            let diam = match c.get(&"diameter".into()) {
+                Some(v) => {
+                    let d = float_of(v)?;
+                    if !d.is_finite() || d <= 0.0 {
+                        return None;
+                    }
+                    d
+                }
+                None => 16.0_f32,
+            };
+            Some(NormConsumeEffect::TeleportRandomly(f32_bits_key(diam)))
+        }
+        "minecraft:play_sound" => {
+            let sound = norm_sound_event(c.get(&"sound".into())?)?;
+            Some(NormConsumeEffect::PlaySound(sound))
+        }
+        _ => None,
+    }
+}
+
+fn death_protection_equal(a: &Tag, b: &Tag) -> bool {
+    let norm = |tag: &Tag| -> Option<Vec<NormConsumeEffect>> {
         let Tag::Compound(c) = tag else {
             return None;
         };
-        let seconds = match c.get(&"consume_seconds".into()) {
-            Some(v) => float_of(v)?,
-            None => 1.6_f32,
-        };
-        let animation = c
-            .get(&"animation".into())
-            .and_then(tag_str)
-            .unwrap_or_else(|| "eat".to_owned());
-        let sound = c
-            .get(&"sound".into())
-            .and_then(tag_str)
-            .map(|s| canonical_id(&s))
-            .unwrap_or_else(|| "minecraft:entity.generic.eat".to_owned());
-        let particles = match c.get(&"has_consume_particles".into()) {
-            Some(v) => component_bool(v)?,
-            None => true,
-        };
-        let effects = match c.get(&"on_consume_effects".into()) {
-            Some(v) => list_slice(v)?.to_vec(),
-            None => Vec::new(),
-        };
-        Some((f32_bits_key(seconds), animation, sound, particles, effects))
+        match c.get(&"death_effects".into()) {
+            Some(v) => list_slice(v)?
+                .iter()
+                .map(norm_consume_effect)
+                .collect::<Option<Vec<_>>>(),
+            None => Some(Vec::new()),
+        }
     };
     matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
 }
 
-fn equippable_equal(a: &Tag, b: &Tag) -> bool {
-    let (Tag::Compound(ca), Tag::Compound(cb)) = (a, b) else {
-        return false;
+#[derive(PartialEq, Eq)]
+struct NormConsumable {
+    seconds_bits: u32,
+    animation: String,
+    sound: NormSoundEvent,
+    has_particles: bool,
+    effects: Vec<NormConsumeEffect>,
+}
+
+fn norm_consumable(tag: &Tag) -> Option<NormConsumable> {
+    let Tag::Compound(c) = tag else {
+        return None;
     };
-    let slot_a = ca.get(&"slot".into()).and_then(tag_str);
-    let slot_b = cb.get(&"slot".into()).and_then(tag_str);
-    if slot_a.is_none() || slot_a != slot_b {
-        return false;
-    }
-    let sound = |c: &Compound, key: &str, default: &str| {
-        c.get(&JavaString::from(key))
-            .and_then(tag_str)
-            .map(|s| canonical_id(&s))
-            .unwrap_or_else(|| default.to_owned())
+    let seconds = match c.get(&"consume_seconds".into()) {
+        Some(v) => {
+            let s = float_of(v)?;
+            if !s.is_finite() || s.is_sign_negative() {
+                return None;
+            }
+            s
+        }
+        None => 1.6_f32,
     };
-    if sound(ca, "equip_sound", "minecraft:item.armor.equip_generic")
-        != sound(cb, "equip_sound", "minecraft:item.armor.equip_generic")
-        || sound(ca, "shearing_sound", "minecraft:item.shears.snip")
-            != sound(cb, "shearing_sound", "minecraft:item.shears.snip")
-    {
-        return false;
-    }
-    let opt_id = |c: &Compound, key: &str| {
-        c.get(&JavaString::from(key))
-            .and_then(tag_str)
-            .map(|s| canonical_id(&s))
+    let animation = match c.get(&"animation".into()) {
+        Some(v) => {
+            let anim = tag_str(v)?;
+            if !matches!(
+                anim.as_str(),
+                "none"
+                    | "eat"
+                    | "drink"
+                    | "block"
+                    | "bow"
+                    | "trident"
+                    | "crossbow"
+                    | "spyglass"
+                    | "toot_horn"
+                    | "brush"
+                    | "bundle"
+                    | "spear"
+            ) {
+                return None;
+            }
+            anim
+        }
+        None => "eat".to_owned(),
     };
-    if opt_id(ca, "asset_id") != opt_id(cb, "asset_id")
-        || opt_id(ca, "camera_overlay") != opt_id(cb, "camera_overlay")
-    {
-        return false;
-    }
-    match (
-        ca.get(&"allowed_entities".into()),
-        cb.get(&"allowed_entities".into()),
+    let sound = match c.get(&"sound".into()) {
+        Some(v) => norm_sound_event(v)?,
+        None => NormSoundEvent {
+            id: "minecraft:entity.generic.eat".to_owned(),
+            range_bits: None,
+        },
+    };
+    let has_particles = match c.get(&"has_consume_particles".into()) {
+        Some(v) => component_bool(v)?,
+        None => true,
+    };
+    let effects = match c.get(&"on_consume_effects".into()) {
+        Some(v) => list_slice(v)?
+            .iter()
+            .map(norm_consume_effect)
+            .collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    Some(NormConsumable {
+        seconds_bits: f32_bits_key(seconds),
+        animation,
+        sound,
+        has_particles,
+        effects,
+    })
+}
+
+fn consumable_equal(a: &Tag, b: &Tag) -> bool {
+    matches!((norm_consumable(a), norm_consumable(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[derive(PartialEq, Eq)]
+struct NormEquippable {
+    slot: String,
+    equip_sound: NormSoundEvent,
+    shearing_sound: NormSoundEvent,
+    asset_id: Option<String>,
+    camera_overlay: Option<String>,
+    allowed_entities: Option<Vec<String>>,
+    flags: [bool; 5],
+}
+
+fn norm_equippable(tag: &Tag) -> Option<NormEquippable> {
+    let Tag::Compound(c) = tag else {
+        return None;
+    };
+    let slot = tag_str(c.get(&"slot".into())?)?;
+    if !matches!(
+        slot.as_str(),
+        "mainhand" | "offhand" | "feet" | "legs" | "chest" | "head" | "body" | "saddle"
     ) {
-        (None, None) => {}
-        (Some(x), Some(y)) if holder_set_equal(x, y) => {}
-        _ => return false,
+        return None;
     }
-    for (key, default) in [
+    let equip_sound = match c.get(&"equip_sound".into()) {
+        Some(v) => norm_sound_event(v)?,
+        None => NormSoundEvent {
+            id: "minecraft:item.armor.equip_generic".to_owned(),
+            range_bits: None,
+        },
+    };
+    let shearing_sound = match c.get(&"shearing_sound".into()) {
+        Some(v) => norm_sound_event(v)?,
+        None => NormSoundEvent {
+            id: "minecraft:item.shears.snip".to_owned(),
+            range_bits: None,
+        },
+    };
+    let asset_id = match c.get(&"asset_id".into()) {
+        Some(v) => Some(canonical_id(&tag_str(v)?)),
+        None => None,
+    };
+    let camera_overlay = match c.get(&"camera_overlay".into()) {
+        Some(v) => Some(canonical_id(&tag_str(v)?)),
+        None => None,
+    };
+    let allowed_entities = match c.get(&"allowed_entities".into()) {
+        Some(v) => Some(norm_holder_set(v)?),
+        None => None,
+    };
+    let mut flags = [true, true, true, false, false];
+    for (slot_flag, (key, default)) in flags.iter_mut().zip([
         ("dispensable", true),
         ("swappable", true),
         ("damage_on_hurt", true),
         ("equip_on_interact", false),
         ("can_be_sheared", false),
-    ] {
-        let ba = ca
-            .get(&JavaString::from(key))
-            .and_then(component_bool)
-            .unwrap_or(default);
-        let bb = cb
-            .get(&JavaString::from(key))
-            .and_then(component_bool)
-            .unwrap_or(default);
-        if ba != bb {
-            return false;
-        }
-    }
-    true
-}
-
-fn tool_equal(a: &Tag, b: &Tag) -> bool {
-    let (Tag::Compound(ca), Tag::Compound(cb)) = (a, b) else {
-        return false;
-    };
-    let speed = |c: &Compound| {
-        c.get(&"default_mining_speed".into())
-            .and_then(float_of)
-            .unwrap_or(1.0)
-    };
-    let dpb = |c: &Compound| {
-        c.get(&"damage_per_block".into())
-            .and_then(int_of)
-            .unwrap_or(1)
-    };
-    let creative = |c: &Compound| {
-        c.get(&"can_destroy_blocks_in_creative".into())
-            .and_then(component_bool)
-            .unwrap_or(true)
-    };
-    if f32_bits_key(speed(ca)) != f32_bits_key(speed(cb))
-        || dpb(ca) != dpb(cb)
-        || creative(ca) != creative(cb)
-    {
-        return false;
-    }
-    let (Some(ra), Some(rb)) = (
-        ca.get(&"rules".into()).and_then(list_slice),
-        cb.get(&"rules".into()).and_then(list_slice),
-    ) else {
-        return false;
-    };
-    if ra.len() != rb.len() {
-        return false;
-    }
-    ra.iter().zip(rb).all(|(x, y)| {
-        let (Tag::Compound(cx), Tag::Compound(cy)) = (x, y) else {
-            return false;
+    ]) {
+        *slot_flag = match c.get(&JavaString::from(key)) {
+            Some(v) => component_bool(v)?,
+            None => default,
         };
-        let blocks_ok = match (cx.get(&"blocks".into()), cy.get(&"blocks".into())) {
-            (Some(bx), Some(by)) => holder_set_equal(bx, by),
-            _ => false,
-        };
-        let speed_ok = cx
-            .get(&"speed".into())
-            .and_then(float_of)
-            .map(f32_bits_key)
-            == cy
-                .get(&"speed".into())
-                .and_then(float_of)
-                .map(f32_bits_key);
-        let drops_ok = cx.get(&"correct_for_drops".into()).and_then(component_bool)
-            == cy.get(&"correct_for_drops".into()).and_then(component_bool);
-        blocks_ok && speed_ok && drops_ok
+    }
+    Some(NormEquippable {
+        slot,
+        equip_sound,
+        shearing_sound,
+        asset_id,
+        camera_overlay,
+        allowed_entities,
+        flags,
     })
 }
 
+fn equippable_equal(a: &Tag, b: &Tag) -> bool {
+    matches!((norm_equippable(a), norm_equippable(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[derive(PartialEq, Eq)]
+struct NormToolRule {
+    blocks: Vec<String>,
+    speed_bits: Option<u32>,
+    correct_for_drops: Option<bool>,
+}
+
+#[derive(PartialEq, Eq)]
+struct NormTool {
+    default_mining_speed_bits: u32,
+    damage_per_block: i64,
+    can_destroy_in_creative: bool,
+    rules: Vec<NormToolRule>,
+}
+
+fn norm_tool(tag: &Tag) -> Option<NormTool> {
+    let Tag::Compound(c) = tag else {
+        return None;
+    };
+    let default_speed = match c.get(&"default_mining_speed".into()) {
+        Some(v) => {
+            let s = float_of(v)?;
+            if !s.is_finite() {
+                return None;
+            }
+            s
+        }
+        None => 1.0_f32,
+    };
+    let damage_per_block = match c.get(&"damage_per_block".into()) {
+        Some(v) => {
+            let n = int_of(v)?;
+            (n >= 0).then_some(n)?
+        }
+        None => 1,
+    };
+    let can_destroy_in_creative = match c.get(&"can_destroy_blocks_in_creative".into()) {
+        Some(v) => component_bool(v)?,
+        None => true,
+    };
+    let rules = list_slice(c.get(&"rules".into())?)?
+        .iter()
+        .map(|entry| {
+            let Tag::Compound(rc) = entry else {
+                return None;
+            };
+            let blocks = norm_holder_set(rc.get(&"blocks".into())?)?;
+            let speed_bits = match rc.get(&"speed".into()) {
+                Some(v) => {
+                    let s = float_of(v)?;
+                    if !s.is_finite() || s <= 0.0 {
+                        return None;
+                    }
+                    Some(f32_bits_key(s))
+                }
+                None => None,
+            };
+            let correct_for_drops = match rc.get(&"correct_for_drops".into()) {
+                Some(v) => Some(component_bool(v)?),
+                None => None,
+            };
+            Some(NormToolRule {
+                blocks,
+                speed_bits,
+                correct_for_drops,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(NormTool {
+        default_mining_speed_bits: f32_bits_key(default_speed),
+        damage_per_block,
+        can_destroy_in_creative,
+        rules,
+    })
+}
+
+fn tool_equal(a: &Tag, b: &Tag) -> bool {
+    matches!((norm_tool(a), norm_tool(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Vanilla `MobEffectInstance.equals`: compares effect, amplifier, duration,
+/// ambient, visible (`show_particles`), and `show_icon` (which defaults to
+/// `show_particles`), while ignoring `hidden_effect`.
 #[derive(PartialEq, Eq)]
 struct NormMobEffect {
     id: String,
-    amplifier: i8,
+    amplifier: u8,
     duration: i32,
     ambient: bool,
     show_particles: bool,
     show_icon: bool,
-    hidden_effect: Option<Box<NormMobEffect>>,
 }
 
-fn norm_mob_effect(tag: &Tag, depth: usize) -> Option<NormMobEffect> {
+fn validate_mob_effect_details(
+    tag: &Tag,
+    depth: usize,
+) -> Option<(u8, i32, bool, bool, bool)> {
     if depth > MAX_NESTING_DEPTH {
         return None;
     }
     let Tag::Compound(c) = tag else {
         return None;
     };
-    let hidden_effect = match c.get(&"hidden_effect".into()) {
-        Some(h) => Some(Box::new(norm_mob_effect(h, depth + 1)?)),
-        None => None,
+    let amplifier = match c.get(&"amplifier".into()) {
+        Some(v) => unsigned_byte_of(v)?,
+        None => 0,
     };
+    let duration = match c.get(&"duration".into()) {
+        Some(v) => int_of(v)? as i32,
+        None => 0,
+    };
+    let ambient = match c.get(&"ambient".into()) {
+        Some(v) => component_bool(v)?,
+        None => false,
+    };
+    let show_particles = match c.get(&"show_particles".into()) {
+        Some(v) => component_bool(v)?,
+        None => true,
+    };
+    let show_icon = match c.get(&"show_icon".into()) {
+        Some(v) => component_bool(v)?,
+        None => show_particles,
+    };
+    if let Some(hidden) = c.get(&"hidden_effect".into()) {
+        validate_mob_effect_details(hidden, depth + 1)?;
+    }
+    Some((amplifier, duration, ambient, show_particles, show_icon))
+}
+
+fn norm_mob_effect(tag: &Tag) -> Option<NormMobEffect> {
+    let Tag::Compound(c) = tag else {
+        return None;
+    };
+    let id = canonical_id(&tag_str(c.get(&"id".into())?)?);
+    let (amplifier, duration, ambient, show_particles, show_icon) =
+        validate_mob_effect_details(tag, 0)?;
     Some(NormMobEffect {
-        id: canonical_id(&c.get(&"id".into()).and_then(tag_str)?),
-        amplifier: c.get(&"amplifier".into()).and_then(int_of).unwrap_or(0) as i8,
-        duration: c.get(&"duration".into()).and_then(int_of).unwrap_or(0) as i32,
-        ambient: c
-            .get(&"ambient".into())
-            .and_then(component_bool)
-            .unwrap_or(false),
-        show_particles: c
-            .get(&"show_particles".into())
-            .and_then(component_bool)
-            .unwrap_or(true),
-        show_icon: c
-            .get(&"show_icon".into())
-            .and_then(component_bool)
-            .unwrap_or(true),
-        hidden_effect,
+        id,
+        amplifier,
+        duration,
+        ambient,
+        show_particles,
+        show_icon,
     })
 }
 
-fn potion_contents_equal(a: &Tag, b: &Tag) -> bool {
-    let norm = |tag: &Tag| -> Option<(
-        Option<String>,
-        Option<i32>,
-        Vec<NormMobEffect>,
-        Option<String>,
-    )> {
-        match tag {
-            Tag::String(s) => Some((
-                Some(canonical_id(&s.to_string_lossy())),
-                None,
-                Vec::new(),
-                None,
-            )),
-            Tag::Compound(c) => {
-                let potion = c
-                    .get(&"potion".into())
-                    .and_then(tag_str)
-                    .map(|s| canonical_id(&s));
-                let color = c
-                    .get(&"custom_color".into())
-                    .and_then(int_of)
-                    .map(|n| n as i32);
-                let effects = match c.get(&"custom_effects".into()) {
-                    Some(v) => list_slice(v)?
-                        .iter()
-                        .map(|e| norm_mob_effect(e, 0))
-                        .collect::<Option<Vec<_>>>()?,
-                    None => Vec::new(),
-                };
-                let name = c.get(&"custom_name".into()).and_then(tag_str);
-                Some((potion, color, effects, name))
-            }
-            _ => None,
+#[derive(PartialEq, Eq)]
+struct NormPotionContents {
+    potion: Option<String>,
+    custom_color: Option<i32>,
+    custom_effects: Vec<NormMobEffect>,
+    custom_name: Option<String>,
+}
+
+fn norm_potion_contents(tag: &Tag) -> Option<NormPotionContents> {
+    match tag {
+        Tag::String(s) => Some(NormPotionContents {
+            potion: Some(canonical_id(&s.to_string_lossy())),
+            custom_color: None,
+            custom_effects: Vec::new(),
+            custom_name: None,
+        }),
+        Tag::Compound(c) => {
+            let potion = match c.get(&"potion".into()) {
+                Some(v) => Some(canonical_id(&tag_str(v)?)),
+                None => None,
+            };
+            let custom_color = match c.get(&"custom_color".into()) {
+                Some(v) => Some(int_of(v)? as i32),
+                None => None,
+            };
+            let custom_effects = match c.get(&"custom_effects".into()) {
+                Some(v) => list_slice(v)?
+                    .iter()
+                    .map(norm_mob_effect)
+                    .collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            let custom_name = match c.get(&"custom_name".into()) {
+                Some(v) => Some(tag_str(v)?),
+                None => None,
+            };
+            Some(NormPotionContents {
+                potion,
+                custom_color,
+                custom_effects,
+                custom_name,
+            })
         }
-    };
-    matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+        _ => None,
+    }
+}
+
+fn potion_contents_equal(a: &Tag, b: &Tag) -> bool {
+    matches!(
+        (norm_potion_contents(a), norm_potion_contents(b)),
+        (Some(x), Some(y)) if x == y
+    )
 }
 
 fn norm_stew_effects(tag: &Tag) -> Option<Vec<(String, i32)>> {
@@ -1659,21 +2400,47 @@ fn norm_stew_effects(tag: &Tag) -> Option<Vec<(String, i32)>> {
                 return None;
             };
             let id = canonical_id(&c.get(&"id".into()).and_then(tag_str)?);
-            let dur = c.get(&"duration".into()).and_then(int_of).unwrap_or(160) as i32;
+            let dur = match c.get(&"duration".into()) {
+                Some(v) => int_of(v)? as i32,
+                None => 160,
+            };
             Some((id, dur))
         })
         .collect()
 }
 
-fn norm_banner_patterns(tag: &Tag) -> Option<Vec<(String, String)>> {
+fn norm_banner_patterns(tag: &Tag) -> Option<Vec<(Tag, String)>> {
     list_slice(tag)?
         .iter()
         .map(|entry| {
             let Tag::Compound(c) = entry else {
                 return None;
             };
-            let pattern = canonical_id(&c.get(&"pattern".into()).and_then(tag_str)?);
+            let pattern = match c.get(&"pattern".into())? {
+                Tag::String(s) => Tag::String(canonical_id(&s.to_string_lossy()).as_str().into()),
+                Tag::Compound(pc) => Tag::compound([
+                    (
+                        "asset_id",
+                        Tag::String(
+                            canonical_id(&tag_str(pc.get(&"asset_id".into())?)?)
+                                .as_str()
+                                .into(),
+                        ),
+                    ),
+                    (
+                        "translation_key",
+                        Tag::String(tag_str(pc.get(&"translation_key".into())?)?.as_str().into()),
+                    ),
+                ]),
+                _ => return None,
+            };
             let color = c.get(&"color".into()).and_then(tag_str)?;
+            if !horizon_items::firework::DYE_FIREWORK_COLORS
+                .iter()
+                .any(|(name, _)| *name == color)
+            {
+                return None;
+            }
             Some((pattern, color))
         })
         .collect()
@@ -1683,46 +2450,52 @@ fn norm_pot_decorations(tag: &Tag) -> Option<[String; 4]> {
     let brick = || "minecraft:brick".to_owned();
     match tag {
         Tag::List(items) => {
-            let get = |i: usize| {
-                items
-                    .get(i)
-                    .and_then(tag_str)
-                    .map(|s| canonical_id(&s))
-                    .unwrap_or_else(brick)
-            };
-            Some([get(0), get(1), get(2), get(3)])
+            if items.len() > 4 {
+                return None;
+            }
+            let mut out = [brick(), brick(), brick(), brick()];
+            for (slot, item) in out.iter_mut().zip(items) {
+                *slot = canonical_id(&tag_str(item)?);
+            }
+            Some(out)
         }
         Tag::Compound(c) => {
-            let get = |k: &str| {
-                c.get(&JavaString::from(k))
-                    .and_then(tag_str)
-                    .map(|s| canonical_id(&s))
-                    .unwrap_or_else(brick)
-            };
-            Some([get("back"), get("left"), get("right"), get("front")])
+            let mut out = [brick(), brick(), brick(), brick()];
+            for (slot, key) in out.iter_mut().zip(["back", "left", "right", "front"]) {
+                if let Some(v) = c.get(&JavaString::from(key)) {
+                    let id = match v {
+                        Tag::String(s) => s.to_string_lossy(),
+                        Tag::Compound(m) => tag_str(m.get(&"id".into())?)?,
+                        _ => return None,
+                    };
+                    *slot = canonical_id(&id);
+                }
+            }
+            Some(out)
         }
         _ => None,
     }
 }
 
-fn holder_set_equal(a: &Tag, b: &Tag) -> bool {
-    let norm = |tag: &Tag| -> Option<Vec<String>> {
-        match tag {
-            Tag::String(s) => {
-                let raw = s.to_string_lossy();
-                if let Some(t) = raw.strip_prefix('#') {
-                    Some(vec![format!("#{}", canonical_id(t))])
-                } else {
-                    Some(vec![canonical_id(&raw)])
-                }
+fn norm_holder_set(tag: &Tag) -> Option<Vec<String>> {
+    match tag {
+        Tag::String(s) => {
+            let raw = s.to_string_lossy();
+            if let Some(t) = raw.strip_prefix('#') {
+                Some(vec![format!("#{}", canonical_id(t))])
+            } else {
+                Some(vec![canonical_id(&raw)])
             }
-            _ => list_slice(tag)?
-                .iter()
-                .map(|t| tag_str(t).map(|s| canonical_id(&s)))
-                .collect::<Option<Vec<_>>>(),
         }
-    };
-    matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+        _ => list_slice(tag)?
+            .iter()
+            .map(|t| tag_str(t).map(|s| canonical_id(&s)))
+            .collect::<Option<Vec<_>>>(),
+    }
+}
+
+fn holder_set_equal(a: &Tag, b: &Tag) -> bool {
+    matches!((norm_holder_set(a), norm_holder_set(b)), (Some(x), Some(y)) if x == y)
 }
 
 fn item_template_equal(env: &PredicateEnv<'_>, a: &Tag, b: &Tag, depth: usize) -> bool {
@@ -1742,15 +2515,28 @@ fn item_template_equal(env: &PredicateEnv<'_>, a: &Tag, b: &Tag, depth: usize) -
     if id_a != id_b {
         return false;
     }
-    let count_a = ca.get(&"count".into()).and_then(int_of).unwrap_or(1);
-    let count_b = cb.get(&"count".into()).and_then(int_of).unwrap_or(1);
+    let read_count = |c: &Compound| -> Option<i64> {
+        match c.get(&"count".into()) {
+            Some(v) => {
+                let n = int_of(v)?;
+                (1..=99).contains(&n).then_some(n)
+            }
+            None => Some(1),
+        }
+    };
+    let (Some(count_a), Some(count_b)) = (read_count(ca), read_count(cb)) else {
+        return false;
+    };
     if count_a != count_b {
         return false;
     }
     let proto = env.items.component_defaults.get(&id_a);
-    let build_eff = |c: &Compound| -> Compound {
+    let build_eff = |c: &Compound| -> Option<Compound> {
         let mut eff = proto.cloned().unwrap_or_default();
-        if let Some(Tag::Compound(patch)) = c.get(&"components".into()) {
+        if let Some(comps) = c.get(&"components".into()) {
+            let Tag::Compound(patch) = comps else {
+                return None;
+            };
             for (k, v) in patch {
                 let ks = k.to_string_lossy();
                 if let Some(rem) = ks.strip_prefix('!') {
@@ -1760,10 +2546,11 @@ fn item_template_equal(env: &PredicateEnv<'_>, a: &Tag, b: &Tag, depth: usize) -
                 }
             }
         }
-        eff
+        Some(eff)
     };
-    let eff_a = build_eff(ca);
-    let eff_b = build_eff(cb);
+    let (Some(eff_a), Some(eff_b)) = (build_eff(ca), build_eff(cb)) else {
+        return false;
+    };
     if eff_a.len() != eff_b.len() {
         return false;
     }
@@ -1775,23 +2562,27 @@ fn item_template_equal(env: &PredicateEnv<'_>, a: &Tag, b: &Tag, depth: usize) -
     })
 }
 
+fn extract_container_slots(list: &[Tag]) -> Option<std::collections::BTreeMap<i64, &Tag>> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in list {
+        let Tag::Compound(c) = entry else {
+            return None;
+        };
+        let slot = int_of(c.get(&"slot".into())?)?;
+        if !(0..=255).contains(&slot) {
+            return None;
+        }
+        let item = c.get(&"item".into())?;
+        map.insert(slot, item);
+    }
+    Some(map)
+}
+
 fn container_equal(env: &PredicateEnv<'_>, a: &Tag, b: &Tag, depth: usize) -> bool {
     let (Some(la), Some(lb)) = (list_slice(a), list_slice(b)) else {
         return false;
     };
-    let extract = |list: &[Tag]| -> Option<std::collections::BTreeMap<i64, &Tag>> {
-        let mut map = std::collections::BTreeMap::new();
-        for entry in list {
-            let Tag::Compound(c) = entry else {
-                return None;
-            };
-            let slot = int_of(c.get(&"slot".into())?)?;
-            let item = c.get(&"item".into())?;
-            map.insert(slot, item);
-        }
-        Some(map)
-    };
-    let (Some(ma), Some(mb)) = (extract(la), extract(lb)) else {
+    let (Some(ma), Some(mb)) = (extract_container_slots(la), extract_container_slots(lb)) else {
         return false;
     };
     ma.len() == mb.len()
@@ -1816,10 +2607,20 @@ fn bees_equal(a: &Tag, b: &Tag) -> bool {
             (Some(ex), Some(ey)) => typed_entity_data_equal(ex, ey),
             _ => false,
         };
-        let ticks_ok = cx.get(&"ticks_in_hive".into()).and_then(int_of)
-            == cy.get(&"ticks_in_hive".into()).and_then(int_of);
-        let min_ok = cx.get(&"min_ticks_in_hive".into()).and_then(int_of)
-            == cy.get(&"min_ticks_in_hive".into()).and_then(int_of);
+        let ticks_ok = matches!(
+            (
+                cx.get(&"ticks_in_hive".into()).and_then(int_of),
+                cy.get(&"ticks_in_hive".into()).and_then(int_of),
+            ),
+            (Some(ta), Some(tb)) if ta == tb
+        );
+        let min_ok = matches!(
+            (
+                cx.get(&"min_ticks_in_hive".into()).and_then(int_of),
+                cy.get(&"min_ticks_in_hive".into()).and_then(int_of),
+            ),
+            (Some(ma), Some(mb)) if ma == mb
+        );
         entity_ok && ticks_ok && min_ok
     })
 }
@@ -2223,5 +3024,139 @@ mod tests {
         let custom = stack_with("minecraft:stone", 1, Some(r#"{"minecraft:custom_data":{a:1b}}"#));
         assert!(stack_matches_in(&env, &pred("[minecraft:custom_data={a:1b}]"), &custom));
         assert!(!stack_matches_in(&env, &pred("[minecraft:custom_data={a:1}]"), &custom));
+
+        // Fireworks flight_duration 128..=255 survives Horizon's signed Tag::Byte serialization
+        // in both `~` and `=`.
+        let high_flight = stack_with(
+            "minecraft:firework_rocket",
+            1,
+            Some(r#"{"minecraft:fireworks":{flight_duration:200}}"#),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred("[minecraft:fireworks~{flight_duration:200}]"),
+            &high_flight
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred("[minecraft:fireworks={flight_duration:200,explosions:[]}]"),
+            &high_flight
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred("[minecraft:fireworks~{flight_duration:-56}]"),
+            &high_flight
+        ));
+
+        // Flattened SNBT string custom_data patches match `custom_data~`.
+        let flattened_custom = stack_with(
+            "minecraft:stone",
+            1,
+            Some(r#"{"minecraft:custom_data":"{a:1b,b:2}"}"#),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred("[minecraft:custom_data~{a:1b}]"),
+            &flattened_custom
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:custom_data~"{a:1b}"]"#),
+            &flattened_custom
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred("[minecraft:custom_data~{}]"),
+            &flattened_custom
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred("[minecraft:custom_data~{a:1}]"),
+            &flattened_custom
+        ));
+
+        // MobEffectInstance: show_icon defaults to show_particles; hidden_effect is Details
+        // (no id required) and ignored by MobEffectInstance.equals.
+        let hidden_fx = stack_with(
+            "minecraft:potion",
+            1,
+            Some(
+                r#"{"minecraft:potion_contents":{custom_effects:[{id:"minecraft:speed",duration:200,show_particles:false,hidden_effect:{amplifier:1b,duration:100}}]}}"#,
+            ),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:potion_contents={custom_effects:[{id:"speed",duration:200,show_particles:false,show_icon:false}]}]"#
+            ),
+            &hidden_fx
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:potion_contents={custom_effects:[{id:"speed",duration:200,show_particles:false,show_icon:true}]}]"#
+            ),
+            &hidden_fx
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred(
+                r#"[minecraft:potion_contents={custom_effects:[{id:"speed",duration:200,show_particles:false,hidden_effect:{amplifier:3b,duration:50}}]}]"#
+            ),
+            &hidden_fx
+        ));
+
+        // Unknown record fields are ignored, while malformed known fields fail equality.
+        let cons = stack_with("minecraft:stone", 1, Some(r#"{"minecraft:consumable":{}}"#));
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:consumable={animation:"eat",unknown:1}]"#),
+            &cons
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred("[minecraft:consumable={animation:1}]"),
+            &cons
+        ));
+        assert!(!stack_matches_in(
+            &env,
+            &pred("[minecraft:potion_contents={potion:1}]"),
+            &potion
+        ));
+
+        // Decoded text component equality across string, object, and list forms on
+        // written_book_content pages, custom_name, item_name, and lore.
+        let book_list_page = stack_with(
+            "minecraft:written_book",
+            1,
+            Some(r#"{"minecraft:written_book_content":{title:"Tales",author:"Alex",pages:[["Page 1"],[{text:"Hi",color:"red",bold:true},"!"]]}}"#),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:written_book_content~{pages:{contains:["Page 1",{text:"Hi",color:"#ff5555",bold:1b,extra:["!"]}]}}]"#),
+            &book_list_page
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:written_book_content~{pages:{contains:[["Page 1"]]}}]"#),
+            &book_list_page
+        ));
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:written_book_content={title:"Tales",author:"Alex",pages:[{type:"text",text:"Page 1",extra:[]},{text:"Hi",color:"red",bold:true,extra:["!"]}]}]"#),
+            &book_list_page
+        ));
+        let named = stack_with(
+            "minecraft:stone",
+            1,
+            Some(
+                r#"{"minecraft:custom_name":["Page 1"],"minecraft:item_name":["Blade"],"minecraft:lore":[["Line 1"],[{text:"A",italic:false},"B"]]}"#,
+            ),
+        );
+        assert!(stack_matches_in(
+            &env,
+            &pred(r#"[minecraft:custom_name="Page 1",minecraft:item_name={text:"Blade"},minecraft:lore=["Line 1",{text:"A",italic:0b,extra:["B"]}]]"#),
+            &named
+        ));
     }
 }

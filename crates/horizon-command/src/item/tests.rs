@@ -959,6 +959,19 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         "minecraft:firework_explosion",
         "minecraft:custom_data",
         "minecraft:damage",
+        "minecraft:potion_contents",
+        "minecraft:consumable",
+        "minecraft:death_protection",
+        "minecraft:equippable",
+        "minecraft:tool",
+        "minecraft:attribute_modifiers",
+        "minecraft:writable_book_content",
+        "minecraft:written_book_content",
+        "minecraft:lore",
+        "minecraft:repairable",
+        "minecraft:container",
+        "minecraft:bundle_contents",
+        "minecraft:bees",
     ];
     reg.persistent_components = comps.iter().map(|s| (*s).to_owned()).collect();
     reg.by_registry.insert(
@@ -1040,6 +1053,16 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         "*[minecraft:count={min:1,max:4}]",
         "*[minecraft:count~{min:2}]",
         "*[minecraft:fireworks={flight_duration:1,explosions:[]}]",
+        "*[minecraft:fireworks={flight_duration:200,unknown_field:1}]",
+        r#"*[minecraft:custom_data="{a:1b}"]"#,
+        // Unknown fields are ignored by vanilla record codecs.
+        "*[minecraft:consumable={unknown:1}]",
+        "*[minecraft:potion_contents={unknown:1}]",
+        r#"*[minecraft:potion_contents={custom_effects:[{id:"minecraft:speed",show_particles:false,hidden_effect:{amplifier:1b,duration:100}}]}]"#,
+        r#"*[minecraft:equippable={slot:"head",unknown:1}]"#,
+        "*[minecraft:tool={rules:[],unknown:1}]",
+        r#"*[minecraft:written_book_content={title:"T",author:"A",pages:[["Page 1"]],unknown:1}]"#,
+        r#"*[minecraft:lore=[["Line 1"],"Line 2"]]"#,
     ] {
         let mut reader = Reader::new(valid);
         assert!(
@@ -1075,6 +1098,25 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         "*[minecraft:count~{min:5,max:1}]",
         "*[minecraft:fireworks=1]",
         "*[minecraft:fireworks={flight_duration:-1}]",
+        "*[minecraft:fireworks={flight_duration:256}]",
+        // Exact `=` rejects malformed values for known fields.
+        "*[minecraft:custom_data=1]",
+        r#"*[minecraft:custom_data="not_a_compound"]"#,
+        "*[minecraft:potion_contents={potion:1}]",
+        r#"*[minecraft:potion_contents={custom_effects:[{id:"minecraft:speed",show_icon:"bad"}]}]"#,
+        r#"*[minecraft:potion_contents={custom_effects:[{id:"minecraft:speed",hidden_effect:1}]}]"#,
+        "*[minecraft:consumable={animation:1}]",
+        r#"*[minecraft:consumable={animation:"bogus"}]"#,
+        "*[minecraft:consumable={consume_seconds:-1.0f}]",
+        "*[minecraft:death_protection={death_effects:1}]",
+        r#"*[minecraft:equippable={slot:"nope"}]"#,
+        "*[minecraft:tool={rules:[{blocks:1}]}]",
+        "*[minecraft:attribute_modifiers={modifiers:[]}]",
+        r#"*[minecraft:written_book_content={title:"T",author:"A",generation:9}]"#,
+        "*[minecraft:lore=[1]]",
+        "*[minecraft:repairable={items:1}]",
+        r#"*[minecraft:container=[{slot:300,item:{id:"minecraft:stone"}}]]"#,
+        r#"*[minecraft:bees=[{entity_data:1,ticks_in_hive:0,min_ticks_in_hive:0}]]"#,
     ] {
         let err = parse_predicate(&mut Reader::new(invalid), &reg).expect_err(invalid);
         assert!(

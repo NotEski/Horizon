@@ -262,6 +262,13 @@ pub fn decoded_component_value(id: &str, value: &Tag, reg: &Registries) -> Resul
 
 /// The codecs of the item components commands commonly set.
 pub fn decode_component(id: &str, t: &Tag, reg: &Registries) -> Result<(), String> {
+    decode_component_depth(id, t, reg, 0)
+}
+
+fn decode_component_depth(id: &str, t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("Item component nested too deeply".into());
+    }
     if let Some(registry) = horizon_items::properties::pet_variants::registry(id) {
         return horizon_items::properties::pet_variants::decode(registry, t, reg).map(|_| ());
     }
@@ -489,10 +496,50 @@ pub fn decode_component(id: &str, t: &Tag, reg: &Registries) -> Result<(), Strin
                         ))
                     }
                 }
-                Some(_) => Ok(()),
+                Some(_) => Err("Not a string".into()),
             },
-            _ => Ok(()),
+            _ => Err(not_map(t)),
         },
+        // CustomData.CODEC: CompoundTag or flattened SNBT compound string.
+        "minecraft:custom_data" | "minecraft:bucket_entity_data" => custom_data_component(t),
+        // TypedEntityData.codec(EntityType.CODEC): compound with required entity `id`.
+        "minecraft:entity_data" => entity_data_component(t, reg),
+        // ItemLore.CODEC: ComponentSerialization.CODEC.sizeLimitedListOf(256).
+        "minecraft:lore" => lore_component(t),
+        // PotionContents.CODEC: record `{potion?, custom_color?, custom_effects?, custom_name?}`
+        // or a bare potion identifier.
+        "minecraft:potion_contents" => potion_contents_component(t, reg),
+        // Consumable.CODEC / DeathProtection.CODEC / Equippable.CODEC / Tool.CODEC.
+        "minecraft:consumable" => consumable_component(t, reg),
+        "minecraft:death_protection" => death_protection_component(t, reg),
+        "minecraft:equippable" => equippable_component(t, reg),
+        "minecraft:tool" => tool_component(t, reg),
+        // ItemAttributeModifiers.CODEC: Entry.CODEC.listOf().
+        "minecraft:attribute_modifiers" => attribute_modifiers_component(t, reg),
+        // Book contents.
+        "minecraft:writable_book_content" => writable_book_component(t),
+        "minecraft:written_book_content" => written_book_component(t),
+        // SuspiciousStewEffects / BannerPatternLayers / PotDecorations / ArmorTrim.
+        "minecraft:suspicious_stew_effects" => suspicious_stew_component(t, reg),
+        "minecraft:banner_patterns" => banner_patterns_component(t),
+        "minecraft:pot_decorations" => pot_decorations_component(t, reg),
+        "minecraft:trim" => trim_component(t, reg),
+        // Sound / Jukebox / Instrument / Map color / Interact animation / Repairable / Villager.
+        "minecraft:break_sound" => sound_event_value(t),
+        "minecraft:jukebox_playable" => registry_id(t, "minecraft:jukebox_song", reg),
+        "minecraft:instrument" => instrument_component(t, reg),
+        "minecraft:map_color" => int_of(t).map(|_| ()).ok_or_else(|| "Not a number".into()),
+        "minecraft:interact_animation" => SwingAnimation::decode(t).map(|_| ()).ok_or_else(|| {
+            "Invalid minecraft:interact_animation: expected a swing animation record".into()
+        }),
+        "minecraft:repairable" => repairable_component(t, reg),
+        "minecraft:use_remainder" => item_template_component(t, reg, depth + 1),
+        "minecraft:container" => container_component(t, reg, depth + 1),
+        "minecraft:bundle_contents" | "minecraft:charged_projectiles" => {
+            item_template_list_component(t, reg, depth + 1)
+        }
+        "minecraft:bees" => bees_component(t, reg),
+        "minecraft:villager/variant" => registry_id(t, "minecraft:villager_type", reg),
         // DataComponents.FIREWORKS / FIREWORK_EXPLOSION.
         "minecraft:fireworks" => fireworks_component(t),
         "minecraft:firework_explosion" => firework_explosion_component(t),
@@ -884,6 +931,703 @@ fn fireworks_component(t: &Tag) -> Result<(), String> {
         }
         for item in items {
             firework_explosion_component(item)?;
+        }
+    }
+    Ok(())
+}
+
+fn registry_id(t: &Tag, registry: &str, reg: &Registries) -> Result<(), String> {
+    let normalized = identifier_value(t)?;
+    let Tag::String(id) = normalized else {
+        unreachable!("identifier_value returns string")
+    };
+    let id = id.to_string_lossy();
+    let known = reg.ids(registry);
+    if !known.is_empty() && !known.iter().any(|k| k == &id) {
+        return Err(format!(
+            "Failed to get element {id} from registry {registry}"
+        ));
+    }
+    Ok(())
+}
+
+fn custom_data_component(t: &Tag) -> Result<(), String> {
+    match t {
+        Tag::Compound(_) => Ok(()),
+        Tag::String(s) => match super::snbt::parse_fully(&s.to_string_lossy()) {
+            Ok(Tag::Compound(_)) => Ok(()),
+            Ok(other) => Err(not_map(&other)),
+            Err(e) => Err(e.message.plain()),
+        },
+        _ => Err(either(not_map(t), "Not a string".into())),
+    }
+}
+
+fn entity_data_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let id = c
+        .get(&"id".into())
+        .ok_or_else(|| format!("Expected 'id' field in {}", snbt(t)))?;
+    registry_id(id, "minecraft:entity_type", reg)
+}
+
+fn lore_component(t: &Tag) -> Result<(), String> {
+    let items = list_elements(t, "Invalid text component")?;
+    if items.len() > 256 {
+        return Err(format!(
+            "List is too long: {}, expected range [0-256]",
+            items.len()
+        ));
+    }
+    for item in items {
+        super::component::decode(item)?;
+    }
+    Ok(())
+}
+
+fn sound_event_value(t: &Tag) -> Result<(), String> {
+    match t {
+        Tag::String(_) => identifier_value(t).map(|_| ()),
+        Tag::Compound(c) => {
+            let sound_id = c
+                .get(&"sound_id".into())
+                .ok_or_else(|| format!("No key sound_id in {}", snbt(t)))?;
+            identifier_value(sound_id)?;
+            if let Some(range) = c.get(&"range".into()) {
+                let v = as_number(range).ok_or("Not a number")?.float_value();
+                if !v.is_finite() {
+                    return Err(format!("Invalid sound range: {v}"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(either("Not a string".into(), not_map(t))),
+    }
+}
+
+/// `MobEffectInstance.Details.MAP_CODEC` (recursive `hidden_effect` has no `id`).
+fn mob_effect_details_component(c: &Compound, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("Mob effect nested too deeply".into());
+    }
+    if let Some(amp) = c.get(&"amplifier".into()) {
+        let v = int_of(amp).ok_or("Not a number")?;
+        if !(0..=255).contains(&v) {
+            return Err(format!("Value must be unsigned byte: {v}"));
+        }
+    }
+    if let Some(dur) = c.get(&"duration".into())
+        && int_of(dur).is_none()
+    {
+        return Err("Not a number".into());
+    }
+    for key in ["ambient", "show_particles", "show_icon"] {
+        if let Some(v) = c.get(&key.into()) {
+            bool_value(v)?;
+        }
+    }
+    if let Some(hidden) = c.get(&"hidden_effect".into()) {
+        let Tag::Compound(hc) = hidden else {
+            return Err(not_map(hidden));
+        };
+        mob_effect_details_component(hc, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// `MobEffectInstance.CODEC`: required `id` plus `Details` fields.
+fn mob_effect_instance_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let id = c
+        .get(&"id".into())
+        .ok_or_else(|| format!("No key id in {}", snbt(t)))?;
+    registry_id(id, "minecraft:mob_effect", reg)?;
+    mob_effect_details_component(c, 0)
+}
+
+fn potion_contents_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    match t {
+        Tag::String(_) => registry_id(t, "minecraft:potion", reg),
+        Tag::Compound(c) => {
+            if let Some(potion) = c.get(&"potion".into()) {
+                registry_id(potion, "minecraft:potion", reg)?;
+            }
+            if let Some(color) = c.get(&"custom_color".into())
+                && int_of(color).is_none()
+            {
+                return Err("Not a number".into());
+            }
+            if let Some(effects) = c.get(&"custom_effects".into()) {
+                for effect in list_elements(effects, "Not a map")? {
+                    mob_effect_instance_component(effect, reg)?;
+                }
+            }
+            if let Some(name) = c.get(&"custom_name".into()) {
+                string_value(name)?;
+            }
+            Ok(())
+        }
+        _ => Err(either(not_map(t), "Not a string".into())),
+    }
+}
+
+fn consume_effect_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let ty_tag = c
+        .get(&"type".into())
+        .ok_or_else(|| format!("No key type in {}", snbt(t)))?;
+    let Tag::String(ty_norm) = identifier_value(ty_tag)? else {
+        unreachable!("identifier_value returns string")
+    };
+    match ty_norm.to_string_lossy().as_str() {
+        "minecraft:apply_effects" => {
+            let effects = c
+                .get(&"effects".into())
+                .ok_or_else(|| format!("No key effects in {}", snbt(t)))?;
+            for effect in list_elements(effects, "Not a map")? {
+                mob_effect_instance_component(effect, reg)?;
+            }
+            if let Some(prob) = c.get(&"probability".into()) {
+                let v = as_number(prob).ok_or("Not a number")?.float_value();
+                if v.is_sign_negative() || !(0.0..=1.0).contains(&v) {
+                    return Err(format!("Value must be within range [0.0;1.0]: {v}"));
+                }
+            }
+            Ok(())
+        }
+        "minecraft:remove_effects" => {
+            let effects = c
+                .get(&"effects".into())
+                .ok_or_else(|| format!("No key effects in {}", snbt(t)))?;
+            holder_set(effects, "minecraft:mob_effect", reg)
+        }
+        "minecraft:clear_all_effects" => Ok(()),
+        "minecraft:teleport_randomly" => {
+            if let Some(diam) = c.get(&"diameter".into()) {
+                let v = as_number(diam).ok_or("Not a number")?.float_value();
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("Value must be positive: {v}"));
+                }
+            }
+            Ok(())
+        }
+        "minecraft:play_sound" => {
+            let sound = c
+                .get(&"sound".into())
+                .ok_or_else(|| format!("No key sound in {}", snbt(t)))?;
+            sound_event_value(sound)
+        }
+        other => Err(format!("Unknown consume effect type: {other}")),
+    }
+}
+
+fn consumable_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(seconds) = c.get(&"consume_seconds".into()) {
+        potion_duration_scale(seconds)?;
+    }
+    if let Some(anim) = c.get(&"animation".into()) {
+        string_enum(
+            anim,
+            &[
+                "none",
+                "eat",
+                "drink",
+                "block",
+                "bow",
+                "trident",
+                "crossbow",
+                "spyglass",
+                "toot_horn",
+                "brush",
+                "bundle",
+                "spear",
+            ],
+        )?;
+    }
+    if let Some(sound) = c.get(&"sound".into()) {
+        sound_event_value(sound)?;
+    }
+    if let Some(particles) = c.get(&"has_consume_particles".into()) {
+        bool_value(particles)?;
+    }
+    if let Some(effects) = c.get(&"on_consume_effects".into()) {
+        for effect in list_elements(effects, "Not a map")? {
+            consume_effect_component(effect, reg)?;
+        }
+    }
+    Ok(())
+}
+
+fn death_protection_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(effects) = c.get(&"death_effects".into()) {
+        for effect in list_elements(effects, "Not a map")? {
+            consume_effect_component(effect, reg)?;
+        }
+    }
+    Ok(())
+}
+
+fn equippable_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let slot = c
+        .get(&"slot".into())
+        .ok_or_else(|| format!("No key slot in {}", snbt(t)))?;
+    string_enum(
+        slot,
+        &[
+            "mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle",
+        ],
+    )?;
+    if let Some(sound) = c.get(&"equip_sound".into()) {
+        sound_event_value(sound)?;
+    }
+    if let Some(asset) = c.get(&"asset_id".into()) {
+        identifier_value(asset)?;
+    }
+    if let Some(overlay) = c.get(&"camera_overlay".into()) {
+        identifier_value(overlay)?;
+    }
+    if let Some(entities) = c.get(&"allowed_entities".into()) {
+        holder_set(entities, "minecraft:entity_type", reg)?;
+    }
+    for key in [
+        "dispensable",
+        "swappable",
+        "damage_on_hurt",
+        "equip_on_interact",
+        "can_be_sheared",
+    ] {
+        if let Some(v) = c.get(&key.into()) {
+            bool_value(v)?;
+        }
+    }
+    if let Some(sound) = c.get(&"shearing_sound".into()) {
+        sound_event_value(sound)?;
+    }
+    Ok(())
+}
+
+fn tool_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let rules = c
+        .get(&"rules".into())
+        .ok_or_else(|| format!("No key rules in {}", snbt(t)))?;
+    for rule in list_elements(rules, "Not a map")? {
+        let Tag::Compound(rc) = rule else {
+            return Err(not_map(rule));
+        };
+        let blocks = rc
+            .get(&"blocks".into())
+            .ok_or_else(|| format!("No key blocks in {}", snbt(rule)))?;
+        holder_set(blocks, "minecraft:block", reg)?;
+        if let Some(speed) = rc.get(&"speed".into()) {
+            let v = as_number(speed).ok_or("Not a number")?.float_value();
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!("Value must be positive: {v}"));
+            }
+        }
+        if let Some(drops) = rc.get(&"correct_for_drops".into()) {
+            bool_value(drops)?;
+        }
+    }
+    if let Some(speed) = c.get(&"default_mining_speed".into()) {
+        let v = as_number(speed).ok_or("Not a number")?.float_value();
+        if !v.is_finite() {
+            return Err(format!("Invalid mining speed: {v}"));
+        }
+    }
+    if let Some(dpb) = c.get(&"damage_per_block".into()) {
+        let v = int_of(dpb).ok_or("Not a number")?;
+        if v < 0 {
+            return Err(format!("Value must be non-negative: {v}"));
+        }
+    }
+    if let Some(creative) = c.get(&"can_destroy_blocks_in_creative".into()) {
+        bool_value(creative)?;
+    }
+    Ok(())
+}
+
+fn attribute_modifiers_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    for entry in list_elements(t, "Not a map")? {
+        let Tag::Compound(c) = entry else {
+            return Err(not_map(entry));
+        };
+        let attr = c
+            .get(&"type".into())
+            .ok_or_else(|| format!("No key type in {}", snbt(entry)))?;
+        registry_id(attr, "minecraft:attribute", reg)?;
+        let id = c
+            .get(&"id".into())
+            .ok_or_else(|| format!("No key id in {}", snbt(entry)))?;
+        identifier_value(id)?;
+        let amount = c
+            .get(&"amount".into())
+            .ok_or_else(|| format!("No key amount in {}", snbt(entry)))?;
+        if as_number(amount).is_none() {
+            return Err("Not a number".into());
+        }
+        let op = c
+            .get(&"operation".into())
+            .ok_or_else(|| format!("No key operation in {}", snbt(entry)))?;
+        string_enum(
+            op,
+            &["add_value", "add_multiplied_base", "add_multiplied_total"],
+        )?;
+        if let Some(slot) = c.get(&"slot".into()) {
+            string_enum(
+                slot,
+                &[
+                    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor",
+                    "body", "saddle",
+                ],
+            )?;
+        }
+        if let Some(display) = c.get(&"display".into()) {
+            let Tag::Compound(dc) = display else {
+                return Err(not_map(display));
+            };
+            let dty = dc
+                .get(&"type".into())
+                .ok_or_else(|| format!("No key type in {}", snbt(display)))?;
+            string_enum(dty, &["default", "hidden", "override"])?;
+            if let Tag::String(s) = dty
+                && s.to_string_lossy() == "override"
+            {
+                let value = dc
+                    .get(&"value".into())
+                    .ok_or_else(|| format!("No key value in {}", snbt(display)))?;
+                super::component::decode(value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filterable_string(t: &Tag, max_len: usize) -> Result<(), String> {
+    let check_str = |v: &Tag| -> Result<(), String> {
+        let Tag::String(s) = v else {
+            return Err("Not a string".into());
+        };
+        if s.0.len() > max_len {
+            return Err(format!("String too long: {} > {max_len}", s.0.len()));
+        }
+        Ok(())
+    };
+    match t {
+        Tag::String(_) => check_str(t),
+        Tag::Compound(c) => {
+            let raw = c
+                .get(&"raw".into())
+                .ok_or_else(|| format!("No key raw in {}", snbt(t)))?;
+            check_str(raw)?;
+            if let Some(filtered) = c.get(&"filtered".into()) {
+                check_str(filtered)?;
+            }
+            Ok(())
+        }
+        _ => Err(either(not_map(t), "Not a string".into())),
+    }
+}
+
+fn writable_book_component(t: &Tag) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    if let Some(pages) = c.get(&"pages".into()) {
+        let items = list_elements(pages, "Not a string")?;
+        if items.len() > 100 {
+            return Err(format!(
+                "List is too long: {}, expected range [0-100]",
+                items.len()
+            ));
+        }
+        for page in items {
+            filterable_string(page, 1024)?;
+        }
+    }
+    Ok(())
+}
+
+fn written_book_component(t: &Tag) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let title = c
+        .get(&"title".into())
+        .ok_or_else(|| format!("No key title in {}", snbt(t)))?;
+    filterable_string(title, 32)?;
+    let author = c
+        .get(&"author".into())
+        .ok_or_else(|| format!("No key author in {}", snbt(t)))?;
+    string_value(author)?;
+    if let Some(generation) = c.get(&"generation".into()) {
+        let v = int_of(generation).ok_or("Not a number")?;
+        if !(0..=3).contains(&v) {
+            return Err(format!("Value must be within range [0;3]: {v}"));
+        }
+    }
+    if let Some(pages) = c.get(&"pages".into()) {
+        for page in list_elements(pages, "Invalid text component")? {
+            if let Tag::Compound(pc) = page
+                && let Some(raw) = pc.get(&"raw".into())
+            {
+                super::component::decode(raw)?;
+                if let Some(filtered) = pc.get(&"filtered".into()) {
+                    super::component::decode(filtered)?;
+                }
+            } else {
+                super::component::decode(page)?;
+            }
+        }
+    }
+    if let Some(resolved) = c.get(&"resolved".into()) {
+        bool_value(resolved)?;
+    }
+    Ok(())
+}
+
+fn suspicious_stew_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    for entry in list_elements(t, "Not a map")? {
+        let Tag::Compound(c) = entry else {
+            return Err(not_map(entry));
+        };
+        let id = c
+            .get(&"id".into())
+            .ok_or_else(|| format!("No key id in {}", snbt(entry)))?;
+        registry_id(id, "minecraft:mob_effect", reg)?;
+        if let Some(dur) = c.get(&"duration".into())
+            && int_of(dur).is_none()
+        {
+            return Err("Not a number".into());
+        }
+    }
+    Ok(())
+}
+
+fn banner_patterns_component(t: &Tag) -> Result<(), String> {
+    for entry in list_elements(t, "Not a map")? {
+        let Tag::Compound(c) = entry else {
+            return Err(not_map(entry));
+        };
+        let pattern = c
+            .get(&"pattern".into())
+            .ok_or_else(|| format!("No key pattern in {}", snbt(entry)))?;
+        match pattern {
+            Tag::String(_) => identifier_value(pattern).map(|_| ())?,
+            Tag::Compound(pc) => {
+                let asset = pc
+                    .get(&"asset_id".into())
+                    .ok_or_else(|| format!("No key asset_id in {}", snbt(pattern)))?;
+                identifier_value(asset)?;
+                let key = pc
+                    .get(&"translation_key".into())
+                    .ok_or_else(|| format!("No key translation_key in {}", snbt(pattern)))?;
+                string_value(key)?;
+            }
+            _ => return Err(either("Not a string".into(), not_map(pattern))),
+        }
+        let color = c
+            .get(&"color".into())
+            .ok_or_else(|| format!("No key color in {}", snbt(entry)))?;
+        dye_color(color)?;
+    }
+    Ok(())
+}
+
+fn pot_decorations_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let items = list_elements(t, "Not a string")?;
+    if items.len() > 4 {
+        return Err(format!(
+            "List is too long: {}, expected range [0-4]",
+            items.len()
+        ));
+    }
+    for item in items {
+        registry_id(item, "minecraft:item", reg)?;
+    }
+    Ok(())
+}
+
+fn trim_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let material = c
+        .get(&"material".into())
+        .ok_or_else(|| format!("No key material in {}", snbt(t)))?;
+    registry_id(material, "minecraft:trim_material", reg)?;
+    let pattern = c
+        .get(&"pattern".into())
+        .ok_or_else(|| format!("No key pattern in {}", snbt(t)))?;
+    registry_id(pattern, "minecraft:trim_pattern", reg)
+}
+
+fn instrument_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    match t {
+        Tag::String(_) => registry_id(t, "minecraft:instrument", reg),
+        Tag::Compound(c) => {
+            let sound = c
+                .get(&"sound_event".into())
+                .ok_or_else(|| format!("No key sound_event in {}", snbt(t)))?;
+            sound_event_value(sound)?;
+            let use_dur = c
+                .get(&"use_duration".into())
+                .ok_or_else(|| format!("No key use_duration in {}", snbt(t)))?;
+            let dur = as_number(use_dur).ok_or("Not a number")?.float_value();
+            if !dur.is_finite() || dur <= 0.0 {
+                return Err(format!("Value must be positive: {dur}"));
+            }
+            let range = c
+                .get(&"range".into())
+                .ok_or_else(|| format!("No key range in {}", snbt(t)))?;
+            let r = as_number(range).ok_or("Not a number")?.float_value();
+            if !r.is_finite() || r <= 0.0 {
+                return Err(format!("Value must be positive: {r}"));
+            }
+            let desc = c
+                .get(&"description".into())
+                .ok_or_else(|| format!("No key description in {}", snbt(t)))?;
+            super::component::decode(desc)
+        }
+        _ => Err(either("Not a string".into(), not_map(t))),
+    }
+}
+
+fn repairable_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let items = c
+        .get(&"items".into())
+        .ok_or_else(|| format!("No key items in {}", snbt(t)))?;
+    holder_set(items, "minecraft:item", reg)
+}
+
+fn item_template_component(t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("Item template nested too deeply".into());
+    }
+    let Tag::Compound(c) = t else {
+        return Err(not_map(t));
+    };
+    let id = c
+        .get(&"id".into())
+        .ok_or_else(|| format!("No key id in {}", snbt(t)))?;
+    let Tag::String(norm_id) = identifier_value(id)? else {
+        unreachable!("identifier_value returns string")
+    };
+    let norm_str = norm_id.to_string_lossy();
+    if norm_str == "minecraft:air" {
+        return Err("Item must not be minecraft:air".into());
+    }
+    let known_items = reg.ids("minecraft:item");
+    if !known_items.is_empty() && !known_items.iter().any(|k| k == &norm_str) {
+        return Err(format!(
+            "Failed to get element {norm_str} from registry minecraft:item"
+        ));
+    }
+    if let Some(count) = c.get(&"count".into()) {
+        let v = int_of(count).ok_or("Not a number")?;
+        if !(1..=99).contains(&v) {
+            return Err(format!("Value must be within range [1;99]: {v}"));
+        }
+    }
+    if let Some(comps) = c.get(&"components".into()) {
+        let Tag::Compound(patch) = comps else {
+            return Err(not_map(comps));
+        };
+        for (k, v) in patch {
+            let raw = k.to_string_lossy();
+            if let Some(rem) = raw.strip_prefix('!') {
+                let cid = parse_identifier(rem)
+                    .ok_or_else(|| format!("Not a valid resource location: {rem}"))?;
+                if !reg.persistent_components.is_empty()
+                    && !reg.persistent_components.iter().any(|c| c == &cid)
+                {
+                    return Err(format!("Unknown data component type: {cid}"));
+                }
+                if !matches!(v, Tag::Compound(_)) {
+                    return Err(not_map(v));
+                }
+            } else {
+                let cid = parse_identifier(&raw)
+                    .ok_or_else(|| format!("Not a valid resource location: {raw}"))?;
+                if !reg.persistent_components.is_empty()
+                    && !reg.persistent_components.iter().any(|c| c == &cid)
+                {
+                    return Err(format!("Unknown data component type: {cid}"));
+                }
+                decode_component_depth(&cid, v, reg, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn item_template_list_component(t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    for item in list_elements(t, "Not a map")? {
+        item_template_component(item, reg, depth)?;
+    }
+    Ok(())
+}
+
+fn container_component(t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
+    for entry in list_elements(t, "Not a map")? {
+        let Tag::Compound(c) = entry else {
+            return Err(not_map(entry));
+        };
+        let slot = c
+            .get(&"slot".into())
+            .ok_or_else(|| format!("No key slot in {}", snbt(entry)))?;
+        let s = int_of(slot).ok_or("Not a number")?;
+        if !(0..=255).contains(&s) {
+            return Err(format!("Value must be within range [0;255]: {s}"));
+        }
+        let item = c
+            .get(&"item".into())
+            .ok_or_else(|| format!("No key item in {}", snbt(entry)))?;
+        item_template_component(item, reg, depth)?;
+    }
+    Ok(())
+}
+
+fn bees_component(t: &Tag, reg: &Registries) -> Result<(), String> {
+    for entry in list_elements(t, "Not a map")? {
+        let Tag::Compound(c) = entry else {
+            return Err(not_map(entry));
+        };
+        let entity = c
+            .get(&"entity_data".into())
+            .ok_or_else(|| format!("No key entity_data in {}", snbt(entry)))?;
+        entity_data_component(entity, reg)?;
+        let ticks = c
+            .get(&"ticks_in_hive".into())
+            .ok_or_else(|| format!("No key ticks_in_hive in {}", snbt(entry)))?;
+        if int_of(ticks).is_none() {
+            return Err("Not a number".into());
+        }
+        let min_ticks = c
+            .get(&"min_ticks_in_hive".into())
+            .ok_or_else(|| format!("No key min_ticks_in_hive in {}", snbt(entry)))?;
+        if int_of(min_ticks).is_none() {
+            return Err("Not a number".into());
         }
     }
     Ok(())
