@@ -1233,7 +1233,19 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
             match o.get("type").and_then(Value::as_str).unwrap_or("") {
                 "minecraft:linear" => f("base") + f("per_level_above_first") * (l - 1.0),
                 "minecraft:levels_squared" => l * l + f("added"),
-                "minecraft:clamped" => level_value(&o["value"], level).clamp(f("min"), f("max")),
+                "minecraft:clamped" => {
+                    let value = level_value(&o["value"], level);
+                    let (min, max) = (f("min"), f("max"));
+                    // Mth.clamp compares the lower bound first and uses Math.min.
+                    // Unlike f32::clamp it cannot panic when decoding missed bad bounds.
+                    if value < min {
+                        min
+                    } else if value.is_nan() || value.total_cmp(&max).is_le() {
+                        value
+                    } else {
+                        max
+                    }
+                }
                 "minecraft:fraction" => {
                     let d = level_value(&o["denominator"], level);
                     if d == 0.0 {
@@ -1302,6 +1314,17 @@ pub fn apply_value_effect(
 pub mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn level_value_clamping_uses_the_lower_bound_first() {
+        let value =
+            |min, max| json!({"type":"minecraft:clamped", "value":3.0, "min":min, "max":max});
+        assert_eq!(level_value(&value(4.0, 5.0), 1), 4.0);
+        assert_eq!(level_value(&value(1.0, 2.0), 1), 2.0);
+        // Vanilla's codec rejects inverted bounds. If one arrives anyway, the
+        // evaluator follows the comparison order without panicking.
+        assert_eq!(level_value(&value(4.0, 2.0), 1), 4.0);
+    }
 
     #[test]
     fn unfiltered_value_effects_use_the_level_on_the_stack() {
