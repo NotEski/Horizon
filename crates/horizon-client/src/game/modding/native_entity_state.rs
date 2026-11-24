@@ -140,9 +140,13 @@ impl Game<'_> {
     }
     /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune and either
     /// burning (`fire_ticks > 0`) or carrying the client's synced on-fire flag.
-    /// Players, mobs, armor stands and dropped items.
+    /// Players, mobs, armor stands and dropped items on a server; on a remote client,
+    /// only the local player's own fire state is available (`None` for any other entity).
     pub(super) fn entity_is_on_fire(&self, entity: EntityRef) -> Option<bool> {
         let target = self.native_entity_read_target(entity)?;
+        if self.remote.is_some() && !matches!(target, Target::Player) {
+            return None;
+        }
         match self.native_target_body(target)? {
             Body::Player(p) => Some(
                 p.fire_ticks > 0
@@ -150,9 +154,7 @@ impl Game<'_> {
                         && matches!(target, Target::Player)
                         && self.remote.as_ref().is_some_and(|r| r.own_on_fire)),
             ),
-            Body::Mob(m) => {
-                Some(!horizon_client::mobs::spawn_rules::fire_immune(m.species()) && m.fire_ticks > 0)
-            }
+            Body::Mob(m) => Some(m.is_on_fire()),
             Body::Other(Target::Stand(id)) => {
                 Some(self.armor_stands.iter().find(|s| s.id == id)?.fire_ticks > 0)
             }
@@ -1585,7 +1587,7 @@ mod fuse_tests {
     }
 
     #[test]
-    fn entity_is_on_fire_and_is_under_water_match_vanilla_rules() {
+    fn entity_is_on_fire_and_is_under_water_read_entity_state() {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }

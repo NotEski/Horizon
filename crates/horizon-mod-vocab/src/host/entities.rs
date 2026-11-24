@@ -521,7 +521,8 @@ pub trait EntitiesBackend {
     /// Side: both.
     /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune and either
     /// burning (`fire_ticks > 0`) or carrying the client shared on-fire flag. Players, mobs,
-    /// armor stands and dropped items; None for other kinds and stale handles.
+    /// armor stands and dropped items on a server; on a client, the local player's own fire
+    /// state, and None for any other entity there. None for other kinds and stale handles.
     #[access(WorldOnly)]
     fn entity_is_on_fire(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
