@@ -12,8 +12,9 @@ use gpui::{
     div, prelude::*, px, size, App, Bounds, ClickEvent, Context, Div, PathPromptOptions, Render,
     Task, Window, WindowBounds, WindowOptions,
 };
-use horizon_launcher::backend::Settings;
-use horizon_launcher::i18n::{self, tr};
+use horizon_launcher::backend::{self, Settings};
+use horizon_launcher::data_location::Roots;
+use horizon_launcher::i18n::{self, tr, trf};
 use horizon_launcher::installer::{self, Mode, Options, Step};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -43,6 +44,7 @@ pub struct Setup {
     /// frame.
     settings_stamp: Option<(std::time::SystemTime, u64)>,
     options: Options,
+    data_roots: Option<Roots>,
     /// An install is already there: the button says Update.
     update: bool,
     stage: Stage,
@@ -79,6 +81,23 @@ fn step_text(step: Step) -> String {
     }
 }
 
+fn data_folder_paths(roots: &Roots) -> [String; 3] {
+    [
+        trf(
+            "Game downloads and launcher data: {path}",
+            &[("path", &roots.launcher.display().to_string())],
+        ),
+        trf(
+            "Game saves and instances: {path}",
+            &[("path", &roots.game.display().to_string())],
+        ),
+        trf(
+            "Native-mod builds and compiler: {path}",
+            &[("path", &roots.build.display().to_string())],
+        ),
+    ]
+}
+
 impl Setup {
     fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
@@ -93,6 +112,11 @@ impl Setup {
             sky_wake: None,
             settings_stamp: Self::settings_stamp(),
             options: Options::new(),
+            data_roots: (mode == Mode::Install).then(|| Roots {
+                launcher: backend::data_dir(),
+                game: backend::game_home(),
+                build: backend::build_dir(),
+            }),
             update: installer::installed().is_some(),
             stage: Stage::Welcome,
             rx: None,
@@ -101,8 +125,7 @@ impl Setup {
 
     /// The settings file's write time and size, to notice a change made in the launcher.
     fn settings_stamp() -> Option<(std::time::SystemTime, u64)> {
-        let meta =
-            std::fs::metadata(horizon_launcher::backend::data_dir().join("settings.json")).ok()?;
+        let meta = std::fs::metadata(backend::data_dir().join("settings.json")).ok()?;
         Some((meta.modified().ok()?, meta.len()))
     }
 
@@ -282,6 +305,19 @@ impl Setup {
                             .to_string(),
                     ))
                     .child(self.folder_row(cx))
+                    .children(self.data_roots.as_ref().map(|roots| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(text(night::CAPTION, c(n.muted)).child(tr("Data folder")))
+                            .children(data_folder_paths(roots).into_iter().map(|path| {
+                                text(night::CAPTION, c(n.ink_soft)).child(path)
+                            }))
+                            .child(text(night::CAPTION, c(n.muted)).child(tr(
+                                "To move these files, see Settings > Data folder.",
+                            )))
+                    }))
                     .child(self.toggle(
                         "desktop",
                         self.options.desktop,
@@ -477,5 +513,25 @@ impl Render for Setup {
                     .child(card),
             )
             .children(titlebar::resize_handles(window))
+    }
+}
+
+#[cfg(test)]
+mod data_folder_tests {
+    use super::*;
+
+    #[test]
+    fn setup_shows_separate_download_save_and_compiler_locations() {
+        let roots = Roots {
+            launcher: r"D:\Horizon Data\launcher".into(),
+            game: r"D:\Horizon Data\game".into(),
+            build: r"C:\ProgramData\horizon-launcher-12345678".into(),
+        };
+
+        let [downloads, saves, builds] = data_folder_paths(&roots);
+
+        assert!(downloads.contains(r"D:\Horizon Data\launcher"));
+        assert!(saves.contains(r"D:\Horizon Data\game"));
+        assert!(builds.contains(r"C:\ProgramData\horizon-launcher-12345678"));
     }
 }
