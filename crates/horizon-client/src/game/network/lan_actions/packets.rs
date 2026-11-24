@@ -1397,7 +1397,7 @@ fn dead_player_packet(packet: &S) -> DeadPacket {
         // from the dead body (LivingEntity.drop checks neither death nor removal).
         // It is not handled here: the drop runs `player_drop` in the dead guest's
         // turn, which also swings and counts statistics, and that was not checked
-        // for a dead guest. The stack is lost instead.
+        // for a dead guest. The stack is lost instead (#21188).
         S::SetCreativeModeSlot(p) if p.slot >= 0 => DeadPacket::Handle,
         // hasClientLoaded: PlayerAction, UseItemOn, UseItem, PlayerCommand, Attack,
         // Interact, SpectatorAction and MoveVehicle. Not modelled for a dead guest:
@@ -1410,11 +1410,11 @@ fn dead_player_packet(packet: &S) -> DeadPacket {
         // vanilla's new player starts empty unless keep_inventory is on
         // (ServerPlayer.restoreFrom). Ignored, the stack stays on the cursor. With
         // only the inventory open, it drops when the body is removed
-        // (`guest_drop_carried`), as in vanilla when no close comes: the death
-        // screen replaces the client's screen without sending one
-        // (AbstractContainerScreen.removed). Any other menu closes on the tick
-        // after the death anyway (`lan_containers_tick`), and that close puts the
-        // stack back. With keep_inventory on, vanilla keeps a stack its close put
+        // (`guest_drop_carried`, unless the death was canceled), as in vanilla
+        // when no close comes: the death screen replaces the client's screen
+        // without sending one (AbstractContainerScreen.removed). Any other menu
+        // closes on the tick after the death anyway (`lan_containers_tick`), and
+        // that close puts the stack back. With keep_inventory on, vanilla keeps a stack its close put
         // back, and here it drops.
         _ => DeadPacket::Ignore,
     }
