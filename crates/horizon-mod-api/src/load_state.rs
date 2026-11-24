@@ -596,6 +596,7 @@ mod tests {
 
     #[test]
     fn server_host_text_string_follows_metadata_phase_access() {
+        crate::__private::initialize().unwrap();
         struct ServerDouble;
         impl Host for ServerDouble {}
         crate::impl_host_areas!(ServerDouble);
