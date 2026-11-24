@@ -730,18 +730,7 @@ impl Launcher {
 
     /// About's version line, with a button that copies it (for a bug report).
     fn version_row(&self, t: &Theme) -> Div {
-        let nightly = tr("Nightly").to_string();
-        let line = trf(
-            "Launcher {launcher}, game {game}",
-            &[
-                ("launcher", env!("CARGO_PKG_VERSION")),
-                (
-                    "game",
-                    self.selected().map_or(nightly.as_str(), String::as_str),
-                ),
-            ],
-        )
-        .to_string();
+        let line = about_version_line(self.selected().map(String::as_str));
         let copied = line.clone();
         index_row(
             0,
@@ -757,6 +746,18 @@ impl Launcher {
             t,
         )
     }
+}
+
+fn about_version_line(selected_game: Option<&str>) -> String {
+    let nightly = tr("Nightly").to_string();
+    trf(
+        "Launcher {launcher}, game {game}",
+        &[
+            ("launcher", backend::VERSION),
+            ("game", selected_game.unwrap_or(nightly.as_str())),
+        ],
+    )
+    .to_string()
 }
 
 /// An entry of the settings list: a section, or while searching a setting found (its section
@@ -941,7 +942,7 @@ mod search_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::spy;
+    use super::{about_version_line, backend, spy};
 
     /// A 600 px pane over the eight settings cards: tall ones, then About, too short for its
     /// top ever to reach 30 % of the pane.
@@ -991,5 +992,17 @@ mod tests {
     fn a_pane_that_does_not_scroll_marks_the_first() {
         assert_eq!(spy(&[0., 200.], 600., 0., 0.), 0);
         assert_eq!(spy(&[], 600., 0., 0.), 0);
+    }
+
+    #[test]
+    fn about_version_line_uses_backend_version() {
+        assert_eq!(
+            about_version_line(Some("v0.2.5")),
+            format!("Launcher {}, game v0.2.5", backend::VERSION)
+        );
+        assert_eq!(
+            about_version_line(None),
+            format!("Launcher {}, game Nightly", backend::VERSION)
+        );
     }
 }
