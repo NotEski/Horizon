@@ -593,7 +593,7 @@ fn stored_lock_resolves_item_tags_and_decodes_subpredicates_on_command_and_reloa
         &serde_json::json!({
             "persistent_components": ["minecraft:lock"],
             "by_registry": {
-                "minecraft:item": {"tags": ["minecraft:logs"]},
+                "minecraft:item": {"ids": ["minecraft:stone"], "tags": ["minecraft:logs"]},
                 "minecraft:data_component_type": {"ids": ["minecraft:lock", "minecraft:rarity"]}
             }
         }),
@@ -604,6 +604,22 @@ fn stored_lock_resolves_item_tags_and_decodes_subpredicates_on_command_and_reloa
 
     // Expected values from ItemPredicate and DataComponentPredicate in vanilla 26.3.
     for (lock, expected) in [
+        (
+            r#"{predicates:{enchantments:[{levels:"bad"}],stored_enchantments:[{enchantments:"sharpness",levels:2}]}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:enchantments":[{}],"minecraft:stored_enchantments":[{enchantments:"minecraft:sharpness",levels:2}]}}}"#,
+        ),
+        (
+            r##"{predicates:{enchantments:[{levels:"bad"},{enchantments:["sharpness"],levels:{min:2,max:2}},{enchantments:"#minecraft:exclusive_set/damage",levels:{min:1,max:"bad"}},{enchantments:2,levels:2}],stored_enchantments:[{levels:"bad"}],damage:{damage:3}}}"##,
+            r##"{"minecraft:lock":{predicates:{"minecraft:damage":{damage:3},"minecraft:enchantments":[{},{enchantments:"minecraft:sharpness",levels:2},{enchantments:"#minecraft:exclusive_set/damage",levels:{min:1}},{levels:2}],"minecraft:stored_enchantments":[{}]}}}"##,
+        ),
+        (
+            r##"{predicates:{container:{items:{contains:[{items:2,count:2},7,{items:"#logs",predicates:{enchantments:[{levels:"bad"}]}}],count:[{test:{items:"stone"},count:2},{test:{items:"stone"},count:"bad"},{count:2},7],size:{min:1,max:"bad"},other:3}},bundle_contents:{items:7}}}"##,
+            r##"{"minecraft:lock":{predicates:{"minecraft:bundle_contents":{},"minecraft:container":{items:{contains:[{count:2},{items:"#minecraft:logs",predicates:{"minecraft:enchantments":[{}]}}],count:[{count:2,test:{items:"minecraft:stone"}}],size:{min:1}}}}}}"##,
+        ),
+        (
+            r#"{predicates:{writable_book_content:{pages:{contains:["abc",7],count:[{test:"one",count:{min:1}}]}},written_book_content:{pages:{contains:[{text:"paragraph"},7]},author:7,title:"Good",generation:{min:1,max:1},resolved:-1}}}"#,
+            r#"{"minecraft:lock":{predicates:{"minecraft:writable_book_content":{pages:{contains:["abc"],count:[{count:{min:1},test:"one"}]}},"minecraft:written_book_content":{generation:1,pages:{contains:["paragraph"]},resolved:1b,title:"Good"}}}}"#,
+        ),
         (
             r##"{items:"#minecraft:no_such_item_tag",count:1.9f,predicates:{custom_data:7,damage:{durability:1,unrecognized:3},unknown:{x:1}}}"##,
             r#"{"minecraft:lock":{count:1,predicates:{"minecraft:damage":{durability:1}}}}"#,

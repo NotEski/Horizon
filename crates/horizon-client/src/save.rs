@@ -737,9 +737,24 @@ pub fn normalize_block_entity_components(
     normalize_block_entity_component_map(
         tag,
         Some(registry),
-        &|id| match id.strip_prefix('#') {
-            Some(tag) => tags.iter().any(|id| id == tag),
-            None => items.is_empty() || items.iter().any(|item| item == id),
+        &|registry_id, id| {
+            if registry_id == "minecraft:item" {
+                return match id.strip_prefix('#') {
+                    Some(tag) => tags.iter().any(|id| id == tag),
+                    None => items.is_empty() || items.iter().any(|item| item == id),
+                };
+            }
+            // Command registries carry the world's active enchantment IDs.
+            if registry_id == "minecraft:enchantment"
+                && !id.starts_with('#')
+                && !registry.enchantments.is_empty()
+            {
+                return registry
+                    .enchantments
+                    .iter()
+                    .any(|enchantment| enchantment == id);
+            }
+            known_block_entity_holder(Some(registry), registry_id, id)
         },
         |id, value| {
             if !id.starts_with("minecraft:") {
@@ -759,29 +774,52 @@ pub fn normalize_block_entity_components(
 fn normalize_block_entity_component_map(
     tag: &mut Tag,
     registry: Option<&horizon_client_core::registries::Registries>,
-    known_item_or_tag: &dyn Fn(&str) -> bool,
+    known_holder: &dyn Fn(&str, &str) -> bool,
     mut decode_value: impl FnMut(&str, &mut Tag) -> bool,
 ) {
     let Tag::Compound(tag) = tag else { return };
     let Some(input) = tag.get_mut(&"components".into()) else {
         return;
     };
-    let persistent = registry.map_or(&[][..], |registry| {
-        registry.persistent_components.as_slice()
-    });
     let component_types = registry.map_or(&[][..], |registry| {
         registry.ids("minecraft:data_component_type")
     });
     let mut components =
-        crate::block_entity_nbt::stored_components(Some(input), known_item_or_tag, component_types);
+        crate::block_entity_nbt::stored_components(Some(input), known_holder, component_types);
     components.retain(|key, value| {
         let id = key.to_string_lossy();
-        (persistent.is_empty()
-            || persistent.contains(&id)
-            || horizon_protocol::item::custom::id(&id).is_some())
+        known_block_entity_holder(registry, "minecraft:data_component_type", &id)
             && decode_value(&id, value)
     });
     *input = Tag::Compound(components);
+}
+
+fn known_block_entity_holder(
+    registry: Option<&horizon_client_core::registries::Registries>,
+    registry_id: &str,
+    id: &str,
+) -> bool {
+    let Some(registry) = registry else {
+        return true;
+    };
+    match registry_id {
+        "minecraft:data_component_type" => {
+            registry.persistent_components.is_empty()
+                || registry
+                    .persistent_components
+                    .iter()
+                    .any(|component| component == id)
+                || horizon_protocol::item::custom::id(id).is_some()
+        }
+        "minecraft:attribute" | "minecraft:mob_effect" | "minecraft:potion"
+            if id.starts_with("minecraft:") =>
+        {
+            let ids = registry.ids(registry_id);
+            ids.is_empty() || ids.iter().any(|known| known == id)
+        }
+        // Dynamic registries and tags can include world-pack entries beyond the export.
+        _ => true,
+    }
 }
 
 /// Add the explicit component map to a tag encoded from the live model.
@@ -1784,11 +1822,16 @@ fn decode_column(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         });
-        let known_item_or_tag = |id: &str| match id.strip_prefix('#') {
-            Some(tag) => item_tags.as_ref().is_none_or(|tags| tags.contains(tag)),
-            None => tables.is_none_or(|tables| {
-                tables.component_items.is_empty() || tables.component_items.contains(id)
-            }),
+        let known_holder = |registry_id: &str, id: &str| {
+            if registry_id != "minecraft:item" {
+                return known_block_entity_holder(components, registry_id, id);
+            }
+            match id.strip_prefix('#') {
+                Some(tag) => item_tags.as_ref().is_none_or(|tags| tags.contains(tag)),
+                None => tables.is_none_or(|tables| {
+                    tables.component_items.is_empty() || tables.component_items.contains(id)
+                }),
+            }
         };
         for mut entry in entities.iter().cloned() {
             if crate::block_entity_nbt::id(&entry).is_some_and(|id| id.starts_with("minecraft:")) {
@@ -1797,7 +1840,7 @@ fn decode_column(
                 normalize_block_entity_component_map(
                     &mut entry,
                     components,
-                    &known_item_or_tag,
+                    &known_holder,
                     |_, _| true,
                 );
             }

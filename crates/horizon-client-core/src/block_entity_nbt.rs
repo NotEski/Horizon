@@ -14,6 +14,8 @@
 //! survive and only what the game changed is replaced.
 use horizon_core::nbt::{Compound, Tag};
 
+mod item_predicate;
+
 fn string(s: &str) -> Tag {
     Tag::String(s.into())
 }
@@ -221,7 +223,7 @@ pub fn component(tag: &Tag) -> Option<Tag> {
 /// entry leaves the other entries intact.
 pub fn stored_components(
     tag: Option<&Tag>,
-    known_item_or_tag: &dyn Fn(&str) -> bool,
+    known_holder: &dyn Fn(&str, &str) -> bool,
     component_types: &[String],
 ) -> Compound {
     decode_component_entries(tag, |id, value| match id {
@@ -232,8 +234,8 @@ pub fn stored_components(
         .then(|| value.clone()),
         "minecraft:custom_name" | "minecraft:item_name" => component(value),
         "minecraft:custom_data" => matches!(value, Tag::Compound(_)).then(|| value.clone()),
-        "minecraft:lock" => stored_lock(value, known_item_or_tag, component_types),
-        "minecraft:container" => stored_container(value, known_item_or_tag),
+        "minecraft:lock" => item_predicate::decode(value, known_holder, component_types),
+        "minecraft:container" => stored_container(value, &|id| known_holder("minecraft:item", id)),
         _ => Some(value.clone()),
     })
 }
@@ -262,161 +264,6 @@ fn decode_component_entries(
         }
     }
     decoded
-}
-
-/// `LockCode.CODEC` wraps `ItemPredicate`. Its optional fields can fail
-/// independently, including when the result is the empty predicate.
-fn stored_lock(
-    tag: &Tag,
-    known_item_or_tag: &dyn Fn(&str) -> bool,
-    component_types: &[String],
-) -> Option<Tag> {
-    let Tag::Compound(_) = tag else {
-        return None;
-    };
-    let mut lock = Compound::new();
-    if let Some(items) = tag
-        .get("items")
-        .and_then(|value| predicate_holder_set(value, known_item_or_tag))
-    {
-        lock.insert("items".into(), items);
-    }
-    if let Some(count) = tag.get("count").and_then(lock_count) {
-        lock.insert("count".into(), count);
-    }
-    let components = stored_components(tag.get("components"), known_item_or_tag, component_types);
-    if !components.is_empty() {
-        lock.insert("components".into(), Tag::Compound(components));
-    }
-    let predicates = decode_component_entries(tag.get("predicates"), |id, value| {
-        stored_subpredicate(id, value, component_types)
-    });
-    if !predicates.is_empty() {
-        lock.insert("predicates".into(), Tag::Compound(predicates));
-    }
-    Some(Tag::Compound(lock))
-}
-
-/// `DataComponentPredicate.Type.CODEC` resolves concrete predicate types first,
-/// then uses `AnyValue` for a component type with no dedicated predicate.
-fn stored_subpredicate(id: &str, tag: &Tag, component_types: &[String]) -> Option<Tag> {
-    match id {
-        "minecraft:custom_data" => {
-            // NbtPredicate uses TagParser.LENIENT_CODEC, which writes compact SNBT.
-            let parsed;
-            let compound = match tag {
-                Tag::Compound(_) => tag,
-                Tag::String(s) => {
-                    let (value, end) = horizon_core::nbt::parse_snbt_utf16(&s.0).ok()?;
-                    if !matches!(value, Tag::Compound(_))
-                        || !s.0[end..]
-                            .iter()
-                            .all(|&unit| horizon_core::nbt::snbt_whitespace(u32::from(unit)))
-                    {
-                        return None;
-                    }
-                    parsed = value;
-                    &parsed
-                }
-                _ => return None,
-            };
-            Some(string(&horizon_world::snbt_text::to_snbt(compound)))
-        }
-        "minecraft:damage" if matches!(tag, Tag::Compound(_)) => Some(Tag::compound(
-            ["durability", "damage"]
-                .into_iter()
-                .filter_map(|field| Some((field, lock_count(tag.get(field)?)?))),
-        )),
-        "minecraft:damage" => None,
-        "minecraft:enchantments" | "minecraft:stored_enchantments" => match tag {
-            Tag::List(entries) => Some(Tag::List(
-                entries
-                    .iter()
-                    .filter_map(|entry| predicate_fields(entry, &["enchantments", "levels"]))
-                    .collect(),
-            )),
-            Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => Some(Tag::List(Vec::new())),
-            _ => None,
-        },
-        "minecraft:villager/variant" => predicate_holder_set(tag, &|_| true),
-        "minecraft:potion_contents" => predicate_fields(tag, &["potions", "effects"]),
-        "minecraft:container" | "minecraft:bundle_contents" => predicate_fields(tag, &["items"]),
-        "minecraft:firework_explosion" => {
-            predicate_fields(tag, &["shape", "has_twinkle", "has_trail"])
-        }
-        "minecraft:fireworks" => predicate_fields(tag, &["explosions", "flight_duration"]),
-        "minecraft:writable_book_content" => predicate_fields(tag, &["pages"]),
-        "minecraft:written_book_content" => {
-            predicate_fields(tag, &["pages", "author", "title", "generation", "resolved"])
-        }
-        "minecraft:attribute_modifiers" => predicate_fields(tag, &["modifiers"]),
-        "minecraft:trim" => predicate_fields(tag, &["material", "pattern"]),
-        "minecraft:jukebox_playable" => predicate_fields(tag, &["song"]),
-        _ if component_types.iter().any(|component| component == id) => {
-            matches!(tag, Tag::Compound(_)).then(|| Tag::Compound(Compound::new()))
-        }
-        // Canonicalizing an already loaded tag has no registry context.
-        _ if component_types.is_empty() => Some(tag.clone()),
-        _ => None,
-    }
-}
-
-/// Keep the fields read by a record predicate with separately stored nested codecs.
-fn predicate_fields(tag: &Tag, fields: &[&str]) -> Option<Tag> {
-    if !matches!(tag, Tag::Compound(_)) {
-        return None;
-    }
-    Some(Tag::compound(fields.iter().filter_map(|&key| {
-        tag.get(key).map(|value| (key, value.clone()))
-    })))
-}
-
-/// `RegistryCodecs.holderSet` writes a singleton as an identifier.
-fn predicate_holder_set(tag: &Tag, known: &dyn Fn(&str) -> bool) -> Option<Tag> {
-    let direct = |value: &Tag| {
-        let id = crate::identifier::normalize_id(&text(Some(value))?)?;
-        known(&id).then(|| string(&id))
-    };
-    match tag {
-        Tag::String(value) => {
-            let value = value.to_string_lossy();
-            if let Some(tag) = value.strip_prefix('#') {
-                let tag = format!("#{}", crate::identifier::normalize_id(tag)?);
-                known(&tag).then(|| string(&tag))
-            } else {
-                direct(tag)
-            }
-        }
-        Tag::List(values) => {
-            let mut items: Vec<_> = values.iter().filter_map(direct).collect();
-            if items.len() == 1 {
-                items.pop()
-            } else {
-                Some(Tag::List(items))
-            }
-        }
-        Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => Some(Tag::List(Vec::new())),
-        _ => None,
-    }
-}
-
-/// `MinMaxBounds.Ints.CODEC` writes an exact bound as a number and omits
-/// the default, unbounded range.
-fn lock_count(tag: &Tag) -> Option<Tag> {
-    use horizon_world::datafix::dynamic::{Number, as_number};
-    let bound = |value: &Tag| as_number(value).map(Number::int_value);
-    let min = tag.get("min").and_then(bound);
-    let max = tag.get("max").and_then(bound);
-    match (min, max) {
-        (Some(min), Some(max)) if min == max => Some(Tag::Int(min)),
-        (Some(min), Some(max)) if min > max => None,
-        (None, None) => bound(tag).map(Tag::Int),
-        _ => Some(Tag::compound(
-            [("min", min), ("max", max)]
-                .into_iter()
-                .filter_map(|(key, value)| Some((key, Tag::Int(value?)))),
-        )),
-    }
 }
 
 /// `ItemContainerContents.CODEC` reads slot/template records with partial
@@ -1042,7 +889,7 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     out.insert("keepPacked".into(), Tag::Byte(0));
     out.insert(
         "components".into(),
-        Tag::Compound(stored_components(tag.get("components"), &|_| true, &[])),
+        Tag::Compound(stored_components(tag.get("components"), &|_, _| true, &[])),
     );
     Some(Tag::Compound(out))
 }
