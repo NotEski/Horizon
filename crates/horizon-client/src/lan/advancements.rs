@@ -189,7 +189,8 @@ impl ServerAdvancements {
         }
         let recipe_book_add = self.recipes_added(unlocked, sync);
         unlocked.clear();
-        let (update_advancements, visible) = self.first_snapshot(sync, progress, &granted, now_millis);
+        let (update_advancements, visible) =
+            self.first_snapshot(sync, progress, &granted, now_millis);
         FirstTick {
             recipe_book_add,
             update_advancements,
