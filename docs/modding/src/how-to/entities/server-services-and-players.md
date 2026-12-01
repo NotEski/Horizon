@@ -452,3 +452,11 @@ reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the 
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world
 gets `NoServer`, and a file that cannot be written gets `Write`; nothing is changed by a refusal.
+`host.translate("death.attack.lava")` gives the language template the server
+has for a key, placeholders left in (`None` for an unknown key). A dedicated
+server reads `en_us` plus any resource pack on top, so every player gets the
+same text. `text.render(host)` flattens a `Text` to plain text through it, with
+`%s`, `%1$s` and `%%` filled from the arguments; an unknown key falls back to
+the component's `fallback`, then to the key. Styles are dropped, and a score,
+NBT value or inline object renders as nothing. Use it to log a death or
+advancement message as text without bundling any game file.
