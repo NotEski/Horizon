@@ -861,8 +861,10 @@ impl Mob {
         match who {
             Who::Player => self.spares_players(w),
             Who::Mob(id) => {
-                // `Mob.canAttack` refuses a Ghast for every mob.
-                w.seen(id).is_some_and(|s| s.species == Species::Ghast)
+                // `Mob.canAttack` refuses a Ghast for every mob, and a mod can switch a mob
+                // out of every selector (`BehaviourFlags::untargetable`).
+                w.seen(id)
+                    .is_some_and(|s| s.species == Species::Ghast || !s.targetable)
                     || (self.species() == Species::IronGolem
                         && w.seen(id).is_some_and(|s| s.species == Species::Creeper))
             }
@@ -1750,6 +1752,7 @@ impl Goal for NearestTarget {
                 let attacker = m.species();
                 let accepts = move |s: &Seen| {
                     s.id != id
+                        && s.targetable
                         && !s.playing_dead
                         && !illager_spares(attacker, s)
                         && match prey {
