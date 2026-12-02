@@ -1,7 +1,7 @@
 //! Data packs (`<world>/datapacks`: folders and zips with `pack.mcmeta`) and
 //! the parts of them commands use: `.mcfunction` functions (with macros and
 //! line continuation), function tags and predicates.
-use crate::resource_source::ResourceSource;
+use crate::resource_source::{Resource, ResourceSource};
 mod slot_sources;
 use crate::zip::Zip;
 use std::{
@@ -115,6 +115,35 @@ impl DataPack {
         }
     }
 }
+/// `PathPackResources` and `FilePackResources` `openFull`: the pack with the overlay folders
+/// its `pack.mcmeta` selects for this version stacked over it (`OverlayedPackResources`). A
+/// `data/` file of a later overlay wins over an earlier overlay's and over the pack's own;
+/// `pack.mcmeta` and the other root files stay the pack's.
+fn with_overlays(source: ResourceSource) -> ResourceSource {
+    let overlays = source
+        .read("pack.mcmeta")
+        .ok()
+        .and_then(|bytes| crate::packs::parse_meta(&bytes))
+        .map(|meta| crate::packs::data_overlays(&meta))
+        .unwrap_or_default();
+    if overlays.is_empty() {
+        return source;
+    }
+    let mut files: BTreeMap<String, Resource> = source
+        .list("")
+        .into_iter()
+        .map(|name| (name.clone(), Resource::file(source.clone(), name)))
+        .collect();
+    for directory in overlays {
+        let Ok(layer) = source.subdirectory(&directory) else {
+            continue;
+        };
+        for name in layer.list("data/") {
+            files.insert(name.clone(), Resource::file(layer.clone(), name));
+        }
+    }
+    ResourceSource::indexed(files)
+}
 /// The packs in `<world>/datapacks`, sorted by name.
 pub fn discover(world: &Path) -> Vec<DataPack> {
     discover_folder(&world.join("datapacks"))
@@ -152,7 +181,7 @@ pub(crate) fn discover_folder_with(
         if path.is_dir() && folder_metadata_present(&path) {
             packs.push(DataPack {
                 id: format!("file/{name}"),
-                source: ResourceSource::directory(path),
+                source: with_overlays(ResourceSource::directory(path)),
                 selection: None,
             });
         } else if path
@@ -163,7 +192,7 @@ pub(crate) fn discover_folder_with(
         {
             packs.push(DataPack {
                 id: format!("file/{name}"),
-                source: ResourceSource::opened_archive(z),
+                source: with_overlays(ResourceSource::opened_archive(z)),
                 selection: None,
             });
         }
@@ -202,7 +231,7 @@ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
         if path.join("pack.mcmeta").exists() {
             let mut pack = DataPack {
                 id: e.file_name().to_string_lossy().into_owned(),
-                source: ResourceSource::directory(path),
+                source: with_overlays(ResourceSource::directory(path)),
                 selection: None,
             };
             let meta = pack.mcmeta();
@@ -1761,6 +1790,58 @@ mod tests {
         assert_eq!(blocks[0].state.0, 1);
         assert!(!scratch.0.join("data").exists());
         assert!(!scratch.0.join("unpacked-templates").exists());
+    }
+
+    /// A pack as its authors ship it for two game versions: the files of the older format at
+    /// the pack root, the files of this one in an overlay folder.
+    #[test]
+    fn a_pack_reads_the_overlay_folders_of_this_data_format() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-data-overlays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pack = root.join("two_versions");
+        let write = |file: &str, text: &str| {
+            let path = pack.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "pack.mcmeta",
+            r#"{"pack":{"description":"two versions","min_format":[101,1],"max_format":[121,0]},
+            "overlays":{"entries":[
+                {"directory":"older","min_format":[101,1],"max_format":[101,1]},
+                {"directory":"first","min_format":[121,0],"max_format":[121,0]},
+                {"directory":"second","formats":121},
+                {"directory":"../outside","formats":121}]}}"#,
+        );
+        write("data/h/predicate/both.json", "root");
+        write("data/h/predicate/root_only.json", "root");
+        write("older/data/h/predicate/both.json", "older");
+        write("older/data/h/predicate/older_only.json", "older");
+        write("first/data/h/predicate/both.json", "first");
+        write("first/data/h/predicate/first_only.json", "first");
+        write("first/data/h/predicate/twice.json", "first");
+        write("second/data/h/predicate/twice.json", "second");
+        write("second/pack.mcmeta", "second");
+        let packs = discover_folder(&root);
+        assert_eq!(packs.len(), 1);
+        let pack = &packs[0];
+        assert_eq!(
+            pack.list_folder("predicate"),
+            [
+                "data/h/predicate/both.json",
+                "data/h/predicate/first_only.json",
+                "data/h/predicate/root_only.json",
+                "data/h/predicate/twice.json",
+            ]
+        );
+        let text = |name: &str| String::from_utf8(pack.read(name).unwrap()).unwrap();
+        assert_eq!(text("data/h/predicate/both.json"), "first");
+        assert_eq!(text("data/h/predicate/root_only.json"), "root");
+        assert_eq!(text("data/h/predicate/first_only.json"), "first");
+        assert_eq!(text("data/h/predicate/twice.json"), "second");
+        assert_eq!(pack.description(), "two versions");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
