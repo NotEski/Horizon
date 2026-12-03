@@ -125,6 +125,17 @@ impl Game<'_> {
             host.hub.chat_filter_on(),
             self.server_lists.is_some(),
         );
+        let mut extras = extras;
+        extras.extend(
+            super::super::plugin_list::plugin_commands()
+                .into_iter()
+                .filter(|usage| !commands.levels.contains_key(&usage.usage)),
+        );
+        extras.extend(
+            super::super::server_info::info_commands()
+                .into_iter()
+                .filter(|usage| !commands.levels.contains_key(&usage.usage)),
+        );
         let usages = [commands.usages.as_slice(), &extras].concat();
         let (tree, _, _) = command_tree(
             &usages,
