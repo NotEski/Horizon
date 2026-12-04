@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 impl Game<'_> {
     /// `MinecraftServer.runServer`'s finally: once startup begins, every exit
     /// stops and saves the server, including a failed init or tick.
-    pub(super) fn run_server_lifecycle(
+    pub(in crate::game) fn run_server_lifecycle(
         &mut self,
         dedicated: bool,
         run: impl FnOnce(&mut Self, &mut bool) -> Result<()>,
