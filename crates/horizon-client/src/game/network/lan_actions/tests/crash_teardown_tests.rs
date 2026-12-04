@@ -36,15 +36,15 @@ fn diamonds_in(tag: &Tag) -> u32 {
 }
 
 /// The diamonds on disk: in guest 12's file, in the chest (the chunk's save) and in the chunk's
-/// saved item entities.
+/// saved item entities, read through a storage opened afresh, which has no pending writes.
 fn on_disk(game: &Game<'_>) -> (u32, u32, u32) {
     let file = horizon_client::lan::playerdata::path(&game.world_root, u128::from(GUEST));
     let player = horizon_client::save::read_dat(&file).map_or(0, |tag| diamonds_in(&tag));
-    let chunk = game
-        .save
+    let save = horizon_client::save::SaveDir::new(game.save.root.clone(), game.save.shape);
+    let chunk = save
         .raw_chunk(0, 0)
         .map_or(0, |chunk| diamonds_in(&chunk.tag));
-    let thrown = game.save.load_entities(0, 0).iter().map(diamonds_in).sum();
+    let thrown = save.load_entities(0, 0).iter().map(diamonds_in).sum();
     (player, chunk, thrown)
 }
 
