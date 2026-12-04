@@ -382,6 +382,9 @@ enum Fault {
     /// Guest 12's file cannot be written until the levels close, after the stop tried it twice;
     /// guest 13's save callback panics, so the stop's fallback runs after that.
     WriteUntilClose,
+    /// The integrated owner has no file, only the legacy `Data.Player` of an older world's
+    /// level.dat, and their file can never be written.
+    LegacyOwner,
     /// Guest 12's leaving listener, in their turn, enters guest 13's turn, which panics as it
     /// ends: the stop unwinds with both records displaced, guest 13's left open and guest 12's
     /// holding guest 13's state.
@@ -406,7 +409,7 @@ struct Row {
 const PANICKED_AT_LEAVE: &str = "the server shutdown panicked: crash fixture at leave";
 const NOT_SAVED: &str = "player files not saved: 1";
 
-const ROWS: [Row; 13] = [
+const ROWS: [Row; 14] = [
     Row {
         dedicated: true,
         fault: Fault::None,
@@ -460,6 +463,12 @@ const ROWS: [Row; 13] = [
         fault: Fault::WriteUntilClose,
         written: [false, true],
         result: Err("the server shutdown panicked: a bug in guest 13's save callback"),
+    },
+    Row {
+        dedicated: false,
+        fault: Fault::LegacyOwner,
+        written: [false, true],
+        result: Err(NOT_SAVED),
     },
     Row {
         dedicated: true,
@@ -641,7 +650,16 @@ fn run_row(row: &Row) -> Vec<String> {
                             format!("item replace entity guest{conn} hotbar.0 with diamond {n}");
                         assert!(game.run_command(&give));
                         let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
-                        if n < first + 2 {
+                        if row.fault == Fault::LegacyOwner && conn == GUEST {
+                            // An older world: the owner's only record is level.dat's.
+                            if n == first {
+                                let player = horizon_client::lan::playerdata::player_tag(guest);
+                                let data = Tag::compound([("Player", player)]);
+                                let level = Tag::compound([("Data", data)]);
+                                let file = root.join("level.dat");
+                                horizon_client::save::write_dat(&file, level).unwrap();
+                            }
+                        } else if n < first + 2 {
                             assert!(horizon_client::lan::playerdata::save(guest, &root));
                         }
                     }
@@ -653,6 +671,7 @@ fn run_row(row: &Row) -> Vec<String> {
                     Fault::WriteUntilClose => {
                         *unblock.lock().unwrap() = Some(blocked(&root, GUEST));
                     }
+                    Fault::LegacyOwner => drop(blocked(&root, GUEST)),
                     _ => {}
                 }
                 if matches!(
@@ -701,6 +720,13 @@ fn run_row(row: &Row) -> Vec<String> {
                         failures.push("guest 13 was found as the levels closed".into());
                     }
                 }
+                if row.fault == Fault::LegacyOwner {
+                    let level = horizon_client::save::Level::read(&root);
+                    let legacy = level.and_then(|level| level.player_extra);
+                    if legacy.as_ref().map_or(0, diamonds_in) != 1 {
+                        failures.push(format!("the owner's legacy record: {legacy:?}"));
+                    }
+                }
                 let levels = events.iter().position(|e| e == "level");
                 match levels {
                     None => failures.push("the world was not saved".into()),
@@ -713,6 +739,8 @@ fn run_row(row: &Row) -> Vec<String> {
                 {
                     let want = if written {
                         (first + 2, first + 1)
+                    } else if row.fault == Fault::LegacyOwner && conn == GUEST {
+                        (0, 0)
                     } else {
                         (first + 1, first)
                     };
@@ -735,7 +763,8 @@ fn run_row(row: &Row) -> Vec<String> {
 /// stop's, written once, never one from a displaced record; their save callback is heard once
 /// for each file written; the stop fails when a player is not saved, and saves the world all the
 /// same, and tries a failed write once more at most. On an integrated server the owner's
-/// `.dat_old` is their file from before the stop. A stop that unwinds settles the players before any
+/// `.dat_old` is their file from before the stop, and an older world's legacy record of the
+/// owner stays until their file is written. A stop that unwinds settles the players before any
 /// listener runs.
 #[test]
 #[ignore = "daily"]
