@@ -603,12 +603,14 @@ impl Game<'_> {
         // here (`unplace_displaced`), before anything below can reach them, not at the server's
         // stop; `enter_guest_at` refuses their turns. A panic in the restore below leaves this
         // turn in `lan_guest_swaps`.
+        let mut interrupted = Vec::new();
         if let Some(at) = self.lan_guest_swaps.iter().rposition(|&c| c == swap.conn) {
-            let mut displaced = self.lan_guest_swaps.split_off(at + 1);
-            if !displaced.is_empty() {
-                displaced.push(swap.conn);
-                self.unplace_displaced(&displaced);
-                self.lan_interrupted_turns.extend(displaced);
+            interrupted = self.lan_guest_swaps.split_off(at + 1);
+            if !interrupted.is_empty() {
+                let mut left_play = interrupted.clone();
+                left_play.push(swap.conn);
+                self.unplace_displaced(&left_play);
+                self.lan_interrupted_turns.extend(left_play);
             }
         }
         let GuestSwap {
@@ -691,15 +693,28 @@ impl Game<'_> {
         let guest_combat = std::mem::replace(&mut self.combat, combat);
         self.guest_combat.insert(conn, guest_combat);
         play.modifiers = std::mem::replace(&mut self.applied_modifiers, modifiers);
-        // What the guest shot is theirs (Projectile.setOwner).
+        // What the guest shot is theirs (Projectile.setOwner). While displaced, what is still
+        // unclaimed was shot in the interrupted turns, whose restores never claimed it: it is the
+        // one interrupted turn's player's, or, with several, no one's rather than the host's (a
+        // player-owned projectile without a guest). Their launches are not told: those players
+        // have left play, and this one shot nothing of it.
+        let thrower = match interrupted.as_slice() {
+            [] => Some(conn),
+            [inner] => Some(*inner),
+            _ => None,
+        };
         for i in projectiles..self.creatures.projectiles.len() {
             self.creatures.projectiles.update(i, |p| {
                 if p.owner == Some(horizon_client::mobs::Who::Player) && p.guest.is_none() {
-                    p.guest = Some(conn);
+                    p.guest = thrower;
+                    if thrower.is_none() {
+                        p.owner = None;
+                    }
                 }
             });
         }
-        let listening = mod_api::__private::listened(mod_api::HookId::PlayerLaunchProjectile);
+        let listening =
+            !displaced && mod_api::__private::listened(mod_api::HookId::PlayerLaunchProjectile);
         for projectile in projectiles..self.creatures.projectiles.len() {
             if !listening {
                 break;

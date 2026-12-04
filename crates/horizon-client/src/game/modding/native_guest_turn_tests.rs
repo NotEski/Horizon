@@ -1905,10 +1905,12 @@ fn crash_teardown_keeps_every_player_a_swap_still_displaces() {
     });
 }
 
-/// The food changes a turn's end tells, and the inventory each teleport is told with.
+/// The food changes a turn's end tells, the inventory each teleport is told with, and the
+/// players projectile launches are told for.
 struct TurnEndProbe {
     food: Arc<AtomicUsize>,
     teleported: Arc<std::sync::Mutex<Vec<String>>>,
+    launched: Arc<std::sync::Mutex<Vec<u128>>>,
 }
 
 #[mod_api::__subscriptions]
@@ -1931,21 +1933,32 @@ impl mod_api::Hooks for TurnEndProbe {
         let seen = format!("guest {} holding {slots:?}", event.player);
         self.teleported.lock().unwrap().push(seen);
     }
+
+    fn player_launch_projectile(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::PlayerLaunchProjectileEvent<'_>,
+    ) {
+        self.launched.lock().unwrap().push(event.player);
+    }
 }
 
 /// A panic inside a nested turn's swap that the outer turn contains (as an isolated listener
 /// does) leaves the server running with guest 12's record holding guest 13's state and 13's
 /// holding 12's. From the outer turn's end on, neither reaches a mod or a turn under the other's
 /// name: that end tells no food change (what is in place is 13's), the teleport guest 13's turn
-/// made is not told in a turn on 12's state, neither player is found, and neither gets a turn.
+/// made is not told in a turn on 12's state, the snowball 13 threw stays 13's and is not told as
+/// 12's launch, neither player is found, and neither gets a turn.
 #[test]
 #[ignore = "daily"]
 fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
     let heard = Arc::new(AtomicUsize::new(0));
     let teleported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launched = Arc::new(std::sync::Mutex::new(Vec::new()));
     let probe = TurnEndProbe {
         food: heard.clone(),
         teleported: teleported.clone(),
+        launched: launched.clone(),
     };
     let mods: mod_api::Mods =
         vec![mod_api::ModEntry::new("turn_end_probe", Box::new(probe))].into();
@@ -1977,6 +1990,12 @@ fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
                                 to: [4.0, 64.0, 5.0],
                                 dimension,
                             });
+                        let snowball = horizon_client::projectiles::Projectile::new(
+                            horizon_client::projectiles::ProjectileKind::Snowball,
+                            Vec3::new(3.0, 65.0, 5.0),
+                            Some(horizon_client::mobs::Who::Player),
+                        );
+                        game.creatures.projectiles.push(snowball);
                     })
                 }));
                 assert!(
@@ -1993,6 +2012,17 @@ fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
             for seen in teleported.lock().unwrap().iter() {
                 assert!(seen.contains("minecraft:emerald"), "told {seen}");
             }
+            assert_eq!(
+                *launched.lock().unwrap(),
+                [] as [u128; 0],
+                "a launch told as 12's"
+            );
+            let thrown = &game.creatures.projectiles[game.creatures.projectiles.len() - 1];
+            assert_eq!(
+                (thrown.owner, thrown.guest),
+                (Some(horizon_client::mobs::Who::Player), Some(13)),
+                "guest 13's snowball"
+            );
             for (conn, own) in [(12, "minecraft:diamond"), (13, "minecraft:emerald")] {
                 if let Some(player) = game.player(u128::from(conn)) {
                     let slots = player.inventory_slots(game);
