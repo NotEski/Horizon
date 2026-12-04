@@ -163,16 +163,15 @@ pub(super) struct Owner {
 }
 
 /// Where a player is in a server's stop (`Game::stop_players`, `save_leaving_guests`). Only a
-/// saved or displaced player is skipped later: the stop's fallback saves the others again.
+/// saved player is skipped later: the stop's fallback saves the others again. A player a panic
+/// left displaced has no state of their own here: `keep_interrupted_players` unplaces them, and
+/// no save writes an unplaced player, so they keep their last file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopSave {
     /// Not written yet: a player the stop has no entry for.
     Unsaved,
     /// Their file is written: the write reported success.
     Saved,
-    /// A panic inside a swap left their record holding another state (`keep_interrupted_players`):
-    /// never written in this stop, they keep their last file.
-    Displaced,
     /// Their file could not be written: tried again before the world's save, and the stop fails
     /// if it still cannot be.
     Failed,
@@ -1435,8 +1434,8 @@ impl Game<'_> {
     /// stop the others: it goes on once every guest is through, and the guest it hit is back
     /// in the hub. Every place here that catches a panic settles the players it displaced
     /// (`settle_interrupted_players`) before the next player is touched, so none is saved from
-    /// another's state. In a server's stop, a player whose file the stop wrote, or displaced, is
-    /// not saved again, and a file that could not be written is tried once more.
+    /// another's state. In a server's stop, a player whose file the stop wrote is not saved
+    /// again, and a file that could not be written is tried once more.
     pub(super) fn save_leaving_guests(&mut self) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut panic = None;
@@ -1490,8 +1489,8 @@ impl Game<'_> {
         }
     }
 
-    /// One pass of `save_leaving_guests` over the guests: every one the stop has not saved or
-    /// displaced, or with `retry`, only those whose file could not be written.
+    /// One pass of `save_leaving_guests` over the guests: every one the stop has not saved, or
+    /// with `retry`, only those whose file could not be written.
     fn save_leaving_pass(
         &mut self,
         retry: bool,
@@ -1505,7 +1504,7 @@ impl Game<'_> {
             };
             let (uuid, simulated) = (guest.uuid, guest.participates_in_player_simulation());
             let wanted = match self.stop_save(uuid) {
-                StopSave::Saved | StopSave::Displaced => false,
+                StopSave::Saved => false,
                 StopSave::Unsaved => !retry,
                 StopSave::Failed => true,
             };

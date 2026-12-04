@@ -64,8 +64,10 @@ impl Game<'_> {
         self.sync_level();
         // Level::write can synchronously replace the integrated owner file.
         let _ = self.finish_player_autosaves(true);
-        // A stop's player phase saved the owner before the world, or could not, or displaced
-        // them (`save_leaving_guests`): level.dat keeps that, and no player file follows it.
+        // A stop's player phase saved the owner before the world, or could not
+        // (`save_leaving_guests`): level.dat keeps that, and no player file follows it. An
+        // owner a panic displaced is unplaced, which `store_owner` skips, and `keep_owner_files`
+        // keeps their files.
         let owner_saved = self
             .lan
             .as_ref()

@@ -126,9 +126,9 @@ impl Game<'_> {
 
     /// `PlayerList.removeAll` again after the stop unwound, perhaps before it: the players hear
     /// they leave, earn the leave stat and are saved before the world (a player the stop saved
-    /// or displaced is skipped, one whose file could not be written is tried again). Each step
-    /// runs even if one before it panics, and a panic marks the players it interrupted, as a
-    /// crash does.
+    /// is skipped, one whose file could not be written is tried again, an unplaced one is not
+    /// saved). Each step runs even if one before it panics, and a panic marks the players it
+    /// interrupted, as a crash does.
     fn save_players_after_shutdown_panic(&mut self, failure: &mut Option<String>) {
         let steps: [fn(&mut Self); 3] = [
             Self::native_players_leaving,
@@ -191,12 +191,6 @@ impl Game<'_> {
                 .hub
                 .guests
                 .update_connection(conn, |guest| guest.placed = false);
-            // A stop never saves them now, nor tries again: their record is not their state.
-            if let (Some(players), Some(guest)) = (self.stop_players.as_mut(), host.hub.guest(conn))
-                && players.get(&guest.uuid) != Some(&super::lan::StopSave::Saved)
-            {
-                players.insert(guest.uuid, super::lan::StopSave::Displaced);
-            }
         }
         (!interrupted.is_empty()).then_some(
             "The panic interrupted a player's turn: that player keeps the last saved file",

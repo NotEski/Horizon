@@ -1970,8 +1970,8 @@ struct Game<'a> {
     /// the server's lifecycle runs after it is a crash's too, even if that one unwound.
     tick_loop_crashed: bool,
     /// Inside a server's stop: where each player is in its player phase (`StopSave`; a player
-    /// not here is unsaved). The stop's fallback skips the saved and the displaced, and the
-    /// world's save after them writes no player file.
+    /// not here is unsaved). The stop's fallback skips the saved, and the world's save after
+    /// them writes no player file.
     stop_players: Option<HashMap<u128, lan::StopSave>>,
     /// Live attachments and original snapshots retained during player replacement.
     player_state: original_player::PlayerState,
