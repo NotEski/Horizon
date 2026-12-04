@@ -1966,6 +1966,9 @@ struct Game<'a> {
     /// Crash teardown left the integrated server's owner unplaced, or lost the hub: the save keeps
     /// the owner's player file, stats and advancements as last saved (`save_game_metadata`).
     keep_owner_files: bool,
+    /// The integrated tick loop failed and began its crash stop (`stop_after_crash`): the stop
+    /// the server's lifecycle runs after it is a crash's too, even if that one unwound.
+    tick_loop_crashed: bool,
     /// Live attachments and original snapshots retained during player replacement.
     player_state: original_player::PlayerState,
     /// The block the acting player is breaking (`break_block`): its destroy
@@ -11704,6 +11707,7 @@ impl<'a> Game<'a> {
             lan_outer_ridings: Vec::new(),
             lan_interrupted_turns: Vec::new(),
             keep_owner_files: false,
+            tick_loop_crashed: false,
             player_state: Default::default(),
             lan_break_pos: None,
             break_collect: None,

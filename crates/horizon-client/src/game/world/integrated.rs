@@ -972,6 +972,7 @@ impl Game<'_> {
                     super::dedicated::panic_message(payload.as_ref())
                 );
             }
+            self.tick_loop_crashed = true;
             let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.stop_after_crash(&error)
             }));
@@ -1919,6 +1920,68 @@ pub(super) mod tests {
             assert_eq!(flags.published.load(Ordering::Relaxed), 0);
             assert!(game.session_lock.is_none());
             std::fs::remove_dir_all(&root).ok();
+        });
+    }
+
+    /// A failed tick's own crash stop can unwind, here in a config listener: the stop the
+    /// lifecycle runs after it is a crash's too, which leaves the beds as they are.
+    #[test]
+    #[ignore = "daily"]
+    fn an_unwound_crash_stop_is_finished_as_a_crash() {
+        struct ConfigPanic;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for ConfigPanic {
+            fn register_configs(
+                &self,
+                _: mod_api::HostSide,
+                e: &mut mod_api::RegisterConfigsEvent<'_>,
+            ) {
+                e.configs.push(mod_api::Config::new(
+                    "crash",
+                    mod_api::ConfigKind::Server,
+                    "",
+                ));
+            }
+            fn config_unloading(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::ConfigUnloadingEvent<'_>,
+            ) {
+                panic!("config unloading listener");
+            }
+        }
+        let mods = vec![mod_api::ModEntry::new("crash", Box::new(ConfigPanic))];
+        mod_platform::testing::with_mods(mods.into(), || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let root = tempfile::tempdir().unwrap();
+                game.world_root = root.path().to_path_buf();
+                game.save = Arc::new(horizon_client::save::SaveDir::new(
+                    root.path().to_path_buf(),
+                    horizon_client::save::LevelShape::OVERWORLD,
+                ));
+                game.session_lock =
+                    Some(horizon_client::save::SessionLock::acquire(root.path()).unwrap());
+                game.world_adopted = true;
+                game.native_configs_server_start(root.path(), false);
+                game.player_beds.push((Dim::Overworld, [0, 64, 0]));
+                let flags = Arc::new(Flags::default());
+                flags.fail_tick.store(true, Ordering::Relaxed);
+                let (_sender, tasks) = channel();
+                game.serving = Some(Serving {
+                    flags: flags.clone(),
+                    tasks,
+                    owner: 1,
+                    pending: None,
+                    load: LoadPhase::default(),
+                });
+                let result = game.run_server_lifecycle(false, |game, began| {
+                    *began = true;
+                    game.integrated_tick_loop(&flags)
+                });
+                assert!(result.is_err());
+                assert!(!game.world_adopted, "the stop finished");
+                assert_eq!(game.player_beds.len(), 1, "a crash's stop leaves the beds");
+            });
         });
     }
 

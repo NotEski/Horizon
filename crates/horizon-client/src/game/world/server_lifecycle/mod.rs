@@ -13,8 +13,11 @@ impl Game<'_> {
         run: impl FnOnce(&mut Self, &mut bool) -> Result<()>,
     ) -> Result<()> {
         let mut startup_began = false;
+        self.tick_loop_crashed = false;
         let run = catch_unwind(AssertUnwindSafe(|| run(self, &mut startup_began)));
-        let crashed = run.is_err();
+        // A failed integrated tick returns its error after its own crash stop, which may have
+        // unwound: the stop below finishes it as a crash's.
+        let crashed = run.is_err() || std::mem::take(&mut self.tick_loop_crashed);
         let result = match run {
             Ok(result) => result,
             Err(payload) => {

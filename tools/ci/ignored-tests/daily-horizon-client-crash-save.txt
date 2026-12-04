@@ -1,6 +1,7 @@
 # Every stop saves the players before the world and none after it; crash teardown saves a
 # player whose turn a panic ended with the world, and keeps the last saved files of players
 # whose records a panic inside a swap left displaced (#18117).
+horizon-client game::integrated::tests::an_unwound_crash_stop_is_finished_as_a_crash lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_deposited lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_withdrew lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_in_the_turn_that_threw_a_stack_keeps_one_copy lib daily resources
