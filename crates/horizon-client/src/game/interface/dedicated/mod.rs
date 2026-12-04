@@ -2877,7 +2877,8 @@ impl Game<'_> {
 
 /// `tools/test_dedicated_crash_save.py`'s fixture: with `HORIZON_CRASH_FIXTURE` naming `point`
 /// (`guest`: during a placed guest's turn, `hub`: in the network tick, with the hub out of the
-/// game and a player in),
+/// game and a player in, `resume`: as the packets resume after a raw message, the hub out too,
+/// `leave`: as a guest's turn ends, before their state is back in their record),
 /// the tick panics there, once, as a crash does, to see what crash teardown keeps. `point*2`
 /// panics there again in the teardown: a double fault.
 /// `armed` is asked only when the variable names `point`, so the tick pays one
@@ -2896,6 +2897,21 @@ pub(super) fn crash_fixture(point: &str, armed: impl FnOnce() -> bool) {
             panic!("crash fixture at {point}");
         }
         return;
+    }
+    #[cfg(test)]
+    {
+        let mut any = TEST_CRASH_FIXTURE_ANY_THREAD.lock().unwrap();
+        if let Some((name, n)) = *any
+            && name == point
+            && n > 0
+        {
+            if armed() {
+                *any = Some((name, n - 1));
+                drop(any);
+                panic!("crash fixture at {point}");
+            }
+            return;
+        }
     }
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static FIXTURE: std::sync::OnceLock<Option<(String, AtomicU32)>> = std::sync::OnceLock::new();
@@ -2921,6 +2937,13 @@ thread_local! {
     pub(in crate::game) static TEST_CRASH_FIXTURE: std::cell::Cell<Option<(&'static str, u32)>> =
         const { std::cell::Cell::new(None) };
 }
+
+/// `TEST_CRASH_FIXTURE` on every thread, the integrated server's too: only for a test that runs
+/// in a process of its own (`run_fresh_cases`).
+#[cfg(test)]
+pub(in crate::game) static TEST_CRASH_FIXTURE_ANY_THREAD: std::sync::Mutex<
+    Option<(&'static str, u32)>,
+> = std::sync::Mutex::new(None);
 
 /// The text of a panic payload (`panic!("..")` is a `&str`, a formatted one a `String`).
 pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
