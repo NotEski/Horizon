@@ -379,6 +379,16 @@ enum Fault {
     WriteOnce(u32),
     /// The player's file can never be written.
     WriteAlways(u32),
+    /// Guest 12's leaving listener, in their turn, enters guest 13's turn, which panics as it
+    /// ends: the stop unwinds with both records displaced, guest 13's left open and guest 12's
+    /// holding guest 13's state.
+    LeavingSwapBack,
+    /// `LeavingSwapBack` in the integrated tick loop's own crash stop, after its first tick
+    /// panicked.
+    CrashLeavingSwapBack,
+    /// Guest 12's leaving listener panics, and as the stop's panic handler closes the levels, a
+    /// level's unload listener enters guest 13's turn, which panics as it ends.
+    CloseFailedSwapBack,
 }
 
 /// One stop of a server with guests 12 and 13 (on an integrated one, 12 owns the world).
@@ -393,7 +403,7 @@ struct Row {
 const PANICKED_AT_LEAVE: &str = "the server shutdown panicked: crash fixture at leave";
 const NOT_SAVED: &str = "player files not saved: 1";
 
-const ROWS: [Row; 9] = [
+const ROWS: [Row; 12] = [
     Row {
         dedicated: true,
         fault: Fault::None,
@@ -443,6 +453,24 @@ const ROWS: [Row; 9] = [
         result: Err(NOT_SAVED),
     },
     Row {
+        dedicated: true,
+        fault: Fault::LeavingSwapBack,
+        written: [false, false],
+        result: Err(PANICKED_AT_LEAVE),
+    },
+    Row {
+        dedicated: true,
+        fault: Fault::CloseFailedSwapBack,
+        written: [true, false],
+        result: Err("the server shutdown panicked: a bug in guest 12's leaving listener"),
+    },
+    Row {
+        dedicated: false,
+        fault: Fault::CrashLeavingSwapBack,
+        written: [false, false],
+        result: Err("the server thread panicked: integrated tick fixture"),
+    },
+    Row {
         dedicated: false,
         fault: Fault::SaveCallback,
         written: [true, true],
@@ -451,7 +479,8 @@ const ROWS: [Row; 9] = [
 ];
 
 /// The row's fault, and the stop's saves in order: `level` for a level's, `player N` for the
-/// callback of player N's file.
+/// callback of player N's file, `closed` for a level closing and `13 is found` if guest 13
+/// could be acted on then.
 struct Faults {
     fault: Fault,
     events: Arc<Mutex<Vec<String>>>,
@@ -482,6 +511,39 @@ impl Hooks for Faults {
         mod_api::Flow::Continue
     }
 
+    fn player_leaving(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerLeavingEvent<'_>,
+    ) {
+        let leaving = matches!(
+            self.fault,
+            Fault::LeavingSwapBack | Fault::CrashLeavingSwapBack
+        );
+        if leaving && event.player == 12 {
+            TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("leave", 1))));
+            swing_guest_13(host);
+        }
+        if self.fault == Fault::CloseFailedSwapBack && event.player == 12 {
+            panic!("a bug in guest 12's leaving listener");
+        }
+    }
+
+    fn level_unload(&self, host: &mut dyn ServerHost, _: &mut mod_api::LevelUnloadEvent<'_>) {
+        let mut events = self.events.lock().unwrap();
+        events.push("closed".into());
+        if host.player(13).is_some() {
+            events.push("13 is found".into());
+        }
+        drop(events);
+        if self.fault == Fault::CloseFailedSwapBack
+            && TEST_CRASH_FIXTURE.with(|fixture| fixture.get().is_none())
+        {
+            TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("leave", 1))));
+            swing_guest_13(host);
+        }
+    }
+
     fn player_save_to_file(
         &self,
         host: &mut dyn ServerHost,
@@ -492,9 +554,7 @@ impl Hooks for Faults {
         match self.fault {
             Fault::SwapBack if player == 12 => {
                 TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("leave", 1))));
-                let other = host.player(13).expect("guest 13").entity();
-                let other = host.living(other).expect("guest 13 lives");
-                other.swing(host, mod_api::Hand::Main, false);
+                swing_guest_13(host);
             }
             Fault::SaveCallback if player == 12 => panic!("a bug in guest 12's save callback"),
             _ if player == 13 => {
@@ -505,6 +565,13 @@ impl Hooks for Faults {
             _ => {}
         }
     }
+}
+
+/// Guest 13 swings their arm, in their own turn.
+fn swing_guest_13(host: &mut dyn ServerHost) {
+    let other = host.player(13).expect("guest 13").entity();
+    let other = host.living(other).expect("guest 13 lives");
+    other.swing(host, mod_api::Hand::Main, false);
 }
 
 /// The diamonds in `conn`'s file and in the one before it (`.dat_old`).
@@ -557,8 +624,8 @@ fn run_row(row: &Row) -> Vec<String> {
                         let give =
                             format!("item replace entity guest{conn} hotbar.0 with diamond {n}");
                         assert!(game.run_command(&give));
+                        let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
                         if n < first + 2 {
-                            let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
                             assert!(horizon_client::lan::playerdata::save(guest, &root));
                         }
                     }
@@ -569,11 +636,21 @@ fn run_row(row: &Row) -> Vec<String> {
                     Fault::WriteAlways(conn) => drop(blocked(&root, conn)),
                     _ => {}
                 }
+                if matches!(
+                    row.fault,
+                    Fault::LeavingSwapBack | Fault::CloseFailedSwapBack
+                ) {
+                    game.native_level_opened(crate::game::Dim::Overworld);
+                }
                 TEST_CRASH_FIXTURE.with(|fixture| fixture.set(None));
-                let result = game.run_server_lifecycle(row.dedicated, |_, began| {
-                    *began = true;
-                    Ok(())
-                });
+                let result = if row.fault == Fault::CrashLeavingSwapBack {
+                    crate::game::integrated::tests::run_a_failing_integrated_tick(game)
+                } else {
+                    game.run_server_lifecycle(row.dedicated, |_, began| {
+                        *began = true;
+                        Ok(())
+                    })
+                };
                 let result = result.map_err(|error| error.to_string());
                 let same = match (&result, row.result) {
                     (Ok(()), Ok(())) => true,
@@ -583,13 +660,28 @@ fn run_row(row: &Row) -> Vec<String> {
                 if !same {
                     failures.push(format!("the stop's result: {result:?}"));
                 }
-                if matches!(row.fault, Fault::CloseTurn | Fault::SwapBack) {
+                if matches!(
+                    row.fault,
+                    Fault::CloseTurn
+                        | Fault::SwapBack
+                        | Fault::LeavingSwapBack
+                        | Fault::CrashLeavingSwapBack
+                        | Fault::CloseFailedSwapBack
+                ) {
                     let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
                     if left != Some(("leave", 0)) {
                         failures.push(format!("the turn did not panic: {left:?}"));
                     }
                 }
                 let events = events.lock().unwrap().clone();
+                if row.fault == Fault::LeavingSwapBack {
+                    if !events.iter().any(|e| e == "closed") {
+                        failures.push("no level closed".into());
+                    }
+                    if events.iter().any(|e| e == "13 is found") {
+                        failures.push("guest 13 was found as the levels closed".into());
+                    }
+                }
                 let levels = events.iter().position(|e| e == "level");
                 match levels {
                     None => failures.push("the world was not saved".into()),
@@ -623,7 +715,9 @@ fn run_row(row: &Row) -> Vec<String> {
 /// Every failure point of a stop's player phase: a player's file is either their last one or the
 /// stop's, written once, never one from a displaced record; their save callback is heard once
 /// for each file written; the stop fails when a player is not saved, and saves the world all the
-/// same. On an integrated server the owner's `.dat_old` is their file from before the stop.
+/// same. On an integrated server the owner's
+/// `.dat_old` is their file from before the stop. A stop that unwinds settles the players before any
+/// listener runs.
 #[test]
 #[ignore = "daily"]
 fn a_stops_player_phase_writes_each_file_once_and_never_a_displaced_one() {

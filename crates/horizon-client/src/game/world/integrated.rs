@@ -1927,6 +1927,27 @@ pub(super) mod tests {
         });
     }
 
+    /// A server's run whose first integrated tick panics: the tick loop's own crash stop, then
+    /// the lifecycle's. Returns the run's result.
+    pub(in crate::game) fn run_a_failing_integrated_tick(
+        game: &mut crate::game::Game<'_>,
+    ) -> horizon_client::Result<()> {
+        let flags = Arc::new(Flags::default());
+        flags.fail_tick.store(true, Ordering::Relaxed);
+        let (_sender, tasks) = channel();
+        game.serving = Some(Serving {
+            flags: flags.clone(),
+            tasks,
+            owner: 1,
+            pending: None,
+            load: LoadPhase::default(),
+        });
+        game.run_server_lifecycle(false, |game, began| {
+            *began = true;
+            game.integrated_tick_loop(&flags)
+        })
+    }
+
     /// A failed tick's own crash stop can unwind, here in a config listener: the stop the
     /// lifecycle runs after it is a crash's too, which leaves the beds as they are.
     #[test]

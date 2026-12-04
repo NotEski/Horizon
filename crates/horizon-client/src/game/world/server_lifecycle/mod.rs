@@ -80,6 +80,10 @@ impl Game<'_> {
                 }))
                 .is_err()
                 {
+                    // Every catch settles, this one included, though no test can show it: a
+                    // stop that returns has ended in `finish_server_save`, which sent the hub
+                    // away (`lan_disconnect`), so no player can be in a turn here and none is
+                    // saved after it.
                     self.settle_interrupted_players();
                 }
                 log::error!("Exception stopping the server: {text}");
@@ -88,12 +92,17 @@ impl Game<'_> {
                 }
             }
             Err(payload) => {
+                // Before any listener: the stop may have unwound inside a player's swap.
+                self.settle_interrupted_players();
                 let message = shutdown_panic(payload.as_ref());
                 remember_shutdown(&mut failure, message.clone());
-                let _ = catch_unwind(AssertUnwindSafe(|| {
+                if catch_unwind(AssertUnwindSafe(|| {
                     self.native_lifecycle_close_failed(&message);
-                }));
-                self.settle_interrupted_players();
+                }))
+                .is_err()
+                {
+                    self.settle_interrupted_players();
+                }
                 // A config/player callback may unwind before the stop path
                 // reaches its final save. Complete that same tail, not just
                 // the writes already queued, while retaining the first error:

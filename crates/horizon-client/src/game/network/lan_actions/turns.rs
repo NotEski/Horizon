@@ -586,11 +586,16 @@ impl Game<'_> {
         };
         crate::game::dedicated::crash_fixture("leave", || true);
         // A turn opened inside this one that a panic inside its swap left open: its player's
-        // record is displaced, and the pop below would forget them. A panic in the restore
-        // below leaves this turn in `lan_guest_swaps`.
+        // record is displaced. It moves to `lan_interrupted_turns`, so the pop below takes this
+        // turn's own entry, not theirs. What is in place is that turn's player, not this one's,
+        // so this player's record, written below from it, is displaced too. A panic in the
+        // restore below leaves this turn in `lan_guest_swaps`.
         if let Some(at) = self.lan_guest_swaps.iter().rposition(|&c| c == swap.conn) {
-            let above = self.lan_guest_swaps[at + 1..].to_vec();
-            self.lan_interrupted_turns.extend(above);
+            let above = self.lan_guest_swaps.split_off(at + 1);
+            if !above.is_empty() {
+                self.lan_interrupted_turns.extend(above);
+                self.lan_interrupted_turns.push(swap.conn);
+            }
         }
         let GuestSwap {
             attachments,
