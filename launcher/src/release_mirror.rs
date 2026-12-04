@@ -171,10 +171,23 @@ pub fn repo_hidden() -> bool {
     repo_hidden_known().unwrap_or(false)
 }
 
+/// [`repo_hidden`] asked now, whatever is remembered (and remembered from now on).
+pub fn repo_hidden_now() -> bool {
+    HIDDEN
+        .ask(Instant::now(), true, probe_hidden)
+        .unwrap_or(false)
+}
+
 /// [`repo_hidden`] with "couldn't tell" kept apart: Some(hidden) when GitHub answered (now, or
 /// within what is remembered), None when it couldn't be asked.
 pub fn repo_hidden_known() -> Option<bool> {
-    HIDDEN.ask(Instant::now(), probe_hidden)
+    HIDDEN.ask(Instant::now(), false, probe_hidden)
+}
+
+/// What is remembered of [`repo_hidden`], without asking: None when nothing is believed now, or
+/// what is believed is that GitHub couldn't be asked.
+pub fn repo_hidden_remembered() -> Option<bool> {
+    HIDDEN.believed(Instant::now())
 }
 
 /// How long "GitHub couldn't be asked" is believed: as briefly as "hidden".
@@ -212,18 +225,34 @@ impl Visibility {
         (now.saturating_duration_since(at) < believed).then_some(hidden)
     }
 
-    /// What is believed at `now`, else what `probe` finds (None: it couldn't tell). `now` is when
-    /// the caller asked; the time spent waiting for another probe and probing is added to it, so an
+    /// What GitHub is believed to answer at `now`, never asking: None when nothing is, or it
+    /// couldn't be asked.
+    pub(crate) fn believed(&self, now: Instant) -> Option<bool> {
+        self.remembered(now).flatten()
+    }
+
+    /// What is believed at `now`, else (or with `fresh`, whatever is believed) what `probe` finds
+    /// (None: it couldn't tell). What was believed stays until the probe answers. `now` is when the
+    /// caller asked; the time spent waiting for another probe and probing is added to it, so an
     /// answer is believed from when its probe returned and keeps its full time.
-    pub(crate) fn ask(&self, now: Instant, probe: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    pub(crate) fn ask(
+        &self,
+        now: Instant,
+        fresh: bool,
+        probe: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
         let entered = Instant::now();
-        if let Some(hidden) = self.remembered(now) {
-            return hidden;
+        if !fresh {
+            if let Some(hidden) = self.remembered(now) {
+                return hidden;
+            }
         }
         let _probing = self.probing.lock().unwrap_or_else(PoisonError::into_inner);
         // Asked by another thread while this one waited.
-        if let Some(hidden) = self.remembered(now + entered.elapsed()) {
-            return hidden;
+        if !fresh {
+            if let Some(hidden) = self.remembered(now + entered.elapsed()) {
+                return hidden;
+            }
         }
         let hidden = probe();
         let at = now + entered.elapsed();
@@ -654,6 +683,11 @@ pub(crate) fn frozen_copy_with(
             &[("url", &at)],
         )
     })
+}
+
+/// The SHA-256 the built-in table gives `url`'s copy, when it lists one.
+pub(crate) fn frozen_sha256(url: &str) -> Option<&'static str> {
+    frozen_in(FROZEN, url).map(|f| f.sha256)
 }
 
 /// [`frozen_copy_with`] for this launcher's [`FROZEN`] objects, its mirror and GitHub's answer now.

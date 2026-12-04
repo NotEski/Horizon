@@ -322,9 +322,9 @@ fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() 
     // "Hidden" was found 31 s ago: it is asked again, and GitHub shows the repository now.
     let start = Instant::now();
     let gate = Visibility::new();
-    assert_eq!(gate.ask(start, || Some(true)), Some(true));
+    assert_eq!(gate.ask(start, false, || Some(true)), Some(true));
     let now = start + Duration::from_secs(31);
-    assert_eq!(gate.ask(now, || Some(false)), Some(false));
+    assert_eq!(gate.ask(now, false, || Some(false)), Some(false));
     // GitHub answers 404 for the deleted tag. The copy the mirror gave is still "fresh" by its
     // age, and is not the answer.
     let got = json_with_sources(
@@ -378,13 +378,13 @@ fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() 
     assert_eq!(got, None);
     // "Hidden" is believed for 30 s at most; "shown" for as long as a saved answer.
     let gate = Visibility::new();
-    gate.ask(start, || Some(true));
+    gate.ask(start, false, || Some(true));
     let soon = start + Duration::from_secs(29);
-    assert_eq!(gate.ask(soon, || panic!("asked")), Some(true));
+    assert_eq!(gate.ask(soon, false, || panic!("asked")), Some(true));
     let gate = Visibility::new();
-    gate.ask(start, || Some(false));
+    gate.ask(start, false, || Some(false));
     let later = start + Duration::from_secs(crate::github::FRESH_SECS - 1);
-    assert_eq!(gate.ask(later, || panic!("asked")), Some(false));
+    assert_eq!(gate.ask(later, false, || panic!("asked")), Some(false));
 }
 
 /// The saved list the mirror gave is the last resort only while GitHub still can't be asked: found
@@ -499,23 +499,62 @@ fn a_github_that_cant_be_asked_is_probed_once_a_window() {
         probes.set(probes.get() + 1);
         None
     };
-    assert_eq!(gate.ask(start, unreachable), None);
-    assert_eq!(gate.ask(start + Duration::from_secs(29), unreachable), None);
+    assert_eq!(gate.ask(start, false, unreachable), None);
+    assert_eq!(
+        gate.ask(start + Duration::from_secs(29), false, unreachable),
+        None
+    );
     assert_eq!(probes.get(), 1);
-    assert_eq!(gate.ask(start + Duration::from_secs(31), unreachable), None);
+    assert_eq!(
+        gate.ask(start + Duration::from_secs(31), false, unreachable),
+        None
+    );
     assert_eq!(probes.get(), 2);
+    // Without asking, "couldn't tell" is nothing believed; asked afresh (`repo_hidden_now`), it is
+    // asked again.
+    let then = start + Duration::from_secs(31);
+    assert_eq!(gate.believed(then), None);
+    assert_eq!(gate.ask(then, true, unreachable), None);
+    assert_eq!(probes.get(), 3);
     // Once GitHub answers, its answer is believed.
     let later = start + Duration::from_secs(62);
-    assert_eq!(gate.ask(later, || Some(true)), Some(true));
-    assert_eq!(gate.ask(later, || panic!("asked")), Some(true));
+    assert_eq!(gate.ask(later, false, || Some(true)), Some(true));
+    assert_eq!(gate.ask(later, false, || panic!("asked")), Some(true));
     // A probe that took long to fail counts from when it ended.
     let gate = Visibility::new();
-    gate.ask(start, || {
+    gate.ask(start, false, || {
         std::thread::sleep(Duration::from_millis(50));
         None
     });
     let edge = start + Duration::from_secs(30) + Duration::from_millis(20);
-    assert_eq!(gate.ask(edge, || panic!("asked")), None);
+    assert_eq!(gate.ask(edge, false, || panic!("asked")), None);
+}
+
+/// A probe asked afresh (`repo_hidden_now`) while another runs waits for it, then probes; its
+/// answer is believed for its full time from when it returned, not from when it was asked.
+#[test]
+fn a_forced_probe_queued_behind_another_keeps_its_full_window() {
+    use crate::release_mirror::Visibility;
+    use std::time::{Duration, Instant};
+    let gate = Visibility::new();
+    let start = Instant::now();
+    let (probing, started) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| {
+            gate.ask(start, true, || {
+                probing.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                Some(true)
+            })
+        });
+        started.recv().unwrap();
+        // Queued behind the slow probe, asked at `start` too.
+        assert_eq!(gate.ask(start, true, || None), None);
+        assert_eq!(slow.join().unwrap(), Some(true));
+    });
+    // Its "couldn't tell" came about 500 ms after `start`: still believed 30 s after `start`.
+    let edge = start + Duration::from_secs(30) + Duration::from_millis(250);
+    assert_eq!(gate.ask(edge, false, || panic!("asked")), None);
 }
 
 /// Callers that ask while a probe is in flight wait for its answer and share it: one probe.
@@ -531,7 +570,7 @@ fn readers_asking_together_share_one_probe() {
         let asks: Vec<_> = (0..8)
             .map(|_| {
                 scope.spawn(|| {
-                    gate.ask(start, || {
+                    gate.ask(start, false, || {
                         probes.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(100));
                         None
@@ -970,7 +1009,7 @@ fn a_release_off_the_list_is_invisible_to_every_reader() {
         Some(VERSION.to_owned())
     );
     // No launcher on it: no self-update from the mirror.
-    let launchers = launcher_releases_in_with(&list, |_| Ok(None));
+    let launchers = launcher_releases_in_with(&list, &own_tag(), |_| Ok(None));
     assert!(launchers.iter().all(|r| r.asset.is_none()), "{launchers:?}");
     // Asked by tag, the unlisted ones are absent.
     for tag in ["v0.2.98", "launcher@0.2.200", "nightly-2026-11-30"] {
