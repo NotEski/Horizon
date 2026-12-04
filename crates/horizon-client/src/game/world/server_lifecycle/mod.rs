@@ -180,30 +180,34 @@ impl Game<'_> {
             .chain(self.lan_guest_swaps.iter().copied())
             .chain(self.lan_interrupted_turns.drain(..))
             .collect();
-        let Some(host) = self.lan.as_mut() else {
+        if self.lan.is_none() {
             self.keep_owner_files = true;
             return Some(
                 "The panic interrupted the network tick: players are not saved, only the world",
             );
-        };
-        let owner = host.owner.as_ref().map(|o| o.uuid);
-        if host
-            .hub
-            .guests
-            .iter()
-            .any(|g| Some(g.uuid) == owner && interrupted.contains(&g.conn))
-        {
-            self.keep_owner_files = true;
         }
-        for &conn in &interrupted {
-            let _ = host
-                .hub
-                .guests
-                .update_connection(conn, |guest| guest.placed = false);
-        }
+        self.unplace_displaced(&interrupted);
         (!interrupted.is_empty()).then_some(
             "The panic interrupted a player's turn: that player keeps the last saved file",
         )
+    }
+
+    /// Takes the players `displaced` names, whose records hold another state, out of play:
+    /// unplaced, so no lookup finds them and no save writes them, and the owner's files (their
+    /// stats, advancements and level.dat's player) kept if the owner is one of them.
+    pub(in crate::game) fn unplace_displaced(&mut self, displaced: &[u32]) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let owner = host.owner.as_ref().map(|o| o.uuid);
+        for &conn in displaced {
+            let _ = host.hub.guests.update_connection(conn, |guest| {
+                guest.placed = false;
+                if Some(guest.uuid) == owner {
+                    self.keep_owner_files = true;
+                }
+            });
+        }
     }
 
     /// Complete teardown even if freeing beds or the final save fails. A failed

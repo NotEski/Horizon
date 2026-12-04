@@ -165,8 +165,9 @@ impl Game<'_> {
         if host.hub.guests.get(i).is_none_or(|g| g.conn != conn) {
             return Err(TurnRefused::Gone);
         }
-        // An active guest's record holds an outer player's state, not theirs.
-        if self.lan_guest_swaps.contains(&conn) {
+        // An active guest's record holds an outer player's state, not theirs; an interrupted
+        // one's (`leave_guest`) another player's.
+        if self.lan_guest_swaps.contains(&conn) || self.lan_interrupted_turns.contains(&conn) {
             return Err(TurnRefused::Nested);
         }
         let other_boxes =
@@ -540,11 +541,21 @@ impl Game<'_> {
             .as_mut()
             .map(|p| std::mem::take(&mut p.events))
             .unwrap_or_default();
+        // A turn opened inside this one is still open (see below): the state in place is that
+        // turn's player's, so the callbacks would tell it as this player's.
+        let displaced = self
+            .lan_guest_swaps
+            .iter()
+            .rposition(|&c| c == swap.conn)
+            .is_some_and(|at| at + 1 < self.lan_guest_swaps.len());
         // The callbacks a turn ends with (combat, armor, the totem, the food hook) can reach a
         // mod and panic. The swap is still restored below and the guest's progress written
         // back; the panic resumes at the end (arismoko/horizon#2240). `as_guest_at` calls this after catching a
         // panic of the turn itself, so a panic here then goes on in place of that one.
         let callbacks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if displaced {
+                return None;
+            }
             if !turn_events.is_empty() {
                 self.record_combat(&turn_events);
                 self.wear_armor(&turn_events);
@@ -588,13 +599,16 @@ impl Game<'_> {
         // A turn opened inside this one that a panic inside its swap left open: its player's
         // record is displaced. It moves to `lan_interrupted_turns`, so the pop below takes this
         // turn's own entry, not theirs. What is in place is that turn's player, not this one's,
-        // so this player's record, written below from it, is displaced too. A panic in the
-        // restore below leaves this turn in `lan_guest_swaps`.
+        // so this player's record, written below from it, is displaced too. Both leave play
+        // here (`unplace_displaced`), before anything below can reach them, not at the server's
+        // stop; `enter_guest_at` refuses their turns. A panic in the restore below leaves this
+        // turn in `lan_guest_swaps`.
         if let Some(at) = self.lan_guest_swaps.iter().rposition(|&c| c == swap.conn) {
-            let above = self.lan_guest_swaps.split_off(at + 1);
-            if !above.is_empty() {
-                self.lan_interrupted_turns.extend(above);
-                self.lan_interrupted_turns.push(swap.conn);
+            let mut displaced = self.lan_guest_swaps.split_off(at + 1);
+            if !displaced.is_empty() {
+                displaced.push(swap.conn);
+                self.unplace_displaced(&displaced);
+                self.lan_interrupted_turns.extend(displaced);
             }
         }
         let GuestSwap {

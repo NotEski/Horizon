@@ -1904,3 +1904,112 @@ fn crash_teardown_keeps_every_player_a_swap_still_displaces() {
         game.leave_guest(outer);
     });
 }
+
+/// The food changes a turn's end tells, and the inventory each teleport is told with.
+struct TurnEndProbe {
+    food: Arc<AtomicUsize>,
+    teleported: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for TurnEndProbe {
+    fn food_level_changed(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        _: &mut mod_api::FoodLevelChangedEvent<'_>,
+    ) -> mod_api::Flow {
+        self.food.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        mod_api::Flow::Continue
+    }
+
+    fn player_teleported(
+        &self,
+        host: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::PlayerTeleportedEvent<'_>,
+    ) {
+        let slots = host.player(event.player).map(|p| p.inventory_slots(host));
+        let seen = format!("guest {} holding {slots:?}", event.player);
+        self.teleported.lock().unwrap().push(seen);
+    }
+}
+
+/// A panic inside a nested turn's swap that the outer turn contains (as an isolated listener
+/// does) leaves the server running with guest 12's record holding guest 13's state and 13's
+/// holding 12's. From the outer turn's end on, neither reaches a mod or a turn under the other's
+/// name: that end tells no food change (what is in place is 13's), the teleport guest 13's turn
+/// made is not told in a turn on 12's state, neither player is found, and neither gets a turn.
+#[test]
+#[ignore = "daily"]
+fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
+    let heard = Arc::new(AtomicUsize::new(0));
+    let teleported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = TurnEndProbe {
+        food: heard.clone(),
+        teleported: teleported.clone(),
+    };
+    let mods: mod_api::Mods =
+        vec![mod_api::ModEntry::new("turn_end_probe", Box::new(probe))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            for (conn, item, food) in [(12, "minecraft:diamond", 20), (13, "minecraft:emerald", 5)]
+            {
+                hub.update_guest(conn, |guest| {
+                    guest.loaded = true;
+                    guest.load_timeout = 0;
+                    guest.food = food;
+                    guest.inventory[0] = Some(horizon_client::items::ItemStack::new(item, 1));
+                })
+                .unwrap();
+            }
+            game.as_guest(12, |game| {
+                super::dedicated::TEST_CRASH_FIXTURE
+                    .with(|fixture| fixture.set(Some(("leave", 1))));
+                let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    game.as_guest(13, |game| {
+                        let dimension = game.dim.id().to_owned();
+                        game.teleport_notes
+                            .push(super::server_travel::TeleportNote {
+                                conn: 13,
+                                uuid: 13,
+                                name: "guest13".into(),
+                                from: [3.0, 64.0, 5.0],
+                                to: [4.0, 64.0, 5.0],
+                                dimension,
+                            });
+                    })
+                }));
+                assert!(
+                    inner.is_err(),
+                    "guest 13's turn ends in a panic inside its swap"
+                );
+            })
+            .unwrap();
+            assert_eq!(
+                heard.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "guest 12's turn end told guest 13's food as theirs"
+            );
+            for seen in teleported.lock().unwrap().iter() {
+                assert!(seen.contains("minecraft:emerald"), "told {seen}");
+            }
+            for (conn, own) in [(12, "minecraft:diamond"), (13, "minecraft:emerald")] {
+                if let Some(player) = game.player(u128::from(conn)) {
+                    let slots = player.inventory_slots(game);
+                    assert!(
+                        format!("{slots:?}").contains(own),
+                        "guest {conn} is found holding {slots:?}"
+                    );
+                }
+                let own_state = game.as_guest(conn, |g| {
+                    g.inventory.iter().flatten().any(|s| &*s.item == own)
+                });
+                assert_ne!(
+                    own_state,
+                    Some(false),
+                    "guest {conn}'s turn ran on another's state"
+                );
+            }
+        });
+    });
+}
