@@ -127,8 +127,8 @@ pub fn load_owner(
 }
 
 /// Save the world's single-player owner: its state into `level` (`store`),
-/// then to the file level.dat names, which it loads ([`load_owner`]), and to
-/// its own file, so that the one it loads is never the older of the two.
+/// level.dat naming its file, which it loads ([`load_owner`]), then that file, written once:
+/// its `.dat_old` is the file as it was before this save. True if the file was written.
 pub fn save_owner(guest: &Guest, level: &mut Level, world: &Path) -> bool {
     // `MinecraftServer.saveAllChunks`: `saveDataTag(worldData, getSingleplayerProfile().id())`
     // — the server's own profile on every save, never the stale `singleplayer_uuid` a
@@ -137,10 +137,11 @@ pub fn save_owner(guest: &Guest, level: &mut Level, world: &Path) -> bool {
     level.player_uuid = Some(uuid_ints(guest.uuid));
     store(guest, level, None);
     // `saveDataTag`: level.dat carries the profile the player file is named after, so the
-    // file the owner loads next is the one just written.
-    if let Err(e) = level.write(world) {
+    // file the owner loads next is the one written below.
+    if let Err(e) = level.write_without_player(world) {
         log::warn!("Horizon: the owner's playerdata is not saved: {e}");
     }
+    crate::save::back_up_unreadable_player(&path(world, guest.uuid));
     save(guest, world)
 }
 

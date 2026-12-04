@@ -373,6 +373,8 @@ enum Fault {
     CloseTurn,
     /// Guest 12's save callback enters guest 13's turn, which panics as it ends.
     SwapBack,
+    /// Guest 12's save callback panics.
+    SaveCallback,
     /// The player's file cannot be written the first time, and can the second.
     WriteOnce(u32),
     /// The player's file can never be written.
@@ -391,9 +393,15 @@ struct Row {
 const PANICKED_AT_LEAVE: &str = "the server shutdown panicked: crash fixture at leave";
 const NOT_SAVED: &str = "player files not saved: 1";
 
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 9] = [
     Row {
         dedicated: true,
+        fault: Fault::None,
+        written: [true, true],
+        result: Ok(()),
+    },
+    Row {
+        dedicated: false,
         fault: Fault::None,
         written: [true, true],
         result: Ok(()),
@@ -433,6 +441,12 @@ const ROWS: [Row; 7] = [
         fault: Fault::WriteAlways(12),
         written: [false, true],
         result: Err(NOT_SAVED),
+    },
+    Row {
+        dedicated: false,
+        fault: Fault::SaveCallback,
+        written: [true, true],
+        result: Err("the server shutdown panicked: a bug in guest 12's save callback"),
     },
 ];
 
@@ -482,6 +496,7 @@ impl Hooks for Faults {
                 let other = host.living(other).expect("guest 13 lives");
                 other.swing(host, mod_api::Hand::Main, false);
             }
+            Fault::SaveCallback if player == 12 => panic!("a bug in guest 12's save callback"),
             _ if player == 13 => {
                 if let Some(blocked) = self.unblock.lock().unwrap().take() {
                     std::fs::remove_dir(blocked).unwrap();
@@ -608,7 +623,7 @@ fn run_row(row: &Row) -> Vec<String> {
 /// Every failure point of a stop's player phase: a player's file is either their last one or the
 /// stop's, written once, never one from a displaced record; their save callback is heard once
 /// for each file written; the stop fails when a player is not saved, and saves the world all the
-/// same.
+/// same. On an integrated server the owner's `.dat_old` is their file from before the stop.
 #[test]
 #[ignore = "daily"]
 fn a_stops_player_phase_writes_each_file_once_and_never_a_displaced_one() {
