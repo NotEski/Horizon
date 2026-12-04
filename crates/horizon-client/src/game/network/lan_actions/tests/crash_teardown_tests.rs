@@ -453,6 +453,26 @@ fn a_stop_writes_each_player_once_before_the_world() {
     }
 }
 
+/// Guest 13's save callback panics in the stop, after their file is written: the stop's fallback
+/// saves no player again, so each file and its callback are written and heard once.
+#[test]
+#[ignore = "daily"]
+fn the_stops_fallback_saves_no_player_the_stop_saved() {
+    for dedicated in [true, false] {
+        let (result, events) = stop_with_save_order(dedicated, true);
+        assert_eq!(
+            result.unwrap_err(),
+            "the server shutdown panicked: a bug in guest 13's save callback",
+            "{dedicated}"
+        );
+        assert_eq!(
+            players_before_the_levels(&events),
+            ["player 12", "player 13"],
+            "{dedicated}"
+        );
+    }
+}
+
 /// Deletes guest 12's file in `world_saved`, once `file` names it: any later player save writes
 /// it again.
 struct DeleteOnWorldSaved {

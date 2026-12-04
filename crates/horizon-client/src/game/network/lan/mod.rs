@@ -1451,10 +1451,14 @@ impl Game<'_> {
             let Some(host) = self.lan.as_mut() else {
                 break;
             };
-            if !host.hub.guests[i].participates_in_player_simulation() {
+            let uuid = host.hub.guests[i].uuid;
+            let saved = self.stop_saved_players.as_ref();
+            if !host.hub.guests[i].participates_in_player_simulation()
+                || saved.is_some_and(|saved| saved.contains(&uuid))
+            {
                 continue;
             }
-            let _logout = host.hub.hold_player_logout(host.hub.guests[i].uuid);
+            let _logout = host.hub.hold_player_logout(uuid);
             let mut g = host.hub.guests.take_for_save(i);
             let saved = catch_unwind(AssertUnwindSafe(|| {
                 // PlayerList.remove: their ender pearls go into their file and leave the world.
