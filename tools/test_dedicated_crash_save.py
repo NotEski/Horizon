@@ -4,21 +4,24 @@
 `MinecraftServer.runServer` catches what the tick throws and still stops the server. Horizon's
 `stop_after_crash` does the same, but a panic can interrupt a guest's turn (the turn's state is
 half done, and is written back into the player's record as the panic leaves the turn) or a
-network tick that has the hub out. `HORIZON_CRASH_FIXTURE` makes the tick panic at one of those
-points. Each run below joins a real Horizon client, panics the server, and
-checks, from the files the server leaves:
+network tick that has the hub out (which puts it back as the panic leaves).
+`HORIZON_CRASH_FIXTURE` makes the tick panic at one of those points. Each run below joins a real
+Horizon client, who carries five diamonds, beside a chest of seven and a dropped stack of three,
+panics the server, and checks, from the files the server leaves:
 
 - Connected player: save-all writes five diamonds while the player stays joined;
   stop writes the newer inventory of twelve diamonds.
 - `guest`: the panic comes in the joined player's turn, with the hub in the game. The turn has
-  written its state back, so the crash's save writes that player with the world (what their file
-  then holds is `lan_actions/tests/crash_teardown_tests.rs`'s to check); the log does not say the player keeps
-  their last saved file, and a block placed before the panic is still there on the next start.
-- `hub`: the panic comes in the network tick, which has the hub out, with a player in. The log
-  says no player is saved; the player's files are byte for byte what the previous run left, and
-  the block is still there.
-- `guest*2`: a double fault. The panic comes again in the teardown, as the players leave; the
-  world is saved all the same (the block is still there) and the server exits.
+  written its state back, so the crash's save writes that player with the world (what moves
+  between the two is `lan_actions/tests/crash_teardown_tests.rs`'s to check).
+- `hub`: the panic comes in the network tick, which has the hub out, with a player in. The hub is
+  back for the stop, which saves the player with the world.
+- `guest*2`: a double fault. The panic comes again in the teardown, as the shutdown's; the players
+  and then the world are saved all the same.
+
+After each, the server exits with 1 (not an abort), the log says nothing about a player keeping
+their last file, the player's file, the chest and the dropped stack hold five, seven and three
+diamonds, and a block placed before the panic is still there on the next start.
 
 Each fixture panics once, as a crash does, unless it names a count.
 """
@@ -98,28 +101,84 @@ def player_files(directory):
             for p in sorted(folder.rglob(f'*{me}*')) if p.is_file()}
 
 
+def diamonds(items):
+    return sum(item['count'] for item in items if item['id'] == 'minecraft:diamond')
+
+
+def on_disk(directory, y):
+    """The diamonds a run left on disk: in the player's file, in the chest at (1, 200 + y, 0) and in
+    the item entities at that height."""
+    try:
+        from . import anvil_dump
+    except ImportError:
+        import anvil_dump
+    world = directory / 'world'
+    overworld = world / 'dimensions' / 'minecraft' / 'overworld'
+    player = anvil_dump.plain(anvil_dump.read_dat(world / 'players' / 'data' / f'{offline_uuid(PLAYER)}.dat'), full=True)
+    chunk = anvil_dump.plain(anvil_dump.region_chunks(overworld / 'region' / 'r.0.0.mca')[(0, 0)], full=True)
+    chest = [e for e in chunk.get('block_entities', []) if (e['x'], e['y'], e['z']) == (1, 200 + y, 0)]
+    entities = anvil_dump.plain(anvil_dump.region_chunks(overworld / 'entities' / 'r.0.0.mca'), full=True)
+    dropped = [e['Item'] for c in entities.values() for e in c.get('Entities', [])
+               if e['id'] == 'minecraft:item' and int(e['Pos'][1]) == 200 + y]
+    return (diamonds(player.get('Inventory', [])), diamonds(i for e in chest for i in e.get('Items', [])),
+            diamonds(dropped))
+
+
 def crash(directory, fixture, port, out, trigger):
     server = start(directory, fixture)
+    y = 200 + trigger['y']
     try:
         server.console('forceload add 0 0')
         # The chunk loads a moment after the forceload.
         for _ in range(100):
-            server.console(f'setblock 0 {200 + trigger["y"]} 0 minecraft:gold_block')
+            server.console(f'setblock 0 {y} 0 minecraft:gold_block')
             time.sleep(0.5)
             if any('Changed the block' in l for l in server.lines):
                 break
         else:
             raise AssertionError('the block was never placed:\n' + '\n'.join(server.lines[-20:]))
+        server.console(f'setblock 1 {y} 0 minecraft:chest')
+        server.console(f'item replace block 1 {y} 0 container.0 with minecraft:diamond 7')
+        server.console(f'summon minecraft:item 2 {y} 0 {{Item:{{id:"minecraft:diamond",count:3}},NoGravity:1b,PickupDelay:32767s}}')
+        server.console(f'say PLACED-{y}')
+        server.wait_for(rf'\[Server\] PLACED-{y}')
         client = join(port, out)
         server.wait_for(rf'{PLAYER} joined the game', timeout=300)
         deadline = time.time() + 120
         while server.process.poll() is None and time.time() < deadline:
             time.sleep(0.2)
-        assert server.process.poll() not in (None, 0), 'the server did not exit with an error after the panic'
+        # An abort (a panic while panicking) exits otherwise.
+        code = server.process.poll()
+        assert code == 1, f'the server exited with {code}, not 1, after the panic'
         client.join(timeout=10)
     finally:
         server.stop()
     return '\n'.join(server.lines)
+
+
+def carry_diamonds(directory):
+    """The player joins, takes five diamonds and leaves with the server's stop."""
+    try:
+        from . import lan_e2e
+    except ImportError:
+        import lan_e2e
+    port = free_port()
+    write_server_dir(directory, port)
+    server = start(directory)
+    client = lan_e2e.Game('carry', lab.binary(binary().parent, 'horizon-ctl'), lab.RESOURCES)
+    try:
+        client.raw('launch', '--headless', '--game', binary())
+        client.raw('connect', f'127.0.0.1:{port}', PLAYER)
+        client.raw('wait-for', 'loaded', '--timeout', 300)
+        server.wait_for(rf'{PLAYER} joined the game')
+        server.console(f'give {PLAYER} minecraft:diamond 5')
+        server.console('say GIVEN')
+        server.wait_for(r'\[Server\] GIVEN')
+        server.stop()
+    finally:
+        client.close()
+        server.stop()
+    return port
 
 
 def connected_saves(build):
@@ -213,50 +272,37 @@ def main():
     build = lab.LOCAL / 'dedicated-crash-save'
     shutil.rmtree(build, ignore_errors=True)
     build.mkdir(parents=True)
-    port = free_port()
     directory = build / 'server'
-    write_server_dir(directory, port)
     out = build / 'client'
     out.mkdir()
     problems = []
     connected_saves(build)
     signal_saves(build)
 
-    # A clean stop writes the player's file.
-    server = start(directory)
-    try:
-        join(port, out).join(timeout=300)
-        server.wait_for(rf'{PLAYER} left the game', timeout=60)
-    finally:
-        server.stop()
-    saved = player_files(directory)
-    if not saved:
+    # A clean stop writes the player's file, with five diamonds.
+    port = carry_diamonds(directory)
+    if not player_files(directory):
         problems.append('the clean run wrote no player file')
 
-    kept = "The panic interrupted a player's turn: that player keeps the last saved file"
-    once = {}
-    for fixture, y, trigger, expect in (
-        ('guest', 0, {'y': 0}, None),
-        ('hub', 1, {'y': 1}, 'The panic interrupted the network tick'),
-        ('guest*2', 2, {'y': 2}, None),
+    kept = ('The panic interrupted a player\'s turn: that player keeps the last saved file',
+            'The panic interrupted the network tick')
+    for fixture, y, trigger in (
+        ('guest', 0, {'y': 0}),
+        ('hub', 1, {'y': 1}),
+        ('guest*2', 2, {'y': 2}),
     ):
         point, _, twice = fixture.partition('*')
-        before = player_files(directory)
         log = crash(directory, fixture, port, out, trigger)
         if f'The server thread panicked: crash fixture at {point}' not in log:
             problems.append(f'{fixture}: no panic in the log')
-        panics = log.count(f'crash fixture at {point}')
-        if twice and panics <= once.get(point, 0):
-            problems.append(f'{fixture}: no second panic in the teardown')
-        once.setdefault(point, panics)
-        if expect and expect not in log:
-            problems.append(f'{fixture}: the log does not say {expect!r}')
-        if kept in log:
-            problems.append(f'{fixture}: the log says {kept!r}')
+        if twice and f'the server shutdown panicked: crash fixture at {point}' not in log:
+            problems.append(f'{fixture}: no second panic in the shutdown')
+        problems += [f'{fixture}: the log says {k!r}' for k in kept if k in log]
+        # The stop that unwound logs no "Saving worlds": what the double fault saved is counted below.
         if not twice and 'Saving worlds' not in log:
             problems.append(f'{fixture}: the world was not saved')
-        if expect and player_files(directory) != before:
-            problems.append(f'{fixture}: a player file changed: {before} -> {player_files(directory)}')
+        if (counted := on_disk(directory, y)) != (5, 7, 3):
+            problems.append(f'{fixture}: player, chest and dropped diamonds {counted}, not (5, 7, 3)')
         # The next start finds the block placed before the panic.
         server = start(directory)
         try:
