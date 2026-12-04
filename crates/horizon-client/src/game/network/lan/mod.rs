@@ -1417,7 +1417,9 @@ impl Game<'_> {
     /// `PlayerList.removeAll`: every guest leaves in turn, the vehicle it
     /// alone rides with it (`PlayerList.remove`), and is saved. A panic for one guest does not
     /// stop the others: it goes on once every guest is through, and the guest it hit is back
-    /// in the hub.
+    /// in the hub. A panic closing a guest's menus unplaces the players whose record a turn left
+    /// displaced before anyone is saved, so they keep their last file. In a server's stop, a
+    /// player the stop saved already is not saved again.
     pub(super) fn save_leaving_guests(&mut self) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut panic = None;
@@ -1436,12 +1438,27 @@ impl Game<'_> {
             .map(|g| (g.conn, super::Dim::from_id(&g.dimension)))
             .collect();
         for (conn, dim) in open {
+            let placed = |game: &Self| {
+                let host = game.lan.as_ref();
+                host.and_then(|host| host.hub.guest(conn))
+                    .is_some_and(|g| g.placed)
+            };
+            if !placed(self) {
+                continue;
+            }
             let closed = catch_unwind(AssertUnwindSafe(|| {
                 if self.enter_level(dim).is_ok() {
                     self.guest_close_all(conn);
                 }
             }));
-            panic = panic.or(closed.err());
+            if let Err(payload) = closed {
+                // A turn the close began may have left a record displaced (a panic inside its
+                // swap): that player is unplaced before anything saves them or acts as them.
+                if let Some(warning) = self.keep_interrupted_players() {
+                    log::warn!("{warning}");
+                }
+                panic = panic.or(Some(payload));
+            }
         }
         if let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());

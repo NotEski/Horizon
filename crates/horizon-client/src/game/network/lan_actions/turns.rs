@@ -584,6 +584,7 @@ impl Game<'_> {
             Ok(totem) => (totem, None),
             Err(payload) => (None, Some(payload)),
         };
+        crate::game::dedicated::crash_fixture("leave", || true);
         // A turn opened inside this one that a panic inside its swap left open: its player's
         // record is displaced, and the pop below would forget them. A panic in the restore
         // below leaves this turn in `lan_guest_swaps`.

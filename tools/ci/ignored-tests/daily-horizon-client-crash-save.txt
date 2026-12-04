@@ -8,6 +8,7 @@ horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_in_the_tu
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_keeps_what_a_full_inventory_throws_off_the_cursor lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_that_loses_the_hub_keeps_the_players_last_files lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_crash_while_the_hub_reads_the_connections_still_saves_the_players lib daily resources
+horizon-client game::lan_actions::turns::crash_teardown_tests::a_panic_ending_a_close_turn_keeps_the_players_last_file lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_panic_for_one_leaving_player_still_saves_the_others_before_the_world lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_panic_in_a_players_command_puts_their_record_back lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_second_panic_in_the_stop_still_saves_the_players_before_the_world lib daily resources

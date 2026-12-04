@@ -473,6 +473,50 @@ fn the_stops_fallback_saves_no_player_the_stop_saved() {
     }
 }
 
+/// Arms the `leave` crash point when the stop awards the leave-game statistic, the step just
+/// before the players' menus close: the next turn to end, the close of guest 12's chest, panics.
+struct ArmLeaveAtTheLeaveStat;
+
+#[mod_api::__subscriptions]
+impl Hooks for ArmLeaveAtTheLeaveStat {
+    fn player_stat_award(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerStatAwardEvent<'_>,
+    ) -> mod_api::Flow {
+        if *event.stat == "minecraft:leave_game" {
+            TEST_CRASH_FIXTURE.with(|fixture| {
+                if fixture.get().is_none() {
+                    fixture.set(Some(("leave", 1)));
+                }
+            });
+        }
+        mod_api::Flow::Continue
+    }
+}
+
+/// The turn that closes guest 12's chest in a crash's stop panics as it ends, before the guest's
+/// inventory is back in their record: guest 12 is unplaced at once and keeps their last file,
+/// not one written from the state the panic left in their record.
+#[test]
+#[ignore = "daily"]
+fn a_panic_ending_a_close_turn_keeps_the_players_last_file() {
+    let arm = ModEntry::new("arm", Box::new(ArmLeaveAtTheLeaveStat));
+    with_mods(vec![arm].into(), || {
+        with_guests(|game| {
+            world(game);
+            assert!(game.run_command("item replace entity guest12 hotbar.0 with diamond 64"));
+            game.save_game().unwrap();
+            assert_eq!(on_disk(game), (64, 0, 0));
+            assert!(game.lan_open_container(GUEST, CHEST));
+            crash(game, |_| panic!("a bug in the tick"));
+            let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
+            assert_eq!(left, Some(("leave", 0)), "the close's turn panicked");
+            assert_eq!(on_disk(game), (64, 0, 0), "guest 12's last file");
+        });
+    });
+}
+
 /// Deletes guest 12's file in `world_saved`, once `file` names it: any later player save writes
 /// it again.
 struct DeleteOnWorldSaved {
