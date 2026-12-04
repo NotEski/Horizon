@@ -364,127 +364,101 @@ fn a_crash_that_loses_the_hub_keeps_the_players_last_files() {
     });
 }
 
-/// The stop's saves in order: `level` for a level's, `player N` for player N's file. With
-/// `panic_for_13`, guest 13's save callback panics.
-struct SaveOrder {
+/// Where a row's stop fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fault {
+    None,
+    /// The turn closing guest 12's open chest panics as it ends, before their state is back in
+    /// their record.
+    CloseTurn,
+    /// Guest 12's save callback enters guest 13's turn, which panics as it ends.
+    SwapBack,
+    /// The player's file cannot be written the first time, and can the second.
+    WriteOnce(u32),
+    /// The player's file can never be written.
+    WriteAlways(u32),
+}
+
+/// One stop of a server with guests 12 and 13 (on an integrated one, 12 owns the world).
+struct Row {
+    dedicated: bool,
+    fault: Fault,
+    /// Whether the stop wrote guest 12's and 13's files.
+    written: [bool; 2],
+    result: Result<(), &'static str>,
+}
+
+const PANICKED_AT_LEAVE: &str = "the server shutdown panicked: crash fixture at leave";
+const NOT_SAVED: &str = "player files not saved: 1";
+
+const ROWS: [Row; 7] = [
+    Row {
+        dedicated: true,
+        fault: Fault::None,
+        written: [true, true],
+        result: Ok(()),
+    },
+    Row {
+        dedicated: true,
+        fault: Fault::CloseTurn,
+        written: [false, true],
+        result: Err(PANICKED_AT_LEAVE),
+    },
+    Row {
+        dedicated: false,
+        fault: Fault::CloseTurn,
+        written: [false, true],
+        result: Err(PANICKED_AT_LEAVE),
+    },
+    Row {
+        dedicated: true,
+        fault: Fault::SwapBack,
+        written: [true, false],
+        result: Err(PANICKED_AT_LEAVE),
+    },
+    Row {
+        dedicated: true,
+        fault: Fault::WriteOnce(12),
+        written: [true, true],
+        result: Ok(()),
+    },
+    Row {
+        dedicated: true,
+        fault: Fault::WriteAlways(13),
+        written: [true, false],
+        result: Err(NOT_SAVED),
+    },
+    Row {
+        dedicated: false,
+        fault: Fault::WriteAlways(12),
+        written: [false, true],
+        result: Err(NOT_SAVED),
+    },
+];
+
+/// The row's fault, and the stop's saves in order: `level` for a level's, `player N` for the
+/// callback of player N's file.
+struct Faults {
+    fault: Fault,
     events: Arc<Mutex<Vec<String>>>,
-    panic_for_13: bool,
+    /// What keeps a file from being written (`blocked`), removed in guest 13's save callback.
+    unblock: Arc<Mutex<Option<PathBuf>>>,
 }
 
 #[mod_api::__subscriptions]
-impl Hooks for SaveOrder {
+impl Hooks for Faults {
     fn level_save(&self, _: &mut dyn ServerHost, _: &mut mod_api::LevelSaveEvent<'_>) {
         self.events.lock().unwrap().push("level".into());
     }
 
-    fn player_save_to_file(
-        &self,
-        _: &mut dyn ServerHost,
-        event: &mut mod_api::PlayerSaveToFileEvent<'_>,
-    ) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("player {}", event.player));
-        if self.panic_for_13 && event.player == 13 {
-            panic!("a bug in guest 13's save callback");
-        }
-    }
-}
-
-/// The stop of a server with guests 12 and 13 (on an integrated one, 12 owns the world), with
-/// `SaveOrder` listening. Returns the run's result and the saves.
-fn stop_with_save_order(dedicated: bool, panic_for_13: bool) -> (Result<(), String>, Vec<String>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let probe = SaveOrder {
-        events: events.clone(),
-        panic_for_13,
-    };
-    let mut result = Ok(());
-    with_mods(vec![ModEntry::new("probe", Box::new(probe))].into(), || {
-        with_guests(|game| {
-            world(game);
-            if !dedicated {
-                game.options.execution_role = ExecutionRole::IntegratedServer;
-                let owner = crate::game::lan::Owner {
-                    uuid: u128::from(GUEST),
-                    saved: None,
-                };
-                game.lan.as_mut().unwrap().owner = Some(owner);
-            }
-            let run = game.run_server_lifecycle(dedicated, |_, began| {
-                *began = true;
-                Ok(())
-            });
-            result = run.map_err(|error| error.to_string());
-        });
-    });
-    let events = events.lock().unwrap().clone();
-    (result, events)
-}
-
-/// Every player file the stop wrote, and that none followed the first level's save.
-fn players_before_the_levels(events: &[String]) -> Vec<&str> {
-    let levels = events.iter().position(|e| e == "level");
-    let (before, after) = events.split_at(levels.expect("the levels were saved"));
-    assert!(
-        !after.iter().any(|e| e.starts_with("player")),
-        "a player's file after the world's: {events:?}"
-    );
-    let mut players: Vec<&str> = before.iter().map(String::as_str).collect();
-    players.sort();
-    players
-}
-
-/// A stop writes each player's file once, before the world's levels and none after them: the
-/// world's save neither enqueues a dedicated server's guests again nor writes an integrated
-/// server's owner again.
-#[test]
-#[ignore = "daily"]
-fn a_stop_writes_each_player_once_before_the_world() {
-    for dedicated in [true, false] {
-        let (result, events) = stop_with_save_order(dedicated, false);
-        result.unwrap();
-        assert_eq!(
-            players_before_the_levels(&events),
-            ["player 12", "player 13"],
-            "{dedicated}"
-        );
-    }
-}
-
-/// Guest 13's save callback panics in the stop, after their file is written: the stop's fallback
-/// saves no player again, so each file and its callback are written and heard once.
-#[test]
-#[ignore = "daily"]
-fn the_stops_fallback_saves_no_player_the_stop_saved() {
-    for dedicated in [true, false] {
-        let (result, events) = stop_with_save_order(dedicated, true);
-        assert_eq!(
-            result.unwrap_err(),
-            "the server shutdown panicked: a bug in guest 13's save callback",
-            "{dedicated}"
-        );
-        assert_eq!(
-            players_before_the_levels(&events),
-            ["player 12", "player 13"],
-            "{dedicated}"
-        );
-    }
-}
-
-/// Arms the `leave` crash point when the stop awards the leave-game statistic, the step just
-/// before the players' menus close: the next turn to end, the close of guest 12's chest, panics.
-struct ArmLeaveAtTheLeaveStat;
-
-#[mod_api::__subscriptions]
-impl Hooks for ArmLeaveAtTheLeaveStat {
+    /// The step just before the players' menus close: the next turn to end, the close of guest
+    /// 12's chest, panics.
     fn player_stat_award(
         &self,
         _: &mut dyn ServerHost,
         event: &mut mod_api::PlayerStatAwardEvent<'_>,
     ) -> mod_api::Flow {
-        if *event.stat == "minecraft:leave_game" {
+        if self.fault == Fault::CloseTurn && *event.stat == "minecraft:leave_game" {
             TEST_CRASH_FIXTURE.with(|fixture| {
                 if fixture.get().is_none() {
                     fixture.set(Some(("leave", 1)));
@@ -493,28 +467,165 @@ impl Hooks for ArmLeaveAtTheLeaveStat {
         }
         mod_api::Flow::Continue
     }
+
+    fn player_save_to_file(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerSaveToFileEvent<'_>,
+    ) {
+        let player = event.player;
+        self.events.lock().unwrap().push(format!("player {player}"));
+        match self.fault {
+            Fault::SwapBack if player == 12 => {
+                TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("leave", 1))));
+                let other = host.player(13).expect("guest 13").entity();
+                let other = host.living(other).expect("guest 13 lives");
+                other.swing(host, mod_api::Hand::Main, false);
+            }
+            _ if player == 13 => {
+                if let Some(blocked) = self.unblock.lock().unwrap().take() {
+                    std::fs::remove_dir(blocked).unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-/// The turn that closes guest 12's chest in a crash's stop panics as it ends, before the guest's
-/// inventory is back in their record: guest 12 is unplaced at once and keeps their last file,
-/// not one written from the state the panic left in their record.
+/// The diamonds in `conn`'s file and in the one before it (`.dat_old`).
+fn generations(world: &std::path::Path, conn: u32) -> (u32, u32) {
+    let file = horizon_client::lan::playerdata::path(world, u128::from(conn));
+    let read = |file: &std::path::Path| {
+        horizon_client::save::read_dat(file).map_or(0, |tag| diamonds_in(&tag))
+    };
+    (read(&file), read(&file.with_extension("dat_old")))
+}
+
+/// A directory where the writer puts `conn`'s file before renaming it into place: the write
+/// fails.
+fn blocked(world: &std::path::Path, conn: u32) -> PathBuf {
+    let file = horizon_client::lan::playerdata::path(world, u128::from(conn));
+    let blocked = PathBuf::from(format!("{}_new", file.display()));
+    std::fs::create_dir_all(&blocked).unwrap();
+    blocked
+}
+
+/// Runs `row`'s stop. Each player has three generations of diamonds: 1 (12) or 11 (13) in their
+/// `.dat_old`, one more in their file and two more in their record. A file the stop did not
+/// write still holds the first two, one it wrote once holds the last two; anything else, such
+/// as a displaced record written or a file written twice, fails the row. Returns the failures.
+fn run_row(row: &Row) -> Vec<String> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let unblock = Arc::new(Mutex::new(None));
+    let probe = Faults {
+        fault: row.fault,
+        events: events.clone(),
+        unblock: unblock.clone(),
+    };
+    let mut failures = Vec::new();
+    with_mods(
+        vec![ModEntry::new("faults", Box::new(probe))].into(),
+        || {
+            with_guests(|game| {
+                world(game);
+                if !row.dedicated {
+                    game.options.execution_role = ExecutionRole::IntegratedServer;
+                    let owner = crate::game::lan::Owner {
+                        uuid: u128::from(GUEST),
+                        saved: None,
+                    };
+                    game.lan.as_mut().unwrap().owner = Some(owner);
+                }
+                let root = game.world_root.clone();
+                for (conn, first) in [(GUEST, 1), (13, 11)] {
+                    for n in first..first + 3 {
+                        let give =
+                            format!("item replace entity guest{conn} hotbar.0 with diamond {n}");
+                        assert!(game.run_command(&give));
+                        if n < first + 2 {
+                            let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                            assert!(horizon_client::lan::playerdata::save(guest, &root));
+                        }
+                    }
+                }
+                match row.fault {
+                    Fault::CloseTurn => assert!(game.lan_open_container(GUEST, CHEST)),
+                    Fault::WriteOnce(conn) => *unblock.lock().unwrap() = Some(blocked(&root, conn)),
+                    Fault::WriteAlways(conn) => drop(blocked(&root, conn)),
+                    _ => {}
+                }
+                TEST_CRASH_FIXTURE.with(|fixture| fixture.set(None));
+                let result = game.run_server_lifecycle(row.dedicated, |_, began| {
+                    *began = true;
+                    Ok(())
+                });
+                let result = result.map_err(|error| error.to_string());
+                let same = match (&result, row.result) {
+                    (Ok(()), Ok(())) => true,
+                    (Err(error), Err(want)) => error == want,
+                    _ => false,
+                };
+                if !same {
+                    failures.push(format!("the stop's result: {result:?}"));
+                }
+                if matches!(row.fault, Fault::CloseTurn | Fault::SwapBack) {
+                    let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
+                    if left != Some(("leave", 0)) {
+                        failures.push(format!("the turn did not panic: {left:?}"));
+                    }
+                }
+                let events = events.lock().unwrap().clone();
+                let levels = events.iter().position(|e| e == "level");
+                match levels {
+                    None => failures.push("the world was not saved".into()),
+                    Some(at) if events[at..].iter().any(|e| e.starts_with("player")) => {
+                        failures.push(format!("a player's file after the world's: {events:?}"));
+                    }
+                    Some(_) => {}
+                }
+                for ((conn, first), written) in [(GUEST, 1), (13, 11)].into_iter().zip(row.written)
+                {
+                    let want = if written {
+                        (first + 2, first + 1)
+                    } else {
+                        (first + 1, first)
+                    };
+                    let files = generations(&root, conn);
+                    if files != want {
+                        failures.push(format!("guest {conn}'s files: {files:?}, not {want:?}"));
+                    }
+                    let heard = events.iter().filter(|e| **e == format!("player {conn}"));
+                    if heard.count() != usize::from(written) {
+                        failures.push(format!("guest {conn}'s save callbacks: {events:?}"));
+                    }
+                }
+            });
+        },
+    );
+    failures
+}
+
+/// Every failure point of a stop's player phase: a player's file is either their last one or the
+/// stop's, written once, never one from a displaced record; their save callback is heard once
+/// for each file written; the stop fails when a player is not saved, and saves the world all the
+/// same.
 #[test]
 #[ignore = "daily"]
-fn a_panic_ending_a_close_turn_keeps_the_players_last_file() {
-    let arm = ModEntry::new("arm", Box::new(ArmLeaveAtTheLeaveStat));
-    with_mods(vec![arm].into(), || {
-        with_guests(|game| {
-            world(game);
-            assert!(game.run_command("item replace entity guest12 hotbar.0 with diamond 64"));
-            game.save_game().unwrap();
-            assert_eq!(on_disk(game), (64, 0, 0));
-            assert!(game.lan_open_container(GUEST, CHEST));
-            crash(game, |_| panic!("a bug in the tick"));
-            let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
-            assert_eq!(left, Some(("leave", 0)), "the close's turn panicked");
-            assert_eq!(on_disk(game), (64, 0, 0), "guest 12's last file");
+fn a_stops_player_phase_writes_each_file_once_and_never_a_displaced_one() {
+    let mut failures = Vec::new();
+    for row in &ROWS {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_row(row)));
+        let row_failures = run.unwrap_or_else(|payload| {
+            vec![crate::game::dedicated::panic_message(payload.as_ref())]
         });
-    });
+        for failure in row_failures {
+            failures.push(format!(
+                "{:?}, dedicated {}: {failure}",
+                row.fault, row.dedicated
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Deletes guest 12's file in `world_saved`, once `file` names it: any later player save writes

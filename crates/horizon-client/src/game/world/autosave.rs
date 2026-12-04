@@ -64,14 +64,13 @@ impl Game<'_> {
         self.sync_level();
         // Level::write can synchronously replace the integrated owner file.
         let _ = self.finish_player_autosaves(true);
-        // A stop saved the owner before the world (`save_leaving_guests`): level.dat keeps that.
+        // A stop's player phase saved the owner before the world, or could not, or displaced
+        // them (`save_leaving_guests`): level.dat keeps that, and no player file follows it.
         let owner_saved = self
             .lan
             .as_ref()
             .and_then(|host| host.owner.as_ref())
-            .is_some_and(|o| {
-                (self.stop_saved_players.as_ref()).is_some_and(|saved| saved.contains(&o.uuid))
-            });
+            .is_some_and(|o| self.stop_save(o.uuid) != super::lan::StopSave::Unsaved);
         let stored_owner = if owner_saved {
             None
         } else {
@@ -99,7 +98,7 @@ impl Game<'_> {
         // (`playerdata::load_owner`).
         // A stop saved its players before the world and writes none after it.
         if self.options.execution_role == execution_role::ExecutionRole::DedicatedServer
-            && self.stop_saved_players.is_none()
+            && self.stop_players.is_none()
             && let Some(host) = self.lan.as_mut()
         {
             // The vehicle tree goes into a player's file when they leave

@@ -162,6 +162,22 @@ pub(super) struct Owner {
     pub saved: Option<Box<horizon_client::save::Level>>,
 }
 
+/// Where a player is in a server's stop (`Game::stop_players`, `save_leaving_guests`). Only a
+/// saved or displaced player is skipped later: the stop's fallback saves the others again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopSave {
+    /// Not written yet: a player the stop has no entry for.
+    Unsaved,
+    /// Their file is written: the write reported success.
+    Saved,
+    /// A panic inside a swap left their record holding another state (`keep_interrupted_players`):
+    /// never written in this stop, they keep their last file.
+    Displaced,
+    /// Their file could not be written: tried again before the world's save, and the stop fails
+    /// if it still cannot be.
+    Failed,
+}
+
 /// A stable UUID for an entity that has none.
 pub(super) fn entity_uuid(id: u32) -> u128 {
     0x4856_5a4e_0000_0000_0000_0000_0000_0000u128 | u128::from(id)
@@ -1417,9 +1433,10 @@ impl Game<'_> {
     /// `PlayerList.removeAll`: every guest leaves in turn, the vehicle it
     /// alone rides with it (`PlayerList.remove`), and is saved. A panic for one guest does not
     /// stop the others: it goes on once every guest is through, and the guest it hit is back
-    /// in the hub. A panic closing a guest's menus unplaces the players whose record a turn left
-    /// displaced before anyone is saved, so they keep their last file. In a server's stop, a
-    /// player the stop saved already is not saved again.
+    /// in the hub. Every place here that catches a panic settles the players it displaced
+    /// (`settle_interrupted_players`) before the next player is touched, so none is saved from
+    /// another's state. In a server's stop, a player whose file the stop wrote, or displaced, is
+    /// not saved again, and a file that could not be written is tried once more.
     pub(super) fn save_leaving_guests(&mut self) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut panic = None;
@@ -1452,29 +1469,52 @@ impl Game<'_> {
                 }
             }));
             if let Err(payload) = closed {
-                // A turn the close began may have left a record displaced (a panic inside its
-                // swap): that player is unplaced before anything saves them or acts as them.
-                if let Some(warning) = self.keep_interrupted_players() {
-                    log::warn!("{warning}");
-                }
+                self.settle_interrupted_players();
                 panic = panic.or(Some(payload));
             }
         }
         if let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
         }
+        self.save_leaving_pass(false, &mut panic);
+        self.save_leaving_pass(true, &mut panic);
+        if let Some(host) = self.lan.as_ref() {
+            for guest in host.hub.guests.iter() {
+                if self.stop_save(guest.uuid) == StopSave::Failed {
+                    log::error!("Could not save the player file of {}", guest.name);
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// One pass of `save_leaving_guests` over the guests: every one the stop has not saved or
+    /// displaced, or with `retry`, only those whose file could not be written.
+    fn save_leaving_pass(
+        &mut self,
+        retry: bool,
+        panic: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
         let count = self.lan.as_ref().map_or(0, |host| host.hub.guests.len());
         for i in 0..count {
+            let Some(guest) = (self.lan.as_ref()).and_then(|host| host.hub.guests.get(i)) else {
+                break;
+            };
+            let (uuid, simulated) = (guest.uuid, guest.participates_in_player_simulation());
+            let wanted = match self.stop_save(uuid) {
+                StopSave::Saved | StopSave::Displaced => false,
+                StopSave::Unsaved => !retry,
+                StopSave::Failed => true,
+            };
+            if !simulated || !wanted {
+                continue;
+            }
             let Some(host) = self.lan.as_mut() else {
                 break;
             };
-            let uuid = host.hub.guests[i].uuid;
-            let saved = self.stop_saved_players.as_ref();
-            if !host.hub.guests[i].participates_in_player_simulation()
-                || saved.is_some_and(|saved| saved.contains(&uuid))
-            {
-                continue;
-            }
             let _logout = host.hub.hold_player_logout(uuid);
             let mut g = host.hub.guests.take_for_save(i);
             let saved = catch_unwind(AssertUnwindSafe(|| {
@@ -1483,20 +1523,36 @@ impl Game<'_> {
                 self.take_parent_vehicle(&mut g);
                 self.save_guest(&mut g);
             }));
-            panic = panic.or(saved.err());
-            let Some(host) = self.lan.as_mut() else {
-                break;
+            let lost = match self.lan.as_mut() {
+                Some(host) => {
+                    host.hub.guests.insert(i, g);
+                    false
+                }
+                None => true,
             };
-            host.hub.guests.insert(i, g);
-        }
-        if let Some(payload) = panic {
-            std::panic::resume_unwind(payload);
+            if let Err(payload) = saved {
+                // Before the next guest: a save callback may have entered another player's turn.
+                self.settle_interrupted_players();
+                panic.get_or_insert(payload);
+            }
+            if lost {
+                break;
+            }
         }
     }
+
+    /// Where player `uuid` is in the server's stop: unsaved outside one.
+    pub(super) fn stop_save(&self, uuid: u128) -> StopSave {
+        (self.stop_players.as_ref())
+            .and_then(|players| players.get(&uuid).copied())
+            .unwrap_or(StopSave::Unsaved)
+    }
+
     /// Save a guest when they leave or the world closes (after
     /// `take_parent_vehicle`, `PlayerList.save`): an integrated server's owner
-    /// into the level (`/data`) and both its files (`playerdata::save_owner`),
-    /// anyone else into their own file.
+    /// into the level (`/data`) and their file (`playerdata::save_owner`),
+    /// anyone else into their own file. `PlayerEvent.SaveToFile` is heard only for a file that
+    /// was written.
     pub(super) fn save_guest(&mut self, guest: &mut horizon_client::lan::guest::Guest) {
         if !guest.participates_in_player_simulation() {
             return;
@@ -1517,11 +1573,18 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.record_player_logout_save(guest.uuid, saved);
             }
-            if let Some(saved) = self.stop_saved_players.as_mut() {
-                saved.push(guest.uuid);
+            if let Some(players) = self.stop_players.as_mut() {
+                let state = if saved {
+                    StopSave::Saved
+                } else {
+                    StopSave::Failed
+                };
+                players.insert(guest.uuid, state);
             }
-            let directory = playerdata::directory(&self.world_root);
-            self.native_player_save_to_file(guest.uuid, &guest.name, &directory);
+            if saved {
+                let directory = playerdata::directory(&self.world_root);
+                self.native_player_save_to_file(guest.uuid, &guest.name, &directory);
+            }
         }
         if let Some(host) = self.lan.as_ref() {
             self.save_guest_records(host, guest);

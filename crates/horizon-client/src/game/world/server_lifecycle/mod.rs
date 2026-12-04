@@ -14,10 +14,10 @@ impl Game<'_> {
     ) -> Result<()> {
         let mut startup_began = false;
         self.tick_loop_crashed = false;
-        self.stop_saved_players = None;
+        self.stop_players = None;
         let run = catch_unwind(AssertUnwindSafe(|| run(self, &mut startup_began)));
         // The integrated tick loop's crash stop may have begun it already.
-        self.stop_saved_players.get_or_insert_default();
+        self.stop_players.get_or_insert_default();
         // A failed integrated tick returns its error after its own crash stop, which may have
         // unwound: the stop below finishes it as a crash's.
         let crashed = run.is_err() || std::mem::take(&mut self.tick_loop_crashed);
@@ -26,17 +26,17 @@ impl Game<'_> {
             Err(payload) => {
                 let message = super::dedicated::panic_message(payload.as_ref());
                 log::error!("The server thread panicked: {message}");
-                self.prepare_server_crash();
+                self.settle_interrupted_players();
                 Err(format!("the server thread panicked: {message}").into())
             }
         };
         if !startup_began {
-            self.stop_saved_players = None;
+            self.stop_players = None;
             return result;
         }
         let run_error = result.as_ref().err().map(ToString::to_string);
         let shutdown = self.shutdown_started_server(dedicated, crashed, run_error.as_deref());
-        self.stop_saved_players = None;
+        self.stop_players = None;
         result.and(shutdown)
     }
 
@@ -53,7 +53,7 @@ impl Game<'_> {
             catch_unwind(AssertUnwindSafe(|| self.native_server_stopping(dedicated)))
         {
             remember_shutdown(&mut failure, shutdown_panic(payload.as_ref()));
-            self.keep_players_after_shutdown_panic();
+            self.settle_interrupted_players();
         }
         if let Some(error) = run_error {
             let error = error.to_owned();
@@ -62,7 +62,7 @@ impl Game<'_> {
                 self.native_lifecycle_close_failed(&error);
             })) {
                 remember_shutdown(&mut failure, shutdown_panic(payload.as_ref()));
-                self.keep_players_after_shutdown_panic();
+                self.settle_interrupted_players();
             }
         }
         match catch_unwind(AssertUnwindSafe(|| {
@@ -75,9 +75,13 @@ impl Game<'_> {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 let text = error.to_string();
-                let _ = catch_unwind(AssertUnwindSafe(|| {
+                if catch_unwind(AssertUnwindSafe(|| {
                     self.native_lifecycle_close_failed(&text);
-                }));
+                }))
+                .is_err()
+                {
+                    self.settle_interrupted_players();
+                }
                 log::error!("Exception stopping the server: {text}");
                 if failure.is_none() {
                     failure = Some(text);
@@ -89,7 +93,7 @@ impl Game<'_> {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     self.native_lifecycle_close_failed(&message);
                 }));
-                self.keep_players_after_shutdown_panic();
+                self.settle_interrupted_players();
                 // A config/player callback may unwind before the stop path
                 // reaches its final save. Complete that same tail, not just
                 // the writes already queued, while retaining the first error:
@@ -99,6 +103,15 @@ impl Game<'_> {
                     remember_shutdown(&mut failure, error.to_string());
                 }
             }
+        }
+        // The order's contract: a player whose file still cannot be written keeps their last one
+        // while the world is saved all the same (`save_leaving_guests` names them), and the stop
+        // fails.
+        let failed = (self.stop_players.iter().flatten())
+            .filter(|(_, state)| **state == super::lan::StopSave::Failed)
+            .count();
+        if failed > 0 {
+            remember_shutdown(&mut failure, format!("player files not saved: {failed}"));
         }
         if let Err(payload) =
             catch_unwind(AssertUnwindSafe(|| self.native_server_stopped(dedicated)))
@@ -112,9 +125,10 @@ impl Game<'_> {
     }
 
     /// `PlayerList.removeAll` again after the stop unwound, perhaps before it: the players hear
-    /// they leave, earn the leave stat and are saved before the world (each once: a repeat is
-    /// skipped). Each step runs even if one before it panics, and a panic marks the players it
-    /// interrupted, as a crash does.
+    /// they leave, earn the leave stat and are saved before the world (a player the stop saved
+    /// or displaced is skipped, one whose file could not be written is tried again). Each step
+    /// runs even if one before it panics, and a panic marks the players it interrupted, as a
+    /// crash does.
     fn save_players_after_shutdown_panic(&mut self, failure: &mut Option<String>) {
         let steps: [fn(&mut Self); 3] = [
             Self::native_players_leaving,
@@ -124,20 +138,15 @@ impl Game<'_> {
         for step in steps {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| step(self))) {
                 remember_shutdown(failure, shutdown_panic(payload.as_ref()));
-                self.keep_players_after_shutdown_panic();
+                self.settle_interrupted_players();
             }
         }
     }
 
-    /// A shutdown callback can panic inside a player's turn too: the players saved after it
-    /// are kept as a crash's save keeps them.
-    fn keep_players_after_shutdown_panic(&mut self) {
-        if let Some(warning) = self.keep_interrupted_players() {
-            log::warn!("{warning}");
-        }
-    }
-
-    fn prepare_server_crash(&mut self) {
+    /// The one step after every panic a server's run or stop catches (`keep_interrupted_players`),
+    /// taken before any other player is touched: a panic, in the tick or in a callback, can stop
+    /// inside a player's swap.
+    pub(in crate::game) fn settle_interrupted_players(&mut self) {
         if let Some(warning) = self.keep_interrupted_players() {
             log::warn!("{warning}");
         }
@@ -182,6 +191,12 @@ impl Game<'_> {
                 .hub
                 .guests
                 .update_connection(conn, |guest| guest.placed = false);
+            // A stop never saves them now, nor tries again: their record is not their state.
+            if let (Some(players), Some(guest)) = (self.stop_players.as_mut(), host.hub.guest(conn))
+                && players.get(&guest.uuid) != Some(&super::lan::StopSave::Saved)
+            {
+                players.insert(guest.uuid, super::lan::StopSave::Displaced);
+            }
         }
         (!interrupted.is_empty()).then_some(
             "The panic interrupted a player's turn: that player keeps the last saved file",
@@ -205,7 +220,7 @@ impl Game<'_> {
         })) {
             Ok(result) => result,
             Err(payload) => {
-                self.keep_players_after_shutdown_panic();
+                self.settle_interrupted_players();
                 Err(shutdown_panic(payload.as_ref()).into())
             }
         };
@@ -218,7 +233,7 @@ impl Game<'_> {
         })) {
             Ok(result) => result,
             Err(payload) => {
-                self.keep_players_after_shutdown_panic();
+                self.settle_interrupted_players();
                 Err(shutdown_panic(payload.as_ref()).into())
             }
         };

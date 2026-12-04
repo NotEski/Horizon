@@ -979,10 +979,13 @@ impl Game<'_> {
             match stopped {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::error!("Horizon: crash shutdown: {e}"),
-                Err(payload) => log::error!(
-                    "Horizon: crash shutdown panicked: {}",
-                    super::dedicated::panic_message(payload.as_ref())
-                ),
+                Err(payload) => {
+                    log::error!(
+                        "Horizon: crash shutdown panicked: {}",
+                        super::dedicated::panic_message(payload.as_ref())
+                    );
+                    self.settle_interrupted_players();
+                }
             }
             return Err(error.into());
         }
