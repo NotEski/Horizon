@@ -117,7 +117,7 @@ impl Game<'_> {
         // while the world is saved all the same (`save_leaving_guests` names them), and the stop
         // fails.
         let failed = (self.stop_players.iter().flatten())
-            .filter(|(_, state)| **state == super::lan::StopSave::Failed)
+            .filter(|(_, state)| matches!(state, super::lan::StopSave::Failed { .. }))
             .count();
         if failed > 0 {
             remember_shutdown(&mut failure, format!("player files not saved: {failed}"));
@@ -135,9 +135,9 @@ impl Game<'_> {
 
     /// `PlayerList.removeAll` again after the stop unwound, perhaps before it: the players hear
     /// they leave, earn the leave stat and are saved before the world (a player the stop saved
-    /// is skipped, one whose file could not be written is tried again, an unplaced one is not
-    /// saved). Each step runs even if one before it panics, and a panic marks the players it
-    /// interrupted, as a crash does.
+    /// is skipped, one whose file could not be written is tried again if the stop has not yet,
+    /// an unplaced one is not saved). Each step runs even if one before it panics, and a panic
+    /// marks the players it interrupted, as a crash does.
     fn save_players_after_shutdown_panic(&mut self, failure: &mut Option<String>) {
         let steps: [fn(&mut Self); 3] = [
             Self::native_players_leaving,

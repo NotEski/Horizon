@@ -379,6 +379,9 @@ enum Fault {
     WriteOnce(u32),
     /// The player's file can never be written.
     WriteAlways(u32),
+    /// Guest 12's file cannot be written until the levels close, after the stop tried it twice;
+    /// guest 13's save callback panics, so the stop's fallback runs after that.
+    WriteUntilClose,
     /// Guest 12's leaving listener, in their turn, enters guest 13's turn, which panics as it
     /// ends: the stop unwinds with both records displaced, guest 13's left open and guest 12's
     /// holding guest 13's state.
@@ -403,7 +406,7 @@ struct Row {
 const PANICKED_AT_LEAVE: &str = "the server shutdown panicked: crash fixture at leave";
 const NOT_SAVED: &str = "player files not saved: 1";
 
-const ROWS: [Row; 12] = [
+const ROWS: [Row; 13] = [
     Row {
         dedicated: true,
         fault: Fault::None,
@@ -454,6 +457,12 @@ const ROWS: [Row; 12] = [
     },
     Row {
         dedicated: true,
+        fault: Fault::WriteUntilClose,
+        written: [false, true],
+        result: Err("the server shutdown panicked: a bug in guest 13's save callback"),
+    },
+    Row {
+        dedicated: true,
         fault: Fault::LeavingSwapBack,
         written: [false, false],
         result: Err(PANICKED_AT_LEAVE),
@@ -484,7 +493,8 @@ const ROWS: [Row; 12] = [
 struct Faults {
     fault: Fault,
     events: Arc<Mutex<Vec<String>>>,
-    /// What keeps a file from being written (`blocked`), removed in guest 13's save callback.
+    /// What keeps a file from being written (`blocked`), removed in guest 13's save callback, or
+    /// with `WriteUntilClose` as the levels close.
     unblock: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -542,6 +552,11 @@ impl Hooks for Faults {
             TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("leave", 1))));
             swing_guest_13(host);
         }
+        if self.fault == Fault::WriteUntilClose
+            && let Some(blocked) = self.unblock.lock().unwrap().take()
+        {
+            std::fs::remove_dir(blocked).unwrap();
+        }
     }
 
     fn player_save_to_file(
@@ -557,6 +572,7 @@ impl Hooks for Faults {
                 swing_guest_13(host);
             }
             Fault::SaveCallback if player == 12 => panic!("a bug in guest 12's save callback"),
+            Fault::WriteUntilClose if player == 13 => panic!("a bug in guest 13's save callback"),
             _ if player == 13 => {
                 if let Some(blocked) = self.unblock.lock().unwrap().take() {
                     std::fs::remove_dir(blocked).unwrap();
@@ -634,11 +650,14 @@ fn run_row(row: &Row) -> Vec<String> {
                     Fault::CloseTurn => assert!(game.lan_open_container(GUEST, CHEST)),
                     Fault::WriteOnce(conn) => *unblock.lock().unwrap() = Some(blocked(&root, conn)),
                     Fault::WriteAlways(conn) => drop(blocked(&root, conn)),
+                    Fault::WriteUntilClose => {
+                        *unblock.lock().unwrap() = Some(blocked(&root, GUEST));
+                    }
                     _ => {}
                 }
                 if matches!(
                     row.fault,
-                    Fault::LeavingSwapBack | Fault::CloseFailedSwapBack
+                    Fault::WriteUntilClose | Fault::LeavingSwapBack | Fault::CloseFailedSwapBack
                 ) {
                     game.native_level_opened(crate::game::Dim::Overworld);
                 }
@@ -715,7 +734,7 @@ fn run_row(row: &Row) -> Vec<String> {
 /// Every failure point of a stop's player phase: a player's file is either their last one or the
 /// stop's, written once, never one from a displaced record; their save callback is heard once
 /// for each file written; the stop fails when a player is not saved, and saves the world all the
-/// same. On an integrated server the owner's
+/// same, and tries a failed write once more at most. On an integrated server the owner's
 /// `.dat_old` is their file from before the stop. A stop that unwinds settles the players before any
 /// listener runs.
 #[test]

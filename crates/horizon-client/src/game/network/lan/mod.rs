@@ -172,9 +172,9 @@ pub(super) enum StopSave {
     Unsaved,
     /// Their file is written: the write reported success.
     Saved,
-    /// Their file could not be written: tried again before the world's save, and the stop fails
-    /// if it still cannot be.
-    Failed,
+    /// Their file could not be written: tried once more in the stop (`retried` once it was), and
+    /// the stop fails if it still cannot be.
+    Failed { retried: bool },
 }
 
 /// A stable UUID for an entity that has none.
@@ -1479,7 +1479,7 @@ impl Game<'_> {
         self.save_leaving_pass(true, &mut panic);
         if let Some(host) = self.lan.as_ref() {
             for guest in host.hub.guests.iter() {
-                if self.stop_save(guest.uuid) == StopSave::Failed {
+                if matches!(self.stop_save(guest.uuid), StopSave::Failed { .. }) {
                     log::error!("Could not save the player file of {}", guest.name);
                 }
             }
@@ -1489,8 +1489,9 @@ impl Game<'_> {
         }
     }
 
-    /// One pass of `save_leaving_guests` over the guests: every one the stop has not saved, or
-    /// with `retry`, only those whose file could not be written.
+    /// One pass of `save_leaving_guests` over the guests: every one the stop has not tried to
+    /// save, or with `retry`, those whose file could not be written and was not tried again yet:
+    /// a stop tries each player's write at most twice, its fallback included.
     fn save_leaving_pass(
         &mut self,
         retry: bool,
@@ -1506,7 +1507,7 @@ impl Game<'_> {
             let wanted = match self.stop_save(uuid) {
                 StopSave::Saved => false,
                 StopSave::Unsaved => !retry,
-                StopSave::Failed => true,
+                StopSave::Failed { retried } => retry && !retried,
             };
             if !simulated || !wanted {
                 continue;
@@ -1573,10 +1574,11 @@ impl Game<'_> {
                 host.hub.record_player_logout_save(guest.uuid, saved);
             }
             if let Some(players) = self.stop_players.as_mut() {
+                let retried = matches!(players.get(&guest.uuid), Some(StopSave::Failed { .. }));
                 let state = if saved {
                     StopSave::Saved
                 } else {
-                    StopSave::Failed
+                    StopSave::Failed { retried }
                 };
                 players.insert(guest.uuid, state);
             }
