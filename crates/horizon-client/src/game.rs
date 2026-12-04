@@ -1969,6 +1969,9 @@ struct Game<'a> {
     /// The integrated tick loop failed and began its crash stop (`stop_after_crash`): the stop
     /// the server's lifecycle runs after it is a crash's too, even if that one unwound.
     tick_loop_crashed: bool,
+    /// Inside a server's stop: the players whose file the stop wrote (`save_guest`). The stop's
+    /// fallback skips them, and the world's save after them writes no player file.
+    stop_saved_players: Option<Vec<u128>>,
     /// Live attachments and original snapshots retained during player replacement.
     player_state: original_player::PlayerState,
     /// The block the acting player is breaking (`break_block`): its destroy
@@ -11708,6 +11711,7 @@ impl<'a> Game<'a> {
             lan_interrupted_turns: Vec::new(),
             keep_owner_files: false,
             tick_loop_crashed: false,
+            stop_saved_players: None,
             player_state: Default::default(),
             lan_break_pos: None,
             break_collect: None,

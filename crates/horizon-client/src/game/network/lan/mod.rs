@@ -1496,6 +1496,9 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.record_player_logout_save(guest.uuid, saved);
             }
+            if let Some(saved) = self.stop_saved_players.as_mut() {
+                saved.push(guest.uuid);
+            }
             let directory = playerdata::directory(&self.world_root);
             self.native_player_save_to_file(guest.uuid, &guest.name, &directory);
         }

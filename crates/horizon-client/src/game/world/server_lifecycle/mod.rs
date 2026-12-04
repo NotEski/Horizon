@@ -14,7 +14,10 @@ impl Game<'_> {
     ) -> Result<()> {
         let mut startup_began = false;
         self.tick_loop_crashed = false;
+        self.stop_saved_players = None;
         let run = catch_unwind(AssertUnwindSafe(|| run(self, &mut startup_began)));
+        // The integrated tick loop's crash stop may have begun it already.
+        self.stop_saved_players.get_or_insert_default();
         // A failed integrated tick returns its error after its own crash stop, which may have
         // unwound: the stop below finishes it as a crash's.
         let crashed = run.is_err() || std::mem::take(&mut self.tick_loop_crashed);
@@ -28,10 +31,12 @@ impl Game<'_> {
             }
         };
         if !startup_began {
+            self.stop_saved_players = None;
             return result;
         }
         let run_error = result.as_ref().err().map(ToString::to_string);
         let shutdown = self.shutdown_started_server(dedicated, crashed, run_error.as_deref());
+        self.stop_saved_players = None;
         result.and(shutdown)
     }
 

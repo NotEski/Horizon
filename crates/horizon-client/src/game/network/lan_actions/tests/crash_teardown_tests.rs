@@ -364,6 +364,95 @@ fn a_crash_that_loses_the_hub_keeps_the_players_last_files() {
     });
 }
 
+/// The stop's saves in order: `level` for a level's, `player N` for player N's file. With
+/// `panic_for_13`, guest 13's save callback panics.
+struct SaveOrder {
+    events: Arc<Mutex<Vec<String>>>,
+    panic_for_13: bool,
+}
+
+#[mod_api::__subscriptions]
+impl Hooks for SaveOrder {
+    fn level_save(&self, _: &mut dyn ServerHost, _: &mut mod_api::LevelSaveEvent<'_>) {
+        self.events.lock().unwrap().push("level".into());
+    }
+
+    fn player_save_to_file(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerSaveToFileEvent<'_>,
+    ) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("player {}", event.player));
+        if self.panic_for_13 && event.player == 13 {
+            panic!("a bug in guest 13's save callback");
+        }
+    }
+}
+
+/// The stop of a server with guests 12 and 13 (on an integrated one, 12 owns the world), with
+/// `SaveOrder` listening. Returns the run's result and the saves.
+fn stop_with_save_order(dedicated: bool, panic_for_13: bool) -> (Result<(), String>, Vec<String>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let probe = SaveOrder {
+        events: events.clone(),
+        panic_for_13,
+    };
+    let mut result = Ok(());
+    with_mods(vec![ModEntry::new("probe", Box::new(probe))].into(), || {
+        with_guests(|game| {
+            world(game);
+            if !dedicated {
+                game.options.execution_role = ExecutionRole::IntegratedServer;
+                let owner = crate::game::lan::Owner {
+                    uuid: u128::from(GUEST),
+                    saved: None,
+                };
+                game.lan.as_mut().unwrap().owner = Some(owner);
+            }
+            let run = game.run_server_lifecycle(dedicated, |_, began| {
+                *began = true;
+                Ok(())
+            });
+            result = run.map_err(|error| error.to_string());
+        });
+    });
+    let events = events.lock().unwrap().clone();
+    (result, events)
+}
+
+/// Every player file the stop wrote, and that none followed the first level's save.
+fn players_before_the_levels(events: &[String]) -> Vec<&str> {
+    let levels = events.iter().position(|e| e == "level");
+    let (before, after) = events.split_at(levels.expect("the levels were saved"));
+    assert!(
+        !after.iter().any(|e| e.starts_with("player")),
+        "a player's file after the world's: {events:?}"
+    );
+    let mut players: Vec<&str> = before.iter().map(String::as_str).collect();
+    players.sort();
+    players
+}
+
+/// A stop writes each player's file once, before the world's levels and none after them: the
+/// world's save neither enqueues a dedicated server's guests again nor writes an integrated
+/// server's owner again.
+#[test]
+#[ignore = "daily"]
+fn a_stop_writes_each_player_once_before_the_world() {
+    for dedicated in [true, false] {
+        let (result, events) = stop_with_save_order(dedicated, false);
+        result.unwrap();
+        assert_eq!(
+            players_before_the_levels(&events),
+            ["player 12", "player 13"],
+            "{dedicated}"
+        );
+    }
+}
+
 /// Deletes guest 12's file in `world_saved`, once `file` names it: any later player save writes
 /// it again.
 struct DeleteOnWorldSaved {

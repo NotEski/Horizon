@@ -12,5 +12,6 @@ horizon-client game::lan_actions::turns::crash_teardown_tests::a_panic_for_one_l
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_panic_in_a_players_command_puts_their_record_back lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_second_panic_in_the_stop_still_saves_the_players_before_the_world lib daily resources
 horizon-client game::lan_actions::turns::crash_teardown_tests::a_stop_saves_no_player_after_the_world lib daily resources
+horizon-client game::lan_actions::turns::crash_teardown_tests::a_stop_writes_each_player_once_before_the_world lib daily resources
 horizon-client game::native_guest_turn_tests::crash_teardown_keeps_every_player_a_swap_still_displaces lib daily resources
 horizon-client game::native_guest_turn_tests::crash_teardown_saves_a_guest_whose_turn_panicked_with_the_world lib daily resources
