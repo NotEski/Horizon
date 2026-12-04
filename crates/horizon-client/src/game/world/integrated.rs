@@ -1254,17 +1254,18 @@ impl Game<'_> {
             let entered = theirs == back || self.enter_level(theirs).is_ok();
             if entered && let Some(swap) = self.enter_guest_in_dimension(conn, back) {
                 let command = command.strip_prefix('/').unwrap_or(command).to_owned();
-                let lines = self.as_console(|g| {
-                    g.chat_capture = Some(Vec::new());
-                    // A command a native mod registered goes to the mods
-                    // first, as the owner's own chat does (the console is
-                    // level 4, so every registered usage is allowed).
-                    if !g.perform_native_command(conn, 4, command.trim()) {
-                        g.run_command(&command);
-                    }
-                    g.chat_capture.take().unwrap_or_default()
+                let lines = self.in_entered_turn(swap, |game| {
+                    game.as_console(|g| {
+                        g.chat_capture = Some(Vec::new());
+                        // A command a native mod registered goes to the mods
+                        // first, as the owner's own chat does (the console is
+                        // level 4, so every registered usage is allowed).
+                        if !g.perform_native_command(conn, 4, command.trim()) {
+                            g.run_command(&command);
+                        }
+                        g.chat_capture.take().unwrap_or_default()
+                    })
                 });
-                self.leave_guest(swap);
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.sync_all_effects();
                 }

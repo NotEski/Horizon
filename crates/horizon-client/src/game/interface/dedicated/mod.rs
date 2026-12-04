@@ -2302,10 +2302,10 @@ impl Game<'_> {
                 if super::chat_filter::MUTE_COMMANDS.contains(&command)
                     && self.lan.as_ref().is_some_and(|h| h.hub.chat_filter_on()) =>
             {
-                if let Some(mut host) = self.lan.take() {
-                    let words: Vec<&str> = [command].into_iter().chain(rest).collect();
-                    let replies = self.mute_command(&mut host, &words, "Server");
-                    self.lan = Some(host);
+                let words: Vec<&str> = [command].into_iter().chain(rest).collect();
+                let replies =
+                    self.with_lan_lifted(|game, host| game.mute_command(host, &words, "Server"));
+                if let Some(replies) = replies {
                     for reply in replies {
                         self.console_reply(reply.text());
                     }
@@ -2313,10 +2313,10 @@ impl Game<'_> {
             }
             // Horizon's temporary ban (game/administration/tempban.rs), as an operator's `/tempban`.
             command if super::tempban::TEMPBAN_COMMANDS.contains(&command) => {
-                if let Some(mut host) = self.lan.take() {
-                    let words: Vec<&str> = [command].into_iter().chain(rest).collect();
-                    let replies = self.tempban_command(&mut host, &words, "Server");
-                    self.lan = Some(host);
+                let words: Vec<&str> = [command].into_iter().chain(rest).collect();
+                let replies =
+                    self.with_lan_lifted(|game, host| game.tempban_command(host, &words, "Server"));
+                if let Some(replies) = replies {
                     for reply in replies {
                         self.console_reply(reply.text());
                     }

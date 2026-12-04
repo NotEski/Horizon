@@ -51,7 +51,17 @@ impl Game<'_> {
             if !host.hub.packets_paused() {
                 return Some(host);
             }
-            events = self.resume_raw_inbox(&mut host.hub, entities, spawn);
+            // The hub is out of the game here: a panic puts it back.
+            let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.resume_raw_inbox(&mut host.hub, entities, spawn)
+            }));
+            events = match resumed {
+                Ok(events) => events,
+                Err(payload) => {
+                    self.lan = Some(host);
+                    std::panic::resume_unwind(payload);
+                }
+            };
         }
     }
 }

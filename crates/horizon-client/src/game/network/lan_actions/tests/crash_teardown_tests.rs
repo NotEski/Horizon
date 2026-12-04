@@ -270,6 +270,100 @@ fn a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_withdrew() {
     });
 }
 
+/// A native command that panics.
+struct Boom;
+
+#[mod_api::__subscriptions]
+impl Hooks for Boom {
+    fn register_commands(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::RegisterCommandsEvent<'_>,
+    ) {
+        event.commands.push(mod_api::Command::new("boom"));
+    }
+
+    fn run_mod_command(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &mut mod_api::RunModCommandEvent<'_>,
+    ) -> mod_api::Flow {
+        panic!("a bug in a mod's command");
+    }
+}
+
+/// A panic in a guest's command, a turn opened without `as_guest`, still puts the swap back:
+/// the guest is saved with the world.
+#[test]
+#[ignore = "daily"]
+fn a_panic_in_a_players_command_puts_their_record_back() {
+    let boom = vec![ModEntry::new("boom", Box::new(Boom))];
+    with_mods(boom.into(), || {
+        with_guests(|game| {
+            world(game);
+            game.register_native_commands();
+            game.save_game().unwrap();
+            assert!(game.run_command("item replace entity guest12 hotbar.0 with diamond 64"));
+            let command = GuestCommand {
+                conn: GUEST,
+                command: "boom".into(),
+                permission: 4,
+                integrated: false,
+                quiet: false,
+            };
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                game.run_guest_command_told(command)
+            }));
+            assert!(panic.is_err(), "the command panicked");
+            assert!(game.lan_guest_swaps.is_empty(), "the swap is back");
+            assert_eq!(live(game), (64, 0));
+            crash(game, |_| panic!("a bug in the tick"));
+            assert_eq!(on_disk(game), (64, 0, 0));
+        });
+    });
+}
+
+/// A panic while the network tick has the hub out of the game puts it back: the players are
+/// saved with the world.
+#[test]
+#[ignore = "daily"]
+fn a_crash_while_the_hub_reads_the_connections_still_saves_the_players() {
+    with_guests(|game| {
+        world(game);
+        game.save_game().unwrap();
+        assert!(game.run_command("item replace entity guest12 hotbar.0 with diamond 64"));
+        TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("hub", 1))));
+        crash(game, |game| game.tick_lan_packets());
+        let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
+        assert_eq!(left, Some(("hub", 0)), "the network tick panicked");
+        assert_eq!(on_disk(game), (64, 0, 0));
+    });
+}
+
+/// The limit (`keep_interrupted_players`): a hub lost to a panic leaves every player their last
+/// saved file, while the world is saved newer.
+#[test]
+#[ignore = "daily"]
+fn a_crash_that_loses_the_hub_keeps_the_players_last_files() {
+    with_guests(|game| {
+        world(game);
+        assert!(game.run_command("item replace entity guest12 hotbar.0 with diamond 64"));
+        game.save_game().unwrap();
+        // The diamonds go into the chest after the player's last save.
+        assert!(game.run_command("item replace entity guest12 hotbar.0 with air"));
+        fill_chest(game);
+        crash(game, |game| {
+            let _lost = game.lan.take();
+            panic!("a bug with the hub out of the game");
+        });
+        assert_eq!(
+            on_disk(game),
+            (64, 64, 0),
+            "the file as last saved, the chest newer"
+        );
+    });
+}
+
 /// Deletes guest 12's file in `world_saved`, once `file` names it: any later player save writes
 /// it again.
 struct DeleteOnWorldSaved {

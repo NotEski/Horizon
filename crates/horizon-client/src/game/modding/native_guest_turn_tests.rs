@@ -1884,9 +1884,10 @@ fn crash_teardown_saves_a_guest_whose_turn_panicked_with_the_world() {
     });
 }
 
-/// A panic inside nested turns that never reach `leave_guest` (a guest's command giving another
-/// guest an effect opens both swaps directly) leaves only the inner one in `lan_acting`. Crash
-/// teardown keeps both players' last saved files: the outer one's record holds another state.
+/// The limit of crash teardown (`keep_interrupted_players`): a panic inside a swap itself can
+/// leave nested turns that never reach `leave_guest`, with only the inner one in `lan_acting`.
+/// Crash teardown keeps both players' last saved files: the outer one's record holds another
+/// state.
 #[test]
 #[ignore = "daily"]
 fn crash_teardown_keeps_every_player_a_swap_still_displaces() {

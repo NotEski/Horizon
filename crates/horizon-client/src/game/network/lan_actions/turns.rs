@@ -34,24 +34,33 @@ impl Game<'_> {
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TurnRefused> {
         let swap = self.enter_guest_at(gi, conn, outer_dimension)?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Ok(self.in_entered_turn(swap, |game| {
             crate::game::dedicated::crash_fixture("guest", || {
-                self.lan
+                game.lan
                     .as_ref()
                     .is_some_and(|host| host.hub.guest(conn).is_some_and(|g| g.placed))
             });
-            let dimension = (self.serving.is_some() || self.options.dedicated.is_some())
-                .then_some(self.dim.id());
-            let result = horizon_client::block_contact::in_level(dimension, || f(self));
-            self.drain_entity_inside();
+            let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
+                .then_some(game.dim.id());
+            let result = horizon_client::block_contact::in_level(dimension, || f(game));
+            game.drain_entity_inside();
             result
-        }));
-        // Commit the guest's progress and restore the outer player before propagating a panic.
+        }))
+    }
+
+    /// The rest of a turn `enter_guest` began: `f` runs as the guest, then the guest's progress
+    /// is committed and the outer player restored (`leave_guest`), also when `f` panics, which
+    /// then goes on. On a panic the record holds what the turn did before it, as the world
+    /// does: crash teardown saves both.
+    pub(in crate::game) fn in_entered_turn<R>(
+        &mut self,
+        swap: GuestSwap,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.leave_guest(swap);
-        // On a panic the record now holds what the turn did before it, as the world does: crash
-        // teardown saves both.
         match result {
-            Ok(result) => Ok(result),
+            Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
@@ -575,9 +584,9 @@ impl Game<'_> {
             Ok(totem) => (totem, None),
             Err(payload) => (None, Some(payload)),
         };
-        // A turn opened inside this one by a raw `enter_guest` that a panic left open: its
-        // player's record is displaced, and the pop below would forget them. A panic in the
-        // restore below leaves this turn in `lan_guest_swaps`.
+        // A turn opened inside this one that a panic inside its swap left open: its player's
+        // record is displaced, and the pop below would forget them. A panic in the restore
+        // below leaves this turn in `lan_guest_swaps`.
         if let Some(at) = self.lan_guest_swaps.iter().rposition(|&c| c == swap.conn) {
             let above = self.lan_guest_swaps[at + 1..].to_vec();
             self.lan_interrupted_turns.extend(above);

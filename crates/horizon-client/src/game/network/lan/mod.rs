@@ -1745,32 +1745,29 @@ impl Game<'_> {
         let vehicle = self
             .parent_vehicle_in(&dim, riding, &others, false)
             .map(|(tag, _)| tag);
-        let mut host = self.lan.take()?;
-        let mut stored = None;
-        if let Some(i) = host
-            .hub
-            .guests
-            .iter()
-            .position(|g| g.uuid == uuid && g.placed)
-        {
-            let live = Some(self.player_state.attachments.clone());
+        let stored = self.with_lan_lifted(|game, host| {
+            let i = (host.hub.guests.iter()).position(|g| g.uuid == uuid && g.placed);
+            let Some(i) = i else {
+                if let Some(saved) = host.owner.as_ref().and_then(|o| o.saved.as_ref()) {
+                    game.level.position = saved.position;
+                }
+                return None;
+            };
+            let live = Some(game.player_state.attachments.clone());
             // The warden spawn tracker is saved with the player (#16696).
-            let warden = self.warden_tracker_tag();
+            let warden = game.warden_tracker_tag();
             host.hub.guests.update(i, |g| {
                 let g = playerdata::with_warden(g, warden);
                 let held = live.map(|a| std::mem::replace(&mut g.attachments, a));
-                playerdata::store(g, &mut self.level, vehicle);
+                playerdata::store(g, &mut game.level, vehicle);
                 if let Some(held) = held {
                     g.attachments = held;
                 }
             });
             let g = &host.hub.guests[i];
-            self.save_guest_records(&host, g);
-            stored = Some(g.name.clone());
-        } else if let Some(saved) = host.owner.as_ref().and_then(|o| o.saved.as_ref()) {
-            self.level.position = saved.position;
-        }
-        self.lan = Some(host);
+            game.save_guest_records(host, g);
+            Some(g.name.clone())
+        })?;
         stored.map(|name| (uuid, name))
     }
 
@@ -2347,9 +2344,7 @@ impl Game<'_> {
                 }
                 HostEvent::Left(mut guest) => {
                     if !guest.participates_online() {
-                        let mut host = self.lan.take()?;
-                        self.cleanup_fake_player(&mut host, &guest);
-                        self.lan = Some(host);
+                        self.with_lan_lifted(|game, host| game.cleanup_fake_player(host, &guest))?;
                         self.native_guest_left(&guest);
                         continue;
                     }
@@ -2530,7 +2525,6 @@ impl Game<'_> {
         let Some(mut host) = self.lan.take() else {
             return;
         };
-        crate::game::dedicated::crash_fixture("hub", || host.hub.guests.iter().any(|g| g.placed));
         let holding = lan::Holding::start();
         // Last tick's tracked entities: enough for place collision and joins
         // before this tick moves anyone.
@@ -2538,7 +2532,11 @@ impl Game<'_> {
         // What the guests' moves collide with, as last tick left it.
         self.guest_entity_collisions(&mut host.hub.entity_colliders);
         let spawn = self.world_spawn_position();
-        let events = {
+        // The hub is out of the game while it reads the connections: a panic puts it back.
+        let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::game::dedicated::crash_fixture("hub", || {
+                host.hub.guests.iter().any(|g| g.placed)
+            });
             let clock_rate = self.network_clock_rate();
             let mut ctx = TickCtx {
                 sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
@@ -2584,6 +2582,14 @@ impl Game<'_> {
                 host.hub.drain_packets(&mut ctx)
             }));
             events
+        }));
+        let events = match events {
+            Ok(events) => events,
+            Err(payload) => {
+                host.states = entities;
+                self.lan = Some(host);
+                std::panic::resume_unwind(payload);
+            }
         };
         let Some(back) = self.drain_raw_turns(host, events, entities.as_slice(), spawn) else {
             return;
@@ -2673,30 +2679,26 @@ impl Game<'_> {
     /// described (their ids are above the counter the states were taken at),
     /// and nothing when the counter has not moved or no guest is in the level.
     pub(super) fn lan_note_joined(&mut self) {
-        let Some(host) = self.lan.take() else {
+        if self.lan.is_none() {
             return;
-        };
-        let mut host = self.lan_flush_tracking(host);
-        host.states_next_entity = None;
-        self.lan = Some(host);
+        }
+        self.lan_flush_tracking();
+        if let Some(host) = self.lan.as_mut() {
+            host.states_next_entity = None;
+        }
         self.flush_attachment_sync();
     }
     /// Deliver start/stop callbacks before sounds and attachment snapshots.
     /// A callback can spawn another entity, whose pairing is part of the same
     /// operation, as a nested ChunkMap.addEntity would be in vanilla.
-    fn lan_flush_tracking(&mut self, mut host: LanHost) -> LanHost {
-        loop {
-            self.lan_pair_joined(&mut host);
+    fn lan_flush_tracking(&mut self) {
+        let collect = |game: &mut Self, host: &mut LanHost| {
+            game.lan_pair_joined(host);
             host.hub.collect_tracking();
-            if host.hub.native_tracking.is_empty() {
-                return host;
-            }
-            self.lan = Some(host);
+            !host.hub.native_tracking.is_empty()
+        };
+        while self.with_lan_lifted(collect) == Some(true) {
             self.run_native_tracking();
-            host = self
-                .lan
-                .take()
-                .expect("the hub is back after the tracking events");
         }
     }
     /// Pair late arrivals before a sound flush as well as at the end of the
