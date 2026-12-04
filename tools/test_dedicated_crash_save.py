@@ -6,8 +6,10 @@
 half done, and is written back into the player's record as the panic leaves the turn) or a
 network tick that has the hub out (which puts it back as the panic leaves).
 `HORIZON_CRASH_FIXTURE` makes the tick panic at one of those points. Each run below joins a real
-Horizon client, who carries five diamonds, beside a chest of seven and a dropped stack of three,
-panics the server, and checks, from the files the server leaves:
+Horizon client, who carries five diamonds, beside a chest of seven and a dropped stack of three.
+Once joined, the player is given more diamonds, a different number each run, and only then is the
+fixture armed (`HORIZON_CRASH_FIXTURE_AFTER`): the file the crash's stop writes is told apart from
+the one before it. The server panics, and the run checks, from the files the server leaves:
 
 - Connected player: save-all writes five diamonds while the player stays joined;
   stop writes the newer inventory of twelve diamonds.
@@ -20,8 +22,8 @@ panics the server, and checks, from the files the server leaves:
   and then the world are saved all the same.
 
 After each, the server exits with 1 (not an abort), the log says nothing about a player keeping
-their last file, the player's file, the chest and the dropped stack hold five, seven and three
-diamonds, and a block placed before the panic is still there on the next start.
+their last file, the player's file holds what they carried by then, the chest and the dropped stack
+seven and three diamonds, and a block placed before the panic is still there on the next start.
 
 Each fixture panics once, as a crash does, unless it names a count.
 """
@@ -56,13 +58,16 @@ def binary():
     return lab.binary(Path(json.loads(metadata)['target_directory']) / 'fast', 'horizon-client')
 
 
-def start(directory, fixture=None):
+def start(directory, fixture=None, armed_by=None):
     if fixture:
         os.environ['HORIZON_CRASH_FIXTURE'] = fixture
+    if armed_by:
+        os.environ['HORIZON_CRASH_FIXTURE_AFTER'] = str(armed_by)
     try:
         server = Server([binary(), '--resources', lab.RESOURCES, '--dedicated', '--nogui'], directory, f'server-{(fixture or "clean").replace("*", "-x")}')
     finally:
         os.environ.pop('HORIZON_CRASH_FIXTURE', None)
+        os.environ.pop('HORIZON_CRASH_FIXTURE_AFTER', None)
     server.wait_for(r'Done \(', timeout=600)
     return server
 
@@ -125,7 +130,9 @@ def on_disk(directory, y):
 
 
 def crash(directory, fixture, port, out, trigger):
-    server = start(directory, fixture)
+    armed_by = out / 'armed'
+    armed_by.unlink(missing_ok=True)
+    server = start(directory, fixture, armed_by)
     y = 200 + trigger['y']
     try:
         server.console('forceload add 0 0')
@@ -144,6 +151,10 @@ def crash(directory, fixture, port, out, trigger):
         server.wait_for(rf'\[Server\] PLACED-{y}')
         client = join(port, out)
         server.wait_for(rf'{PLAYER} joined the game', timeout=300)
+        server.console(f'give {PLAYER} minecraft:diamond {trigger["give"]}')
+        server.console(f'say GIVEN-{y}')
+        server.wait_for(rf'\[Server\] GIVEN-{y}')
+        armed_by.touch()
         deadline = time.time() + 120
         while server.process.poll() is None and time.time() < deadline:
             time.sleep(0.2)
@@ -286,11 +297,13 @@ def main():
 
     kept = ('The panic interrupted a player\'s turn: that player keeps the last saved file',
             'The panic interrupted the network tick')
+    carried = 5
     for fixture, y, trigger in (
-        ('guest', 0, {'y': 0}),
-        ('hub', 1, {'y': 1}),
-        ('guest*2', 2, {'y': 2}),
+        ('guest', 0, {'y': 0, 'give': 1}),
+        ('hub', 1, {'y': 1, 'give': 2}),
+        ('guest*2', 2, {'y': 2, 'give': 3}),
     ):
+        carried += trigger['give']
         point, _, twice = fixture.partition('*')
         log = crash(directory, fixture, port, out, trigger)
         if f'The server thread panicked: crash fixture at {point}' not in log:
@@ -301,8 +314,8 @@ def main():
         # The stop that unwound logs no "Saving worlds": what the double fault saved is counted below.
         if not twice and 'Saving worlds' not in log:
             problems.append(f'{fixture}: the world was not saved')
-        if (counted := on_disk(directory, y)) != (5, 7, 3):
-            problems.append(f'{fixture}: player, chest and dropped diamonds {counted}, not (5, 7, 3)')
+        if (counted := on_disk(directory, y)) != (carried, 7, 3):
+            problems.append(f'{fixture}: player, chest and dropped diamonds {counted}, not ({carried}, 7, 3)')
         # The next start finds the block placed before the panic.
         server = start(directory)
         try:

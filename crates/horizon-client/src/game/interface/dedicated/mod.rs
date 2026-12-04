@@ -2880,7 +2880,8 @@ impl Game<'_> {
 /// game and a player in, `resume`: as the packets resume after a raw message, the hub out too,
 /// `leave`: as a guest's turn ends, before their state is back in their record),
 /// the tick panics there, once, as a crash does, to see what crash teardown keeps. `point*2`
-/// panics there again in the teardown: a double fault.
+/// panics there again in the teardown: a double fault. With `HORIZON_CRASH_FIXTURE_AFTER`, only
+/// once that file exists.
 /// `armed` is asked only when the variable names `point`, so the tick pays one
 /// load of a `OnceLock` without it.
 pub(super) fn crash_fixture(point: &str, armed: impl FnOnce() -> bool) {
@@ -2914,14 +2915,22 @@ pub(super) fn crash_fixture(point: &str, armed: impl FnOnce() -> bool) {
         }
     }
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    static FIXTURE: std::sync::OnceLock<Option<(String, AtomicU32)>> = std::sync::OnceLock::new();
+    type Fixture = (String, AtomicU32, Option<std::path::PathBuf>);
+    static FIXTURE: std::sync::OnceLock<Option<Fixture>> = std::sync::OnceLock::new();
     let fixture = FIXTURE.get_or_init(|| {
         let value = std::env::var("HORIZON_CRASH_FIXTURE").ok()?;
         let (name, times) = value.split_once('*').unwrap_or((&value, "1"));
-        Some((name.to_owned(), AtomicU32::new(times.parse().unwrap_or(1))))
+        // Armed only once this file exists: a test changes what it checks first.
+        let after = std::env::var_os("HORIZON_CRASH_FIXTURE_AFTER").map(Into::into);
+        Some((
+            name.to_owned(),
+            AtomicU32::new(times.parse().unwrap_or(1)),
+            after,
+        ))
     });
-    if let Some((name, left)) = fixture
+    if let Some((name, left, after)) = fixture
         && name == point
+        && after.as_ref().is_none_or(|file| file.exists())
         && armed()
         && left
             .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
