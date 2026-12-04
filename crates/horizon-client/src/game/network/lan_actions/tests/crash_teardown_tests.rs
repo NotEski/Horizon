@@ -1,13 +1,18 @@
 //! Crash teardown through the server's real stop (`run_server_lifecycle`), with the panic in the
-//! tick or in a player's turn, as a crash has it. Every player is saved with the world, from the
-//! same moment: what a player moved between their inventory and the world
+//! tick or in a player's turn, as a crash has it. Every player is saved before the world, from the
+//! same moment, and no player after it: what a player moved between their inventory and the world
 //! is in exactly one save. Each test checks that its clicks took effect, then counts the diamonds
 //! on disk after the stop: in guest 12's file, in the chest and in the chunk's item entities.
 use super::*;
+use crate::game::dedicated::TEST_CRASH_FIXTURE;
 use crate::game::execution_role::ExecutionRole;
 use crate::game::native_guest_turn_tests::with_guests;
 use horizon_core::nbt::Tag;
-use std::sync::Arc;
+use mod_api::{Hooks, ModEntry, ServerHost};
+use mod_platform::testing::with_mods;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const CHEST: (i32, i32, i32) = (4, 64, 5);
 const GUEST: u32 = 12;
@@ -178,6 +183,62 @@ fn a_crash_keeps_what_a_full_inventory_throws_off_the_cursor() {
     });
 }
 
+/// The stop panics too, in guest 12's turn as it closes their chest: the players are still
+/// saved before the world, so the stack thrown off the cursor is in the world's save.
+#[test]
+#[ignore = "daily"]
+fn a_second_panic_in_the_stop_still_saves_the_players_before_the_world() {
+    with_guests(|game| {
+        world(game);
+        full_inventory_with_a_stack_on_the_cursor(game);
+        TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("guest", 2))));
+        let error = crash(game, |game| {
+            game.as_guest(GUEST, |_| ());
+        });
+        let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
+        assert_eq!(left, Some(("guest", 0)), "the stop panicked too");
+        assert_eq!(error, "the server thread panicked: crash fixture at guest");
+        assert_eq!(on_disk(game), (0, 0, 64));
+    });
+}
+
+/// The stop panics in a player's turn as it closes their chest, and the stop's fallback again: the
+/// other players still leave and are saved before the world, here guest 13 with a full inventory
+/// and a stack on the cursor.
+#[test]
+#[ignore = "daily"]
+fn a_panic_for_one_leaving_player_still_saves_the_others_before_the_world() {
+    with_guests(|game| {
+        world(game);
+        fill_chest(game);
+        for slot in 0..36 {
+            let dirt = format!("item replace entity guest13 container.{slot} with dirt 64");
+            assert!(game.run_command(&dirt));
+        }
+        game.save_game().unwrap();
+        assert!(game.lan_open_container(GUEST, CHEST));
+        assert!(game.lan_open_container(13, CHEST));
+        click_as(game, 13, 0, 0);
+        let carried = &game.lan.as_ref().unwrap().hub.guest(13).unwrap().carried;
+        assert_eq!(carried.as_ref().map(|stack| stack.count), Some(64));
+        TEST_CRASH_FIXTURE.with(|fixture| fixture.set(Some(("guest", 3))));
+        crash(game, |game| {
+            game.as_guest(GUEST, |_| ());
+        });
+        let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
+        assert_eq!(
+            left,
+            Some(("guest", 0)),
+            "the stop and its fallback panicked too"
+        );
+        assert_eq!(
+            on_disk(game).2,
+            64,
+            "guest 13's stack is in the world's save"
+        );
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_deposited() {
@@ -209,3 +270,54 @@ fn a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_withdrew() {
     });
 }
 
+/// Deletes guest 12's file in `world_saved`, once `file` names it: any later player save writes
+/// it again.
+struct DeleteOnWorldSaved {
+    file: Arc<Mutex<Option<PathBuf>>>,
+    existed: Arc<AtomicBool>,
+}
+
+#[mod_api::__subscriptions]
+impl Hooks for DeleteOnWorldSaved {
+    fn world_saved(&self, _: &mut dyn ServerHost, _: &mut mod_api::WorldSavedEvent) {
+        if let Some(file) = self.file.lock().unwrap().as_ref() {
+            self.existed.store(file.exists(), Ordering::Relaxed);
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+/// A stop saves the players before the world and none after it: `world_saved` runs after the
+/// last player save, on a dedicated and an integrated server.
+#[test]
+#[ignore = "daily"]
+fn a_stop_saves_no_player_after_the_world() {
+    for dedicated in [true, false] {
+        let file = Arc::new(Mutex::new(None));
+        let existed = Arc::new(AtomicBool::new(false));
+        let probe = DeleteOnWorldSaved {
+            file: file.clone(),
+            existed: existed.clone(),
+        };
+        with_mods(vec![ModEntry::new("probe", Box::new(probe))].into(), || {
+            with_guests(|game| {
+                world(game);
+                if !dedicated {
+                    game.options.execution_role = ExecutionRole::IntegratedServer;
+                }
+                let path = horizon_client::lan::playerdata::path(&game.world_root, 12);
+                *file.lock().unwrap() = Some(path.clone());
+                let result = game.run_server_lifecycle(dedicated, |_, began| {
+                    *began = true;
+                    Ok(())
+                });
+                result.unwrap();
+                assert!(
+                    existed.load(Ordering::Relaxed),
+                    "{dedicated}: saved before the world"
+                );
+                assert!(!path.exists(), "{dedicated}: saved again after the world");
+            });
+        });
+    }
+}

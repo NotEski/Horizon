@@ -1415,8 +1415,12 @@ impl Game<'_> {
     }
 
     /// `PlayerList.removeAll`: every guest leaves in turn, the vehicle it
-    /// alone rides with it (`PlayerList.remove`), and is saved.
+    /// alone rides with it (`PlayerList.remove`), and is saved. A panic for one guest does not
+    /// stop the others: it goes on once every guest is through, and the guest it hit is back
+    /// in the hub.
     pub(super) fn save_leaving_guests(&mut self) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut panic = None;
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -1432,34 +1436,40 @@ impl Game<'_> {
             .map(|g| (g.conn, super::Dim::from_id(&g.dimension)))
             .collect();
         for (conn, dim) in open {
-            if self.enter_level(dim).is_ok() {
-                self.guest_close_all(conn);
-            }
+            let closed = catch_unwind(AssertUnwindSafe(|| {
+                if self.enter_level(dim).is_ok() {
+                    self.guest_close_all(conn);
+                }
+            }));
+            panic = panic.or(closed.err());
         }
         if let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
         }
-        let Some(host) = self.lan.as_ref() else {
-            return;
-        };
-        let count = host.hub.guests.len();
+        let count = self.lan.as_ref().map_or(0, |host| host.hub.guests.len());
         for i in 0..count {
             let Some(host) = self.lan.as_mut() else {
-                return;
+                break;
             };
             if !host.hub.guests[i].participates_in_player_simulation() {
                 continue;
             }
             let _logout = host.hub.hold_player_logout(host.hub.guests[i].uuid);
             let mut g = host.hub.guests.take_for_save(i);
-            // PlayerList.remove: their ender pearls go into their file and leave the world.
-            self.take_ender_pearls(&mut g);
-            self.take_parent_vehicle(&mut g);
-            self.save_guest(&mut g);
+            let saved = catch_unwind(AssertUnwindSafe(|| {
+                // PlayerList.remove: their ender pearls go into their file and leave the world.
+                self.take_ender_pearls(&mut g);
+                self.take_parent_vehicle(&mut g);
+                self.save_guest(&mut g);
+            }));
+            panic = panic.or(saved.err());
             let Some(host) = self.lan.as_mut() else {
-                return;
+                break;
             };
             host.hub.guests.insert(i, g);
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
         }
     }
     /// Save a guest when they leave or the world closes (after

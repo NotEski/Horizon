@@ -84,7 +84,9 @@ impl Game<'_> {
                 self.keep_players_after_shutdown_panic();
                 // A config/player callback may unwind before the stop path
                 // reaches its final save. Complete that same tail, not just
-                // the writes already queued, while retaining the first error.
+                // the writes already queued, while retaining the first error:
+                // the players first, then the world, as in the stop itself.
+                self.save_players_after_shutdown_panic(&mut failure);
                 if let Err(error) = self.finish_server_save(crashed) {
                     remember_shutdown(&mut failure, error.to_string());
                 }
@@ -98,6 +100,24 @@ impl Game<'_> {
         match failure {
             Some(message) => Err(message.into()),
             None => Ok(()),
+        }
+    }
+
+    /// `PlayerList.removeAll` again after the stop unwound, perhaps before it: the players hear
+    /// they leave, earn the leave stat and are saved before the world (each once: a repeat is
+    /// skipped). Each step runs even if one before it panics, and a panic marks the players it
+    /// interrupted, as a crash does.
+    fn save_players_after_shutdown_panic(&mut self, failure: &mut Option<String>) {
+        let steps: [fn(&mut Self); 3] = [
+            Self::native_players_leaving,
+            Self::award_leave_game_to_all,
+            Self::save_leaving_guests,
+        ];
+        for step in steps {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| step(self))) {
+                remember_shutdown(failure, shutdown_panic(payload.as_ref()));
+                self.keep_players_after_shutdown_panic();
+            }
         }
     }
 
@@ -163,8 +183,7 @@ impl Game<'_> {
     /// level, so tag reads work, and a save in that gap would write the placeholder.
     pub(super) fn finish_server_save(&mut self, crashed: bool) -> Result<()> {
         // IntegratedServer.teardownPublishedState must happen even if an
-        // earlier callback panicked; otherwise lan_close only unpublishes a
-        // still-serving server instead of disconnecting and dropping its hub.
+        // earlier callback panicked.
         self.stop_serving();
         let mut result = match catch_unwind(AssertUnwindSafe(|| {
             if crashed {
@@ -175,7 +194,6 @@ impl Game<'_> {
         })) {
             Ok(result) => result,
             Err(payload) => {
-                // A save listener can panic inside a turn: lan_close saves the leaving players.
                 self.keep_players_after_shutdown_panic();
                 Err(shutdown_panic(payload.as_ref()).into())
             }
@@ -189,20 +207,19 @@ impl Game<'_> {
         })) {
             Ok(result) => result,
             Err(payload) => {
-                // A save listener can panic inside a turn: lan_close saves the leaving players.
                 self.keep_players_after_shutdown_panic();
                 Err(shutdown_panic(payload.as_ref()).into())
             }
         };
         result = result.and(saved);
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.lan_close(false))) {
+        // The players were saved before the world, and no player's file is written after it:
+        // the sharing ends and the guests are sent away without another save.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.friends_lan_closed())) {
             let message = shutdown_panic(payload.as_ref());
             if result.is_ok() {
                 result = Err(message.into());
             }
         }
-        // A player callback/save in lan_close can also unwind before taking
-        // the host. Reuse its transport teardown independently of callbacks.
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.lan_disconnect(false)))
             && result.is_ok()
         {

@@ -2850,10 +2850,11 @@ impl Game<'_> {
         log("INFO", "Stopping server");
         self.native_players_leaving();
         log("INFO", "Saving players");
-        // PlayerList.removeAll: each player's file, with the vehicle it
-        // alone rides, then its records. A crash's too: the world is saved
-        // next, so what a player takes along is in exactly one of the two. A
-        // player the crash interrupted is unplaced and keeps their last file.
+        // PlayerList.removeAll: each player leaves (the leave stat) and is saved, their file
+        // with the vehicle they alone ride, then their records. A crash's too: the world is
+        // saved next, and no player after it, so what a player takes along is in exactly one
+        // of the two. A player the crash interrupted is unplaced and keeps their last file.
+        self.award_leave_game_to_all();
         self.save_leaving_guests();
         if let Some(h) = self.lan.as_mut() {
             let conns: Vec<u32> = h.hub.guests.iter().map(|g| g.conn).collect();
@@ -2882,6 +2883,20 @@ impl Game<'_> {
 /// `armed` is asked only when the variable names `point`, so the tick pays one
 /// load of a `OnceLock` without it.
 pub(super) fn crash_fixture(point: &str, armed: impl FnOnce() -> bool) {
+    #[cfg(test)]
+    if TEST_CRASH_FIXTURE.with(|fixture| {
+        fixture
+            .get()
+            .is_some_and(|(name, n)| name == point && n > 0)
+    }) {
+        if armed() {
+            TEST_CRASH_FIXTURE.with(|fixture| {
+                fixture.set(fixture.get().map(|(name, n)| (name, n - 1)));
+            });
+            panic!("crash fixture at {point}");
+        }
+        return;
+    }
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static FIXTURE: std::sync::OnceLock<Option<(String, AtomicU32)>> = std::sync::OnceLock::new();
     let fixture = FIXTURE.get_or_init(|| {
@@ -2892,10 +2907,19 @@ pub(super) fn crash_fixture(point: &str, armed: impl FnOnce() -> bool) {
     if let Some((name, left)) = fixture
         && name == point
         && armed()
-        && left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+        && left
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
     {
         panic!("crash fixture at {point}");
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `crash_fixture` for a test, on its own thread: the point and how many times it panics.
+    pub(in crate::game) static TEST_CRASH_FIXTURE: std::cell::Cell<Option<(&'static str, u32)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The text of a panic payload (`panic!("..")` is a `&str`, a formatted one a `String`).
@@ -2949,11 +2973,16 @@ impl Game<'_> {
             return self.stop_integrated(true);
         }
         self.native_lifecycle.begin_close();
+        // The players leave and are saved before the world, as in `stop_dedicated`.
+        self.native_players_leaving();
+        self.award_leave_game_to_all();
+        self.save_leaving_guests();
         log("INFO", "Saving worlds");
         self.save_game()?;
         self.log_saved_levels();
         self.native_lifecycle_world_closed();
-        self.lan_close(false);
+        self.friends_lan_closed();
+        self.lan_disconnect(false);
         Err(format!("the server thread panicked: {message}").into())
     }
 }
