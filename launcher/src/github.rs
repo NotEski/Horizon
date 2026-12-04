@@ -256,7 +256,7 @@ fn releases(url: &str) -> Option<Answer> {
     Some(crate::mirror_catalog::with_builds(
         url,
         answer,
-        crate::mirror_catalog::current().as_deref(),
+        crate::mirror_catalog::binding().bound().as_deref(),
     ))
 }
 
@@ -292,12 +292,13 @@ pub(crate) fn index_body(body: impl std::io::Read, url: &str) -> Answer {
     }
 }
 
-/// Whether the download mirror may answer: None while GitHub couldn't be asked.
+/// Whether the download mirror may answer: None while GitHub couldn't be asked
+/// ([`crate::release_mirror::Gate::Unknown`]: what was kept stays, nothing new is fetched).
 fn hidden() -> Option<bool> {
     if crate::release_mirror::base().is_none() {
         return Some(false);
     }
-    crate::release_mirror::gate_known()
+    crate::release_mirror::gate().known()
 }
 
 /// The mirror's URL for an API URL it serves (Horizon's own repository), or None.
