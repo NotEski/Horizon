@@ -1911,6 +1911,9 @@ pub struct ArmorStand {
     /// `Entity.fallDistance`, also used by `LivingEntity.checkFallDamage`'s landing callback.
     /// Each downward movement is narrowed to float before adding to this double.
     pub enchantment_fall_distance: f64,
+    /// `Entity.stuckSpeedMultiplier`: set by a cobweb or powder snow the stand is in
+    /// ([`ArmorStand::stick_in_blocks`]), it scales the next move once and stops it.
+    pub stuck: Vec3,
     /// Last equipment seen by `collectEquipmentChanges`; not saved to NBT.
     pub enchantment_equipment: horizon_items::equipment::Equipment,
     /// The live attribute map (`AttributeMap`), built when an item with
@@ -2191,6 +2194,7 @@ impl ArmorStand {
             disabled_slots: 0,
             enchantment_block: None,
             enchantment_fall_distance: 0.0,
+            stuck: Vec3::ZERO,
             enchantment_equipment: Default::default(),
             live: Default::default(),
             first_tick: true,
@@ -2561,7 +2565,14 @@ impl ArmorStand {
             horizon_world::entity_move::MoverType::SelfMovement,
             wanted,
         );
-        let wanted = gate.delta();
+        let mut wanted = gate.delta();
+        // Entity.move: a block the stand is stuck in (cobweb, powder snow) scales this move
+        // once and stops it.
+        if self.stuck.length_squared() > 1.0e-7 {
+            wanted = wanted.multiply(self.stuck);
+            self.stuck = Vec3::ZERO;
+            velocity = Vec3::ZERO;
+        }
         // Entity.collide: the world border's walls and the entities that
         // `canBeCollidedWith` the stand stop it too.
         let moved = crate::move_gate::scene_resolve_in_border_with(
@@ -2719,6 +2730,35 @@ impl ArmorStand {
                     scene, context, position, area, 1_000_000,
                 )
             });
+    }
+    /// `WebBlock` and `PowderSnowBlock.entityInside` -> `makeStuckInBlock` for the stand, a
+    /// living entity: a cobweb its box (deflated by `1.0E-5`) is in, or powder snow while the
+    /// block at its feet is powder snow, sets the next move's [`ArmorStand::stuck`] and forgets
+    /// the fall. A marker or `NoGravity` stand is not affected by blocks.
+    pub fn stick_in_blocks(&mut self, world: &World, facts: &BlockFacts) {
+        if self.marker || self.no_gravity {
+            return;
+        }
+        let feet = BlockPos::containing(self.position);
+        let feet_in_snow =
+            &*facts.get(world.block(feet.x, feet.y, feet.z)).name == "minecraft:powder_snow";
+        let b = self.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+        let (lo, hi) = (b.min_position(), b.max_position());
+        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
+            for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
+                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+                    let stuck = match &*facts.get(world.block(x, y, z)).name {
+                        "minecraft:cobweb" => Vec3::new(0.25, f64::from(0.05_f32), 0.25),
+                        "minecraft:powder_snow" if feet_in_snow => {
+                            Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
+                        }
+                        _ => continue,
+                    };
+                    self.stuck = stuck;
+                    self.enchantment_fall_distance = 0.0;
+                }
+            }
+        }
     }
     /// `HoneyBlock.entityInside`: side-slide movement after the stand's travel.
     /// `ArmorStand.hasPhysics` / `Entity.isAffectedByBlocks` exclude markers

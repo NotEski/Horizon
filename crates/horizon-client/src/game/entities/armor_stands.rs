@@ -1282,6 +1282,7 @@ impl Game<'_> {
                 self.post_landing_event(position, bounds, true);
             }
             self.armor_stands[i].apply_honey_slide(&self.world, self.res.facts());
+            self.armor_stands[i].stick_in_blocks(&self.world, self.res.facts());
             let a = &self.armor_stands[i];
             if !a.marker && !a.no_gravity {
                 self.entity_powder_snow_particles(
