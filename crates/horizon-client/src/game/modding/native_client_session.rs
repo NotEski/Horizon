@@ -82,8 +82,8 @@ impl Game<'_> {
         let subtitle = title.as_ref().and(t.subtitle.clone());
         let action_bar = t.overlay.clone().filter(|_| t.overlay_time > 0);
         Some(mod_api::ClientTitles::new(
-            title.as_ref().map(&text),
-            subtitle.as_ref().map(&text),
+            title.as_ref().map(text),
+            subtitle.as_ref().map(text),
             action_bar.as_ref().map(text),
         ))
     }
