@@ -3361,6 +3361,90 @@ mod stand_water_fall_tests {
 }
 
 #[cfg(test)]
+mod stand_stuck_tests {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+
+    /// A game with a stone floor at y 189, commands on, and a stand summoned at `y` over
+    /// (4.5, 4.5) after `setup`.
+    fn stand_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+        setup: &str,
+        y: f64,
+    ) -> crate::game::Game<'a> {
+        let mut game = crate::game::game_tests::tests::server_game(resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap());
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 189 0 15 189 15 stone"));
+        assert!(game.run_command(setup));
+        assert!(game.run_command(&format!(
+            "summon armor_stand 4.5 {y} 4.5 {{UUID:[I;42325,0,0,1],Motion:[0.0d,0.0d,0.0d]}}"
+        )));
+        game
+    }
+
+    /// `PowderSnowBlock.entityInside` -> `makeStuckInBlock` for a living entity whose feet are
+    /// in powder snow: the fall is forgotten, and the next move goes 1.5 times the speed and
+    /// stops it (vanilla 26.3: a stand in powder snow sinks 0.1176 a tick, fall 0).
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_in_powder_snow_is_stuck_and_forgets_its_fall() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 190 4 powder_snow", 192.0);
+        let mut inside = false;
+        for t in 1..=40 {
+            let (y, speed) = {
+                let a = &game.armor_stands[0];
+                (a.position.y, a.velocity.y)
+            };
+            game.tick_armor_stands().unwrap();
+            let a = &game.armor_stands[0];
+            if inside {
+                assert!(
+                    (a.position.y - (y + speed * 1.5)).abs() < 1.0e-9,
+                    "tick {t}: stuck, it moves 1.5 times {speed}: from {y} to {}",
+                    a.position.y
+                );
+                assert_eq!(a.velocity.y, -0.08 * f64::from(0.98f32), "tick {t}");
+                return;
+            }
+            if a.position.y < 191.0 {
+                assert_eq!(a.enchantment_fall_distance, 0.0, "tick {t}: in the snow");
+                inside = true;
+            }
+        }
+        panic!("the stand never reached the snow");
+    }
+
+    /// `WebBlock.entityInside` -> `makeStuckInBlock`: a stand in a cobweb moves 0.25 of its
+    /// speed across and 0.05 of it down, and stops.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_in_a_cobweb_is_stuck() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 191 4 cobweb", 191.5);
+        game.tick_armor_stands().unwrap();
+        let (y, speed) = {
+            let a = &game.armor_stands[0];
+            (a.position.y, a.velocity.y)
+        };
+        assert!(speed < 0.0, "gravity pulls it");
+        game.tick_armor_stands().unwrap();
+        let a = &game.armor_stands[0];
+        assert!(
+            (a.position.y - (y + speed * f64::from(0.05f32))).abs() < 1.0e-9,
+            "stuck in the web: from {y} by {speed} to {}",
+            a.position.y
+        );
+    }
+}
+
+#[cfg(test)]
 mod stand_lodestone_inventory_tick_tests {
     use horizon_client::motion::PlayerMotion;
     use horizon_core::{geometry::Vec3, position::BlockPos};

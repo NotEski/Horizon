@@ -1,0 +1,2 @@
+horizon-client game::armor_stands::stand_stuck_tests::a_stand_in_a_cobweb_is_stuck lib daily resources
+horizon-client game::armor_stands::stand_stuck_tests::a_stand_in_powder_snow_is_stuck_and_forgets_its_fall lib daily resources
