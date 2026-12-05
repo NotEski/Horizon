@@ -3199,6 +3199,51 @@ mod pumpkin_equippable_use_tests {
 }
 
 #[cfg(test)]
+mod stand_water_fall_tests {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+
+    /// `Entity.checkFallDamage`: an entity not yet in water looks again after its move
+    /// (`updateInWaterStateAndDoWaterCurrentPushing`), so the tick a falling stand enters
+    /// water its fall is reset, not added to (vanilla 26.3: a stand dropped 10 blocks into a
+    /// water source reads `fall_distance` 0.0 on the tick it enters it).
+    #[test]
+    #[ignore = "daily"]
+    fn a_falling_stand_entering_water_has_its_fall_reset_that_tick() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap());
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 189 0 15 189 15 stone"));
+        assert!(game.run_command("setblock 4 190 4 water"));
+        assert!(game.run_command(
+            "summon armor_stand 4.5 200.0 4.5 {UUID:[I;42322,0,0,1],Motion:[0.0d,0.0d,0.0d]}"
+        ));
+        let mut entered = None;
+        for t in 1..=40 {
+            game.tick_armor_stands().unwrap();
+            let a = &game.armor_stands[0];
+            // A source's surface is 8/9 up its block: below that the stand is in it.
+            if a.position.y < 190.88 {
+                entered = Some((t, a.position.y, a.enchantment_fall_distance));
+                break;
+            }
+            assert!(a.enchantment_fall_distance >= 0.0);
+        }
+        let (t, y, fall) = entered.expect("the stand reaches the water");
+        assert_eq!(
+            fall, 0.0,
+            "tick {t}: in the water at y {y}, the fall is reset"
+        );
+    }
+}
+
+#[cfg(test)]
 mod stand_lodestone_inventory_tick_tests {
     use horizon_client::motion::PlayerMotion;
     use horizon_core::{geometry::Vec3, position::BlockPos};
