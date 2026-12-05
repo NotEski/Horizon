@@ -3422,6 +3422,26 @@ mod stand_stuck_tests {
         panic!("the stand never reached the snow");
     }
 
+    /// `Entity.applyEffectsFromBlocks` sweeps the whole move: a stand falling 4 blocks in one
+    /// tick straight through a single cobweb is stuck by it and forgets its fall, though its
+    /// box at the end of the move is below the web.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_falling_fast_through_a_cobweb_is_stuck_by_it() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 195 4 cobweb", 197.0);
+        game.armor_stands[0].velocity = Vec3::new(0.0, -4.0, 0.0);
+        game.tick_armor_stands().unwrap();
+        let a = &game.armor_stands[0];
+        assert!(
+            a.position.y + 1.975 < 195.0,
+            "the move passed the web: y {}",
+            a.position.y
+        );
+        assert_eq!(a.enchantment_fall_distance, 0.0, "the web forgot the fall");
+        assert!(a.stuck.length_squared() > 0.0, "the web left it stuck");
+    }
+
     /// `WebBlock.entityInside` -> `makeStuckInBlock`: a stand in a cobweb moves 0.25 of its
     /// speed across and 0.05 of it down, and stops.
     #[test]

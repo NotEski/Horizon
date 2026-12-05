@@ -4466,6 +4466,49 @@ mod entity_collision_tests {
 mod armor_stand_motion_tests {
     use super::*;
 
+    /// `Entity.move` scales any move of a stuck entity by its stuck multiplier and clears it,
+    /// a shulker lid's shove too: a stand stuck in a cobweb shoved 0.4 east moves 0.1, and
+    /// its next move is free.
+    #[test]
+    #[ignore = "daily"]
+    fn a_shulker_shove_of_a_stand_stuck_in_a_cobweb_is_scaled_and_clears_it() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts, collision) = (&v.assets, &v.facts, &v.collision);
+        let registry = assets.registry;
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (1, 1),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+        );
+        let web = registry.default_state("minecraft:cobweb").unwrap();
+        world.set(20, 10, 20, web).unwrap();
+        let mut stand = ArmorStand::new(1, Vec3::new(20.5, 10.0, 20.5), 0.0);
+        stand.stick_in_blocks(&world, facts);
+        assert!(stand.stuck.length_squared() > 0.0, "the web holds it");
+        let scene = SceneCollisions {
+            world: &world,
+            binding: collision,
+            subject: None,
+        };
+        stand.shove(
+            scene,
+            Vec3::new(0.4, 0.0, 0.0),
+            None,
+            &[],
+            false,
+            horizon_world::entity_move::MoverType::Shulker,
+            crate::test_resources::server_loop_context(),
+        );
+        assert!(
+            (stand.position.x - 20.6).abs() < 1.0e-9,
+            "0.25 of the shove: x {}",
+            stand.position.x
+        );
+        assert_eq!(stand.stuck, Vec3::ZERO, "the shove used the multiplier");
+    }
+
     #[test]
     #[ignore = "daily"]
     fn honey_slide_runs_after_stand_travel_and_preserves_no_physics_controls() {
