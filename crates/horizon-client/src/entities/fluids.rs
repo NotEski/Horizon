@@ -130,8 +130,9 @@ pub fn update_entity_fluids(
     (water_height, lava_height, eye_in_water)
 }
 /// [`update_entity_fluids`] for water alone (`updateInWaterStateAndDoWaterCurrentPushing`):
-/// the water height, and the water's current added to `velocity`. Lava is neither read nor
-/// pushed.
+/// the water height, and the water's current added to `velocity`. The shared scan still
+/// reads every fluid's state and height, but only water's current is asked for (and so only
+/// water reaches the `fluid_flow` hook) or pushes.
 pub fn update_entity_water(
     bounds: Aabb,
     position: Vec3,
