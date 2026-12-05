@@ -42,10 +42,24 @@ pub fn vertical_collision_velocity(
     below: bool,
     slime: bool,
 ) -> f64 {
-    if !(below && slime && -current_y > gravity) {
+    let block = if slime { 1.0 } else { 0.0 };
+    vertical_bounce_velocity(current_y, moved_y, gravity, below, block)
+}
+
+/// [`vertical_collision_velocity`] for any block: `block` is the restitution of the block
+/// landed on (`getBlockBounciness`: slime's 1.0, a bed's), which a non-living entity gets 0.8
+/// of. 0 (or a hit from below) zeroes Y.
+pub fn vertical_bounce_velocity(
+    current_y: f64,
+    moved_y: f64,
+    gravity: f64,
+    below: bool,
+    block: f32,
+) -> f64 {
+    if !(below && block > 0.0 && -current_y > gravity) {
         return 0.0;
     }
-    let restitution = f64::from(1.0_f32 * ITEM_SLIME_BOUNCE);
+    let restitution = f64::from(block * ITEM_SLIME_BOUNCE);
     let portion = moved_y / current_y;
     let drag = 1.0 + portion * (f64::from(0.98_f32) - 1.0);
     (portion * gravity - current_y) * drag * restitution
