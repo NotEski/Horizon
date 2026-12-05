@@ -3749,6 +3749,55 @@ mod slime_bounce_tests {
         assert!(stone <= 0.0, "stone does not: {stone}");
     }
 
+    /// `Entity.restituteMovementAfterCollisions`: a block in `minecraft:suppresses_bounce`
+    /// gives no bounce, slime too when a datapack puts it there.
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_on_slime_in_suppresses_bounce_does_not_bounce() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts, collision) = (&v.assets, &v.facts, &v.collision);
+        let registry = assets.registry;
+        let fluids = crate::motion::FluidResources::new(assets, facts).unwrap();
+        let file = horizon_world::registry::BlockTableFile::open(
+            &v.root.join("movement-properties.nbt"),
+            registry,
+        )
+        .unwrap();
+        let properties = horizon_world::movement_properties::MovementProperties::from_table(
+            file.table("movement").unwrap(),
+        )
+        .unwrap();
+        let blocks = properties
+            .bind(&horizon_world::movement_properties::MovementTags {
+                suppresses_bounce: ["minecraft:slime_block".to_owned()].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (1, 1),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+        );
+        let slime = registry.default_state("minecraft:slime_block").unwrap();
+        world.set(20, 10, 20, slime).unwrap();
+        let mut item = falling_item(20.5, 11.0, 20.5, 0.0, -0.5, 0.0);
+        item.tick(
+            &world,
+            registry,
+            facts,
+            collision,
+            false,
+            &fluids,
+            &[],
+            None,
+            Some(&blocks),
+        );
+        assert!(item.on_ground, "it landed");
+        assert!(item.velocity.y <= 0.0, "no bounce: {}", item.velocity.y);
+    }
+
     #[test]
     fn landing_on_slime_bounces_a_dropped_item_like_vanilla() {
         // Measured on a vanilla 26.3 server: an item falling at -0.6097 that
