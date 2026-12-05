@@ -2412,14 +2412,17 @@ impl ArmorStand {
     /// (`LivingEntity.getDimensions`: `getDefaultDimensions(pose).scale(getScale())`); a
     /// marker's are empty (`ArmorStand.MARKER_DIMENSIONS`), its box a point.
     pub fn bounds(&self) -> Aabb {
+        self.bounds_at(self.position)
+    }
+    /// [`ArmorStand::bounds`] with the stand at `p` (`makeBoundingBox(p)`).
+    pub fn bounds_at(&self, p: Vec3) -> Aabb {
         if self.marker {
-            return Aabb::new(self.position, self.position);
+            return Aabb::new(p, p);
         }
         let s = if self.small { 0.5 } else { 1.0 } * f64::from(self.scale);
         // EntityDimensions.makeBoundingBox adds the float height, widened
         // (halving it for the small stand is exact).
         let (w, h) = (0.25 * s, f64::from(1.975_f32) * s);
-        let p = self.position;
         Aabb::new(
             Vec3::new(p.x - w, p.y, p.z - w),
             Vec3::new(p.x + w, p.y + h, p.z + w),
@@ -2565,12 +2568,14 @@ impl ArmorStand {
             horizon_world::entity_move::MoverType::SelfMovement,
             wanted,
         );
-        let mut wanted = gate.delta();
         // Entity.move: a block the stand is stuck in (cobweb, powder snow) scales this move
         // once and stops it.
-        if self.stuck.length_squared() > 1.0e-7 {
-            wanted = wanted.multiply(self.stuck);
-            self.stuck = Vec3::ZERO;
+        let stuck = self.stuck.length_squared() > 1.0e-7;
+        let wanted = self.unstick(
+            gate.delta(),
+            horizon_world::entity_move::MoverType::SelfMovement,
+        );
+        if stuck {
             velocity = Vec3::ZERO;
         }
         // Entity.collide: the world border's walls and the entities that
@@ -2664,7 +2669,7 @@ impl ArmorStand {
         // move gate (arismoko/horizon#2414); PR 1a records the movement unchanged.
         let mut gate =
             crate::move_gate::armed(context, self.id, "minecraft:armor_stand", mover, delta);
-        let delta = gate.delta();
+        let delta = self.unstick(gate.delta(), mover);
         let Ok(moved) = crate::move_gate::scene_resolve_in_border_with(
             &mut gate,
             SceneCollisions {
@@ -2732,9 +2737,11 @@ impl ArmorStand {
             });
     }
     /// `WebBlock` and `PowderSnowBlock.entityInside` -> `makeStuckInBlock` for the stand, a
-    /// living entity: a cobweb its box (deflated by `1.0E-5`) is in, or powder snow while the
-    /// block at its feet is powder snow, sets the next move's [`ArmorStand::stuck`] and forgets
-    /// the fall. A marker or `NoGravity` stand is not affected by blocks.
+    /// living entity, over `Entity.applyEffectsFromBlocks`' sweep of the tick's move (from
+    /// `previous` to `position`, on the shared inside walk): a cobweb the move passes, or
+    /// powder snow while the block at its feet is powder snow, sets the next move's
+    /// [`ArmorStand::stuck`] and forgets the fall. A marker or `NoGravity` stand is not
+    /// affected by blocks.
     pub fn stick_in_blocks(&mut self, world: &World, facts: &BlockFacts) {
         if self.marker || self.no_gravity {
             return;
@@ -2742,23 +2749,40 @@ impl ArmorStand {
         let feet = BlockPos::containing(self.position);
         let feet_in_snow =
             &*facts.get(world.block(feet.x, feet.y, feet.z)).name == "minecraft:powder_snow";
-        let b = self.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-        let (lo, hi) = (b.min_position(), b.max_position());
-        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-            for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
-                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
-                    let stuck = match &*facts.get(world.block(x, y, z)).name {
-                        "minecraft:cobweb" => Vec3::new(0.25, f64::from(0.05_f32), 0.25),
-                        "minecraft:powder_snow" if feet_in_snow => {
-                            Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
-                        }
-                        _ => continue,
-                    };
-                    self.stuck = stuck;
-                    self.enchantment_fall_distance = 0.0;
-                }
-            }
+        let movement = horizon_world::entity_move::MovementRecord {
+            from: self.previous,
+            to: self.position,
+            original: None,
+        };
+        let mut walk = StandInside {
+            stand: self,
+            world,
+            facts,
+            feet_in_snow,
+        };
+        let mut visited = crate::fast_hash::FxHashSet::default();
+        let mut effects = mod_api::InsideEffects::default();
+        let _ = crate::block_contact::sweep_movements(
+            &mut walk,
+            &[movement],
+            &mut visited,
+            &mut effects,
+        );
+    }
+    /// `Entity.move`: a stuck stand's move, whoever makes it, is scaled by the multiplier (not
+    /// a piston's) and clears it, and the stand's speed with it.
+    fn unstick(&mut self, delta: Vec3, mover: horizon_world::entity_move::MoverType) -> Vec3 {
+        if self.stuck.length_squared() <= 1.0e-7 {
+            return delta;
         }
+        let scaled = if mover == horizon_world::entity_move::MoverType::Piston {
+            delta
+        } else {
+            delta.multiply(self.stuck)
+        };
+        self.stuck = Vec3::ZERO;
+        self.velocity = Vec3::ZERO;
+        scaled
     }
     /// `HoneyBlock.entityInside`: side-slide movement after the stand's travel.
     /// `ArmorStand.hasPhysics` / `Entity.isAffectedByBlocks` exclude markers
@@ -5373,6 +5397,58 @@ impl crate::join_seq::Joined for ExperienceOrb {
     }
 }
 
+/// The stand's view of the shared inside walk (`Entity.checkInsideBlocks`): only the blocks
+/// that make it stuck act on it here.
+struct StandInside<'a> {
+    stand: &'a mut ArmorStand,
+    world: &'a World,
+    facts: &'a BlockFacts,
+    feet_in_snow: bool,
+}
+impl crate::block_contact::InsideWalk for StandInside<'_> {
+    type Error = std::convert::Infallible;
+    fn bounds_at(&self, at: Vec3) -> Aabb {
+        self.stand.bounds_at(at)
+    }
+    fn is_alive(&self) -> bool {
+        true
+    }
+    fn block(&self, at: BlockPos) -> horizon_world::registry::BlockStateId {
+        self.world.block(at.x, at.y, at.z)
+    }
+    fn is_air(&self, state: horizon_world::registry::BlockStateId) -> bool {
+        matches!(
+            &*self.facts.get(state).name,
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        )
+    }
+    fn inside_shape(
+        &mut self,
+        _state: horizon_world::registry::BlockStateId,
+        _at: BlockPos,
+    ) -> crate::block_contact::InsideShape {
+        crate::block_contact::InsideShape::Full
+    }
+    fn entity_inside(
+        &mut self,
+        _at: BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        _step: i32,
+        _precise: bool,
+        _effects: &mut mod_api::InsideEffects,
+    ) -> Result<(), Self::Error> {
+        let stuck = match &*self.facts.get(state).name {
+            "minecraft:cobweb" => Vec3::new(0.25, f64::from(0.05_f32), 0.25),
+            "minecraft:powder_snow" if self.feet_in_snow => {
+                Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
+            }
+            _ => return Ok(()),
+        };
+        self.stand.stuck = stuck;
+        self.stand.enchantment_fall_distance = 0.0;
+        Ok(())
+    }
+}
 impl crate::join_seq::Joined for ArmorStand {
     fn join_seq(&self) -> crate::join_seq::JoinSeq {
         self.join
