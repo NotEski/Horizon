@@ -956,6 +956,10 @@ impl Game<'_> {
             }
             _ => None,
         };
+        // An armor stand: the same, through its own move's multiplier step.
+        if let MoveWho::Entity(EntityHandle::ArmorStand(i)) = target {
+            self.armor_stands[i].unstick(limited, MoverType::Piston);
+        }
         // Primed TNT: a `PISTON` move uses up a pending stuck multiplier
         // without scaling the push, and powder snow reads its fall.
         let tnt = match target {

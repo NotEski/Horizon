@@ -2771,7 +2771,7 @@ impl ArmorStand {
     }
     /// `Entity.move`: a stuck stand's move, whoever makes it, is scaled by the multiplier (not
     /// a piston's) and clears it, and the stand's speed with it.
-    fn unstick(&mut self, delta: Vec3, mover: horizon_world::entity_move::MoverType) -> Vec3 {
+    pub fn unstick(&mut self, delta: Vec3, mover: horizon_world::entity_move::MoverType) -> Vec3 {
         if self.stuck.length_squared() <= 1.0e-7 {
             return delta;
         }
