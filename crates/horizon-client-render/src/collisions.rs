@@ -294,8 +294,12 @@ impl<'w> SceneCollisions<'w, '_> {
         )?)
     }
     fn context(&self, bounds: Aabb) -> CollisionContext<'w> {
-        let y = bounds.min_position().y;
-        let Some(subject) = self.subject else {
+        Self::subject_context(self.subject, bounds.min_position().y)
+    }
+    /// The context a move with `subject` at feet height `y` collides in: a position context
+    /// without a subject, otherwise the subject's entity context.
+    pub fn subject_context(subject: Option<PowderSnowSubject<'w>>, y: f64) -> CollisionContext<'w> {
+        let Some(subject) = subject else {
             return CollisionContext::position(y);
         };
         CollisionContext::for_entity(
