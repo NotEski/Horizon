@@ -129,6 +129,35 @@ pub fn update_entity_fluids(
     );
     (water_height, lava_height, eye_in_water)
 }
+/// [`update_entity_fluids`] for water alone (`updateInWaterStateAndDoWaterCurrentPushing`):
+/// the water height, and the water's current added to `velocity`. Lava is neither read nor
+/// pushed.
+pub fn update_entity_water(
+    bounds: Aabb,
+    position: Vec3,
+    eye_y: f64,
+    velocity: &mut Vec3,
+    world: &World,
+    fluids: &FluidResources,
+    context: &LoopContext,
+) -> f64 {
+    let mut interaction = EntityFluidInteraction::new([WATER]);
+    let mut scene = EntityFluidWorld {
+        bounds,
+        position,
+        eye_y,
+        velocity,
+        world,
+        fluids,
+        context,
+    };
+    if interaction.update(&mut scene, false, 4096).is_err() {
+        return 0.0;
+    }
+    let water_height = interaction.fluid_height(&scene, WATER);
+    let _ = interaction.apply_current(&mut scene, WATER, 0.014);
+    water_height
+}
 impl ItemEntity {
     /// `Entity.getEyeY` of an item (eye height 0.2125), where
     /// `updateFluidHeightAndDoFluidPushing` reads the fluid.

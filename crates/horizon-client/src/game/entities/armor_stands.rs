@@ -1215,7 +1215,26 @@ impl Game<'_> {
                 subject: None,
             };
             let mut tops: Vec<BlockPos> = Vec::new();
-            if let Some(step) = a.tick_move(
+            // Entity.checkFallDamage: a stand not yet in water looks again after its move
+            // (`updateInWaterStateAndDoWaterCurrentPushing`, water alone), so the move that
+            // takes it into water resets its fall and adds that water's current, as a mob's.
+            let fluids = &self.res.motion().fluids;
+            let mut entered = false;
+            let mut look = |a: &mut horizon_client::entities::ArmorStand| {
+                if !in_water && horizon_client::entity_rules::EntityRules::is_pushed_by_fluid(a) {
+                    let water = horizon_client::entities::update_entity_water(
+                        a.bounds(),
+                        a.position,
+                        a.fluid_eye_y(),
+                        &mut a.velocity,
+                        world,
+                        fluids,
+                        &self.loop_context,
+                    );
+                    entered = water > 0.0;
+                }
+            };
+            if let Some(step) = a.tick_move_looking(
                 &mut scene,
                 facts,
                 &self.res.motion().climbing,
@@ -1223,6 +1242,7 @@ impl Game<'_> {
                 Some(self.border.geometry()),
                 &nearby,
                 &self.loop_context,
+                &mut look,
             ) {
                 // LivingEntity.aiStep: `travel` first, then the blocks' push.
                 a.tick_settle(medium, step);
@@ -1236,13 +1256,7 @@ impl Game<'_> {
                 self.bubble_column_particles(pos);
             }
             let a = &mut self.armor_stands[i];
-            // Entity.checkFallDamage: a stand not yet in water looks again after its move
-            // (`updateInWaterStateAndDoWaterCurrentPushing`), so the move that takes it into
-            // water resets its fall instead of adding to it.
-            let in_water = in_water
-                || a.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context)
-                    .0
-                    > 0.0;
+            let in_water = in_water || entered;
             if in_water {
                 a.enchantment_fall_distance = 0.0;
             } else {
