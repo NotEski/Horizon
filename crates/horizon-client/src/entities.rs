@@ -2370,6 +2370,15 @@ impl ArmorStand {
             .as_ref()
             .is_some_and(|s| &*s.item == "minecraft:leather_boots")
     }
+    /// What powder snow asks of the stand (`PowderSnowBlock.getCollisionShape`): its fall,
+    /// which over 2.5 blocks lands it on the falling shape, and leather boots, which walk on it.
+    fn powder_snow_subject(&self) -> crate::collisions::PowderSnowSubject<'static> {
+        crate::collisions::PowderSnowSubject {
+            fall_distance: self.enchantment_fall_distance,
+            leather_boots: self.feet_are_leather_boots(),
+            ..Default::default()
+        }
+    }
     /// LivingEntity.travel (armor stands have no other movement): clamp tiny
     /// velocity components (`LivingEntity.aiStep`), move by the velocity (a
     /// landing stops the fall, `Block.updateEntityMovementAfterFallOn`, and a
@@ -2401,12 +2410,7 @@ impl ArmorStand {
         if self.marker {
             return None;
         }
-        scene.subject =
-            self.feet_are_leather_boots()
-                .then_some(crate::collisions::PowderSnowSubject {
-                    leather_boots: true,
-                    ..Default::default()
-                });
+        scene.subject = Some(self.powder_snow_subject());
         let v = self.velocity;
         let mut wanted = Vec3::new(
             if v.x.abs() < 0.003 { 0.0 } else { v.x },
@@ -2542,12 +2546,7 @@ impl ArmorStand {
         context: &horizon_world::native_load_context::LoopContext,
     ) {
         let mut scene = SceneCollisions {
-            subject: self.feet_are_leather_boots().then_some(
-                crate::collisions::PowderSnowSubject {
-                    leather_boots: true,
-                    ..Default::default()
-                },
-            ),
+            subject: Some(self.powder_snow_subject()),
             ..scene
         };
         // The lid's `Entity.move(mover, delta)` goes through the
