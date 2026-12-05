@@ -3679,7 +3679,61 @@ mod honey_slide_tests {
 
 #[cfg(test)]
 mod slime_bounce_tests {
+    use super::honey_slide_tests::falling_item;
     use super::*;
+
+    /// `Entity.restituteMovementAfterCollisions` reads the restitution of the block an item
+    /// lands on (`getBlockBounciness`), 0.8 of it for an item: a bed's bounces it as slime's
+    /// does (vanilla 26.3: an item dropped on a bed leaves it upward); stone's does not.
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_landing_on_a_bed_bounces() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts, collision) = (&v.assets, &v.facts, &v.collision);
+        let registry = assets.registry;
+        let fluids = crate::motion::FluidResources::new(assets, facts).unwrap();
+        let state = |name: &str, properties: &[(&str, &str)]| {
+            let mut state = registry
+                .state(registry.default_state(name).unwrap())
+                .unwrap()
+                .clone();
+            for (key, value) in properties {
+                state.properties.insert((*key).into(), (*value).into());
+            }
+            registry.id(&state).unwrap()
+        };
+        let drop = |block| {
+            let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+            world.chunks.insert(
+                (1, 1),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+            );
+            world.set(20, 10, 20, block).unwrap();
+            let mut item = falling_item(20.5, 11.0, 20.5, 0.0, -0.5, 0.0);
+            item.tick(
+                &world,
+                registry,
+                facts,
+                collision,
+                false,
+                &fluids,
+                &[],
+                None,
+                Some(&v.motion.blocks),
+            );
+            assert!(item.on_ground, "it landed");
+            item.velocity.y
+        };
+        let bed = drop(state(
+            "minecraft:red_bed",
+            &[("part", "foot"), ("facing", "east")],
+        ));
+        assert!(bed > 0.0, "the bed bounces it: {bed}");
+        let stone = drop(state("minecraft:stone", &[]));
+        assert!(stone <= 0.0, "stone does not: {stone}");
+    }
 
     #[test]
     fn landing_on_slime_bounces_a_dropped_item_like_vanilla() {
