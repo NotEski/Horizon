@@ -2372,10 +2372,14 @@ impl ArmorStand {
     }
     /// What powder snow asks of the stand (`PowderSnowBlock.getCollisionShape`): its fall,
     /// which over 2.5 blocks lands it on the falling shape, and leather boots, which walk on it.
+    /// Without boots the stand keeps the position context's class for content shapes declared
+    /// per entity class, as it collided before powder snow read its fall.
     fn powder_snow_subject(&self) -> crate::collisions::PowderSnowSubject<'static> {
+        let leather_boots = self.feet_are_leather_boots();
         crate::collisions::PowderSnowSubject {
             fall_distance: self.enchantment_fall_distance,
-            leather_boots: self.feet_are_leather_boots(),
+            leather_boots,
+            position_class: !leather_boots,
             ..Default::default()
         }
     }
@@ -2410,7 +2414,6 @@ impl ArmorStand {
         if self.marker {
             return None;
         }
-        scene.subject = Some(self.powder_snow_subject());
         let v = self.velocity;
         let mut wanted = Vec3::new(
             if v.x.abs() < 0.003 { 0.0 } else { v.x },
@@ -2453,6 +2456,8 @@ impl ArmorStand {
                 wanted.y = wanted.y.max(-limit);
             }
         }
+        // After the climb: powder snow reads the fall `handleOnClimbable` may have forgotten.
+        scene.subject = Some(self.powder_snow_subject());
         let mut velocity = wanted;
         let mut horizontal_collision = false;
         // The stand's Entity.move goes through the move gate (arismoko/horizon#2414); PR 1a
