@@ -4050,6 +4050,49 @@ mod entity_collision_tests {
         assert!(snow < free, "powder snow slows it: {snow} vs {free}");
     }
 
+    /// `PowderSnowBlock.getCollisionShape` for an item: one that has fallen over 2.5 blocks
+    /// lands on the 0.9 high falling shape, as a falling stand does (vanilla 26.3: an item
+    /// dropped 6 blocks stops at y 301.9 on powder snow at 301).
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_falling_far_lands_on_top_of_powder_snow() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, render, facts) = (&v.assets, &v.render, &v.facts);
+        let fluids = crate::motion::FluidResources::new(assets, facts).unwrap();
+        let collision = &v.collision;
+        let mut world = World::test_scene(assets, render, 3).unwrap();
+        let snow = assets
+            .registry
+            .default_state("minecraft:powder_snow")
+            .unwrap();
+        world.set(20, 10, 20, snow).unwrap();
+        let top = 10.0 + f64::from(0.9f32);
+        let drop = |fall_distance: f64| {
+            let mut item = falling_item(20.5, 11.2, 20.5, 0.0, -0.5, 0.0);
+            item.fall_distance = fall_distance;
+            item.tick(
+                &world,
+                assets.registry,
+                facts,
+                collision,
+                false,
+                &fluids,
+                &[],
+                None,
+                None,
+            );
+            item.position.y
+        };
+        let landed = drop(3.0);
+        assert!(
+            (landed - top).abs() < 1.0e-9,
+            "a fall over 2.5 blocks lands on the falling shape, y={landed}"
+        );
+        assert!(drop(1.0) < top, "a short fall goes into the snow");
+    }
+
     #[test]
     fn obstacle_grid_returns_only_the_boxes_near_an_item() {
         // A boat every 100 blocks along a line, 1000 of them.
@@ -4601,6 +4644,38 @@ mod armor_stand_motion_tests {
             "leather boots must walk on powder snow, y={}",
             booted.position.y
         );
+    }
+
+    /// `PowderSnowBlock.getCollisionShape`: a stand that has fallen over 2.5 blocks lands on
+    /// the 0.9 high falling shape (vanilla 26.3: a stand dropped 6 blocks stops at y 301.9 on
+    /// powder snow at 301); with a shorter fall it goes into the snow.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_falling_far_lands_on_top_of_powder_snow() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, render, collision, facts) = (&v.assets, &v.render, &v.collision, &v.facts);
+        let mut world = World::test_scene(assets, render, 3).unwrap();
+        let snow = assets
+            .registry
+            .default_state("minecraft:powder_snow")
+            .unwrap();
+        world.set(20, 10, 20, snow).unwrap();
+        let top = 10.0 + f64::from(0.9f32);
+        let drop = |fall_distance: f64| {
+            let mut stand = ArmorStand::new(1, Vec3::new(20.5, 11.2, 20.5), 0.0);
+            stand.velocity = Vec3::new(0.0, -0.5, 0.0);
+            stand.enchantment_fall_distance = fall_distance;
+            tick_stand(&mut stand, &world, facts, collision);
+            stand.position.y
+        };
+        let landed = drop(3.0);
+        assert!(
+            (landed - top).abs() < 1.0e-9,
+            "a fall over 2.5 blocks lands on the falling shape, y={landed}"
+        );
+        assert!(drop(1.0) < top, "a short fall goes into the snow");
     }
 }
 
