@@ -1236,6 +1236,13 @@ impl Game<'_> {
                 self.bubble_column_particles(pos);
             }
             let a = &mut self.armor_stands[i];
+            // Entity.checkFallDamage: a stand not yet in water looks again after its move
+            // (`updateInWaterStateAndDoWaterCurrentPushing`), so the move that takes it into
+            // water resets its fall instead of adding to it.
+            let in_water = in_water
+                || a.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context)
+                    .0
+                    > 0.0;
             if in_water {
                 a.enchantment_fall_distance = 0.0;
             } else {
