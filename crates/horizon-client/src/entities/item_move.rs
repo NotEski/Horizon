@@ -181,11 +181,17 @@ impl ItemEntity {
                 // Entity.getBlockBounciness: the restitution of the block landed on (slime's,
                 // a bed's), none where the block suppresses bounces.
                 let restitution = match contact.filter(|_| self.on_ground) {
-                    Some(pos) if slime_at(world, facts, pos) => 1.0,
-                    Some(pos) => blocks
-                        .and_then(|blocks| blocks.get(world.block(pos.x, pos.y, pos.z)).ok())
-                        .filter(|block| !block.suppresses_bounce)
-                        .map_or(0.0, |block| block.coefficients.bounce_restitution),
+                    Some(pos) => {
+                        let block = blocks
+                            .and_then(|blocks| blocks.get(world.block(pos.x, pos.y, pos.z)).ok());
+                        if block.is_some_and(|block| block.suppresses_bounce) {
+                            0.0
+                        } else if slime_at(world, facts, pos) {
+                            1.0
+                        } else {
+                            block.map_or(0.0, |block| block.coefficients.bounce_restitution)
+                        }
+                    }
                     None => 0.0,
                 };
                 self.velocity.y = vertical_bounce_velocity(
