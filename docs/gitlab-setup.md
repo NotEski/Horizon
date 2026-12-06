@@ -192,7 +192,8 @@ for each machine:
 
 3. **Install** on the machine, from a checkout of the repository there (`git clone --depth 1
    https://gitlab.com/horizon-rust/horizon.git ~/horizon-ci-setup` if it has none), with the command for that machine
-   below.
+   below. Until the migration merge request is merged, the scripts are only on its branch: add
+   `--branch t3/migrate-ci-to-gitlab-runners` to the clone (and use that branch's copy for `create` in step 1).
 4. **Delete the token files**, on the machine and on your computer (`rm -rf ~/runner-tokens`): the runner keeps its
    own copy. Check **Settings > CI/CD > Runners**: each runner shows a green dot.
 
