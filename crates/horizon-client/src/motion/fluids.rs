@@ -267,35 +267,16 @@ pub fn bubble_column_at(
 ) -> Option<BubbleColumn> {
     column_at(world, &|state| column_drags(registry, state), facts, collision, pos)
 }
-/// [`bubble_column_push`] over the blocks a move sweeps (`Entity.applyEffectsFromBlocks`'
-/// walk from `from` to `to`, `bounds` being the box at `to`), each column's drag read from
-/// `fluids`, for an entity whose tick has no block registry at hand (an experience orb). A
-/// column inside the box around a diagonal move but off its path is not reached.
-#[allow(clippy::too_many_arguments)]
-pub fn bubble_column_push_swept(
+/// [`bubble_column_at`] with the column's drag read from `fluids`, for an entity whose tick
+/// has no block registry at hand (an experience orb).
+pub fn bubble_column_at_fluids(
     world: &World,
     fluids: &FluidResources,
     facts: &crate::blocks::BlockFacts,
     collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
-    from: Vec3,
-    to: Vec3,
-    bounds: Aabb,
-    velocity: &mut Vec3,
-) -> bool {
-    let drag = |state| fluids.bubble_drag(state);
-    let deflated = bounds.deflate(Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
-    let mut swept = Vec::new();
-    let _ = horizon_core::geometry::sweep_intersected_blocks(from, to, deflated, 1_000_000, |p, _| {
-        swept.push(p);
-        true
-    });
-    let mut reset_fall = false;
-    for pos in swept {
-        if let Some(column) = column_at(world, &drag, facts, collision, pos) {
-            reset_fall |= column.push(velocity);
-        }
-    }
-    reset_fall
+    pos: BlockPos,
+) -> Option<BubbleColumn> {
+    column_at(world, &|state| fluids.bubble_drag(state), facts, collision, pos)
 }
 /// A bubble column state's `drag` property.
 fn column_drags(registry: &horizon_world::registry::BlockRegistry, state: BlockStateId) -> bool {

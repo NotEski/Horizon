@@ -1311,20 +1311,23 @@ impl ExperienceOrb {
             self.velocity.y = 0.0;
         }
         // ExperienceOrb.tick applies block effects after moving, before drag: a bubble
-        // column lifts or drags the orb. `applyEffectsFromBlocks` walks the blocks the move
-        // sweeps, so a column the orb leaves this tick still counts and one beside a
-        // diagonal path does not; one it is inside resets its fall after the move counted
-        // it (the caller's `OrbMove::reset_fall`).
-        let reset_fall = crate::motion::bubble_column_push_swept(
-            world,
-            fluids,
-            facts,
-            collision,
-            from,
-            self.position,
-            self.bounds(),
-            &mut self.velocity,
-        );
+        // column lifts or drags the orb. `applyEffectsFromBlocks` walks the move's
+        // axis-ordered path, the lava contact's walk, so a column the orb leaves this tick
+        // still counts and one beside its path does not; one it is inside resets its fall
+        // after the move counted it (the caller's `OrbMove::reset_fall`).
+        let mut reset_fall = false;
+        let mut velocity = self.velocity;
+        orb_inside_blocks(self.previous, self.position, wanted, |p, _, _| {
+            // A bubble column's inside shape is the whole block: reaching it is inside it.
+            let Some(column) =
+                crate::motion::bubble_column_at_fluids(&**world, fluids, facts, collision, p)
+            else {
+                return false;
+            };
+            reset_fall |= column.push(&mut velocity);
+            true
+        });
+        self.velocity = velocity;
         let discarded = server
             && !burnt_out
             && self.apply_lava_contact_damage_inner(
@@ -5664,6 +5667,28 @@ fn orb_lava_contacts(
     wanted: Vec3,
     mut lava_height: impl FnMut(BlockPos) -> Option<f64>,
 ) -> usize {
+    orb_inside_blocks(from, to, wanted, |p, start, end| {
+        let Some(height) = lava_height(p) else {
+            return false;
+        };
+        let min = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+        let fluid = Aabb::new(min, min.add_vector(Vec3::new(1.0, height, 1.0)));
+        ExperienceOrb::box_at(start).collided_along_vector(end.subtract(start), &[fluid])
+    })
+}
+
+/// `Entity.checkInsideBlocks` over an orb's move as vanilla walks it: the blocks the box
+/// sweeps along Entity.move's axis-ordered path (`Direction.axisStepOrder` of `wanted`, the
+/// uncollided movement), sixteen iterations in all, and the final box once more when they
+/// run out. `inside(block, leg start, leg end)` is asked for each block the walk reaches that
+/// is not counted yet; a block it answers true for is counted once. Returns the count. The
+/// lava contact and the bubble-column push both walk it, so they reach the same blocks.
+fn orb_inside_blocks(
+    from: Vec3,
+    to: Vec3,
+    wanted: Vec3,
+    mut inside: impl FnMut(BlockPos, Vec3, Vec3) -> bool,
+) -> usize {
     let delta = to.subtract(from);
     let mut visited = std::collections::HashSet::new();
     let mut contacts = 0;
@@ -5685,15 +5710,9 @@ fn orb_lava_contacts(
                 if visited.contains(&p) {
                     return true;
                 }
-                if let Some(height) = lava_height(p) {
-                    let min = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
-                    let fluid = Aabb::new(min, min.add_vector(Vec3::new(1.0, height, 1.0)));
-                    if ExperienceOrb::box_at(start)
-                        .collided_along_vector(end.subtract(start), &[fluid])
-                    {
-                        visited.insert(p);
-                        contacts += 1;
-                    }
+                if inside(p, start, end) {
+                    visited.insert(p);
+                    contacts += 1;
                 }
                 true
             },
