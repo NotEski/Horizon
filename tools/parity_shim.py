@@ -57,7 +57,8 @@ PATH_OPTIONS = {"-cp", "-classpath", "--class-path", "-sourcepath", "--source-pa
 # bookkeeping, a GitLab job's ids and variables (CI_, GITLAB_, FF_, the pipeline's name), the commits and token the
 # parity jobs pass, an ssh or terminal session's state, and the per-harness game folder). Every other variable, one never
 # seen before included, is part of the key.
-IGNORED_PREFIXES = ("PARITY_", "CI_", "GITLAB_", "FF_", "RUNNER_", "SSH_", "XDG_SESSION_")
+IGNORED_PREFIXES = ("PARITY_", "CI_", "GITLAB_", "FF_", "RUNNER_", "SSH_", "XDG_SESSION_",
+                    "GITHUB_", "ACTIONS_")  # the last two: the dormant GitHub CI (.github/)
 IGNORED = {"PWD", "OLDPWD", "SHLVL", "_", "TERM", "TERM_SESSION_ID", "COLUMNS", "LINES", "INVOCATION_ID",
            "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "HORIZON_HOME", "BASE_SHA", "HEAD_SHA", "MAIN_SHA", "GH_TOKEN",
            "HARNESSES", "SHARD", "HORIZON_PIPELINE_NAME"}

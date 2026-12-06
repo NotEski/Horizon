@@ -12,7 +12,8 @@ secret=${1:-RELEASE_SIGNING_KEY}
 case "$secret" in RELEASE_SIGNING_KEY|RELEASE_SIGNING_KEY_NEXT) ;; *) echo "unknown secret $secret" >&2; exit 2 ;; esac
 repo=${CI_PROJECT_PATH:-horizon-rust/horizon}
 cd "$(dirname "$0")/../.."
-[ -n "$(glab api "projects/${repo//\//%2F}/environments?name=release" --jq '.[].name' 2>/dev/null)" ] || {
+glab api "projects/${repo//\//%2F}/environments?name=release" 2>/dev/null \
+  | python3 -c 'import json,sys; sys.exit(0 if any(e["name"] == "release" for e in json.load(sys.stdin)) else 1)' || {
   echo "The release environment doesn't exist yet: create it first (docs/ci-runners.md)." >&2; exit 1; }
 public=$(mktemp)
 trap 'rm -f "$public"' EXIT

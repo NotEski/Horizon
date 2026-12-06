@@ -808,7 +808,8 @@ def marker_digest(key, root, files):
 def may_store(env=None):
     """Only where the caller says the folder is main's own (SAVE_BUILD_DISK=true), never in a merge request."""
     env = os.environ if env is None else env
-    return env.get("SAVE_BUILD_DISK") == "true" and env.get("CI_PIPELINE_SOURCE") != "merge_request_event"
+    return (env.get("SAVE_BUILD_DISK") == "true" and env.get("CI_PIPELINE_SOURCE") != "merge_request_event"
+            and env.get("GITHUB_EVENT_NAME") != "pull_request")  # the dormant GitHub CI
 
 
 def store_snapshot(store, out, key, root, keep=KEEP_SNAPSHOTS):

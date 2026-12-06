@@ -17,10 +17,11 @@
 # The CI VPS (14 vCPU, 62 GB, no GPU): Docker, the checks image the setup script builds there
 # (tools/ci/docker/Dockerfile, target checks). /cache is the runner's mounted volume: one cargo home for every job,
 # and a Cargo build folder per job name and runner slot (tools/ci/build_folder.sh), so a part rebuilds only what
-# changed. Merge requests and main share it, as the GitHub checks runners did: nothing built here is released.
+# changed. Two runners, never sharing a cache or a checkout: vps-checks for merge requests and unprotected try runs,
+# vps-main (protected) for main and the other protected refs; HORIZON_CHECKS_TAG (.gitlab-ci.yml) picks.
 .checks:
   extends: .base
-  tags: [horizon-checks]
+  tags: [$HORIZON_CHECKS_TAG]
   image: horizon-ci/checks:1
   variables:
     CARGO_HOME: /cache/cargo
@@ -54,10 +55,10 @@
     - bash tools/ci/gitlab/ubuntu-release-deps.sh
     - export PATH="$CARGO_HOME/bin:$PATH"
 
-# A merge request's check that needs the release container's glibc, on the checks runners.
+# A check that needs the release container's glibc, on the checks runners.
 .checks-ubuntu:
   extends: .ubuntu
-  tags: [horizon-checks]
+  tags: [$HORIZON_CHECKS_TAG]
 
 # A Linux build players download: the VPS's second runner, registered protected (protected branches and tags only)
 # with no shared volume, so no merge request's job ever ran where it runs. Each job clones afresh: nothing left in the
@@ -116,10 +117,11 @@
   extends: .mac
   tags: [horizon-nightly]
 
-# The Windows box: a shell runner (PowerShell), Git for Windows' bash for the job scripts. horizon-windows takes merge
-# requests' jobs; horizon-windows-release, a second protected runner of another Windows account on the same box, takes
-# the Nightly's and the launcher's release builds, so code from a merge request never runs as the account that builds
-# what players download.
+# The Windows box: a shell runner (PowerShell), Git for Windows' bash for the job scripts, three local accounts.
+# horizon-windows takes merge requests' jobs and unprotected try runs; horizon-windows-main (protected, its own
+# account) the same jobs of main and the protected refs (HORIZON_WINDOWS_TAG picks); horizon-windows-release
+# (protected, a third account) the Nightly's and the launcher's release builds. Code from a merge request never runs as
+# an account whose work main or a release uses.
 .windows-shell:
   interruptible: true
   before_script:
@@ -130,7 +132,7 @@
 
 .windows:
   extends: .windows-shell
-  tags: [horizon-windows]
+  tags: [$HORIZON_WINDOWS_TAG]
 
 .windows-release:
   extends: .windows-shell

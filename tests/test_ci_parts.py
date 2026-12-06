@@ -27,7 +27,7 @@ class PartTests(unittest.TestCase):
 
     def test_every_part_skips_only_when_scope_says_false(self):
         lines = first_lines()
-        self.assertGreaterEqual(len(lines), 6)
+        self.assertGreaterEqual(len(lines), 5)
         for name, line in lines.items():
             answer = line.split()[2]
             with self.subTest(name):

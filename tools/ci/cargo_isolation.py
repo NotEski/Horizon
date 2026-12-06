@@ -159,6 +159,13 @@ def main(argv):
     except Exception:
         print("::error::could not create the run's cargo home")
         return 1
+    if os.environ.get("GITHUB_ENV"):  # the dormant GitHub CI's game-build.yml takes CARGO_HOME from here
+        try:
+            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                env.write(f"CARGO_HOME={home}\n")
+        except Exception:
+            print("::error::could not write the run's environment file")
+            return 1
     if job_count_allowed(environ):
         print(f"allowed: {JOBS}")
     # game-build.sh accepts the run only when this is its last line: an empty or cut-off download prints nothing.

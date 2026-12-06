@@ -4,7 +4,8 @@
 # each setup script lists its runners once (RUNNERS: name, tags, access level) and prints, with `create`, the glab
 # commands that create them on gitlab.com/horizon-rust/horizon and write each authentication token into its own file
 # (mode 600). `install TOKEN_DIR` then reads <TOKEN_DIR>/<name>.token for each runner: a token is never typed on a
-# command line, printed or kept in the repository.
+# command line, put in a process's arguments (gitlab-runner takes it from CI_SERVER_TOKEN in its environment), printed
+# (`status` lists names only: `gitlab-runner list` would print whole tokens) or kept in the repository.
 GITLAB_URL=${GITLAB_URL:-https://gitlab.com}
 GITLAB_PROJECT_ID=${GITLAB_PROJECT_ID:-89912221}
 
@@ -18,7 +19,7 @@ print_create() {
     [ -n "$name" ] || continue
     echo "glab api --method POST user/runners -f runner_type=project_type -f project_id=$GITLAB_PROJECT_ID" \
       "-f description=$name -f tag_list=$tags -f access_level=$access -f run_untagged=false -f locked=true" \
-      "--jq .token > $name.token"
+      "| python3 -c 'import json,sys; print(json.load(sys.stdin)[\"token\"], end=\"\")' > $name.token"
   done <<< "$RUNNERS"
 }
 
@@ -43,8 +44,8 @@ register() {
   local config=$1 name=$2 dir=$3 token
   shift 3
   token=$(read_token "$dir/$name.token")
-  gitlab-runner register --non-interactive --config "$config" --url "$GITLAB_URL" --token "$token" --name "$name" \
-    "$@" > /dev/null
+  CI_SERVER_TOKEN=$token gitlab-runner register --non-interactive --config "$config" --url "$GITLAB_URL" \
+    --name "$name" "$@" > /dev/null
   echo "registered $name"
 }
 
@@ -53,8 +54,84 @@ register() {
 fresh_config() {
   local config=$1 concurrent=$2
   mkdir -p "$(dirname "$config")"
-  [ -f "$config" ] && cp "$config" "$config.previous"
+  umask 077  # the config and its previous copy hold tokens
+  [ ! -f "$config" ] || cp "$config" "$config.previous"
   printf 'concurrent = %s\ncheck_interval = 3\nshutdown_timeout = 0\n\n[session_server]\n  session_timeout = 1800\n' \
     "$concurrent" > "$config"
   chmod 600 "$config"
+}
+
+# The runners in CONFIG by name, and whether GitLab accepts them: never `gitlab-runner list`, which prints the tokens.
+show_runners() {
+  local config=$1
+  sed -n 's/^ *name *= *"\(.*\)"$/  \1/p' "$config"
+  if gitlab-runner verify --config "$config" 2>&1 | grep -q 'is not valid\|ERROR'; then
+    echo "  GitLab refused a runner: run install again with fresh tokens"
+  else
+    echo "  GitLab accepts them"
+  fi
+}
+
+# The Docker machines (the CI VPS, playhorizon). Jobs run on a network of their own, horizon-ci (bridge hzci0, no
+# traffic between containers), and the firewall below keeps them off the host and off every private network: they
+# reach the internet only. A systemd unit applies it again after each Docker start.
+JOB_NETWORK=horizon-ci
+FIREWALL=/usr/local/sbin/horizon-ci-firewall
+job_network() {
+  docker network inspect "$JOB_NETWORK" > /dev/null 2>&1 \
+    || docker network create --driver bridge -o com.docker.network.bridge.name=hzci0 \
+      -o com.docker.network.bridge.enable_icc=false "$JOB_NETWORK" > /dev/null
+  cat > "$FIREWALL" <<'SH'
+#!/bin/sh
+# Jobs on hzci0 (the horizon-ci Docker network) reach the internet only: not the host, not a private address.
+set -e
+iptables -N HORIZON-CI 2> /dev/null || iptables -F HORIZON-CI
+iptables -A HORIZON-CI -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 224.0.0.0/4; do
+  iptables -A HORIZON-CI -d "$net" -j DROP
+done
+iptables -C DOCKER-USER -i hzci0 -j HORIZON-CI 2> /dev/null || iptables -I DOCKER-USER -i hzci0 -j HORIZON-CI
+iptables -C INPUT -i hzci0 -m conntrack --ctstate NEW -j DROP 2> /dev/null \
+  || iptables -I INPUT -i hzci0 -m conntrack --ctstate NEW -j DROP
+SH
+  chmod 755 "$FIREWALL"
+  cat > /etc/systemd/system/horizon-ci-firewall.service <<UNIT
+[Unit]
+Description=Keep Horizon CI jobs off the host and private networks
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$FIREWALL
+
+[Install]
+WantedBy=docker.service
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now horizon-ci-firewall.service > /dev/null
+  systemctl restart horizon-ci-firewall.service
+}
+
+# DIR on a file system of its own, SIZE big (a loop-mounted image beside it, in /etc/fstab): a job that fills it fills
+# only it, never the host's disk. Made once; an existing mount is kept as it is.
+bounded_dir() {
+  local dir=$1 size=$2 image="$1.img"
+  if mountpoint -q "$dir"; then return; fi
+  if [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2> /dev/null)" ]; then
+    echo "error: $dir holds files but is no mount of its own; move them, then run install again" >&2
+    exit 1
+  fi
+  mkdir -p "$dir"
+  [ -f "$image" ] || { fallocate -l "$size" "$image"; chmod 600 "$image"; mkfs.ext4 -q -F "$image"; }
+  grep -q "^$image " /etc/fstab || echo "$image $dir ext4 loop,nodev,nosuid 0 2" >> /etc/fstab
+  mount "$dir"
+}
+
+# Weekly: stopped containers, dangling images and the build cache. Never `prune -a`: it would delete the images built
+# here (horizon-ci/*), which no container uses between jobs, and the runners never pull them (pull policy never).
+prune_weekly() {
+  printf '%s\n' '0 5 * * 0 root docker container prune -f --filter until=24h > /dev/null 2>&1; docker image prune -f > /dev/null 2>&1; docker builder prune -f --filter until=168h > /dev/null 2>&1' \
+    > /etc/cron.d/horizon-ci-prune
 }

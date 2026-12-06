@@ -82,6 +82,10 @@ wasm-std-linux:
 
 wasm-std-windows:
   extends: [.windows, .wasm-std-host]
+  rules:
+    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+      when: never
+    - !reference [.wasm-std-host, rules]
   script:
     - $toolchain = (Get-Content tools/ci/rust-version).Trim()
     - rustup toolchain install $toolchain --profile minimal --component rust-src --target wasm32-unknown-unknown
@@ -93,6 +97,10 @@ wasm-std-windows:
 
 wasm-std-compare:
   extends: [.light, .wasm-std-host]
+  rules:  # compares with the Windows build, so only where it runs
+    - if: $WINDOWS_RUNNER != "on"
+      when: never
+    - !reference [.wasm-std-host, rules]
   needs: [wasm-std-linux, wasm-std-windows]
   timeout: 5m
   script:

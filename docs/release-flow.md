@@ -770,9 +770,11 @@ by that exact name).
 What it proves: the candidate's build, smoke test and SDK indexing. It still runs main's pipeline files and
 `nightly.py pick`, so a fix to those can't be proven this way.
 
-## Removed with GitHub
+## The GitHub bots (dormant)
 
-The comment and triage bots went with the move to GitLab (2026-12). What each did, and what replaces it:
+The comment and triage bots stopped with the move to GitLab (2026-12). Their workflows and scripts stay in `.github/`
+and `tools/ci/`, not active ([ci-runners.md](ci-runners.md#the-github-ci-dormant)). What each did, and what does it
+now:
 
 | Was | Did | Now |
 | --- | --- | --- |
@@ -824,7 +826,7 @@ Releases ship often, so nothing they leave behind may grow without bound.
   `tools/ci/git-slim.sh` (a copy taken at install): it removes the leftovers of cut-short fetches, collects a `.git`
   over 5 GB (`MAX_GIT_MB`) with `git gc --prune=now` and folds more than 40 packs (`MAX_PACKS`) into few. After
   changing either script, run the machine's setup script's `install` again to update the copies.
-- **Docker machines:** jobs run in containers; the build caches live in `/srv/horizon-ci/cache`, where
+- **Docker machines:** jobs run in containers; the build caches live in `/srv/horizon-ci/{mr,main,game}`, where
   `tools/ci/build_folder.sh` empties a build folder that grows too big ([ci-runners.md](ci-runners.md)).
 
 Guest-stack release note (arismoko/horizon#3232): game and server executables reserve 136 MiB

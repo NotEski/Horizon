@@ -64,6 +64,8 @@ verify-lint:
 native-clippy-windows:
   extends: [.windows, .native-clippy]
   rules:
+    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+      when: never
     - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
       when: never
     - !reference [.rules-checks, rules]
@@ -74,8 +76,13 @@ native-clippy-windows:
     - rustup toolchain install stable --profile minimal --component clippy
     - cargo +stable clippy --all-targets --locked --no-default-features -p horizon-client -p horizon-threads -p horizon-perf-format -p horizon-perf-share -p horizon-server -- -D warnings
 
+# No artifact from the checks pools reaches the Mac: it runs on protected refs only, where every part runs anyway, so it
+# needs no scope answer (verify-scope's dotenv).
 native-clippy-macos:
   extends: [.mac-macos, .native-clippy]
+  needs:
+    - job: verify-lint
+      artifacts: false
   rules:
     - if: $CI_COMMIT_REF_PROTECTED != "true"
       when: never
@@ -84,7 +91,6 @@ native-clippy-macos:
   variables:
     GIT_CLEAN_FLAGS: -ffdx -e target/
   script:
-    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - rustup toolchain install stable --profile minimal --component clippy
     - >-
       bash tools/ci/compile-lock.sh build -- cargo +stable clippy --all-targets --locked --no-default-features
@@ -160,7 +166,11 @@ verify-mod-api:
 
 # The Wasm module cache uses Windows file handles and ACLs: its native tests, on merge requests that can reach it.
 verify-windows-wasm-cache:
-  extends: [.windows, .rules-mr]
+  extends: .windows
+  rules:
+    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+      when: never
+    - !reference [.rules-mr, rules]
   stage: verify
   needs: [verify-scope]
   timeout: 30m

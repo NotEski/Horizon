@@ -121,7 +121,8 @@ Game workspace (root `Cargo.toml`); `launcher/` and `crates/horizon-telemetry-se
 
 Other top-level folders: `tools/` (harnesses and dev scripts), `tests/` (Python unit tests: `python3 -m
 unittest discover -s tests`), `mods/horizon/src/test/java/dev/horizonlab/parity/` (Java oracles),
-`docs/`, `.gitlab-ci.yml` + `.gitlab/ci/` (CI, [docs/ci-runners.md](docs/ci-runners.md)). The website (playhorizon.dev) is the private horizon-rust/horizon-site: its build
+`docs/`, `.gitlab-ci.yml` + `.gitlab/ci/` (CI, [docs/ci-runners.md](docs/ci-runners.md); `.github/` is the old
+GitHub CI, kept but not active: ignore it and don't change it with a CI change). The website (playhorizon.dev) is the private horizon-rust/horizon-site: its build
 reads `README.md`, `launcher/links.json`, `docs/api/`, `roadmap/roadmap.json` and `crates/horizon-theme/tokens.css` from main.
 
 ## Write tests with signal
@@ -155,7 +156,7 @@ python3 tools/lang_coverage.py --summary --show-keys   # the same, then the keys
 ```
 
 - To compile and test on our CI runners instead of this PC, start a try run on your pushed branch:
-  `glab ci run -b <branch>`, `--variables-env TRY_WINDOWS:true` for a Windows x64 build to download
+  `glab ci run -b <branch>`, `--variables-env TRY_WINDOWS:true` (maintainers only) for a Windows x64 build to download
   ([docs/ci-runners.md](docs/ci-runners.md#try-runs)).
 - Harnesses and the game need the vanilla data in `.local/` (`minecraft/`, `horizon-client/26.3`, `datagen/`,
   `tools/`): see [docs/parity-workflow.md](docs/parity-workflow.md). Without it, pr_ready lists the

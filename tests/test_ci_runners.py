@@ -6,6 +6,8 @@
 - A merge request's pipeline (a fork's too, when a maintainer runs it here) and a try run of an unprotected branch never
   reach the Mac, the release runners of the VPS and the Windows box, or a secret environment.
 - What players download is built on those protected runners only, so no merge request's code ran where it is built.
+- Main's and the other protected refs' checks run on runners of their own (vps-main, windows-main), never sharing a
+  runner, its cache or its checkouts with a merge request's jobs: main's verdicts decide releases.
 - playhorizon (the partner's server) and the light pool never hold a secret and never decide or publish a release.
 """
 import itertools
@@ -22,9 +24,12 @@ import gitlab_ci  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 MAC = {"horizon-macos", "horizon-release", "horizon-parity-main", "horizon-nightly"}
-PROTECTED_RUNNERS = MAC | {"horizon-release-linux", "horizon-windows-release"}
+PROTECTED_RUNNERS = MAC | {"horizon-release-linux", "horizon-windows-release", "horizon-checks-main",
+                           "horizon-windows-main"}
 PARTNER_REACHABLE = {"horizon-game", "horizon-light"}
-RUNNERS = PROTECTED_RUNNERS | PARTNER_REACHABLE | {"horizon-checks", "horizon-windows"}
+# Runners that keep state between jobs (caches, checkouts) and take merge requests' jobs.
+MERGE_REQUEST_POOLS = {"horizon-checks", "horizon-windows", "horizon-game"}
+RUNNERS = PROTECTED_RUNNERS | PARTNER_REACHABLE | MERGE_REQUEST_POOLS
 
 # Environments whose protected variables are secrets: signing keys, the GitHub release token, GitLab write tokens.
 SECRET_ENVIRONMENTS = {"release", "publish", "gitlab-write", "crowdin"}
@@ -46,8 +51,10 @@ PIPELINE_KINDS = ["", "release", "nightly-build", "prebuilt-game", "launcher", "
                   "mojang-republish", "crowdin", "parity-fuzz", "pack-bench"]
 
 
-def tag(job: dict) -> str:
-    return job["tags"][0]
+def tag(job: dict, variables: dict = None) -> str:
+    """The job's runner tag, its variables expanded as in that pipeline (the file's defaults without one)."""
+    variables = variables if variables is not None else gitlab_ci.pipeline({"CI_PIPELINE_SOURCE": "merge_request_event"})
+    return re.sub(r"\$(\w+)", lambda m: str(variables.get(m[1], "")), job["tags"][0])
 
 
 def environment(job: dict):
@@ -70,7 +77,8 @@ def predefined(source: str, ref: str, *, protected: bool, tag_name: str = None, 
 
 
 def untrusted_pipelines():
-    """Every pipeline of an unprotected ref: merge requests of each kind and label, try runs, pushes."""
+    """Every pipeline of an unprotected ref: merge requests of each kind and label, try runs, pushes, and every
+    pipeline kind someone could start on an unprotected branch."""
     for event, labels in itertools.product(["detached", "merged_result", "merge_train"],
                                            ["", "run-parity", "full-parity,frame-identity"]):
         yield predefined("merge_request_event", "feature", protected=False, CI_MERGE_REQUEST_EVENT_TYPE=event,
@@ -78,19 +86,31 @@ def untrusted_pipelines():
     try_flags = {"TRY_WINDOWS": "true", "TRY_ARM64": "true", "TRY_JFR": "true"}
     for source in ("web", "api", "push"):
         yield predefined(source, "feature", protected=False), try_flags if source != "push" else {}
+    # pack-bench/* is unprotected; launcher and launcher-* are protected, here as if someone forgot to.
+    for branch in ("launcher", "pack-bench/x"):
+        yield predefined("push", branch, protected=False), {}
+    for source, kind, dry in itertools.product(("web", "api", "schedule", "trigger", "pipeline"), PIPELINE_KINDS,
+                                               ("true", "false")):
+        yield predefined(source, "feature", protected=False), {"HORIZON_PIPELINE": kind, "DRY_RUN": dry,
+                                                               "CROWDIN_ENABLED": "true", **try_flags}
 
 
-def every_pipeline():
-    """The untrusted ones, then every protected-ref pipeline: main's pushes, the tag, schedules and runs of each kind."""
-    yield from untrusted_pipelines()
+def protected_pipelines():
+    """Every protected-ref pipeline: main's pushes, the tag, schedules and runs of each kind, try runs."""
     yield predefined("push", "main", protected=True), {}
     yield predefined("push", "cargo-horizon-mod-v1.2.3", protected=True, tag_name="cargo-horizon-mod-v1.2.3"), {}
-    for branch in ("launcher", "launcher-x", "pack-bench/x"):
+    for branch in ("launcher", "launcher-x"):
         yield predefined("push", branch, protected=True), {}
     for source, ref, kind, dry in itertools.product(("web", "api", "schedule", "pipeline"), ("main", "dry-run/x"),
                                                     PIPELINE_KINDS, ("true", "false")):
         yield predefined(source, ref, protected=True), {"HORIZON_PIPELINE": kind, "DRY_RUN": dry,
-                                                        "CROWDIN_ENABLED": "true"}
+                                                        "CROWDIN_ENABLED": "true", "TRY_WINDOWS": "true",
+                                                        "TRY_ARM64": "true", "TRY_JFR": "true"}
+
+
+def every_pipeline():
+    yield from untrusted_pipelines()
+    yield from protected_pipelines()
 
 
 def jobs_in(pipelines):
@@ -109,13 +129,24 @@ class RunnerTests(unittest.TestCase):
         for name, job in gitlab_ci.jobs().items():
             with self.subTest(job=name):
                 self.assertEqual(len(job.get("tags", [])), 1, "one runner template per job")
-                self.assertIn(tag(job), RUNNERS)
+        for variables, name, job in jobs_in(every_pipeline()):
+            with self.subTest(job=name, ref=variables["CI_COMMIT_REF_NAME"]):
+                self.assertIn(tag(job, variables), RUNNERS)
 
     def test_secret_environments_run_only_on_the_mac(self):
-        for name, job in gitlab_ci.jobs().items():
+        for variables, name, job in jobs_in(every_pipeline()):
             if environment(job) in SECRET_ENVIRONMENTS:
                 with self.subTest(job=name):
-                    self.assertIn(tag(job), MAC)
+                    self.assertIn(tag(job, variables), MAC)
+
+    def test_release_scripts_run_only_on_protected_runners(self):
+        # Found by what a job runs, not by a list of names: a new or widened job is checked too.
+        for variables, name, job in jobs_in(every_pipeline()):
+            text = script_text(job)
+            if any(script in text for script in RELEASE_SCRIPTS):
+                with self.subTest(job=name, ref=variables["CI_COMMIT_REF_NAME"]):
+                    self.assertIn(tag(job, variables), PROTECTED_RUNNERS)
+                    self.assertEqual(variables["CI_COMMIT_REF_PROTECTED"], "true")
 
     def test_only_the_launcher_release_builds_take_the_launcher_build_environment(self):
         holders = {name for name, job in gitlab_ci.jobs().items() if environment(job) == LAUNCHER_BUILD}
@@ -125,8 +156,8 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(gitlab_ci.jobs()[name].get("image", "ubuntu:22.04"), "ubuntu:22.04", name)
 
     def test_no_environment_and_no_release_script_where_the_partner_can_reach(self):
-        for name, job in gitlab_ci.jobs().items():
-            if tag(job) in PARTNER_REACHABLE:
+        for variables, name, job in jobs_in(every_pipeline()):
+            if tag(job, variables) in PARTNER_REACHABLE:
                 with self.subTest(job=name):
                     self.assertIsNone(environment(job))
                     text = script_text(job)
@@ -144,12 +175,15 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertFalse(SECRET_NAMES & set(job.get("variables") or {}))
 
-    def test_the_verify_parts_run_on_the_checks_runners(self):
+    def test_the_verify_parts_run_on_the_checks_runners_of_their_pipeline(self):
         parts = [name for name in gitlab_ci.jobs() if name.startswith("verify-") and name != "verify-windows-wasm-cache"]
         self.assertGreater(len(parts), 5)
+        merge_request = gitlab_ci.pipeline(predefined("merge_request_event", "feature", protected=False))
+        main = gitlab_ci.pipeline(predefined("push", "main", protected=True))
         for name in parts:
             with self.subTest(job=name):
-                self.assertEqual(tag(gitlab_ci.jobs()[name]), "horizon-checks")
+                self.assertEqual(tag(gitlab_ci.jobs()[name], merge_request), "horizon-checks")
+                self.assertEqual(tag(gitlab_ci.jobs()[name], main), "horizon-checks-main")
 
 
 class PipelineTests(unittest.TestCase):
@@ -158,11 +192,25 @@ class PipelineTests(unittest.TestCase):
         for variables, name, job in jobs_in(untrusted_pipelines()):
             seen.add(name)
             with self.subTest(job=name, source=variables["CI_PIPELINE_SOURCE"]):
-                self.assertNotIn(tag(job), PROTECTED_RUNNERS)
+                self.assertNotIn(tag(job, variables), PROTECTED_RUNNERS)
                 self.assertIsNone(environment(job))
         # The simulation did see the merge request's own jobs.
         self.assertIn("verify-test", seen)
         self.assertIn("parity", seen)
+
+    def test_protected_refs_share_no_runner_with_merge_requests(self):
+        # What main and the protected refs run decides releases (main's verdicts, parity-main, the builds): none of it
+        # runs where a merge request's job left a cache, a checkout or a config. The light pool keeps nothing.
+        seen = set()
+        for variables, name, job in jobs_in(protected_pipelines()):
+            seen.add(tag(job, variables))
+            with self.subTest(job=name, kind=variables.get("HORIZON_PIPELINE"), ref=variables["CI_COMMIT_REF_NAME"]):
+                if tag(job, variables) == "horizon-game":
+                    # The partner's game runner: the fuzzer's and the JFR analysis' reports only, nothing after them.
+                    self.assertTrue(name.startswith(("parity-fuzz", "try-jfr")), name)
+                else:
+                    self.assertNotIn(tag(job, variables), MERGE_REQUEST_POOLS)
+        self.assertIn("horizon-checks-main", seen)
 
     def test_signing_and_publishing_happen_only_on_main_or_a_release_tag(self):
         checked = set()
@@ -183,7 +231,7 @@ class PipelineTests(unittest.TestCase):
             if variables.get("HORIZON_PIPELINE") in release_kinds or variables.get("CI_COMMIT_TAG"):
                 checked.add(name)
                 with self.subTest(job=name, kind=variables.get("HORIZON_PIPELINE")):
-                    self.assertIn(tag(job), PROTECTED_RUNNERS)
+                    self.assertIn(tag(job, variables), PROTECTED_RUNNERS)
                     self.assertNotIn("/cache", str(job.get("variables", {})))
         self.assertTrue({"nightly-linux", "nightly-linux-musl", "launcher-linux", "sdk-leg-linux",
                          "cargo-horizon-mod-x86_64-unknown-linux-gnu"} <= checked)

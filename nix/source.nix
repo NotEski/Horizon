@@ -4,6 +4,7 @@
 let
   root = ../.;
   skipped = [
+    ".github"
     ".gitlab"
     ".gitlab-ci.yml"
     ".githooks"

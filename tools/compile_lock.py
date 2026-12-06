@@ -92,7 +92,8 @@ def clean(text, limit=120):
 
 
 def active(environ, platform):
-    return platform == "darwin" and environ.get("GITLAB_CI") == "true"
+    return platform == "darwin" and (environ.get("GITLAB_CI") == "true"
+                                      or environ.get("RUNNER_ENVIRONMENT") == "self-hosted")  # dormant GitHub CI
 
 
 def open_folder(path):

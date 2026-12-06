@@ -220,6 +220,9 @@ then runs the pipeline in Horizon's project (the merge request's Pipelines tab, 
 on a machine that holds the game files. After new pushes, we run it again. No pipeline of a merge request ever
 sees a secret ([CI runners](docs/ci-runners.md)).
 
+The GitHub workflows in `.github/` are not active: GitLab CI is the only CI. Leave them alone; they are kept in
+case Horizon moves back ([CI runners](docs/ci-runners.md#the-github-ci-dormant)).
+
 ## Talk to us
 
 [Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://gitlab.com/horizon-rust/horizon/-/issues)

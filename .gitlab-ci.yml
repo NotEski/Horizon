@@ -24,23 +24,42 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       variables:
         HORIZON_PIPELINE_NAME: 'main: $CI_COMMIT_TITLE'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
       # Every main commit is checked to the end: the release train reads each one's verdict.
       auto_cancel:
         on_new_commit: none
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
       variables:
         HORIZON_PIPELINE_NAME: '$CI_COMMIT_TAG'
-    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^(launcher|launcher-.+)$/
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^(launcher|launcher-.+)$/ && $CI_COMMIT_REF_PROTECTED == "true"
       variables:
         HORIZON_PIPELINE: launcher
         HORIZON_PIPELINE_NAME: 'launcher (dry run): $CI_COMMIT_BRANCH'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^pack-bench\//
       variables:
         HORIZON_PIPELINE: pack-bench
         HORIZON_PIPELINE_NAME: 'pack load bench: $CI_COMMIT_BRANCH'
-    - if: $CI_PIPELINE_SOURCE =~ /^(web|api|schedule|trigger|pipeline)$/ && $HORIZON_PIPELINE
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api|schedule|trigger|pipeline)$/ && $HORIZON_PIPELINE && $CI_COMMIT_REF_PROTECTED == "true"
       variables:
         HORIZON_PIPELINE_NAME: '$HORIZON_PIPELINE ($CI_PIPELINE_SOURCE, DRY_RUN=$DRY_RUN) on $CI_COMMIT_REF_NAME'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+    # On an unprotected branch, only the pipelines that build and decide nothing: the fuzzer and the pack bench.
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api|schedule|trigger|pipeline)$/ && $HORIZON_PIPELINE =~ /^(parity-fuzz|pack-bench)$/
+      variables:
+        HORIZON_PIPELINE_NAME: '$HORIZON_PIPELINE ($CI_PIPELINE_SOURCE) on $CI_COMMIT_REF_NAME'
+    - if: $HORIZON_PIPELINE
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        HORIZON_PIPELINE_NAME: 'try run: $CI_COMMIT_REF_NAME'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/
       variables:
         HORIZON_PIPELINE_NAME: 'try run: $CI_COMMIT_REF_NAME'
@@ -60,6 +79,12 @@ variables:
   # Test runs never reach the telemetry server: no live-count ping, no uploads (docs/telemetry.md).
   HORIZON_TELEMETRY_URL: "off"
   HORIZON_NO_AUDIO: "1"
+  # Which runners take the checks (verify's parts, the crate checks, the Windows checks): the merge requests' pool by
+  # default; the workflow above names the protected one for every protected ref, so no job of main or a release shares
+  # a runner, a cache or a checkout with a merge request's (docs/ci-runners.md). Only maintainers may set pipeline
+  # variables (docs/gitlab-setup.md, step 3).
+  HORIZON_CHECKS_TAG: horizon-checks
+  HORIZON_WINDOWS_TAG: horizon-windows
   # Every checkout has the whole history: the checks compare with main, the release tools read the log.
   GIT_DEPTH: "0"
   # Where players' launchers download releases and Nightlies from: GitHub Releases, for now (docs/ci-runners.md).
