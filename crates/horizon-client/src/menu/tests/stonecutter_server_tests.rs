@@ -625,3 +625,52 @@ fn a_tag_input_waits_for_the_item_tags() {
         assert_eq!(relisted, 1);
     });
 }
+
+/// `#logs` ahead of an explicit oak log recipe, while the item tags are on
+/// their way (#21322): the server numbers both for an oak log, but the client
+/// shows only the second, so a click on it is refused, selecting and sending
+/// nothing. Once the tags came and the list was made again, button 1 is the
+/// explicit recipe on both sides.
+#[test]
+fn a_list_waiting_for_tags_takes_no_click() {
+    let mut received = horizon_protocol::registry::Dynamic::default();
+    let properties = recipes(vec![
+        (
+            HolderSet::Tag("minecraft:logs".into()),
+            SlotDisplay::Item(1),
+        ),
+        (HolderSet::Items(vec![2]), SlotDisplay::Item(3)),
+    ]);
+    let pending = table_after(&properties, &received);
+    received.add_tags(&tags("minecraft:item", &[("minecraft:logs", &[2])]));
+    let complete = table_after(&properties, &received);
+    // The host's own numbering: both recipes for an oak log.
+    let host = server_list(&[("oak_log", "stone_bricks"), ("oak_log", "oak_fence")]);
+    bare_env(|env| {
+        let with = |table| Env {
+            stonecutting: Some(table),
+            ..*env
+        };
+        let pending = with(pending.as_ref().unwrap());
+        let mut menu = Menu::new(Kind::Stonecutter);
+        menu.set_slot(&pending, 0, stack("oak_log", 1));
+        assert_eq!(grid(&menu), ["minecraft:oak_fence"]);
+        // What `stonecutter_recipe_click` sends only when the menu takes it.
+        assert!(!menu.button(&pending, 0), "no button packet");
+        assert_eq!((menu.data[0], menu.slot(1)), (-1, None));
+        let complete = with(complete.as_ref().unwrap());
+        assert!(menu.stone.relists(&complete));
+        let input = menu.slot(0).cloned();
+        menu.stone = Stonecutter::listed(&complete, input.as_ref());
+        assert_eq!(
+            grid(&menu),
+            ["minecraft:stone_bricks", "minecraft:oak_fence"]
+        );
+        assert!(menu.button(&complete, 1));
+        assert_eq!(menu.slot(1), stack("oak_fence", 1).as_ref());
+        let mut on_host = Menu::new(Kind::Stonecutter);
+        on_host.set_slot(&with(&host), 0, stack("oak_log", 1));
+        assert!(on_host.button(&with(&host), 1));
+        assert_eq!(on_host.slot(1), stack("oak_fence", 1).as_ref());
+    });
+}

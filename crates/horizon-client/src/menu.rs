@@ -1018,7 +1018,10 @@ impl Menu {
         }
         if self.state.kind == Kind::Stonecutter {
             // StonecutterMenu.clickMenuButton: an invalid index is taken too.
-            if self.state.data[0] == id {
+            // A list made while a choice waits for the server's item tags
+            // leaves that choice out, so its buttons aren't the server's
+            // numbers: no click counts until the tags come and it lists again.
+            if self.state.data[0] == id || self.state.stone.waiting {
                 return false;
             }
             if id >= 0 && (id as usize) < self.state.stone.recipes.len() {
