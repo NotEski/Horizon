@@ -53,6 +53,25 @@ pub struct Release {
     /// signature are there, while `tag` is the version it installs as (`nightly-2026-10-28-0c02067`).
     /// None for a release.
     pub nightly: Option<String>,
+    /// Where the list it is in came from: only a mirror's or a kept one's limits its install.
+    #[serde(skip)]
+    pub source: Source,
+}
+
+/// Where a [`Release`] was listed ([`crate::github::marked`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// GitHub, now or within [`crate::github::FRESH_SECS`].
+    #[default]
+    GitHub,
+    /// Kira's mirror of GitHub's reads, now.
+    Kira,
+    /// Horizon's download mirror, while GitHub hides the repository: its list, a copy of it, or
+    /// its signed catalog. Installed only while GitHub still hides it.
+    Mirror,
+    /// A list kept on disk, given while neither GitHub nor Kira could answer: never installed from
+    /// before the list is read again.
+    Offline,
 }
 
 pub mod api_fallback;
@@ -822,7 +841,7 @@ pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
 /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
 fn release_list() -> Result<serde_json::Value, String> {
-    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
+    Ok(crate::github::release_json(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
 }
 
 fn release_list_url() -> String {
@@ -831,7 +850,7 @@ fn release_list_url() -> String {
 
 /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
 pub fn releases_from_network() -> Result<Vec<Release>, String> {
-    let list = crate::github::json_from_network(&release_list_url())?;
+    let list = crate::github::release_json_from_network(&release_list_url())?;
     Ok(game_releases(
         &list.unwrap_or_else(|| serde_json::json!([])),
     ))
@@ -872,6 +891,7 @@ pub(crate) fn parse_releases(
             asset: found,
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
+            source: crate::github::source_of(r),
         });
     }
     out.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
@@ -950,7 +970,7 @@ fn game_releases_with(
 /// update ([`crate::mirror_update`]).
 fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
     let own = own_tag();
-    let found = launcher_releases_in_with(list, &own, |url| crate::github::json_optional(&url));
+    let found = launcher_releases_in_with(list, &own, |url| crate::github::release_json(&url));
     with_mirrored(found, crate::mirror_update::releases(), &own)
 }
 
@@ -6584,6 +6604,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         assert!(launcher_update(&[r(own_tag())]).is_none());
         assert_eq!(launcher_version(&own_tag()), Some(VERSION));
@@ -6604,6 +6625,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: Some("nightly".into()),
+            source: Default::default(),
         };
         let installed = [
             "v0.2.81".to_owned(),
@@ -6659,6 +6681,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         let mut list = vec![
             r("launcher-v0.16.0"),
@@ -7093,6 +7116,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         let releases = [r("v2026.10.13"), r("v2026.10.12")];
         assert_eq!(
@@ -7548,6 +7572,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         assert!(
             launcher_update_from(std::slice::from_ref(&release), "launcher@0.2.80-rc.1").is_some()
@@ -8495,6 +8520,7 @@ pub fn {f}("
                 asset: Some(("fixture".into(), 1)),
                 prerelease: false,
                 nightly: None,
+                source: Default::default(),
             };
             install_tag_with(
                 tag,

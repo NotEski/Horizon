@@ -138,6 +138,7 @@ pub(crate) fn releases_with(mirror: &Mirror, asset: Option<&str>) -> Vec<Release
     let Ok(list) = serde_json::from_reader::<_, serde_json::Value>(reader.take(SMALL)) else {
         return Vec::new();
     };
+    let list = crate::github::marked(list, crate::backend::Source::Mirror);
     crate::backend::parse_releases(&list, asset, is_mirror_launcher)
         .into_iter()
         .filter(|r| r.asset.is_some() && newer_mirror_launcher(&r.tag, mirror.own))

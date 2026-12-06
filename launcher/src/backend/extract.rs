@@ -1,31 +1,59 @@
 //! Unpacking a release archive (a game build, a launcher) into a new, empty folder, refusing what no
-//! Horizon build holds: more than [`LIMITS`] allow when unpacked, a path out of the folder (absolute,
-//! or through `..`), an entry that is neither a file, a folder nor a link, and a link whose target
-//! is outside the folder.
+//! Horizon build holds: more than [`LIMITS`] allow, an entry name that is not a plain path inside the
+//! folder on every OS ([`plain`]), an entry that is neither a file, a folder nor a link, and a link
+//! whose target is outside the folder.
+//!
+//! A tar is read header by header, raw: a GNU long name or link and a PAX record set are read here,
+//! each within [`EXTENSION_LIMIT`] and counted as an entry, and applied to the entry after them; and
+//! the whole stream read, metadata and padding included, is bounded besides the bytes written.
 //!
 //! Links are made last, after every file is written, so nothing is ever written through one; a
 //! hard link is a copy of a file already unpacked. Each symbolic link must then resolve, through every
 //! link on the way, to something inside the install folder (the archive's one top folder, which the
 //! install renames into place), never passing above it: followed link by link on disk, so a chain
 //! of links that each look inside but lead out together is refused too.
+use std::cell::Cell;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 /// What one archive may unpack to.
 pub(crate) struct Limits {
     /// Bytes written in all, the copies hard links make included.
     pub bytes: u64,
-    /// Entries: files, folders and links.
+    /// Entries: files, folders and links, and in a tar every extension header too.
     pub entries: u64,
 }
 
-/// Far above every build: on 2026-12-06 the largest (the 8c40222 Windows build) unpacked to 216 MiB in
-/// 2,512 entries, and no build holds a link.
+/// Far above every build: on 2026-12-06 the largest (the 8c40222 Windows build) unpacked to 216 MiB,
+/// the most entries were the 8c40222 Linux build's 2,775 tar headers (267 of them GNU long names),
+/// and no build holds a link or a PAX record.
 pub(crate) const LIMITS: Limits = Limits {
     bytes: 4 << 30,
     entries: 100_000,
 };
+
+/// The most one tar extension entry (a GNU long name or link, a PAX record set) may hold: it is
+/// read whole into memory.
+const EXTENSION_LIMIT: u64 = 64 << 10;
+
+/// What a tar stream may hold besides the bytes written, per entry: its 512-byte header and the
+/// padding of its data to 512 bytes, or an extension entry's data. Plus [`END`].
+const PER_ENTRY: u64 = 1 << 10;
+
+/// The tar's end: two zero blocks, padded to a 10 KiB record.
+const END: u64 = 10 << 10;
+
+/// The longest symbolic link target, as the zip crate's own extraction allows.
+const LINK_LIMIT: u64 = 4096;
+
+/// The PAX records a tar may hold: `path` and `linkpath`, applied to the entry after them, and
+/// metadata that changes nothing here. Any other (a `size` override, which the raw read ignores,
+/// a sparse map) is refused.
+const PAX_KEYS: [&str; 10] = [
+    "path", "linkpath", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment",
+];
 
 /// Unpacks `archive` (a `.tar.gz` when `url` ends so, else a zip) into `to` within [`LIMITS`].
 pub(crate) fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
@@ -51,11 +79,95 @@ pub(crate) fn unpack_within(
         soft: Vec::new(),
     };
     if url.ends_with(".tar.gz") {
-        out.tar(file)?;
+        let over = Rc::new(Cell::new(false));
+        let stream = Capped {
+            inner: flate2::read::GzDecoder::new(file),
+            left: limits
+                .bytes
+                .saturating_add(limits.entries.saturating_mul(PER_ENTRY))
+                .saturating_add(END),
+            over: over.clone(),
+        };
+        // The tar reader may wrap the error the cap gives; the flag says it was the cap.
+        out.tar(stream).map_err(|e| match over.get() {
+            true => format!(
+                "{name} is longer than any Horizon build's archive, so it was not installed."
+            ),
+            false => e,
+        })?;
     } else {
         out.zip(file)?;
     }
     out.links()
+}
+
+/// A stream that fails, and says so in `over`, once it has given more than `left` bytes.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    over: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        match self.left.checked_sub(read as u64) {
+            Some(left) => self.left = left,
+            None => {
+                self.over.set(true);
+                return Err(io::Error::other("past the archive's limit"));
+            }
+        }
+        Ok(read)
+    }
+}
+
+/// `name`, an entry's name as the archive holds it (a folder's may end in one `/`), as a relative
+/// path of names plain on every OS, or None. It is split on both `/` and `\`, and every part must
+/// be a name Windows and Unix both write as given, in the folder: never empty, `.` or `..`, nor
+/// holding `:` (a drive or a stream), a NUL or another control character, or any of `<>"|?*`,
+/// nor ending in a dot or a space, nor a device name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`,
+/// `CONOUT$`, `CLOCK$`, `COM1`-`COM9`, `LPT1`-`LPT9`, with any extension), nor longer than Windows
+/// allows (255 UTF-16 units). That is everything the zip crate's own extraction refuses on
+/// Windows, refused on every OS.
+fn plain(name: &[u8], dir: bool) -> Option<PathBuf> {
+    let name = std::str::from_utf8(name).ok()?;
+    let name = match dir {
+        true => name.strip_suffix('/').unwrap_or(name),
+        false => name,
+    };
+    let mut path = PathBuf::new();
+    for part in name.split(['/', '\\']) {
+        let stem = part
+            .split(['.', ':'])
+            .next()
+            .unwrap_or(part)
+            .trim_end_matches([' ', '.'])
+            .to_ascii_uppercase();
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) || stem.split_at_checked(3).is_some_and(|(port, number)| {
+            matches!(port, "COM" | "LPT")
+                && matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        });
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.ends_with(['.', ' '])
+            || part.contains(['<', '>', ':', '"', '|', '?', '*'])
+            || part.chars().any(char::is_control)
+            || part.encode_utf16().count() > 255
+            || device
+        {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
 }
 
 /// One unpacking: what is left of the limits, and the links to make once every file is written.
@@ -71,47 +183,109 @@ struct Out<'a> {
 }
 
 impl Out<'_> {
-    fn tar(&mut self, file: fs::File) -> Result<(), String> {
+    /// Every header is counted before anything else is done with it, and an extension's size is
+    /// checked before its data is read. A long name or link with no entry after it is refused.
+    fn tar(&mut self, stream: impl Read) -> Result<(), String> {
         use tar::EntryType;
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        for entry in archive.entries().map_err(|e| e.to_string())? {
-            let mut entry = entry.map_err(|e| e.to_string())?;
+        let error = |e: io::Error| e.to_string();
+        let mut archive = tar::Archive::new(stream);
+        let (mut long_name, mut long_link): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+        for entry in archive.entries().map_err(error)?.raw(true) {
+            let mut entry = entry.map_err(error)?;
+            self.count()?;
             let kind = entry.header().entry_type();
-            // Metadata for the entries after it (pax headers), not an entry of its own.
-            if matches!(kind, EntryType::XGlobalHeader | EntryType::XHeader) {
+            let size = entry.header().entry_size().map_err(error)?;
+            if kind.is_gnu_longname()
+                || kind.is_gnu_longlink()
+                || kind.is_pax_local_extensions()
+                || kind.is_pax_global_extensions()
+            {
+                if size > EXTENSION_LIMIT {
+                    return Err(format!(
+                        "{} holds a tar extension entry of {size} bytes, more than any Horizon \
+                         build, so it was not installed.",
+                        self.name
+                    ));
+                }
+                let mut data = Vec::with_capacity(size as usize);
+                entry.read_to_end(&mut data).map_err(error)?;
+                let until_nul =
+                    |data: &[u8]| data.split(|b| *b == 0).next().unwrap_or_default().to_vec();
+                if kind.is_gnu_longname() {
+                    long_name = Some(until_nul(&data));
+                } else if kind.is_gnu_longlink() {
+                    long_link = Some(until_nul(&data));
+                } else {
+                    for record in tar::PaxExtensions::new(&data) {
+                        let record = record.map_err(error)?;
+                        let key = record.key().unwrap_or_default();
+                        let global = kind.is_pax_global_extensions();
+                        if !PAX_KEYS.contains(&key) || (global && key.ends_with("path")) {
+                            return Err(format!(
+                                "{} holds a tar PAX record {key:?}, which no Horizon build does, \
+                                 so it was not installed.",
+                                self.name
+                            ));
+                        }
+                        match key {
+                            "path" => long_name = Some(record.value_bytes().to_vec()),
+                            "linkpath" => long_link = Some(record.value_bytes().to_vec()),
+                            _ => {}
+                        }
+                    }
+                }
                 continue;
             }
-            let path = self.inside(&entry.path().map_err(|e| e.to_string())?)?;
-            self.count()?;
+            let name = long_name
+                .take()
+                .unwrap_or_else(|| entry.path_bytes().into_owned());
+            let link = long_link
+                .take()
+                .or_else(|| entry.link_name_bytes().map(|l| l.into_owned()));
+            let path = self.inside(&name, kind == EntryType::Directory)?;
+            // Only a file's data is read; anything else claiming some is no entry of a build.
+            let file = matches!(kind, EntryType::Regular | EntryType::Continuous);
+            if size > 0 && !file {
+                return Err(self.odd(&path));
+            }
             match kind {
                 EntryType::Directory => self.dir(&path)?,
-                EntryType::Regular | EntryType::Continuous => {
+                _ if file => {
                     let mode = entry.header().mode().ok();
                     self.file(&path, &mut entry, mode)?;
                 }
-                EntryType::Link | EntryType::Symlink => {
-                    let target = entry
-                        .link_name()
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| self.odd(&path))?
-                        .into_owned();
-                    match kind {
-                        EntryType::Link => self.hard.push((path, self.inside(&target)?)),
-                        _ => self.soft.push((path, target)),
-                    }
+                EntryType::Link => {
+                    let source = link.ok_or_else(|| self.odd(&path))?;
+                    let source = self.inside(&source, false)?;
+                    self.hard.push((path, source));
+                }
+                EntryType::Symlink => {
+                    let target = link
+                        .and_then(|l| String::from_utf8(l).ok())
+                        .ok_or_else(|| self.odd(&path))?;
+                    self.symbolic(path, target)?;
                 }
                 _ => return Err(self.odd(&path)),
             }
+        }
+        if long_name.is_some() || long_link.is_some() {
+            return Err(format!(
+                "{} ends with a tar long name and no entry after it, so it was not installed.",
+                self.name
+            ));
         }
         Ok(())
     }
 
     fn zip(&mut self, file: fs::File) -> Result<(), String> {
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        if archive.len() as u64 > self.entries {
+            return Err(self.too_many());
+        }
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            let name = entry.name().map_err(|e| e.to_string())?.replace('\\', "/");
-            let path = self.inside(Path::new(&name))?;
+            let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+            let path = self.inside(name.as_bytes(), entry.is_dir())?;
             self.count()?;
             let mode = entry.unix_mode();
             if entry.is_dir() {
@@ -119,10 +293,10 @@ impl Out<'_> {
             } else if entry.is_symlink() {
                 let mut target = String::new();
                 (&mut entry)
-                    .take(4096)
+                    .take(LINK_LIMIT + 1)
                     .read_to_string(&mut target)
                     .map_err(|e| e.to_string())?;
-                self.soft.push((path, PathBuf::from(target)));
+                self.symbolic(path, target)?;
             } else {
                 self.file(&path, &mut entry, mode)?;
             }
@@ -130,30 +304,39 @@ impl Out<'_> {
         Ok(())
     }
 
-    /// `path` as a relative path of plain names, or why it is refused.
-    fn inside(&self, path: &Path) -> Result<PathBuf, String> {
-        let mut inside = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::Normal(name) => inside.push(name),
-                Component::CurDir => {}
-                _ => return Err(self.outside(path)),
-            }
-        }
-        match inside.as_os_str().is_empty() {
-            true => Err(self.outside(path)),
-            false => Ok(inside),
+    /// `name` as [`plain`] takes it, or why it is refused. The path it gives is checked again
+    /// joined to the folder: nothing but plain names under it.
+    fn inside(&self, name: &[u8], dir: bool) -> Result<PathBuf, String> {
+        let refused = || {
+            format!(
+                "{} holds {:?}, which is not a plain path inside the folder it unpacks to, so it \
+                 was not installed.",
+                self.name,
+                String::from_utf8_lossy(name)
+            )
+        };
+        let path = plain(name, dir).ok_or_else(refused)?;
+        let joined = self.to.join(&path);
+        let under = joined.strip_prefix(self.to).map_err(|_| refused())?;
+        match under
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            true => Ok(path),
+            false => Err(refused()),
         }
     }
 
     fn count(&mut self) -> Result<(), String> {
-        self.entries = self.entries.checked_sub(1).ok_or_else(|| {
-            format!(
-                "{} holds more entries than any Horizon build, so it was not installed.",
-                self.name
-            )
-        })?;
+        self.entries = self.entries.checked_sub(1).ok_or_else(|| self.too_many())?;
         Ok(())
+    }
+
+    fn too_many(&self) -> String {
+        format!(
+            "{} holds more entries than any Horizon build, so it was not installed.",
+            self.name
+        )
     }
 
     fn dir(&self, path: &Path) -> Result<(), String> {
@@ -273,12 +456,19 @@ impl Out<'_> {
         Err(self.odd(path))
     }
 
-    fn outside(&self, path: &Path) -> String {
-        format!(
-            "{} holds {}, a path outside the folder it unpacks to, so it was not installed.",
-            self.name,
-            path.display()
-        )
+    /// A symbolic link to make once every file is written; its target no longer than
+    /// [`LINK_LIMIT`].
+    fn symbolic(&mut self, path: PathBuf, target: String) -> Result<(), String> {
+        if target.len() as u64 > LINK_LIMIT {
+            return Err(format!(
+                "{} holds a link, {}, whose target is longer than any path, so it was not \
+                 installed.",
+                self.name,
+                path.display()
+            ));
+        }
+        self.soft.push((path, PathBuf::from(target)));
+        Ok(())
     }
 
     fn leads_out(&self, path: &Path, target: &Path) -> String {

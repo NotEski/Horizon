@@ -162,6 +162,7 @@ fn an_older_official_listing_never_hides_a_mirror_update() {
         asset: Some((format!("https://example.test/{tag}"), 9)),
         prerelease: false,
         nightly: None,
+        source: Default::default(),
     };
     let update = |found: Vec<Release>, mirrored: Vec<Release>| {
         let all = crate::backend::with_mirrored(found, mirrored, OWN);

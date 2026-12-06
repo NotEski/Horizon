@@ -593,7 +593,7 @@ impl Loaded {
 }
 
 fn build_json(release: &Release, build: &Build) -> serde_json::Value {
-    serde_json::json!({
+    let build = serde_json::json!({
         "tag_name": release.tag,
         "name": build.title,
         "body": build.notes,
@@ -605,7 +605,8 @@ fn build_json(release: &Release, build: &Build) -> serde_json::Value {
             .iter()
             .map(|f| serde_json::json!({"name": f.name, "size": f.size}))
             .collect::<Vec<_>>(),
-    })
+    });
+    crate::github::marked(build, crate::backend::Source::Mirror)
 }
 
 /// When the catalog was last read, what it gave ([`Binding::Bound`] or [`Binding::Unbound`], never

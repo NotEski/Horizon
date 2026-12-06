@@ -10,7 +10,7 @@
 //!
 //! The mirror serves only the releases in [`RELEASES`], an exact list built into the launcher with
 //! each release's checksums file and signature: the release list and a release by its tag
-//! (`github::json_with_sources`) show no other, and every byte read from the mirror is one of a
+//! (`github::sourced`) show no other, and every byte read from the mirror is one of a
 //! listed release's files as those built-in checksums give it ([`signed_file`]), whatever source
 //! gave the checksums the caller checks against. So whatever reads it, the mirror can present only
 //! the builds GitHub had when this launcher was built: not an older one, not a newer one, not

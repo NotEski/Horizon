@@ -15,7 +15,7 @@ pub(super) fn snapshot(tag: &str) -> Result<Vec<Release>, String> {
             "{tag} is not a snapshot's snapshot-<date>-<commit>."
         ));
     }
-    let release = crate::github::json_optional(&format!(
+    let release = crate::github::release_json(&format!(
         "{}/repos/{}/releases/tags/{tag}",
         crate::github::API,
         super::REPO

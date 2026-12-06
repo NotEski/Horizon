@@ -80,9 +80,34 @@ thread_local! {
 pub(crate) const GATE_UNKNOWN: &str = "GitHub couldn't be asked whether it shows Horizon's \
      repository, so nothing was installed. Try again once GitHub can be reached.";
 
-/// Why a build downloaded from Horizon's mirror is not put in place: GitHub shows Horizon again.
-pub(crate) const GATE_SHOWN: &str = "GitHub shows Horizon's repository again, so the build \
-     downloaded from Horizon's mirror was not installed. Try again to install it from GitHub.";
+/// Why a release Horizon's mirror listed, or a build downloaded from it, is not installed: GitHub
+/// shows Horizon again.
+pub(crate) const GATE_SHOWN: &str = "GitHub shows Horizon's repository again, so nothing from \
+     Horizon's mirror was installed. Try again to install it from GitHub.";
+
+/// Why a release Horizon's mirror listed is not installed: the mirror was turned off since.
+pub(crate) const MIRROR_OFF: &str = "Horizon's download mirror is turned off, so a release it \
+     listed was not installed. Try again to install it from GitHub.";
+
+/// Why a release from the list kept on disk is not installed: that list was the last resort while
+/// neither GitHub nor Kira answered, and may be one Horizon's mirror gave.
+pub(crate) const LIST_KEPT: &str = "This release is from the list saved earlier, while GitHub \
+     couldn't be reached, so it was not installed. Once GitHub can be reached, open the list \
+     again and install it from there.";
+
+/// Why an install from Horizon's mirror (a release it listed, or a build downloaded from it) must
+/// not go on now; None while the mirror is on and GitHub hides Horizon.
+fn mirror_refused() -> Option<&'static str> {
+    use crate::release_mirror::Gate;
+    if crate::release_mirror::base().is_none() {
+        return Some(MIRROR_OFF);
+    }
+    match crate::mirror_catalog::gate() {
+        Gate::Hidden => None,
+        Gate::Unknown => Some(GATE_UNKNOWN),
+        Gate::Visible => Some(GATE_SHOWN),
+    }
+}
 
 pub(crate) fn install_as(
     release: &Release,
@@ -92,8 +117,15 @@ pub(crate) fn install_as(
     progress: impl Fn(f32),
 ) -> Result<(), String> {
     use crate::release_mirror::Gate;
+    if release.source == Source::Offline {
+        return Err(LIST_KEPT.to_owned());
+    }
     if crate::release_mirror::base().is_some() && crate::mirror_catalog::gate() == Gate::Unknown {
         return Err(GATE_UNKNOWN.to_owned());
+    }
+    let listed_by_mirror = release.source == Source::Mirror;
+    if let Some(why) = listed_by_mirror.then(mirror_refused).flatten() {
+        return Err(why.to_owned());
     }
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
@@ -152,8 +184,11 @@ pub(crate) fn install_as(
     let replacing = version_lock(tag, true)?;
     // The mirror was asked while GitHub hid Horizon; asked again once the download is in and the
     // lock (which may have waited for a build) is held, before anything is replaced.
-    if mirrored && crate::mirror_catalog::gate() == Gate::Visible {
-        return Err(GATE_SHOWN.to_owned());
+    if let Some(why) = (mirrored || listed_by_mirror)
+        .then(mirror_refused)
+        .flatten()
+    {
+        return Err(why.to_owned());
     }
     let _ = fs::remove_dir_all(&target);
     fs::rename(&top, &target).map_err(|e| e.to_string())?;
