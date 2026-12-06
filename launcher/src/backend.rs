@@ -53,6 +53,25 @@ pub struct Release {
     /// signature are there, while `tag` is the version it installs as (`nightly-2026-10-28-0c02067`).
     /// None for a release.
     pub nightly: Option<String>,
+    /// Where the list it is in came from: only a mirror's or a kept one's limits its install.
+    #[serde(skip)]
+    pub source: Source,
+}
+
+/// Where a [`Release`] was listed ([`crate::github::marked`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// GitHub, now or within [`crate::github::FRESH_SECS`].
+    #[default]
+    GitHub,
+    /// Kira's mirror of GitHub's reads, now.
+    Kira,
+    /// Horizon's download mirror, while GitHub hides the repository: its list, a copy of it, or
+    /// its signed catalog. Installed only while GitHub still hides it.
+    Mirror,
+    /// A list kept on disk, given while neither GitHub nor Kira could answer: never installed from
+    /// before the list is read again.
+    Offline,
 }
 
 pub mod api_fallback;
@@ -516,18 +535,32 @@ pub(crate) fn get_signed_release_file_as(
     url: &str,
     catalog: bool,
 ) -> Result<Option<crate::release_mirror::Fetched>, String> {
+    Ok(get_signed_release_file_from(url, catalog)?.map(|(found, _)| found))
+}
+
+/// [`get_signed_release_file_as`], with whether Horizon's download mirror gave it (its built-in
+/// table's copy or the signed catalog's), not GitHub.
+pub(crate) fn get_signed_release_file_from(
+    url: &str,
+    catalog: bool,
+) -> Result<Option<(crate::release_mirror::Fetched, bool)>, String> {
     use crate::release_mirror::Fetched;
+    let mirrored = std::cell::Cell::new(false);
     let found = crate::release_mirror::signed_file(
         url,
         crate::release_mirror::base().as_deref(),
         crate::release_mirror::RELEASES,
         |url| get_unless_missing(url).map(|r| r.map(Fetched::of)),
-        |url| crate::release_mirror::get(url).map(|r| r.map(Fetched::of)),
+        |url| {
+            let found = crate::release_mirror::get(url)?;
+            mirrored.set(found.is_some());
+            Ok(found.map(Fetched::of))
+        },
         crate::release_mirror::gate_open,
     )?;
     match found {
-        Some(found) => Ok(Some(found)),
-        None if catalog => crate::mirror_catalog::release_file(url),
+        Some(found) => Ok(Some((found, mirrored.get()))),
+        None if catalog => Ok(crate::mirror_catalog::release_file(url)?.map(|found| (found, true))),
         None => Ok(None),
     }
 }
@@ -808,7 +841,7 @@ pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
 /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
 fn release_list() -> Result<serde_json::Value, String> {
-    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
+    Ok(crate::github::release_json(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
 }
 
 fn release_list_url() -> String {
@@ -817,7 +850,7 @@ fn release_list_url() -> String {
 
 /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
 pub fn releases_from_network() -> Result<Vec<Release>, String> {
-    let list = crate::github::json_from_network(&release_list_url())?;
+    let list = crate::github::release_json_from_network(&release_list_url())?;
     Ok(game_releases(
         &list.unwrap_or_else(|| serde_json::json!([])),
     ))
@@ -858,6 +891,7 @@ pub(crate) fn parse_releases(
             asset: found,
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
+            source: crate::github::source_of(r),
         });
     }
     out.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
@@ -936,7 +970,7 @@ fn game_releases_with(
 /// update ([`crate::mirror_update`]).
 fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
     let own = own_tag();
-    let found = launcher_releases_in_with(list, &own, |url| crate::github::json_optional(&url));
+    let found = launcher_releases_in_with(list, &own, |url| crate::github::release_json(&url));
     with_mirrored(found, crate::mirror_update::releases(), &own)
 }
 
@@ -1379,12 +1413,13 @@ pub(crate) fn fetch_small(url: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(body))
 }
 
-/// The SHA-256 the release's signed checksums give for `asset`, or why it must not be installed.
+/// The SHA-256 the release's signed checksums give for `asset`, signed by a key that may sign `tag`
+/// (`signed::KeyLists::for_tag`), or why it must not be installed.
 fn signed_digest(tag: &str, asset: &str) -> Result<String, String> {
-    crate::signed::digest(
+    crate::signed::digest_by(
         tag,
         asset,
-        &horizon_release_sign::trusted_keys_for(REPO),
+        &crate::signed::KeyLists::built_in(),
         fetch_small,
     )
 }
@@ -1398,13 +1433,26 @@ pub(crate) fn download(
     to: &Path,
     progress: &impl Fn(f32),
 ) -> Result<(), String> {
-    let file = get_signed_release_file(url)?.ok_or_else(|| format!("{url} answered 404"))?;
+    download_from(url, size, sha256, to, progress).map(|_| ())
+}
+
+/// [`download`], with whether Horizon's download mirror gave the file, not GitHub.
+pub(crate) fn download_from(
+    url: &str,
+    size: u64,
+    sha256: &str,
+    to: &Path,
+    progress: &impl Fn(f32),
+) -> Result<bool, String> {
+    let (file, mirrored) =
+        get_signed_release_file_from(url, true)?.ok_or_else(|| format!("{url} answered 404"))?;
     let size = match size {
         0 => file.length.unwrap_or(0),
         n => n,
     };
     let name = url.rsplit('/').next().unwrap_or(url);
-    save_checked(file.reader, size, name, sha256, to, progress)
+    save_checked(file.reader, size, name, sha256, to, progress)?;
+    Ok(mirrored)
 }
 
 /// Saves `reader` as `to` once all of it has arrived and its SHA-256 is `sha256`: until then it
@@ -1470,17 +1518,11 @@ fn write_checked(
     horizon_release_sign::check(name, sha256, &hash.hex())
 }
 
+/// Unpacking a game or launcher archive within limits, with no path or link out of its folder.
+pub(crate) mod extract;
+
 fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
-    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
-    if url.ends_with(".tar.gz") {
-        tar::Archive::new(flate2::read::GzDecoder::new(file))
-            .unpack(to)
-            .map_err(|e| e.to_string())
-    } else {
-        zip::ZipArchive::new(file)
-            .and_then(|mut z| z.extract(to))
-            .map_err(|e| e.to_string())
-    }
+    extract::unpack(archive, url, to)
 }
 
 /// Downloads one release, checks it against its signed checksums and unpacks it; `progress` gets
@@ -4638,7 +4680,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
         return Ok(None);
     }
     let asset = launcher_asset().unwrap_or_default();
-    // A mirror launcher is checked against the mirror launcher keys only, never the release keys.
+    // A mirror launcher is checked against the mirror launcher keys only, never the release keys;
+    // an official one against the keys listed for launcher updates, not every release key.
     let mirrored = crate::mirror_update::is_mirror_class(&release.tag);
     let sha256 = match mirrored {
         true => crate::mirror_update::digest(&release.tag, asset)?,
@@ -6561,6 +6604,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         assert!(launcher_update(&[r(own_tag())]).is_none());
         assert_eq!(launcher_version(&own_tag()), Some(VERSION));
@@ -6581,6 +6625,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: Some("nightly".into()),
+            source: Default::default(),
         };
         let installed = [
             "v0.2.81".to_owned(),
@@ -6636,6 +6681,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         let mut list = vec![
             r("launcher-v0.16.0"),
@@ -7070,6 +7116,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         let releases = [r("v2026.10.13"), r("v2026.10.12")];
         assert_eq!(
@@ -7525,6 +7572,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         assert!(
             launcher_update_from(std::slice::from_ref(&release), "launcher@0.2.80-rc.1").is_some()
@@ -8472,6 +8520,7 @@ pub fn {f}("
                 asset: Some(("fixture".into(), 1)),
                 prerelease: false,
                 nightly: None,
+                source: Default::default(),
             };
             install_tag_with(
                 tag,

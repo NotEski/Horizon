@@ -355,9 +355,10 @@ fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() 
     };
     let error = offline(Some(false));
     assert!(error.is_err(), "{error:?}");
-    // When GitHub couldn't be asked whether it hides the repository, and GitHub and Kira's mirror
-    // both fail, the copy is the last resort: a player offline keeps the list.
-    assert_eq!(offline(None).unwrap().unwrap()["name"], TITLE);
+    // Nor later, when GitHub couldn't be asked whether it hides the repository and GitHub and
+    // Kira's mirror both fail: once GitHub showed the repository, the copy was removed.
+    let error = offline(None);
+    assert!(error.is_err(), "{error:?}");
     // It is never the answer before GitHub is asked.
     let asked = std::cell::Cell::new(false);
     let got = json_with_sources(
@@ -772,6 +773,7 @@ fn a_mirror_build_updates_only_to_a_newer_signed_launcher() {
         )),
         prerelease: false,
         nightly: None,
+        source: Default::default(),
     };
     // Never back to the release without the mirror, nor to itself.
     for tag in [
@@ -1345,6 +1347,193 @@ fn a_saved_mirror_answer_offers_only_the_listed_releases() {
     )
     .unwrap();
     assert_eq!(kept, None);
+}
+
+/// The mirror's list, asked for while GitHub hid Horizon, comes in once GitHub shows it: it is
+/// neither the answer nor saved. After GitHub's 404 there is no list; after its rate limit, Kira's
+/// mirror answers.
+#[test]
+fn a_mirror_list_arriving_once_github_shows_horizon_is_dropped() {
+    use std::cell::Cell;
+    let kira = serde_json::json!([{"tag_name": "from Kira"}]);
+    for (rate_limited, expected) in [(false, None), (true, Some(kira.clone()))] {
+        let cache = tempfile::tempdir().unwrap();
+        let shown = Cell::new(false);
+        let got = json_with_sources(
+            LIST,
+            cache.path(),
+            1,
+            false,
+            |_, _| match rate_limited {
+                true => Answer::RateLimited,
+                false => Answer::NotFound,
+            },
+            |_| Answer::Fresh(kira.clone(), None),
+            |url| {
+                shown.set(true);
+                mirror_answer(url)
+            },
+            || Some(!shown.get()),
+        );
+        assert!(shown.get());
+        assert_eq!(got, Ok(expected.clone()));
+        let saved = json_with_sources(
+            LIST,
+            cache.path(),
+            2,
+            false,
+            |_, _| Answer::Failed("offline".into()),
+            |_| Answer::Failed("offline".into()),
+            |_| None,
+            || None,
+        );
+        assert_eq!(saved.ok().flatten(), expected);
+    }
+}
+
+/// Once GitHub shows Horizon, every list the mirror gave is removed, not only the one read then:
+/// when GitHub later can't be asked and every source fails, none is the last resort.
+#[test]
+fn a_mirror_list_is_removed_once_github_shows_horizon() {
+    let cache = tempfile::tempdir().unwrap();
+    list_while_hidden(cache.path());
+    let tag = json_with_sources(
+        NIGHTLY_TAG,
+        cache.path(),
+        1,
+        false,
+        |_, _| Answer::NotFound,
+        never("Kira's mirror"),
+        mirror_answer,
+        || Some(true),
+    );
+    assert_eq!(tag.unwrap().unwrap()["name"], TITLE);
+    let offline = |url: &str, now: u64, hidden: Option<bool>| {
+        json_with_sources(
+            url,
+            cache.path(),
+            now,
+            false,
+            |_, _| Answer::Failed("offline".into()),
+            |_| Answer::Failed("offline".into()),
+            |_| panic!("the download mirror must not be asked"),
+            move || hidden,
+        )
+    };
+    // Until then, a player offline keeps them as the last resort.
+    assert_eq!(
+        offline(NIGHTLY_TAG, 2, None).unwrap().unwrap()["name"],
+        TITLE
+    );
+    // Only the list is read while GitHub shows Horizon.
+    assert!(offline(LIST, 2, Some(false)).is_err());
+    for url in [LIST, NIGHTLY_TAG] {
+        let got = offline(url, 3, None);
+        assert!(got.is_err(), "{url}: {got:?}");
+    }
+    // GitHub answering a read of the repository shows it too: the tag's copy goes, without the
+    // gate being asked.
+    list_while_hidden(cache.path());
+    json_with_sources(
+        NIGHTLY_TAG,
+        cache.path(),
+        4,
+        false,
+        |_, _| Answer::NotFound,
+        never("Kira's mirror"),
+        mirror_answer,
+        || Some(true),
+    )
+    .unwrap();
+    let other = "https://api.github.com/repos/horizon-rust/horizon/releases/tags/v0.2.97";
+    json_with_sources(
+        other,
+        cache.path(),
+        4 + crate::github::FRESH_SECS,
+        false,
+        |_, _| Answer::Fresh(serde_json::json!({"tag_name": "v0.2.97"}), None),
+        never("Kira's mirror"),
+        |_| panic!("the download mirror must not be asked"),
+        || panic!("the gate must not be asked"),
+    )
+    .unwrap();
+    let got = offline(NIGHTLY_TAG, 5 + crate::github::FRESH_SECS, None);
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// Each release says where its list came from, as the read found it, never as the answer said;
+/// and the install goes by it, refusing before anything is downloaded: a release the mirror
+/// listed only while GitHub still hides Horizon, and one from a list kept on disk not before the
+/// list is read again, whatever the gate says.
+#[test]
+fn a_release_is_installed_by_where_its_list_came_from() {
+    use crate::github::{marked, sourced};
+    use crate::mirror_catalog::GATE_IN_TEST;
+    use crate::release_mirror::Gate;
+    use installation::{GATE_SHOWN, GATE_UNKNOWN, LIST_KEPT};
+    let cache = tempfile::tempdir().unwrap();
+    // Every answer claims to be GitHub's.
+    let claims = |answer: Option<Answer>| match answer {
+        Some(Answer::Fresh(body, etag)) => Some(Answer::Fresh(
+            marked(body, crate::backend::Source::GitHub),
+            etag,
+        )),
+        other => other,
+    };
+    let nightly = |read: Option<(serde_json::Value, Source)>| {
+        let (body, source) = read.expect("a list");
+        let list = crate::mirror_catalog::offered(&marked(body, source), None);
+        let found = game_releases_with(&list, Some(GAME), None);
+        let mut release = found.into_iter().find(|r| r.tag == VERSION).unwrap();
+        // Nothing listens there: an install that got as far as its download fails there.
+        release.asset = Some(("http://127.0.0.1:9/horizon-linux-x86_64.tar.gz".into(), 1));
+        release
+    };
+    let read =
+        |now: u64, github: &dyn Fn() -> Answer, kira: Option<Answer>, hidden: Option<bool>| {
+            let kira = std::cell::RefCell::new(kira);
+            sourced(
+                LIST,
+                cache.path(),
+                now,
+                false,
+                |_, _| github(),
+                |_| kira.borrow_mut().take().unwrap(),
+                |url| claims(mirror_answer(url)),
+                move || hidden,
+            )
+            .unwrap()
+        };
+    let install = |release: &Release, gate: Gate| {
+        GATE_IN_TEST.with(|g| g.set(gate));
+        let installed = install_as(release, &release.tag, &"0".repeat(64), None, |_| {});
+        GATE_IN_TEST.with(|g| g.set(Gate::Hidden));
+        installed
+    };
+    let mirrors = nightly(read(1, &|| Answer::NotFound, None, Some(true)));
+    assert_eq!(mirrors.source, Source::Mirror);
+    assert_eq!(install(&mirrors, Gate::Visible), Err(GATE_SHOWN.to_owned()));
+    assert_eq!(
+        install(&mirrors, Gate::Unknown),
+        Err(GATE_UNKNOWN.to_owned())
+    );
+    let failed = || Answer::Failed("offline".into());
+    let kept = nightly(read(2, &failed, Some(failed()), None));
+    assert_eq!(kept.source, Source::Offline);
+    for gate in [Gate::Hidden, Gate::Visible] {
+        assert_eq!(install(&kept, gate), Err(LIST_KEPT.to_owned()), "{gate:?}");
+    }
+    let github = || Answer::Fresh(marked(index(), Source::Offline), None);
+    let kira = Answer::Fresh(marked(index(), Source::GitHub), None);
+    let from_kira = nightly(read(3, &|| Answer::RateLimited, Some(kira), Some(false)));
+    assert_eq!(from_kira.source, Source::Kira);
+    let from_github = nightly(read(
+        4 + crate::github::FRESH_SECS,
+        &github,
+        None,
+        Some(false),
+    ));
+    assert_eq!(from_github.source, Source::GitHub);
 }
 
 mod frozen {

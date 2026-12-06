@@ -1440,6 +1440,7 @@ mod tests {
             asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
+            source: Default::default(),
         }
     }
 

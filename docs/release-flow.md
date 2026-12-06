@@ -519,6 +519,14 @@ both. Those releases install only with exactly those files, whatever GitHub serv
 written once by `tools/ci/legacy_releases.py` from the SHA-256s GitHub computed at upload; it lists no signed
 release and never changes again (`--check` says whether it is complete).
 
+**Launcher updates' keys.** A launcher installs its own update by itself, so an official launcher release
+(`launcher@X.Y.Z`) is checked only against the keys in `crates/horizon-release-sign/launcher-update-keys.txt`,
+each of which must also be in release-keys.txt; game releases, SDKs and `horizon-server update` take every key in
+release-keys.txt. The second key, made in December 2026 for GitLab CI, signs game releases only: it is not in
+launcher-update-keys.txt. Listing it there is a separate, reviewed change to that file, made once GitLab CI has a
+protected signing job like GitHub's. A rotation's new key goes into both files in its first step; a key removed
+from release-keys.txt stops counting for launcher updates too.
+
 **Rotating the key** (a new key every year, or at once if the old one may have leaked). The publish job signs
 with every key the environment holds, `RELEASE_SIGNING_KEY` and `RELEASE_SIGNING_KEY_NEXT`, and the two names take
 turns:

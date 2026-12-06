@@ -29,6 +29,7 @@ pub const SIGNATURE: &str = "SHA256SUMS.sig";
 pub const SIGNATURE_V2: &str = "SHA256SUMS.v2.sig";
 
 const KEYS: &str = include_str!("../release-keys.txt");
+const LAUNCHER_UPDATE_KEYS: &str = include_str!("../launcher-update-keys.txt");
 const LEGACY: &str = include_str!("../legacy-releases.txt");
 
 /// An Ed25519 public key.
@@ -44,6 +45,19 @@ pub fn trusted_keys() -> Vec<PublicKey> {
 /// trusted keys, so its downloads fail closed.
 pub fn trusted_keys_for(repository: &str) -> Vec<PublicKey> {
     parse_keys(repository_keys(repository, KEYS)).unwrap_or_default()
+}
+
+/// The keys an official launcher update (`launcher@X.Y.Z`) of `repository` may be signed with:
+/// `launcher-update-keys.txt`, each of them also a release key ([`trusted_keys_for`]); a line that
+/// isn't one is left out. A launcher installs its own update unasked, so a release key reaches
+/// that channel only when it is listed there too. Game releases keep every release key.
+pub fn launcher_update_keys_for(repository: &str) -> Vec<PublicKey> {
+    let release = trusted_keys_for(repository);
+    parse_keys(repository_keys(repository, LAUNCHER_UPDATE_KEYS))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|key| release.contains(key))
+        .collect()
 }
 
 /// The environment variable that adds one more trusted SDK key: exactly one base64 Ed25519 public key, what

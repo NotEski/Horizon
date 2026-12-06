@@ -933,6 +933,7 @@ mod tests {
             asset: None,
             prerelease: true,
             nightly: Some("nightly".into()),
+            source: Default::default(),
         };
 
         let (title, line) = nightly_card_text(&release, false).expect("nightlies have card text");

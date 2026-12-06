@@ -4006,6 +4006,15 @@ mod tests {
     }
     /// `tag` installed by the launcher's own install, from a local server.
     fn install_release(tag: &str, install: &str) -> Result<(), String> {
+        install_release_from(tag, install, backend::Source::GitHub)
+    }
+
+    /// [`install_release`] of a release listed by `source`.
+    fn install_release_from(
+        tag: &str,
+        install: &str,
+        source: backend::Source,
+    ) -> Result<(), String> {
         use std::io::Write;
         let (body, sha256) = archive(install);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4034,6 +4043,7 @@ mod tests {
             asset: Some((url, size)),
             prerelease: false,
             nightly: None,
+            source,
         };
         let installed = backend::install_as(&release, tag, &sha256, None, |_| {});
         server.join().unwrap();
@@ -4182,6 +4192,92 @@ mod tests {
         assert_eq!(backend::installed_archive(tag), Some(archive("second").1));
     }
 
+    /// A build downloaded from Horizon's mirror, or a release the mirror listed, while GitHub hid
+    /// Horizon is not put in place unless GitHub still hides Horizon once the download is in:
+    /// neither when GitHub shows it nor when GitHub can't be asked by then. The version installed
+    /// before stays, and nothing staged is left. Still hidden, it installs.
+    #[test]
+    fn a_mirror_download_is_not_installed_once_github_shows_horizon() {
+        use crate::mirror_catalog::GATE_IN_TEST;
+        use crate::release_mirror::Gate;
+        use backend::installation::{GATE_SHOWN, GATE_UNKNOWN};
+        if !in_own_home(
+            "native_mods::tests::a_mirror_download_is_not_installed_once_github_shows_horizon",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.06";
+        install_release(tag, "first").unwrap();
+        let installed = backend::version_dir(tag);
+        let cases = [
+            (true, backend::Source::GitHub, Gate::Visible, GATE_SHOWN),
+            (true, backend::Source::GitHub, Gate::Unknown, GATE_UNKNOWN),
+            (false, backend::Source::Mirror, Gate::Visible, GATE_SHOWN),
+            (false, backend::Source::Mirror, Gate::Unknown, GATE_UNKNOWN),
+        ];
+        for (mirrored, source, gate, why) in cases {
+            GATE_IN_TEST.with(|g| g.set(Gate::Hidden));
+            backend::installation::MIRRORED_IN_TEST.with(|m| m.set(mirrored));
+            backend::installation::AFTER_DOWNLOAD.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || GATE_IN_TEST.with(|g| g.set(gate))))
+            });
+            assert_eq!(
+                install_release_from(tag, "second", source),
+                Err(why.to_owned()),
+                "{mirrored} {source:?} {gate:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(installed.join("horizon-ctl")).unwrap(),
+                "first"
+            );
+            let staged = fs::read_dir(installed.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".partial-"))
+                .count();
+            assert_eq!(staged, 0);
+        }
+        backend::installation::AFTER_DOWNLOAD.with(|h| *h.borrow_mut() = None);
+        GATE_IN_TEST.with(|g| g.set(Gate::Hidden));
+        install_release_from(tag, "second", backend::Source::Mirror).unwrap();
+        assert_eq!(
+            fs::read_to_string(installed.join("horizon-ctl")).unwrap(),
+            "second"
+        );
+    }
+
+    /// While GitHub couldn't be asked whether it shows Horizon, nothing is installed, by any
+    /// route: the release may be one from the list Horizon's mirror gave, kept offline.
+    #[test]
+    fn nothing_is_installed_while_github_couldnt_be_asked() {
+        use crate::mirror_catalog::GATE_IN_TEST;
+        use crate::release_mirror::Gate;
+        if !in_own_home("native_mods::tests::nothing_is_installed_while_github_couldnt_be_asked") {
+            return;
+        }
+        let tag = "v2026.12.06";
+        let release = backend::Release {
+            tag: tag.into(),
+            name: tag.into(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            // Nothing listens there: an install that tried would fail on the connection.
+            asset: Some(("http://127.0.0.1:9/horizon-linux-x86_64.tar.gz".into(), 1)),
+            prerelease: false,
+            nightly: None,
+            source: Default::default(),
+        };
+        GATE_IN_TEST.with(|g| g.set(Gate::Unknown));
+        let installed = backend::install_as(&release, tag, &"0".repeat(64), None, |_| {});
+        GATE_IN_TEST.with(|g| g.set(Gate::Hidden));
+        assert_eq!(
+            installed,
+            Err(backend::installation::GATE_UNKNOWN.to_owned())
+        );
+        assert!(!backend::version_dir(tag).exists());
+    }
+
     /// The player's route, from a fresh data folder with nothing registered by hand: the
     /// launcher's own install of a release, a native build on it, then an update to a newer
     /// release and a switch to it. The native build reads its base's resources throughout.
@@ -4261,6 +4357,7 @@ mod tests {
                 asset: Some((url, archive.len() as u64)),
                 prerelease: false,
                 nightly: None,
+                source: Default::default(),
             };
             backend::install_as(&release, tag, &sha256, None, |_| {}).unwrap();
             server.join().unwrap();

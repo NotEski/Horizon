@@ -70,6 +70,43 @@ fn staging(root: &Path, tag: &str) -> Result<tempfile::TempDir, String> {
 thread_local! {
     /// What a test runs on an install's thread once its download is checked, before it unpacks.
     pub(crate) static AFTER_DOWNLOAD: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Set by a test: the install's download counts as Horizon's mirror's.
+    pub(crate) static MIRRORED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Why nothing is installed while GitHub couldn't be asked whether it shows Horizon's repository,
+/// with Horizon's download mirror on: the release may come from the list the mirror gave, kept
+/// offline, which is never a reason to install.
+pub(crate) const GATE_UNKNOWN: &str = "GitHub couldn't be asked whether it shows Horizon's \
+     repository, so nothing was installed. Try again once GitHub can be reached.";
+
+/// Why a release Horizon's mirror listed, or a build downloaded from it, is not installed: GitHub
+/// shows Horizon again.
+pub(crate) const GATE_SHOWN: &str = "GitHub shows Horizon's repository again, so nothing from \
+     Horizon's mirror was installed. Try again to install it from GitHub.";
+
+/// Why a release Horizon's mirror listed is not installed: the mirror was turned off since.
+pub(crate) const MIRROR_OFF: &str = "Horizon's download mirror is turned off, so a release it \
+     listed was not installed. Try again to install it from GitHub.";
+
+/// Why a release from the list kept on disk is not installed: that list was the last resort while
+/// neither GitHub nor Kira answered, and may be one Horizon's mirror gave.
+pub(crate) const LIST_KEPT: &str = "This release is from the list saved earlier, while GitHub \
+     couldn't be reached, so it was not installed. Once GitHub can be reached, open the list \
+     again and install it from there.";
+
+/// Why an install from Horizon's mirror (a release it listed, or a build downloaded from it) must
+/// not go on now; None while the mirror is on and GitHub hides Horizon.
+fn mirror_refused() -> Option<&'static str> {
+    use crate::release_mirror::Gate;
+    if crate::release_mirror::base().is_none() {
+        return Some(MIRROR_OFF);
+    }
+    match crate::mirror_catalog::gate() {
+        Gate::Hidden => None,
+        Gate::Unknown => Some(GATE_UNKNOWN),
+        Gate::Visible => Some(GATE_SHOWN),
+    }
 }
 
 pub(crate) fn install_as(
@@ -79,6 +116,17 @@ pub(crate) fn install_as(
     requested_architecture: Option<GameArchitecture>,
     progress: impl Fn(f32),
 ) -> Result<(), String> {
+    use crate::release_mirror::Gate;
+    if release.source == Source::Offline {
+        return Err(LIST_KEPT.to_owned());
+    }
+    if crate::release_mirror::base().is_some() && crate::mirror_catalog::gate() == Gate::Unknown {
+        return Err(GATE_UNKNOWN.to_owned());
+    }
+    let listed_by_mirror = release.source == Source::Mirror;
+    if let Some(why) = listed_by_mirror.then(mirror_refused).flatten() {
+        return Err(why.to_owned());
+    }
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
     let (url, size) = release
@@ -89,7 +137,9 @@ pub(crate) fn install_as(
     let staging = staging(&root, tag)?;
     let partial = staging.path();
     let archive = partial.join("download");
-    download(&url, size, sha256, &archive, &progress)?;
+    let mirrored = download_from(&url, size, sha256, &archive, &progress)?;
+    #[cfg(test)]
+    let mirrored = mirrored || MIRRORED_IN_TEST.with(std::cell::Cell::get);
     #[cfg(test)]
     AFTER_DOWNLOAD.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -132,6 +182,14 @@ pub(crate) fn install_as(
     let target = version_dir(tag);
     // No build copies the folder while it is replaced.
     let replacing = version_lock(tag, true)?;
+    // The mirror was asked while GitHub hid Horizon; asked again once the download is in and the
+    // lock (which may have waited for a build) is held, before anything is replaced.
+    if let Some(why) = (mirrored || listed_by_mirror)
+        .then(mirror_refused)
+        .flatten()
+    {
+        return Err(why.to_owned());
+    }
     let _ = fs::remove_dir_all(&target);
     fs::rename(&top, &target).map_err(|e| e.to_string())?;
     crate::run_leases::publish(&target).map_err(crate::native_mods::cache_error)?;

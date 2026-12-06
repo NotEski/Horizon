@@ -858,6 +858,7 @@ mod tests {
             asset: Some(("fixture".into(), 1)),
             prerelease: false,
             nightly: None,
+            source: Default::default(),
         };
         QueuedInstall { release, source }
     }

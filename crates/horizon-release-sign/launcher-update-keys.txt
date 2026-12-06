@@ -1,0 +1,6 @@
+# The release keys an official launcher update (`launcher@X.Y.Z`) may be signed with (docs/security.md,
+# "Signed updates"): one base64 Ed25519 key per line, each also in release-keys.txt. A launcher installs its own
+# update just by being opened and closed, so a key here reaches every player, also those who never install a new
+# game build. A key in release-keys.txt signs game releases; it signs launcher updates only once it is listed
+# here too, which is a change of its own, reviewed for that key's signing job.
+MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw=

@@ -72,6 +72,12 @@ and some are waiting for Ludovic:
 - **Native build queue.** Before dispatching a new build, the public registry requires GitHub to confirm that
   the exact requested game commit is `horizon-rust/horizon`'s `main` tip or one of its ancestors. Older releases
   on `main` can still build. This admission check is separate from the signature check on downloaded artifacts.
+- **Launcher updates trust fewer keys.** A launcher installs its own update just by being opened and closed, also
+  for players who never install a new game build, so an official launcher update (`launcher@X.Y.Z`) is checked
+  only against the keys in `crates/horizon-release-sign/launcher-update-keys.txt`, a subset of the release keys.
+  The second release key, made in December 2026 for GitLab CI, signs game releases only. Letting it sign launcher
+  updates is a separate, reviewed change to that list, made once GitLab CI has a protected signing job
+  (docs/release-flow.md, "Launcher updates' keys").
 - **A test SDK key, developer builds only.** An SDK is checked against the release keys like a release is. The
   function-replacement check (`tools/ci/fn_replace_check.sh`), run by hand as `docs/release-flow.md` describes since
   the daily run is gone, can check an unpublished SDK signed with a throwaway key made for the dry run that built
