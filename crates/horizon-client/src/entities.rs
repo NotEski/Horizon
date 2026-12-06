@@ -1292,7 +1292,6 @@ impl ExperienceOrb {
         )
         .unwrap_or(Vec3::ZERO);
         let from = self.position;
-        let start = self.bounds();
         self.set_position(Vec3::new(
             self.position.x + moved.x,
             self.position.y + moved.y,
@@ -1312,15 +1311,18 @@ impl ExperienceOrb {
             self.velocity.y = 0.0;
         }
         // ExperienceOrb.tick applies block effects after moving, before drag: a bubble
-        // column lifts or drags the orb. `applyEffectsFromBlocks` walks the move, so a
-        // column the orb leaves this tick still counts; one it is inside resets its fall
-        // after the move counted it (the caller's `OrbMove::reset_fall`).
-        let reset_fall = crate::motion::bubble_column_push_fluids(
+        // column lifts or drags the orb. `applyEffectsFromBlocks` walks the blocks the move
+        // sweeps, so a column the orb leaves this tick still counts and one beside a
+        // diagonal path does not; one it is inside resets its fall after the move counted
+        // it (the caller's `OrbMove::reset_fall`).
+        let reset_fall = crate::motion::bubble_column_push_swept(
             world,
             fluids,
             facts,
             collision,
-            start.union_bounds(self.bounds()),
+            from,
+            self.position,
+            self.bounds(),
             &mut self.velocity,
         );
         let discarded = server
