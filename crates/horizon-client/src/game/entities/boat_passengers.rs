@@ -531,12 +531,12 @@ impl Game<'_> {
                     let ready = m.extra.boarding_cooldown <= 0 && species_can_ride(m.species());
                     if room && ready {
                         let allowed = self.native_mob_may_ride(mob, id, true);
-                        // The hook had `&mut self`, allowed or not: find the boat and
-                        // count its passengers again, and check the boarding still holds.
-                        let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
+                        // The hook had `&mut self`, allowed or not: check the boat is
+                        // still there, count its passengers again, and check the boarding
+                        // still holds.
+                        if !self.boats.iter().any(|b| b.id == id) {
                             return;
-                        };
-                        i = bi;
+                        }
                         count = self.boat_passengers(id);
                         if !allowed || count >= max {
                             continue;
@@ -552,14 +552,13 @@ impl Game<'_> {
                         m.extra.mount = Some(id);
                         m.extra.passenger = true;
                         m.ai.nav.stop();
-                        count += 1;
                         self.seat_mob(mob);
                         // Mob.startRiding drops its lead.
                         self.break_leash(mob, true, false);
-                        // An unleash hook has `&mut self` too.
-                        count = self.boat_passengers(id);
                         self.note_started_riding(id);
                         self.vehicle_picked_up();
+                        // The unleash and advancement hooks have `&mut self` too.
+                        count = self.boat_passengers(id);
                     }
                     continue;
                 }
