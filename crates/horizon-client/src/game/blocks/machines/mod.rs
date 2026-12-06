@@ -1234,9 +1234,9 @@ impl Game<'_> {
             // too (the hopper that unlocks under it reads 7 after the tick,
             // not the 8 of a block-tick pickup). An item that didn't tick (a
             // chunk that doesn't tick entities, one that joined during the
-            // entity pass, a tick a mod canceled) is left to the block tick.
-            let moved = item.position != item.previous
-                || item.ticks.wrapping_add(item.id).is_multiple_of(4);
+            // entity pass, a tick a mod canceled) is left to the block tick,
+            // whichever of the four ticks its count stopped on.
+            let moved = item.position != item.previous;
             if item.stack.count == 0 || !(moved || item_ticks.contains_key(&item.id)) {
                 i += 1;
                 continue;
@@ -2358,9 +2358,9 @@ mod brewing_fuel_transfer_tests {
         });
     }
 
-    /// A hopper with a stone item resting in its bowl, on a tick the item does not move (1 + 2 is not
-    /// a multiple of 4).
-    fn hopper_under_a_resting_item(game: &mut Game<'_>) -> Pos {
+    /// A hopper with a stone item (id 2) resting in its bowl, `ticks` old: with 1, a tick the item
+    /// does not move (1 + 2 is not a multiple of 4); with 2, the one tick of four it moves.
+    fn hopper_under_a_resting_item(game: &mut Game<'_>, ticks: u32) -> Pos {
         game.world.chunks.insert(
             (0, 0),
             std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
@@ -2378,10 +2378,11 @@ mod brewing_fuel_transfer_tests {
             .block_entities
             .insert(pos, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
         let at = Vec3::new(8.5, 64.0 + 11.0 / 16.0, 8.5);
-        let mut item = ItemEntity::new(2, ItemStack::new("minecraft:stone", 3), at, Vec3::ZERO, 0.0);
+        let mut item =
+            ItemEntity::new(2, ItemStack::new("minecraft:stone", 3), at, Vec3::ZERO, 0.0);
         item.previous = at;
         item.on_ground = true;
-        item.ticks = 1;
+        item.ticks = ticks;
         game.dropped.push(item);
         pos
     }
@@ -2393,7 +2394,7 @@ mod brewing_fuel_transfer_tests {
     #[ignore = "daily"]
     fn a_hopper_catches_a_resting_item_on_a_tick_it_does_not_move() {
         with_game(|game| {
-            let pos = hopper_under_a_resting_item(game);
+            let pos = hopper_under_a_resting_item(game, 1);
             game.hoppers_catch_items(&FxHashMap::from_iter([(2, None)]));
             assert!(game.dropped.is_empty(), "the resting item was not taken");
             assert_eq!(game.hoppers[&pos].cooldown, 8);
@@ -2406,21 +2407,31 @@ mod brewing_fuel_transfer_tests {
     }
 
     /// A resting item that did not run its tick (an entity-ticking chunk it is
-    /// not in, a tick a mod canceled) is not caught in the entity phase: the
-    /// hopper's own tick takes it, and keeps the full cooldown of 8.
+    /// not in, a tick a mod canceled) is not caught in the entity phase, also
+    /// when its count stopped on the tick of four it would move: the hopper's
+    /// own tick takes it, and keeps the full cooldown of 8.
     #[test]
     #[ignore = "daily"]
     fn a_hopper_leaves_a_resting_item_that_did_not_tick_to_its_own_tick() {
-        with_game(|game| {
-            let pos = hopper_under_a_resting_item(game);
-            let cooldown = game.hoppers[&pos].cooldown;
-            game.hoppers_catch_items(&FxHashMap::default());
-            assert_eq!(game.dropped.len(), 1, "an item that did not tick was taken");
-            assert_eq!(game.hoppers[&pos].cooldown, cooldown);
-            game.tick_hopper(pos);
-            assert!(game.dropped.is_empty(), "the hopper's own tick did not take it");
-            assert_eq!(game.hoppers[&pos].cooldown, 8);
-        });
+        for ticks in [1, 2] {
+            with_game(|game| {
+                let pos = hopper_under_a_resting_item(game, ticks);
+                let cooldown = game.hoppers[&pos].cooldown;
+                game.hoppers_catch_items(&FxHashMap::default());
+                assert_eq!(
+                    game.dropped.len(),
+                    1,
+                    "an item {ticks} ticks old that did not tick was taken"
+                );
+                assert_eq!(game.hoppers[&pos].cooldown, cooldown);
+                game.tick_hopper(pos);
+                assert!(
+                    game.dropped.is_empty(),
+                    "the hopper's own tick did not take it"
+                );
+                assert_eq!(game.hoppers[&pos].cooldown, 8);
+            });
+        }
     }
 
     #[test]
