@@ -2047,7 +2047,11 @@ mod h255_mob_piston_ground_tests {
                 &mut Vec::new(),
             );
             let stand = &game.armor_stands[0];
-            assert!((stand.position.x - 8.8).abs() < 1.0e-9, "the whole push: x {}", stand.position.x);
+            assert!(
+                (stand.position.x - 8.8).abs() < 1.0e-9,
+                "the whole push: x {}",
+                stand.position.x
+            );
             assert_eq!(stand.stuck, Vec3::ZERO, "the push used the multiplier");
             assert_eq!(stand.velocity, Vec3::ZERO, "and stopped the stand");
         });
