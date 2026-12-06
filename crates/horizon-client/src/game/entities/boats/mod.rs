@@ -512,12 +512,12 @@ impl Game<'_> {
             0.0,
             b.on_ground,
         ) {
-            b.fall_distance = self.vehicle_fall_reset(b.fall_distance, b.position, moved);
-            b.position = Vec3::new(
-                b.position.x + moved.x,
-                b.position.y + moved.y,
-                b.position.z + moved.z,
-            );
+            // A step the collisions cut to under sqrt(1e-7) is dropped; the rest of the
+            // move's effects still run.
+            if horizon_client::entities::move_applies(movement, moved) {
+                b.fall_distance = self.vehicle_fall_reset(b.fall_distance, b.position, moved);
+                b.position = b.position.add_vector(moved);
+            }
             b.on_ground = movement.y < 0.0 && moved.y > movement.y;
             // checkFallDamage saves lastYd before the collisions below zero it.
             b.last_yd = b.velocity.y;
