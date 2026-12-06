@@ -192,6 +192,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 from,
                 moved: down,
                 in_water: false,
+                reset_fall: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 2.5);
@@ -203,6 +204,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 from,
                 moved: down,
                 in_water: false,
+                reset_fall: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 0.0);
@@ -213,6 +215,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 from,
                 moved: down,
                 in_water: true,
+                reset_fall: false,
             },
         );
         let events: Vec<_> = crate::game::sculk::TEST_POSTED_EVENTS.with(|v| {
@@ -273,6 +276,7 @@ fn a_landing_orb_runs_the_blocks_fall_on() {
                     from: Vec3::new(6.5, 201.5, 10.5),
                     moved: Vec3::new(0.0, -0.5, 0.0),
                     in_water: false,
+                    reset_fall: false,
                 },
             );
             assert_eq!(game.orbs[0].fall_distance, 0.0);

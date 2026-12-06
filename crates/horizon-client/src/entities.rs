@@ -915,6 +915,9 @@ pub struct OrbMove {
     pub moved: Vec3,
     /// `Entity.isInWater` from this tick's fluid step.
     pub in_water: bool,
+    /// A bubble column the orb is inside reset its fall after the move
+    /// (`Entity.onInsideBubbleColumn`).
+    pub reset_fall: bool,
 }
 impl ExperienceOrb {
     /// A fresh orb (`new ExperienceOrb(level, pos, motion, value)`): full
@@ -1289,6 +1292,7 @@ impl ExperienceOrb {
         )
         .unwrap_or(Vec3::ZERO);
         let from = self.position;
+        let start = self.bounds();
         self.set_position(Vec3::new(
             self.position.x + moved.x,
             self.position.y + moved.y,
@@ -1308,13 +1312,15 @@ impl ExperienceOrb {
             self.velocity.y = 0.0;
         }
         // ExperienceOrb.tick applies block effects after moving, before drag: a bubble
-        // column lifts or drags the orb.
-        crate::motion::bubble_column_push_fluids(
+        // column lifts or drags the orb. `applyEffectsFromBlocks` walks the move, so a
+        // column the orb leaves this tick still counts; one it is inside resets its fall
+        // after the move counted it (the caller's `OrbMove::reset_fall`).
+        let reset_fall = crate::motion::bubble_column_push_fluids(
             world,
             fluids,
             facts,
             collision,
-            self.bounds(),
+            start.union_bounds(self.bounds()),
             &mut self.velocity,
         );
         let discarded = server
@@ -1355,6 +1361,7 @@ impl ExperienceOrb {
             from,
             moved,
             in_water,
+            reset_fall,
         };
         (!discarded && !burnt_out && self.age < 6000, step)
     }
