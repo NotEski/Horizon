@@ -676,6 +676,7 @@ pub enum Smithing {
 }
 #[derive(Clone, Debug)]
 pub struct Stonecutting {
+    /// Empty for a server's choice, which has no recipe id.
     pub id: String,
     pub input: Ingredient,
     pub result: ItemStack,
@@ -2331,6 +2332,7 @@ mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &stations,
+            stonecutting: None,
             enchantments: &e,
             names: &names,
             trade: None,

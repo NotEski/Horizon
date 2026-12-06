@@ -53,11 +53,15 @@ impl Menu {
             // StonecutterMenu's result onTake: onCraftedBy, awardUsedRecipes,
             // one input used up, the result again for the selected recipe.
             self.crafted_by(taken, taken.count as i32);
-            if let Some(r) = self.state.stone.used {
-                self.state.crafted.push((
-                    env.station_recipes.stonecutting[r].id.clone(),
-                    vec![self.state.containers[MAIN][0].clone()],
-                ));
+            if let Some(r) = self
+                .state
+                .stone
+                .used
+                .and_then(|r| env.stonecutting().get(r))
+            {
+                self.state
+                    .crafted
+                    .push((r.id.clone(), vec![self.state.containers[MAIN][0].clone()]));
             }
             if self.remove(env, 0, 1).is_some() {
                 self.stone_setup_result(env, self.state.data[0]);

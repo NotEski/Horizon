@@ -1061,3 +1061,53 @@ fn custom_server_crafting_recipe_is_shown_and_searchable() {
     assert!(book.collection_matches(&[custom_index], "minecraft:blaze", &lines));
     assert!(!book.collection_matches(&[custom_index], "iron", &lines));
 }
+
+/// A server's stonecutter choices (#21322): every choice stays, in the
+/// server's order, with its input named and its result resolved; one whose
+/// result this client has no name for keeps its place as air.
+#[test]
+fn a_servers_stonecutter_choices_keep_their_order_and_results() {
+    use horizon_protocol::item::Stack;
+    let tags = |tag: &str| match tag {
+        "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
+        _ => Vec::new(),
+    };
+    let choices = [
+        (
+            HolderSet::Items(vec![3]),
+            SlotDisplay::ItemStack(Stack::new(2, 4)),
+        ),
+        (HolderSet::Items(vec![0]), SlotDisplay::Item(99)),
+        (
+            HolderSet::Tag("minecraft:explosives".into()),
+            SlotDisplay::Item(1),
+        ),
+    ];
+    let table = names(&tags).stonecutting(&choices);
+    let shown: Vec<_> = table
+        .iter()
+        .map(|r| {
+            (
+                r.input.order.clone(),
+                r.result.item.to_string(),
+                r.result.count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                vec!["minecraft:diamond".to_owned()],
+                "minecraft:stick".into(),
+                4
+            ),
+            (vec!["minecraft:tnt".to_owned()], "minecraft:air".into(), 0),
+            (
+                vec!["minecraft:tnt".to_owned()],
+                "minecraft:piston".into(),
+                1
+            ),
+        ]
+    );
+}

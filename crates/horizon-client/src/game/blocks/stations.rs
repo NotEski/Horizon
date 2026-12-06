@@ -2104,14 +2104,15 @@ impl Game<'_> {
                 _ => serde_json::Value::Null,
             };
         };
-        let recipes = &self.stations().recipes.stonecutting;
+        let recipes = self.stonecutting();
         serde_json::json!({
             "costs": s.offers.costs,
             "clues": s.offers.clues.iter().map(|c| c.as_ref().map(|(e, l)| format!("{e} {l}"))).collect::<Vec<_>>(),
             "bookcases": s.bookcases,
             "anvil_cost": s.anvil.cost,
             "result": s.result.as_ref().map(|r| format!("{} x{}", r.item, r.count)),
-            "recipes": s.stone.recipes.iter().map(|&i| recipes[i].id.clone()).collect::<Vec<_>>(),
+            // A server's choice has no recipe id: its result item stands in.
+            "recipes": s.stone.recipes.iter().filter_map(|&i| recipes.get(i)).map(|r| if r.id.is_empty() { r.result.item.to_string() } else { r.id.clone() }).collect::<Vec<_>>(),
             "selected": s.selected,
         })
     }

@@ -12,6 +12,10 @@ use std::{
 pub struct ServerRecipeProperties {
     pub sets: Option<Arc<HashMap<String, HashSet<i32>>>>,
     pub stonecutter: Arc<[(HolderSet, SlotDisplay)]>,
+    /// `stonecutter` resolved with the connection's names and tags, which a
+    /// remote client's stonecutter lists instead of its own recipes. None on
+    /// a client of its own world, or before the first packet.
+    pub stonecutting: Option<Arc<[crate::stations::Stonecutting]>>,
 }
 impl ServerRecipeProperties {
     /// Replace, never merge, including on data-pack reload.

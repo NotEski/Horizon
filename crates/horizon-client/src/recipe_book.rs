@@ -768,6 +768,30 @@ impl PacketNames<'_> {
         }
         Ingredient::of(items)
     }
+    /// A server's stonecutter choices (`ClientboundUpdateRecipesPacket`) as the
+    /// stonecutter's table: one entry per choice, in the server's order, so a
+    /// recipe button's index is the one the server expects. A result no name
+    /// resolves stays, as air. The result shows the item and count only.
+    pub fn stonecutting(
+        &self,
+        choices: &[(HolderSet, SlotDisplay)],
+    ) -> Vec<crate::stations::Stonecutting> {
+        choices
+            .iter()
+            .map(|(input, result)| {
+                let mut stacks = Vec::new();
+                self.stacks(result, &mut stacks);
+                crate::stations::Stonecutting {
+                    id: String::new(),
+                    input: Ingredient::of(self.holder_set(input)),
+                    result: stacks
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| ItemStack::new("minecraft:air", 0)),
+                }
+            })
+            .collect()
+    }
 }
 
 /// What a server's entry comes to in this book.

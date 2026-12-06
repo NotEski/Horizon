@@ -542,18 +542,20 @@ impl Game<'_> {
                     if display {
                         let (start, selected) = (s.start, s.selected);
                         // graphics.item: the icon only, without the count.
+                        let table = self.stonecutting();
+                        // `get`: a server's /reload may shorten the table
+                        // under a list made before it.
                         let shown: Vec<(usize, ItemStack)> = (start
                             ..(start + 12).min(s.stone.recipes.len()))
-                            .map(|i| {
-                                (
+                            .filter_map(|i| {
+                                let recipe = table.get(s.stone.recipes[i])?;
+                                Some((
                                     i,
                                     ItemStack {
                                         count: 1,
-                                        ..self.stations().recipes.stonecutting[s.stone.recipes[i]]
-                                            .result
-                                            .clone()
+                                        ..recipe.result.clone()
                                     },
-                                )
+                                ))
                             })
                             .collect();
                         for (index, result) in shown {

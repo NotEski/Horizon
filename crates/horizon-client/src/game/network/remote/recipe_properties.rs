@@ -25,6 +25,45 @@ impl Game<'_> {
         packet: horizon_protocol::packets::recipes::UpdateRecipes,
     ) {
         self.recipe_ui.server_properties.replace(packet);
+        self.refresh_server_stonecutting();
         self.refresh_recipe_property_context();
+    }
+
+    /// The server's stonecutter choices with the connection's names and the
+    /// server's item tags, again whenever either changes. A client of its own
+    /// world keeps its recipes, which its server's list is made from.
+    pub(in crate::game) fn refresh_server_stonecutting(&mut self) {
+        let properties = &self.recipe_ui.server_properties;
+        let table = match self.remote.as_ref() {
+            Some(r) if self.integrated.is_none() && properties.sets.is_some() => {
+                let items = self.items();
+                let item = |id: i32| {
+                    r.builtin
+                        .get("minecraft:item")
+                        .and_then(|ids| ids.name(id))
+                        .or_else(|| r.registries.name("minecraft:item", id))
+                        .map(str::to_owned)
+                };
+                let tag = |name: &str| items.item_tag_order.get(name).cloned().unwrap_or_default();
+                let names = horizon_client::recipe_book::PacketNames {
+                    item: &item,
+                    category: &|_| None,
+                    tag: &tag,
+                };
+                Some(names.stonecutting(&properties.stonecutter).into())
+            }
+            _ => None,
+        };
+        self.recipe_ui.server_properties.stonecutting = table;
+    }
+
+    /// The stonecutter's table (`Env::stonecutting`): the server's list on a
+    /// remote client, else this game's recipes.
+    pub(in crate::game) fn stonecutting(&self) -> &[horizon_client::stations::Stonecutting] {
+        self.recipe_ui
+            .server_properties
+            .stonecutting
+            .as_deref()
+            .unwrap_or(&self.stations().recipes.stonecutting)
     }
 }
