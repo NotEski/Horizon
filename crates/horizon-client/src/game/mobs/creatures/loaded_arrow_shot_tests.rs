@@ -245,7 +245,11 @@ fn an_orb_dropping_into_a_bubble_column_forgets_its_fall() {
         ));
         game.tick_world(true).unwrap();
         let orb = &game.orbs[0];
-        assert!(orb.position.y < 201.0, "into the column: {:?}", orb.position);
+        assert!(
+            orb.position.y < 201.0,
+            "into the column: {:?}",
+            orb.position
+        );
         assert_eq!(orb.fall_distance, 0.0, "the column reset the fall");
     });
 }

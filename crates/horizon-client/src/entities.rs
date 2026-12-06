@@ -5034,14 +5034,19 @@ mod orb_lava_tests {
     fn an_orb_in_a_bubble_column_is_lifted_or_dragged() {
         with_fixture(|world, facts, collision, fluids, assets| {
             let registry = assets.registry;
-            for (floor, drag, up) in [("minecraft:soul_sand", "false", true), ("minecraft:magma_block", "true", false)] {
+            for (floor, drag, up) in [
+                ("minecraft:soul_sand", "false", true),
+                ("minecraft:magma_block", "true", false),
+            ] {
                 let mut column = registry
                     .state(registry.default_state("minecraft:bubble_column").unwrap())
                     .unwrap()
                     .clone();
                 column.properties.insert("drag".into(), drag.into());
                 let column = registry.id(&column).unwrap();
-                world.set(20, 3, 20, registry.default_state(floor).unwrap()).unwrap();
+                world
+                    .set(20, 3, 20, registry.default_state(floor).unwrap())
+                    .unwrap();
                 for y in 4..8 {
                     world.set(20, y, 20, column).unwrap();
                 }
@@ -5086,7 +5091,12 @@ mod orb_lava_tests {
             column.properties.insert("drag".into(), "false".into());
             let column = registry.id(&column).unwrap();
             world
-                .set(20, 3, 20, registry.default_state("minecraft:soul_sand").unwrap())
+                .set(
+                    20,
+                    3,
+                    20,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
                 .unwrap();
             for y in 4..8 {
                 world.set(20, y, 20, column).unwrap();
@@ -5106,7 +5116,11 @@ mod orb_lava_tests {
                 &mut |_, _| {},
                 &[],
             );
-            assert!(orb.position.x - 0.25 > 21.0, "clear of the column: {:?}", orb.position);
+            assert!(
+                orb.position.x - 0.25 > 21.0,
+                "clear of the column: {:?}",
+                orb.position
+            );
             assert!(orb.velocity.y > 0.05, "the last lift: {}", orb.velocity.y);
         });
     }
@@ -5126,13 +5140,23 @@ mod orb_lava_tests {
             column.properties.insert("drag".into(), "false".into());
             let column = registry.id(&column).unwrap();
             world
-                .set(21, 3, 23, registry.default_state("minecraft:soul_sand").unwrap())
+                .set(
+                    21,
+                    3,
+                    23,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
                 .unwrap();
             for y in 4..7 {
                 world.set(21, y, 23, column).unwrap();
             }
             world
-                .set(21, 7, 23, registry.default_state("minecraft:water").unwrap())
+                .set(
+                    21,
+                    7,
+                    23,
+                    registry.default_state("minecraft:water").unwrap(),
+                )
                 .unwrap();
             let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
             orb.velocity = Vec3::new(3.0, 0.0, 3.0);
@@ -5170,13 +5194,23 @@ mod orb_lava_tests {
             column.properties.insert("drag".into(), "false".into());
             let column = registry.id(&column).unwrap();
             world
-                .set(22, 3, 20, registry.default_state("minecraft:soul_sand").unwrap())
+                .set(
+                    22,
+                    3,
+                    20,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
                 .unwrap();
             for y in 4..7 {
                 world.set(22, y, 20, column).unwrap();
             }
             world
-                .set(22, 7, 20, registry.default_state("minecraft:water").unwrap())
+                .set(
+                    22,
+                    7,
+                    20,
+                    registry.default_state("minecraft:water").unwrap(),
+                )
                 .unwrap();
             let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
             orb.velocity = Vec3::new(3.0, 0.0, 3.0);
@@ -5194,7 +5228,11 @@ mod orb_lava_tests {
                 &[],
             );
             assert!(orb.position.z > 23.0, "it went past: {:?}", orb.position);
-            assert!(orb.velocity.y > 0.0, "the column's lift: {}", orb.velocity.y);
+            assert!(
+                orb.velocity.y > 0.0,
+                "the column's lift: {}",
+                orb.velocity.y
+            );
             assert!(step.reset_fall, "the column resets the fall");
         });
     }
@@ -5215,7 +5253,12 @@ mod orb_lava_tests {
             column.properties.insert("drag".into(), "false".into());
             let column = registry.id(&column).unwrap();
             world
-                .set(20, 3, 20, registry.default_state("minecraft:soul_sand").unwrap())
+                .set(
+                    20,
+                    3,
+                    20,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
                 .unwrap();
             for y in 4..8 {
                 world.set(20, y, 20, column).unwrap();
@@ -5235,7 +5278,11 @@ mod orb_lava_tests {
                 &mut |_, _| {},
                 &[],
             );
-            assert!(orb.position.y > 5.0, "it left the lower cell: {:?}", orb.position);
+            assert!(
+                orb.position.y > 5.0,
+                "it left the lower cell: {:?}",
+                orb.position
+            );
             assert!(
                 (orb.velocity.y - 0.11760000097453592).abs() < 1.0e-6,
                 "one push: {}",

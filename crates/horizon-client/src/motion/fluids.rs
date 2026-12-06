@@ -265,7 +265,13 @@ pub fn bubble_column_at(
     collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
     pos: BlockPos,
 ) -> Option<BubbleColumn> {
-    column_at(world, &|state| column_drags(registry, state), facts, collision, pos)
+    column_at(
+        world,
+        &|state| column_drags(registry, state),
+        facts,
+        collision,
+        pos,
+    )
 }
 /// [`bubble_column_at`] with the column's drag read from `fluids`, for an entity whose tick
 /// has no block registry at hand (an experience orb).
@@ -276,7 +282,13 @@ pub fn bubble_column_at_fluids(
     collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
     pos: BlockPos,
 ) -> Option<BubbleColumn> {
-    column_at(world, &|state| fluids.bubble_drag(state), facts, collision, pos)
+    column_at(
+        world,
+        &|state| fluids.bubble_drag(state),
+        facts,
+        collision,
+        pos,
+    )
 }
 /// A bubble column state's `drag` property.
 fn column_drags(registry: &horizon_world::registry::BlockRegistry, state: BlockStateId) -> bool {
