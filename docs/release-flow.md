@@ -763,7 +763,10 @@ git push origin --delete dry-run/<name>          # once the pipeline is over
 `nightly-pick` takes such a base only in a dry run with `NIGHTLY_OFF_MAIN=true`, and only when a `dry-run/*` branch,
 fetched fresh, holds it. Any other branch doesn't count (some hold code nobody reviewed), nor does a merge request's
 `refs/merge-requests/*` head: having the commit proves nothing. `NIGHTLY_OFF_MAIN` with a base on main stops too.
-Such a run gets no secret (the dry-run jobs name no environment), and nothing publishes. Every dry run's own
+Such a run's build, signing and publishing jobs hold no secret (they name no environment, and the signature uses a
+throwaway key), and nothing publishes. Two jobs do hold the `gitlab-write` token: `nightly-pick` (it pushes the build
+branch) and `nightly-dry-run-cleanup` (it deletes it). Both run the pipeline's own scripts on a protected ref, as the
+Mac mini's `horizon-release` account, never the candidate's code. Every dry run's own
 `nightly/dry-run-<pipeline id>` branch is deleted when it ends, failed or cancelled too (`nightly-dry-run-cleanup`,
 by that exact name).
 
