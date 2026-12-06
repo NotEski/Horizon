@@ -1083,7 +1083,10 @@ fn a_servers_stonecutter_choices_keep_their_order_and_results() {
             SlotDisplay::Item(1),
         ),
     ];
-    let table = names(&tags).stonecutting(&choices);
+    let stack = |sent: &horizon_protocol::item::Stack| {
+        item_name(sent.item).map(|n| ItemStack::new(&n, sent.count as u32))
+    };
+    let table = names(&tags).stonecutting(&choices, &stack);
     let shown: Vec<_> = table
         .iter()
         .map(|r| {
@@ -1109,5 +1112,40 @@ fn a_servers_stonecutter_choices_keep_their_order_and_results() {
                 1
             ),
         ]
+    );
+}
+
+/// An older Horizon server names a data pack's `#explosives` by its bare
+/// path: the client reads it as `minecraft:explosives`, as an id (#21322).
+#[test]
+fn a_bare_stonecutter_tag_name_is_minecrafts() {
+    let tags = |tag: &str| match tag {
+        "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
+        _ => Vec::new(),
+    };
+    let choices = [(HolderSet::Tag("explosives".into()), SlotDisplay::Item(1))];
+    let table = names(&tags).stonecutting(&choices, &|_| None);
+    assert_eq!(table[0].input.order, ["minecraft:tnt"]);
+}
+
+/// A result sent as a whole stack keeps its components for the grid's icon
+/// (#21322): the connection decodes it, not just its item and count.
+#[test]
+fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
+    use horizon_protocol::item::Stack;
+    let tags = |_: &str| Vec::new();
+    let choices = [(
+        HolderSet::Items(vec![3]),
+        SlotDisplay::ItemStack(Stack::new(2, 1)),
+    )];
+    let decoded = |sent: &Stack| {
+        let mut stack = ItemStack::new(&item_name(sent.item)?, sent.count as u32);
+        stack.damage = 5;
+        Some(stack)
+    };
+    let table = names(&tags).stonecutting(&choices, &decoded);
+    assert_eq!(
+        (&*table[0].result.item, table[0].result.damage),
+        ("minecraft:stick", 5)
     );
 }

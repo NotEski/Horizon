@@ -162,7 +162,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
-            stonecutting: self.recipe_ui.server_properties.stonecutting.as_deref(),
+            stonecutting: self.recipe_ui.server_properties.stonecutting.as_ref(),
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: None,

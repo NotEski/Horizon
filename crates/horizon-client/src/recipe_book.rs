@@ -730,7 +730,11 @@ pub struct PacketNames<'a> {
 impl PacketNames<'_> {
     fn holder_set(&self, set: &HolderSet) -> Vec<String> {
         match set {
-            HolderSet::Tag(tag) => (self.tag)(tag.strip_prefix('#').unwrap_or(tag)),
+            // A bare name is `minecraft`'s (`Identifier.read`), as an older
+            // Horizon server wrote a data pack's `#planks`.
+            HolderSet::Tag(tag) => (self.tag)(&horizon_core::identifier::parse_or_keep(
+                tag.strip_prefix('#').unwrap_or(tag),
+            )),
             HolderSet::Items(ids) => ids.iter().filter_map(|&id| (self.item)(id)).collect(),
         }
     }
@@ -771,16 +775,21 @@ impl PacketNames<'_> {
     /// A server's stonecutter choices (`ClientboundUpdateRecipesPacket`) as the
     /// stonecutter's table: one entry per choice, in the server's order, so a
     /// recipe button's index is the one the server expects. A result no name
-    /// resolves stays, as air. The result shows the item and count only.
+    /// resolves stays, as air. `stack` decodes a result sent as a whole stack,
+    /// its components with it.
     pub fn stonecutting(
         &self,
         choices: &[(HolderSet, SlotDisplay)],
+        stack: &dyn Fn(&horizon_protocol::item::Stack) -> Option<ItemStack>,
     ) -> Vec<crate::stations::Stonecutting> {
         choices
             .iter()
             .map(|(input, result)| {
                 let mut stacks = Vec::new();
-                self.stacks(result, &mut stacks);
+                match result {
+                    SlotDisplay::ItemStack(sent) => stacks.extend(stack(sent)),
+                    _ => self.stacks(result, &mut stacks),
+                }
                 crate::stations::Stonecutting {
                     id: String::new(),
                     input: Ingredient::of(self.holder_set(input)),

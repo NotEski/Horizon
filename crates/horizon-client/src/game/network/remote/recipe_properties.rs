@@ -50,20 +50,12 @@ impl Game<'_> {
                     category: &|_| None,
                     tag: &tag,
                 };
-                Some(names.stonecutting(&properties.stonecutter).into())
+                let stack = |sent: &horizon_protocol::item::Stack| self.to_stack(&Some(sent.clone()));
+                Some(names.stonecutting(&properties.stonecutter, &stack).into())
             }
             _ => None,
         };
         self.recipe_ui.server_properties.stonecutting = table;
     }
 
-    /// The stonecutter's table (`Env::stonecutting`): the server's list on a
-    /// remote client, else this game's recipes.
-    pub(in crate::game) fn stonecutting(&self) -> &[horizon_client::stations::Stonecutting] {
-        self.recipe_ui
-            .server_properties
-            .stonecutting
-            .as_deref()
-            .unwrap_or(&self.stations().recipes.stonecutting)
-    }
 }

@@ -115,7 +115,7 @@ pub struct Env<'a> {
     /// A remote server's stonecutter list, which replaces
     /// `station_recipes.stonecutting`: its order is the button ids the server
     /// expects. None lists this game's own recipes.
-    pub stonecutting: Option<&'a [crate::stations::Stonecutting]>,
+    pub stonecutting: Option<&'a Arc<[crate::stations::Stonecutting]>>,
     /// The grindstone's and the anvil's enchantment rules.
     pub enchantments: &'a crate::enchant::Enchantments,
     /// Item display names: the anvil compares the rename box with the
@@ -140,7 +140,7 @@ impl<'a> Env<'a> {
     /// The stonecutter's table: the server's list, else this game's recipes.
     pub fn stonecutting(&self) -> &'a [crate::stations::Stonecutting] {
         self.stonecutting
-            .unwrap_or(&self.station_recipes.stonecutting)
+            .map_or(&self.station_recipes.stonecutting, |table| table)
     }
 }
 
@@ -477,14 +477,45 @@ pub struct AnvilUndo {
 }
 
 /// `StonecutterMenu`'s state besides its slots and `selectedRecipeIndex`.
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug)]
 pub struct Stonecutter {
-    /// `recipesForInput`: indices into `Env::stonecutting`.
+    /// `recipesForInput`: indices into [`Self::table`].
     pub recipes: Vec<usize>,
     /// The item the list was made for (`input`; None for nothing).
     pub input: Option<Arc<str>>,
     /// `ResultContainer.recipeUsed`.
     pub used: Option<usize>,
+    /// The server's list `recipes` was made from (None: this game's own). The
+    /// menu keeps it until the input changes, as the server's menu keeps its
+    /// list across a `/reload`, so a button's index still means what the
+    /// server's menu numbers it.
+    pub listed_from: Option<Arc<[crate::stations::Stonecutting]>>,
+}
+impl PartialEq for Stonecutter {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.recipes, &self.input, self.used) == (&other.recipes, &other.input, other.used)
+            && match (&self.listed_from, &other.listed_from) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+impl Stonecutter {
+    /// The table `recipes` index: the list it was made from, else `local`.
+    pub fn table<'a>(
+        &'a self,
+        local: &'a [crate::stations::Stonecutting],
+    ) -> &'a [crate::stations::Stonecutting] {
+        self.listed_from.as_deref().unwrap_or(local)
+    }
+    /// The recipe the button at `index` stands for.
+    pub fn recipe<'a>(
+        &'a self,
+        local: &'a [crate::stations::Stonecutting],
+        index: usize,
+    ) -> Option<&'a crate::stations::Stonecutting> {
+        self.table(local).get(*self.recipes.get(index)?)
+    }
 }
 
 fn same_item(a: &ItemStack, b: &ItemStack) -> bool {
@@ -1135,12 +1166,13 @@ impl Menu {
         self.state.stone.input = input;
         self.state.data[0] = -1;
         self.state.containers[RESULT][0] = None;
+        self.state.stone.listed_from = env.stonecutting.cloned();
         self.state.stone.recipes = match &self.state.containers[MAIN][0] {
             Some(stack) => env
                 .stonecutting()
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.input.test_in(env.loop_context, stack))
+                .filter(|(_, r)| r.lists(stack))
                 .map(|(i, _)| i)
                 .collect(),
             None => Vec::new(),
@@ -1154,8 +1186,17 @@ impl Menu {
             .ok()
             .and_then(|i| self.state.stone.recipes.get(i).copied());
         self.state.stone.used = recipe;
+        // The list numbers by the input's item; the recipe's own test (a
+        // component predicate) still decides whether it makes anything.
+        let input = self.state.containers[MAIN][0].as_ref();
         self.state.containers[RESULT][0] = recipe
-            .and_then(|r| env.stonecutting().get(r))
+            .and_then(|r| {
+                self.state
+                    .stone
+                    .table(&env.station_recipes.stonecutting)
+                    .get(r)
+            })
+            .filter(|r| input.is_some_and(|i| r.input.test_in(env.loop_context, i)))
             .map(|r| r.result.clone());
     }
 
@@ -2495,11 +2536,7 @@ impl Menu {
                     if !self.move_to(env, &mut stack, 2, 38, false) {
                         return None;
                     }
-                } else if env
-                    .stonecutting()
-                    .iter()
-                    .any(|r| r.input.test_in(env.loop_context, &stack))
-                {
+                } else if env.stonecutting().iter().any(|r| r.lists(&stack)) {
                     if !self.move_to(env, &mut stack, 0, 1, false) {
                         return None;
                     }

@@ -36,11 +36,13 @@ enum Ingredient {
 }
 
 /// An ingredient as its HolderSet: a tag by name, or the items listed. `Item.CODEC` reads
-/// an item id before the registry lookup; a tag's name stays as written.
+/// an item id before the registry lookup, and a tag its name as an id.
 fn ingredient(v: &Value) -> Option<Ingredient> {
     match v {
         Value::String(s) => Some(match s.strip_prefix('#') {
-            Some(tag) => Ingredient::Tag(tag.to_owned()),
+            // `TagKey.hashedCodec`: a bare `#planks` names `minecraft:planks`,
+            // the canonical name a client looks the tag up by.
+            Some(tag) => Ingredient::Tag(parse_or_keep(tag)),
             None => Ingredient::Items(vec![parse_or_keep(s)]),
         }),
         Value::Array(a) => Some(Ingredient::Items(
@@ -1068,4 +1070,40 @@ fn a_bare_ingredient_id_is_read_before_the_item_lookup() {
     );
     let stonecutter: Vec<&HolderSet> = packet.stonecutter.iter().map(|(i, _)| i).collect();
     assert_eq!(stonecutter, [&HolderSet::Items(vec![1])]);
+}
+
+/// A data pack's bare `#dyes` stonecutter input goes out as the canonical
+/// `minecraft:dyes`, the name a client looks its tag up by (#21322).
+#[cfg(test)]
+#[test]
+fn a_bare_stonecutter_tag_is_sent_by_its_canonical_name() {
+    use horizon_protocol::{
+        buf::{Codec, Reader},
+        packets::{
+            configuration::{RegistryTags, TagEntry},
+            recipes::{HolderSet, UpdateRecipes},
+        },
+        registry::Ids,
+    };
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:item".into(),
+        Ids::from_names(vec!["minecraft:air".into(), "minecraft:red_dye".into()]),
+    );
+    sync.tags.registries.push(RegistryTags {
+        registry: "minecraft:item".into(),
+        tags: vec![TagEntry {
+            name: "minecraft:dyes".into(),
+            ids: vec![1],
+        }],
+    });
+    let recipe = serde_json::json!({"type":"minecraft:stonecutting","ingredient":"#dyes","result":{"id":"minecraft:red_dye"}});
+    let all = BTreeMap::from([(
+        "minecraft:red_dye_from_dyes".to_owned(),
+        recipe.to_string().into_boxed_str(),
+    )]);
+    let bytes = update_recipes(&all, &sync, &Default::default());
+    let packet = UpdateRecipes::read(&mut Reader::new(&bytes)).unwrap();
+    let inputs: Vec<&HolderSet> = packet.stonecutter.iter().map(|(i, _)| i).collect();
+    assert_eq!(inputs, [&HolderSet::Tag("minecraft:dyes".into())]);
 }

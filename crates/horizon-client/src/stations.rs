@@ -681,6 +681,15 @@ pub struct Stonecutting {
     pub input: Ingredient,
     pub result: ItemStack,
 }
+impl Stonecutting {
+    /// `SelectableRecipe.SingleInputSet`'s membership: whether `stack`'s item
+    /// is one of the input's items as `ClientboundUpdateRecipesPacket` sends
+    /// them, whatever else the ingredient tests. The stonecutter numbers its
+    /// list by it on both sides, so a client's button index is the server's.
+    pub fn lists(&self, stack: &ItemStack) -> bool {
+        self.input.order.iter().any(|item| **item == *stack.item)
+    }
+}
 /// One canonical parse shared by the station tables and the mod recipe view.
 #[derive(Clone, Debug)]
 pub(crate) enum ParsedStationRecipe {
