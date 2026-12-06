@@ -5148,6 +5148,50 @@ mod orb_lava_tests {
         });
     }
 
+    /// The walk follows Entity.move's axis-ordered path, as the lava contact does: an orb
+    /// moving (3, 0, 3) goes along x first, so a submerged column at (22, 20) on that leg
+    /// lifts it and resets its fall although the straight diagonal misses it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_crossing_a_bubble_column_on_its_x_leg_is_pushed() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(22, 3, 20, registry.default_state("minecraft:soul_sand").unwrap())
+                .unwrap();
+            for y in 4..7 {
+                world.set(22, y, 20, column).unwrap();
+            }
+            world
+                .set(22, 7, 20, registry.default_state("minecraft:water").unwrap())
+                .unwrap();
+            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+            orb.velocity = Vec3::new(3.0, 0.0, 3.0);
+            let (_, step) = orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(orb.position.z > 23.0, "it went past: {:?}", orb.position);
+            assert!(orb.velocity.y > 0.0, "the column's lift: {}", orb.velocity.y);
+            assert!(step.reset_fall, "the column resets the fall");
+        });
+    }
+
     /// `Entity.baseTick`: a server orb with `remainingFireTicks > 0` is hurt for
     /// 1 on every tick where the counter is a multiple of 20, and the counter
     /// drops by 1 each tick. `Fire: 100` meets that at 100, 80, 60, 40 and 20,
