@@ -409,7 +409,9 @@ pub fn compatibility_for(meta: &serde_json::Value, current: Format) -> crate::pa
 /// (OverlayMetadataSection: `formats` as an int, `[min, max]` or
 /// `{min_inclusive, max_inclusive}`, or `min_format`/`max_format`).
 fn overlay_applies(entry: &serde_json::Value) -> bool {
-    let current = RESOURCE_FORMAT;
+    overlay_applies_to(entry, RESOURCE_FORMAT)
+}
+fn overlay_applies_to(entry: &serde_json::Value, current: Format) -> bool {
     if let (Some(min), Some(max)) = (
         format_of(&entry["min_format"]),
         format_of(&entry["max_format"]),
@@ -443,14 +445,28 @@ fn overlays_of(meta: &serde_json::Value, configs: &horizon_polytone::pack::Confi
         .into_iter()
         .flatten()
         .filter(|e| horizon_polytone::pack::overlay_active(e, configs, overlay_applies(e)))
-        .filter_map(|e| e["directory"].as_str().map(str::to_owned))
-        // OverlayMetadataSection's DIR_VALIDATOR: one folder of the pack, `[-_a-zA-Z0-9.]+`.
-        .filter(|d| {
-            stays_inside(d)
-                && !d.contains('/')
-                && d.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        })
+        .filter_map(overlay_directory)
+        .collect()
+}
+/// An entry's `directory`, when it passes OverlayMetadataSection's DIR_VALIDATOR: one folder
+/// of the pack, `[-_a-zA-Z0-9.]+`.
+fn overlay_directory(entry: &serde_json::Value) -> Option<String> {
+    entry["directory"].as_str().map(str::to_owned).filter(|d| {
+        stays_inside(d)
+            && !d.contains('/')
+            && d.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    })
+}
+/// A data pack's overlay folders for this version's data pack format
+/// (`OverlayMetadataSection.overlaysForVersion`), in the order `pack.mcmeta` lists them.
+pub(crate) fn data_overlays(meta: &serde_json::Value) -> Vec<String> {
+    meta["overlays"]["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| overlay_applies_to(e, horizon_core::version::DATA_PACK_FORMAT))
+        .filter_map(overlay_directory)
         .collect()
 }
 fn filter_of(meta: &serde_json::Value) -> Vec<Filter> {
