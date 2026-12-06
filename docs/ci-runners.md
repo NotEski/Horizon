@@ -109,7 +109,8 @@ runner keeps its token in its own `config.toml` (mode 600, readable by its accou
   folders, old prepared resources, orphaned Java processes). On the Docker machines a weekly cron removes stopped
   containers, dangling images and the build cache, never the images built there; `build_folder.sh` empties a build
   folder that grows too big. Docker's own storage (`/var/lib/docker`: containers' files) should be a partition of its
-  own on the VPS; on playhorizon, ask the partner.
+  own on the VPS; on playhorizon, ask the partner. Either way, `horizon-ci-disk-guard` stops every CI job's containers
+  when that disk has under 30 GB free (`DISK_FLOOR_GB` at install), so a full disk fails the jobs, not the host.
 
 ## Project settings
 

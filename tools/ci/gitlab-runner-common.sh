@@ -129,6 +129,42 @@ bounded_dir() {
   mount "$dir"
 }
 
+# Docker's own storage (/var/lib/docker: the jobs' containers) has no size limit of its own. Every 30 seconds this stops
+# every CI job's containers when its disk has less than MIN_GB free, so a job that fills it fails instead of the
+# host. GitLab Runner labels every container it starts com.gitlab.gitlab-runner.managed=true.
+DISK_GUARD=/usr/local/sbin/horizon-ci-disk-guard
+disk_guard() {
+  local min_gb=$1
+  cat > "$DISK_GUARD" <<'SH'
+#!/bin/sh
+min_gb=$1
+while sleep 30; do
+  free=$(df --output=avail -BG /var/lib/docker | tail -n 1 | tr -dc 0-9)
+  [ "${free:-0}" -ge "$min_gb" ] && continue
+  ids=$(docker ps -q --filter label=com.gitlab.gitlab-runner.managed=true)
+  [ -n "$ids" ] || continue
+  docker kill $ids > /dev/null 2>&1
+  echo "Docker's disk has ${free} GB free, under ${min_gb}: stopped the CI jobs' containers"
+done
+SH
+  chmod 755 "$DISK_GUARD"
+  cat > /etc/systemd/system/horizon-ci-disk-guard.service <<UNIT
+[Unit]
+Description=Stop Horizon CI jobs when Docker's disk is nearly full
+After=docker.service
+
+[Service]
+ExecStart=$DISK_GUARD $min_gb
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable horizon-ci-disk-guard.service > /dev/null
+  systemctl restart horizon-ci-disk-guard.service
+}
+
 # Weekly: stopped containers, dangling images and the build cache. Never `prune -a`: it would delete the images built
 # here (horizon-ci/*), which no container uses between jobs, and the runners never pull them (pull policy never).
 prune_weekly() {

@@ -51,6 +51,7 @@ install() {
   images
   job_network
   prune_weekly
+  disk_guard "${DISK_FLOOR_GB:-30}"
   bounded_dir "$root/game" "$game_disk"
   mkdir -p "$root/game/cache" "$root/game/builds"
   fresh_config "$config" $((game + light))

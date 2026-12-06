@@ -55,6 +55,7 @@ install() {
   images
   job_network
   prune_weekly
+  disk_guard "${DISK_FLOOR_GB:-30}"
   bounded_dir "$root/mr" "$mr_disk"
   bounded_dir "$root/main" "$main_disk"
   for pool in mr main; do mkdir -p "$root/$pool/cache" "$root/$pool/builds"; done
