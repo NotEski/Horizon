@@ -542,11 +542,10 @@ impl Game<'_> {
                     if display {
                         let (start, selected) = (s.start, s.selected);
                         // graphics.item: the icon only, without the count.
-                        let own = &self.stations().recipes.stonecutting;
                         let shown: Vec<(usize, ItemStack)> = (start
                             ..(start + 12).min(s.stone.recipes.len()))
                             .filter_map(|i| {
-                                let recipe = s.stone.recipe(own, i)?;
+                                let recipe = s.stone.recipes.get(i)?;
                                 Some((
                                     i,
                                     ItemStack {

@@ -676,19 +676,10 @@ pub enum Smithing {
 }
 #[derive(Clone, Debug)]
 pub struct Stonecutting {
-    /// Empty for a server's choice, which has no recipe id.
+    /// Empty for a choice a client read from a server's packet.
     pub id: String,
     pub input: Ingredient,
     pub result: ItemStack,
-}
-impl Stonecutting {
-    /// `SelectableRecipe.SingleInputSet`'s membership: whether `stack`'s item
-    /// is one of the input's items as `ClientboundUpdateRecipesPacket` sends
-    /// them, whatever else the ingredient tests. The stonecutter numbers its
-    /// list by it on both sides, so a client's button index is the server's.
-    pub fn lists(&self, stack: &ItemStack) -> bool {
-        self.input.order.iter().any(|item| **item == *stack.item)
-    }
 }
 /// One canonical parse shared by the station tables and the mod recipe view.
 #[derive(Clone, Debug)]

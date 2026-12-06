@@ -1149,3 +1149,20 @@ fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
         ("minecraft:stick", 5)
     );
 }
+
+/// A result stack the connection cannot decode still shows its item and
+/// count, not air (#21322).
+#[test]
+fn an_undecodable_stonecutter_result_shows_its_item() {
+    use horizon_protocol::item::Stack;
+    let tags = |_: &str| Vec::new();
+    let choices = [(
+        HolderSet::Items(vec![3]),
+        SlotDisplay::ItemStack(Stack::new(2, 3)),
+    )];
+    let table = names(&tags).stonecutting(&choices, &|_| None);
+    assert_eq!(
+        (&*table[0].result.item, table[0].result.count),
+        ("minecraft:stick", 3)
+    );
+}

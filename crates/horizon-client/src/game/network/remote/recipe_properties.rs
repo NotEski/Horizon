@@ -27,6 +27,9 @@ impl Game<'_> {
         self.recipe_ui.server_properties.replace(packet);
         self.refresh_server_stonecutting();
         self.refresh_recipe_property_context();
+        if self.recipe_ui.server_properties.stonecutting.is_some() {
+            self.relist_stonecutter();
+        }
     }
 
     /// The server's stonecutter choices with the connection's names and the

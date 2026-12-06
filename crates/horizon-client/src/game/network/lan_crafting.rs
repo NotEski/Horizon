@@ -215,6 +215,8 @@ impl Game<'_> {
             limited_crafting: host.hub.limited_crafting,
             can_equip: Some(&parts),
             known_recipes: Some(&host.hub.guests[gi].recipe_book),
+            // The guest's client lists the packet's stonecutter choices.
+            stonecutting: Some(&host.hub.sync_data().stonecutting),
             ..self.menu_env()
         };
         let limits = host.hub.guests[gi]

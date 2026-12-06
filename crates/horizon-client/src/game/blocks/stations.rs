@@ -2094,6 +2094,17 @@ impl Game<'_> {
         }
         lines
     }
+    /// An open stonecutter that listed before the server's table arrived
+    /// lists again from it now, not at the next click (`Menu::stone_restore`).
+    pub(in crate::game) fn relist_stonecutter(&mut self) {
+        if self
+            .station
+            .as_ref()
+            .is_some_and(|s| s.kind == Kind::Stonecutter && !s.stone.from_server)
+        {
+            self.menu_session(|_, _, _| Some(true));
+        }
+    }
     /// Menu state for the control socket.
     pub(super) fn station_info(&self) -> serde_json::Value {
         let Some(s) = self.station.as_ref() else {
@@ -2104,7 +2115,6 @@ impl Game<'_> {
                 _ => serde_json::Value::Null,
             };
         };
-        let recipes = s.stone.table(&self.stations().recipes.stonecutting);
         serde_json::json!({
             "costs": s.offers.costs,
             "clues": s.offers.clues.iter().map(|c| c.as_ref().map(|(e, l)| format!("{e} {l}"))).collect::<Vec<_>>(),
@@ -2112,7 +2122,7 @@ impl Game<'_> {
             "anvil_cost": s.anvil.cost,
             "result": s.result.as_ref().map(|r| format!("{} x{}", r.item, r.count)),
             // A server's choice has no recipe id: its result item stands in.
-            "recipes": s.stone.recipes.iter().filter_map(|&i| recipes.get(i)).map(|r| if r.id.is_empty() { r.result.item.to_string() } else { r.id.clone() }).collect::<Vec<_>>(),
+            "recipes": s.stone.recipes.iter().map(|r| if r.id.is_empty() { r.result.item.to_string() } else { r.id.clone() }).collect::<Vec<_>>(),
             "selected": s.selected,
         })
     }
@@ -3151,13 +3161,18 @@ mod tests {
     fn stonecutter_wheel_moves_one_row() {
         let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
         s.inputs[0] = Some(ItemStack::new("minecraft:stone", 1));
-        s.stone.recipes = (0..26).collect();
+        let cut = horizon_client::stations::Stonecutting {
+            id: String::new(),
+            input: horizon_client::crafting::Ingredient::of(Vec::new()),
+            result: ItemStack::new("minecraft:stone", 1),
+        };
+        s.stone.recipes = std::iter::repeat_n(cut.clone(), 26).collect();
         assert!(s.stonecutter_scrolls());
         s.stonecutter_scroll_to(s.scroll + 1.0 / 4.0);
         assert_eq!(s.start, 4);
         s.stonecutter_scroll_to(s.scroll + 5.0);
         assert_eq!((s.scroll, s.start), (1.0, 16));
-        s.stone.recipes.truncate(12);
+        s.stone.recipes = std::iter::repeat_n(cut, 12).collect();
         assert!(!s.stonecutter_scrolls());
     }
 }

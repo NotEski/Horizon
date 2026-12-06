@@ -776,7 +776,7 @@ impl PacketNames<'_> {
     /// stonecutter's table: one entry per choice, in the server's order, so a
     /// recipe button's index is the one the server expects. A result no name
     /// resolves stays, as air. `stack` decodes a result sent as a whole stack,
-    /// its components with it.
+    /// its components with it; one it cannot shows its item and count.
     pub fn stonecutting(
         &self,
         choices: &[(HolderSet, SlotDisplay)],
@@ -786,9 +786,12 @@ impl PacketNames<'_> {
             .iter()
             .map(|(input, result)| {
                 let mut stacks = Vec::new();
-                match result {
-                    SlotDisplay::ItemStack(sent) => stacks.extend(stack(sent)),
-                    _ => self.stacks(result, &mut stacks),
+                if let SlotDisplay::ItemStack(sent) = result {
+                    stacks.extend(stack(sent));
+                }
+                // A stack the connection cannot decode shows its item and count.
+                if stacks.is_empty() {
+                    self.stacks(result, &mut stacks);
                 }
                 crate::stations::Stonecutting {
                     id: String::new(),
