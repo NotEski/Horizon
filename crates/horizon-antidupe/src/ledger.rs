@@ -1,0 +1,1813 @@
+use crate::{
+    Config, ModCopies, Mode, Track,
+    velocity::VelocityTracker,
+    wal::{self, Allocator, Batch, RecordKind, Writer},
+};
+use horizon_core::provenance::{
+    Actor, Alert, AlertKind, Cause, Census, Flush, Held, Location, MintSource, Minted, Origin,
+    Pass, Place, Policy, Query, Report, Sink, StackId, Transaction, Verdict,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    ops::Range,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+// StackId's value equality deliberately ignores identity. Every key below uses raw IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LocationKey {
+    PlayerSlot(u128, u16),
+    EnderChest(u128, u16),
+    Block(u32, [i32; 3], u16),
+    Entity(u128, u16),
+    Nested(u64, u16),
+}
+
+impl LocationKey {
+    pub(crate) fn from_location(location: Location) -> Option<Self> {
+        Some(match location {
+            Location::PlayerSlot { player, slot } => Self::PlayerSlot(player, slot),
+            Location::EnderChest { player, slot } => Self::EnderChest(player, slot),
+            Location::Block { dim, pos, slot } => Self::Block(dim, pos, slot),
+            Location::Entity { uuid, slot } => Self::Entity(uuid, slot),
+            Location::Nested { within, index } => Self::Nested(within.raw(), index),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn location(self) -> Location {
+        match self {
+            Self::PlayerSlot(player, slot) => Location::PlayerSlot { player, slot },
+            Self::EnderChest(player, slot) => Location::EnderChest { player, slot },
+            Self::Block(dim, pos, slot) => Location::Block { dim, pos, slot },
+            Self::Entity(uuid, slot) => Location::Entity { uuid, slot },
+            Self::Nested(id, index) => Location::Nested {
+                within: StackId::from_raw(id),
+                index,
+            },
+        }
+    }
+
+    pub(crate) fn place(self) -> PlaceKey {
+        match self {
+            Self::PlayerSlot(player, _) | Self::EnderChest(player, _) => PlaceKey::Player(player),
+            Self::Block(dim, [x, _, z], _) => {
+                PlaceKey::Chunk(dim, x.div_euclid(16), z.div_euclid(16))
+            }
+            Self::Entity(uuid, _) => PlaceKey::Entity(uuid),
+            Self::Nested(parent, _) => PlaceKey::Nested(parent),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PlaceKey {
+    Player(u128),
+    Chunk(u32, i32, i32),
+    EntityChunk(u32, i32, i32),
+    Mod(Arc<str>),
+    // Transactions cannot derive a chunk from an entity UUID or an unobserved parent.
+    Entity(u128),
+    Nested(u64),
+}
+
+impl PlaceKey {
+    fn from_place(place: Place) -> Option<Self> {
+        Some(match place {
+            Place::Player(player) => Self::Player(player),
+            Place::Chunk { dim, cx, cz } => Self::Chunk(dim, cx, cz),
+            Place::EntityChunk { dim, cx, cz } => Self::EntityChunk(dim, cx, cz),
+            Place::Mod(name) => Self::Mod(name.into()),
+            _ => return None,
+        })
+    }
+
+    fn provisional(&self) -> bool {
+        matches!(self, Self::Entity(_) | Self::Nested(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveEntry {
+    pub(crate) item: Arc<str>,
+    pub(crate) count: u32,
+    pub(crate) home: LocationKey,
+    pub(crate) place: PlaceKey,
+    pub(crate) parent: u64,
+    pub(crate) missing_since_tick: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TerminalState {
+    Retired,
+    Consumed,
+}
+
+pub(crate) type WatchedCounts = BTreeMap<Arc<str>, u64>;
+pub(crate) type VehicleCounts = BTreeMap<u128, WatchedCounts>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SealedState {
+    pub(crate) ids: HashSet<u64>,
+    pub(crate) sealed: bool,
+    pub(crate) watched: Option<WatchedCounts>,
+    pub(crate) vehicles: VehicleCounts,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCollision {
+    pub(crate) candidate: ActiveEntry,
+    pub(crate) actor: Option<Actor>,
+    // Replay cannot attest that this candidate is still live in the new process.
+    pub(crate) live: bool,
+}
+
+pub(crate) struct State {
+    pub(crate) instance: u16,
+    pub(crate) high_water_seq: u64,
+    pub(crate) held: HashSet<u64>,
+    pub(crate) active: HashMap<u64, ActiveEntry>,
+    pub(crate) minted: HashMap<u64, Minted>,
+    pub(crate) sources: HashMap<u64, MintSource>,
+    children: HashMap<u64, BTreeSet<u64>>,
+    homes: HashMap<PlaceKey, HashSet<u64>>,
+    pub(crate) terminal: HashMap<u64, TerminalState>,
+    pub(crate) departed: HashMap<u64, PlaceKey>,
+    pub(crate) sealed_places: HashMap<PlaceKey, SealedState>,
+    pub(crate) pending_collisions: HashMap<u64, Vec<PendingCollision>>,
+    candidates: HashMap<PlaceKey, HashSet<u64>>,
+}
+
+impl State {
+    pub(crate) fn new(instance: u16) -> Self {
+        Self {
+            instance,
+            high_water_seq: 0,
+            held: HashSet::new(),
+            active: HashMap::new(),
+            minted: HashMap::new(),
+            sources: HashMap::new(),
+            children: HashMap::new(),
+            homes: HashMap::new(),
+            terminal: HashMap::new(),
+            departed: HashMap::new(),
+            sealed_places: HashMap::new(),
+            pending_collisions: HashMap::new(),
+            candidates: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn for_checkpoint(&self) -> Self {
+        Self {
+            high_water_seq: self.high_water_seq,
+            held: self.held.clone(),
+            active: self.active.clone(),
+            minted: self.minted.clone(),
+            sources: self.sources.clone(),
+            terminal: self.terminal.clone(),
+            departed: self.departed.clone(),
+            sealed_places: self.sealed_places.clone(),
+            pending_collisions: self.pending_collisions.clone(),
+            ..Self::new(self.instance)
+        }
+    }
+
+    fn observe_id(&mut self, id: u64) {
+        let id = StackId::from_raw(id);
+        if id.instance() == self.instance {
+            self.high_water_seq = self.high_water_seq.max(id.seq());
+        }
+    }
+
+    pub(crate) fn set_active(&mut self, id: u64, entry: ActiveEntry) {
+        self.observe_id(id);
+        let place = entry.place.clone();
+        let home = entry.home;
+        let parent = entry.parent;
+        let old = self.active.insert(id, entry);
+        let previous_parent = old.as_ref().map_or(0, |entry| entry.parent);
+        if previous_parent != parent {
+            self.remove_child(previous_parent, id);
+            if parent != 0 {
+                self.children.entry(parent).or_default().insert(id);
+            }
+        }
+        if let Some(old) = old {
+            if old.home != home || old.place != place {
+                self.clear_pending(id);
+            }
+            if old.place == place {
+                return;
+            }
+            // A move between distinct holders proves this former home is stale
+            // unless a later durable save places the ID there again.
+            if !old.place.provisional() {
+                self.departed.insert(id, old.place.clone());
+            }
+            self.remove_home(id, &old.place);
+        }
+        self.homes.entry(place).or_default().insert(id);
+    }
+
+    fn remove_child(&mut self, parent: u64, child: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.children.entry(parent)
+        {
+            entry.get_mut().remove(&child);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn remove_home(&mut self, id: u64, place: &PlaceKey) {
+        if let std::collections::hash_map::Entry::Occupied(mut home) =
+            self.homes.entry(place.clone())
+        {
+            home.get_mut().remove(&id);
+            if home.get().is_empty() {
+                home.remove();
+            }
+        }
+    }
+
+    fn terminate(&mut self, id: u64, terminal: TerminalState) {
+        if let Some(old) = self.active.remove(&id) {
+            self.remove_child(old.parent, id);
+            self.remove_home(id, &old.place);
+        }
+        self.observe_id(id);
+        self.minted.remove(&id);
+        self.sources.remove(&id);
+        self.terminal.insert(id, terminal);
+        self.departed.remove(&id);
+        self.clear_pending(id);
+    }
+
+    pub(crate) fn apply(&mut self, tick: u64, record: &RecordKind) {
+        match record {
+            RecordKind::Taint(id) => {
+                self.held.insert(*id);
+            }
+            RecordKind::Release(id) => {
+                self.held.remove(id);
+            }
+            RecordKind::Mint {
+                id, entry, source, ..
+            }
+            | RecordKind::Split {
+                id, entry, source, ..
+            } => {
+                self.minted.remove(id);
+                self.sources.insert(*id, *source);
+                self.set_active(*id, entry.clone());
+            }
+            RecordKind::Move { id, entry } => self.set_active(*id, entry.clone()),
+            RecordKind::Minted(minted) => {
+                let id = minted.id.raw();
+                if id != 0 && !self.active.contains_key(&id) && !self.terminal.contains_key(&id) {
+                    self.observe_id(id);
+                    self.minted.entry(id).or_insert_with(|| minted.clone());
+                }
+            }
+            RecordKind::Merge { id, .. } | RecordKind::Retire { id } => {
+                self.terminate(*id, TerminalState::Retired);
+            }
+            RecordKind::Consume { id } => self.terminate(*id, TerminalState::Consumed),
+            RecordKind::Load {
+                place,
+                ids,
+                unloaded,
+            } => {
+                self.mark_missing(tick, place, ids);
+                if let Some(old) = self.sealed_places.get_mut(place) {
+                    old.sealed = *unloaded;
+                }
+            }
+            RecordKind::Seal {
+                place,
+                ids,
+                watched,
+                vehicles,
+            } => {
+                self.mark_missing(tick, place, ids);
+                if ids.is_empty() && watched.is_none() {
+                    self.sealed_places.remove(place);
+                } else {
+                    self.sealed_places.insert(
+                        place.clone(),
+                        SealedState {
+                            ids: ids.clone(),
+                            sealed: false,
+                            watched: watched.clone(),
+                            vehicles: vehicles.clone(),
+                        },
+                    );
+                }
+            }
+            RecordKind::Pending { id, sight } => self.add_pending(*id, sight.clone()),
+            RecordKind::ClearPending { id } => self.clear_pending(*id),
+            RecordKind::ClearCandidate { id, place } => {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.pending_collisions.entry(*id)
+                {
+                    entry
+                        .get_mut()
+                        .retain(|sight| &sight.candidate.place != place);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                }
+                self.remove_candidate(*id, place);
+            }
+        }
+    }
+
+    pub(crate) fn add_pending(&mut self, id: u64, sight: PendingCollision) {
+        // One stack is in one slot: its latest sight is where it is now. An earlier sight
+        // that no census has confirmed is the way it came, not a second stack.
+        self.clear_pending(id);
+        self.candidates
+            .entry(sight.candidate.place.clone())
+            .or_default()
+            .insert(id);
+        self.pending_collisions.insert(id, vec![sight]);
+    }
+
+    fn clear_pending(&mut self, id: u64) {
+        if let Some(sights) = self.pending_collisions.remove(&id) {
+            for sight in sights {
+                self.remove_candidate(id, &sight.candidate.place);
+            }
+        }
+    }
+
+    fn remove_candidate(&mut self, id: u64, place: &PlaceKey) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.candidates.entry(place.clone())
+        {
+            entry.get_mut().remove(&id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn mark_missing(&mut self, tick: u64, place: &PlaceKey, ids: &HashSet<u64>) {
+        if let Some(home) = self.homes.get(place) {
+            for id in home.difference(ids) {
+                self.active
+                    .get_mut(id)
+                    .unwrap()
+                    .missing_since_tick
+                    .get_or_insert(tick);
+            }
+        }
+    }
+}
+
+pub(crate) struct Ledger {
+    config: Config,
+    watched: Arc<[Arc<str>]>,
+    mint_items: Arc<[Arc<str>]>,
+    history: wal::History,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    state: State,
+    allocator: Allocator,
+    writer: Writer,
+    recovery_bound: Option<u64>,
+    /// The places this process has a census of and has not unloaded. A load census of one
+    /// of them shows live state, not what storage holds.
+    live: HashSet<PlaceKey>,
+    alert_log: Option<File>,
+    alerts: Vec<Alert>,
+    alert_count: u64,
+    alert_counts: [u64; 5],
+    recent_alerts: VecDeque<Alert>,
+    velocity: VelocityTracker,
+    notify: bool,
+    mod_copies: ModCopies,
+    quarantine: bool,
+    dry_run: HashSet<u64>,
+    published_held: HashSet<u64>,
+    standing_dirty: bool,
+    hold_limit_reached: bool,
+    alert_tick: u64,
+    reported: HashSet<(u8, u64, Arc<str>, String)>,
+    // Only outstanding reservations can introduce an ID below the observed high-water mark.
+    reserved: BTreeMap<u64, u64>,
+    stopped: bool,
+}
+
+#[cfg(test)]
+impl Ledger {
+    pub(crate) fn with_state<R>(&self, read: impl FnOnce(&State) -> R) -> R {
+        read(&self.inner.lock().unwrap().state)
+    }
+}
+
+impl Ledger {
+    pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
+        let (state, allocator, writer, post_crash) =
+            wal::open_with_config(&world.join("horizon-antidupe"), config.instance, &config)?;
+        if state.held.len() > MAX_HELD {
+            return Err(io::Error::other(
+                "saved anti-dupe holds exceed the quarantine limit",
+            ));
+        }
+        let recovery_bound = post_crash.then(|| allocator.recovery_bound());
+        let alert_log = if config.log.is_empty() {
+            None
+        } else {
+            let path = world
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&config.log);
+            if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            Some(OpenOptions::new().create(true).append(true).open(path)?)
+        };
+        let watched = if config.track == Track::Valuables {
+            config
+                .watched
+                .iter()
+                .map(|item| Arc::from(item.as_str()))
+                .collect()
+        } else {
+            Arc::from([])
+        };
+        let mint_items = config
+            .watched
+            .iter()
+            .chain(
+                config
+                    .velocity
+                    .rule
+                    .iter()
+                    .filter(|_| config.velocity.enabled)
+                    .flat_map(|rule| &rule.items),
+            )
+            .map(|item| Arc::from(item.as_str()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(Self {
+            watched,
+            mint_items,
+            history: writer.history().clone(),
+            inner: Mutex::new(Inner {
+                live: HashSet::new(),
+                quarantine: config.mode == Mode::Quarantine,
+                dry_run: HashSet::new(),
+                published_held: HashSet::new(),
+                standing_dirty: !state.held.is_empty(),
+                hold_limit_reached: false,
+                state,
+                allocator,
+                writer,
+                recovery_bound,
+                alert_log,
+                alerts: Vec::new(),
+                alert_count: 0,
+                alert_counts: [0; 5],
+                recent_alerts: VecDeque::new(),
+                velocity: VelocityTracker::new(&config.velocity),
+                notify: config.alerts,
+                mod_copies: config.mod_copies,
+                alert_tick: 0,
+                reported: HashSet::new(),
+                reserved: BTreeMap::new(),
+                stopped: false,
+            }),
+            config,
+        })
+    }
+}
+
+const MAX_HELD: usize = 65_536;
+
+impl Inner {
+    fn record(&mut self, tick: u64, records: &mut Vec<RecordKind>, record: RecordKind) {
+        self.state.apply(tick, &record);
+        records.push(record);
+    }
+
+    fn recovery_ambiguous(&self, id: u64) -> bool {
+        let id = StackId::from_raw(id);
+        self.recovery_bound
+            .is_some_and(|bound| id.instance() != self.state.instance || id.seq() <= bound)
+    }
+
+    fn hold_live(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64, post_crash: bool) {
+        if id == 0 || post_crash {
+            return;
+        }
+        let held = if self.quarantine {
+            &self.state.held
+        } else {
+            &self.dry_run
+        };
+        if held.contains(&id) {
+            return;
+        }
+        if held.len() == MAX_HELD {
+            if !self.hold_limit_reached {
+                log::warn!("anti-dupe quarantine reached its limit of {MAX_HELD} IDs");
+                self.hold_limit_reached = true;
+            }
+            return;
+        }
+        if self.quarantine {
+            self.record(tick, records, RecordKind::Taint(id));
+            self.standing_dirty = true;
+        } else {
+            self.dry_run.insert(id);
+        }
+    }
+
+    fn alert(
+        &mut self,
+        tick: u64,
+        kind: AlertKind,
+        id: u64,
+        item: Arc<str>,
+        actor: Option<Actor>,
+        detail: String,
+    ) {
+        let post_crash = match kind {
+            AlertKind::Resurrection | AlertKind::LocationCollision => self.recovery_ambiguous(id),
+            AlertKind::CountInflation => actor.is_none() && self.recovery_bound.is_some(),
+            _ => false,
+        };
+        self.alert_with_recovery(tick, kind, id, item, (actor, post_crash), detail);
+    }
+
+    fn alert_with_recovery(
+        &mut self,
+        tick: u64,
+        kind: AlertKind,
+        id: u64,
+        item: Arc<str>,
+        (actor, post_crash): (Option<Actor>, bool),
+        detail: String,
+    ) {
+        if self.alert_tick != tick {
+            self.reported.clear();
+            self.alert_tick = tick;
+        }
+        let tag = match kind {
+            AlertKind::Resurrection => 0,
+            AlertKind::LocationCollision => 1,
+            AlertKind::CountInflation => 2,
+            AlertKind::StorageDegraded => 3,
+            AlertKind::Velocity => 4,
+            _ => return,
+        };
+        if !self
+            .reported
+            .insert((tag, id, item.clone(), detail.clone()))
+        {
+            return;
+        }
+        if let Some(file) = self.alert_log.as_mut()
+            && let Err(err) = writeln!(
+                file,
+                "tick={tick} kind={kind:?} id={id:#018x} item={item:?} actor={actor:?} post_crash={} detail={detail:?}",
+                post_crash
+            )
+        {
+            log::error!("write anti-dupe alert: {err}");
+        }
+        if !matches!(kind, AlertKind::Velocity | AlertKind::StorageDegraded) {
+            self.alert_count = self.alert_count.wrapping_add(1);
+        }
+        self.alert_counts[usize::from(tag)] += 1;
+        let alert = Alert {
+            kind,
+            tick,
+            id: StackId::from_raw(id),
+            item,
+            actor,
+            detail,
+            post_crash,
+        };
+        if self.recent_alerts.len() == 256 {
+            self.recent_alerts.pop_front();
+        }
+        self.recent_alerts.push_back(alert.clone());
+        if self.notify || matches!(kind, AlertKind::StorageDegraded) {
+            self.alerts.push(alert);
+        }
+    }
+
+    fn velocity(&mut self, mint: &Minted) {
+        for detail in self.velocity.record(mint) {
+            self.alert(
+                mint.tick,
+                AlertKind::Velocity,
+                mint.id.raw(),
+                mint.item.clone(),
+                Some(mint.actor),
+                detail,
+            );
+        }
+    }
+
+    fn storage_alerts(&mut self) {
+        for detail in self.writer.take_failures() {
+            self.alert(
+                self.alert_tick,
+                AlertKind::StorageDegraded,
+                0,
+                Arc::from(""),
+                None,
+                detail,
+            );
+        }
+    }
+
+    fn observe_view<'a>(
+        &mut self,
+        tick: u64,
+        actor: Option<Actor>,
+        live: bool,
+        held: &'a [Held],
+        records: &mut Vec<RecordKind>,
+    ) -> View<'a> {
+        let mut view = HashMap::with_capacity(held.len());
+        for stack in held {
+            let id = stack.id.raw();
+            let Some(loc) = LocationKey::from_location(stack.at) else {
+                continue;
+            };
+            if stack.max > 0 && stack.count > stack.max {
+                self.alert(
+                    tick,
+                    AlertKind::CountInflation,
+                    id,
+                    stack.item.clone(),
+                    actor,
+                    format!("{loc:?} holds {}, max {}", stack.count, stack.max),
+                );
+            }
+            if let Origin::CopyOf(parent) = stack.origin {
+                let allowed = matches!(
+                    actor,
+                    Some(
+                        Actor::Server
+                            | Actor::Command { .. }
+                            | Actor::Player { creative: true, .. }
+                    )
+                ) || matches!(actor, Some(Actor::Mod))
+                    && self.mod_copies == ModCopies::Allow;
+                let survival_copy = !allowed
+                    && (actor.is_none() || stack.max == 1 || matches!(actor, Some(Actor::Mod)));
+                if survival_copy {
+                    self.alert(
+                        tick,
+                        AlertKind::LocationCollision,
+                        parent.raw(),
+                        stack.item.clone(),
+                        actor,
+                        format!("unexplained copy at {loc:?}"),
+                    );
+                }
+                // The caller attaches the reserved child ID. A copy still carrying its parent's
+                // ID must leave the original ledger entry where it is.
+                if (allowed || survival_copy) && parent.same_id(stack.id) {
+                    continue;
+                }
+            }
+            if id == 0 || stack.count == 0 {
+                continue;
+            }
+            match view.entry(id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((stack, loc));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (_, first) = *entry.get();
+                    if first != loc {
+                        let post_crash = !live && self.recovery_ambiguous(id);
+                        self.hold_live(tick, records, id, post_crash);
+                        self.alert_with_recovery(
+                            tick,
+                            AlertKind::LocationCollision,
+                            id,
+                            stack.item.clone(),
+                            (actor, post_crash),
+                            format!("same view contains {first:?} and {loc:?}"),
+                        );
+                        if self
+                            .state
+                            .active
+                            .get(&id)
+                            .is_some_and(|old| old.home == loc)
+                        {
+                            entry.insert((stack, loc));
+                        }
+                    }
+                }
+            }
+        }
+        view
+    }
+
+    fn claim_reservation(&mut self, seq: u64) -> bool {
+        let Some((&start, &end)) = self.reserved.range(..=seq).next_back() else {
+            return false;
+        };
+        if seq >= end {
+            return false;
+        }
+        self.reserved.remove(&start);
+        if start < seq {
+            self.reserved.insert(start, seq);
+        }
+        if seq + 1 < end {
+            self.reserved.insert(seq + 1, end);
+        }
+        true
+    }
+
+    fn acquire(&mut self, id: StackId, previous_high_water: u64) -> io::Result<bool> {
+        if id.instance() != self.state.instance {
+            return Ok(true);
+        }
+        if self.state.minted.contains_key(&id.raw()) {
+            return Ok(true);
+        }
+        if id.seq() == 0 {
+            return Ok(false);
+        }
+        if self.claim_reservation(id.seq()) {
+            return Ok(true);
+        }
+        if id.seq() <= previous_high_water {
+            return Ok(false);
+        }
+        self.allocator.skip_through(id.seq())?;
+        Ok(true)
+    }
+
+    fn sight(
+        &mut self,
+        context: &Observation<'_, '_>,
+        stack: &Held,
+        loc: LocationKey,
+        place: PlaceKey,
+        records: &mut Vec<RecordKind>,
+    ) {
+        let id = stack.id.raw();
+        let tick = context.tick;
+        let actor = context.actor;
+        let stamped = self.state.minted.get(&id).map(|m| (m.source, m.actor));
+        let stale = stamped.is_none()
+            && context.stored
+            && matches!(stack.origin, Origin::Kept)
+            && self.state.active.get(&id).is_none_or(|entry| {
+                let restored_player_vehicle = entry.home == loc
+                    && matches!(
+                        entry.home,
+                        LocationKey::Entity(..) | LocationKey::Nested(..)
+                    )
+                    && matches!(entry.place, PlaceKey::Player(_))
+                    && matches!(place, PlaceKey::EntityChunk(..));
+                !restored_player_vehicle
+                    && (entry.place != place || entry.missing_since_tick.is_some())
+            })
+            && self.state.sealed_places.get(&place).map_or_else(
+                || self.state.departed.get(&id) == Some(&place),
+                |saved| !saved.ids.contains(&id),
+            );
+        let terminal = self.state.terminal.contains_key(&id);
+        if terminal || stale {
+            self.hold_live(tick, records, id, self.recovery_ambiguous(id));
+            let detail = if terminal {
+                format!("{loc:?} contains a terminal ID")
+            } else {
+                format!("{loc:?} reloaded in {place:?} after a save without this ID")
+            };
+            self.alert(
+                tick,
+                AlertKind::Resurrection,
+                id,
+                stack.item.clone(),
+                actor,
+                detail,
+            );
+            return;
+        }
+        let mut entry = ActiveEntry {
+            item: stack.item.clone(),
+            count: stack.count,
+            home: loc,
+            place,
+            parent: match stack.origin {
+                Origin::CopyOf(parent) => parent.raw(),
+                _ => 0,
+            },
+            missing_since_tick: None,
+        };
+        if let Some(old) = self.state.active.get(&id) {
+            entry.parent = old.parent;
+            if old == &entry {
+                return;
+            }
+            // A matching before slot proves a move even when a saved copy of that place exists.
+            // Entity/nested transactions can also refine a provisional place on their first census.
+            if old.home != loc
+                && old.place != entry.place
+                && !context.before.iter().any(|before| {
+                    before.id.raw() == id && LocationKey::from_location(before.at) == Some(old.home)
+                })
+            {
+                if self
+                    .state
+                    .sealed_places
+                    .get(&old.place)
+                    .is_some_and(|saved| saved.sealed && saved.ids.contains(&id))
+                {
+                    let detail = format!("{loc:?} conflicts with sealed home {:?}", old.home);
+                    self.hold_live(tick, records, id, self.recovery_ambiguous(id));
+                    self.alert(
+                        tick,
+                        AlertKind::LocationCollision,
+                        id,
+                        stack.item.clone(),
+                        actor,
+                        detail,
+                    );
+                    return;
+                }
+                if old.missing_since_tick.is_none() {
+                    if !self
+                        .state
+                        .pending_collisions
+                        .get(&id)
+                        .is_some_and(|pending| {
+                            pending.iter().any(|sight| {
+                                sight.candidate == entry && (sight.live || context.loading)
+                            })
+                        })
+                    {
+                        self.record(
+                            tick,
+                            records,
+                            RecordKind::Pending {
+                                id,
+                                sight: PendingCollision {
+                                    candidate: entry,
+                                    actor,
+                                    live: !context.loading,
+                                },
+                            },
+                        );
+                    }
+                    return;
+                }
+            }
+            self.record(tick, records, RecordKind::Move { id, entry });
+            return;
+        }
+        match self.acquire(stack.id, context.previous_high_water) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.hold_live(tick, records, id, self.recovery_ambiguous(id));
+                self.alert(
+                    tick,
+                    AlertKind::Resurrection,
+                    id,
+                    stack.item.clone(),
+                    actor,
+                    format!("{loc:?} contains an unknown previously observed ID"),
+                );
+                return;
+            }
+            Err(err) => {
+                log::error!("persist anti-dupe ID bound: {err}");
+                return;
+            }
+        }
+        let (source, actor) = stamped.map_or_else(
+            || {
+                let source = if matches!(stack.origin, Origin::Fresh)
+                    && !matches!(context.mint, MintSource::Unattributed)
+                {
+                    context.mint
+                } else {
+                    mint_source(stack.origin, actor, context.cause)
+                };
+                (source, actor)
+            },
+            |(source, actor)| (source, Some(actor)),
+        );
+        let record = if entry.parent != 0
+            && stack.max > 1
+            && context.before.iter().any(|before| {
+                before.id.raw() == entry.parent
+                    && before.item == entry.item
+                    && context.view.get(&entry.parent).is_some_and(|(after, _)| {
+                        before.count.checked_sub(after.count) == Some(entry.count)
+                    })
+            }) {
+            RecordKind::Split {
+                id,
+                entry,
+                source,
+                actor,
+            }
+        } else {
+            RecordKind::Mint {
+                id,
+                entry,
+                source,
+                actor,
+            }
+        };
+        self.record(tick, records, record);
+    }
+
+    fn reconcile(
+        &mut self,
+        tick: u64,
+        place: &PlaceKey,
+        ids: &HashSet<u64>,
+        live: bool,
+        records: &mut Vec<RecordKind>,
+    ) {
+        let obsolete: Vec<_> = self
+            .state
+            .candidates
+            .get(place)
+            .into_iter()
+            .flat_map(|candidates| candidates.difference(ids).copied())
+            .collect();
+        for id in obsolete {
+            self.record(
+                tick,
+                records,
+                RecordKind::ClearCandidate {
+                    id,
+                    place: place.clone(),
+                },
+            );
+        }
+        let Some(home) = self.state.homes.get(place) else {
+            return;
+        };
+        let resolving: Vec<_> = home
+            .iter()
+            .filter_map(|id| {
+                self.state
+                    .pending_collisions
+                    .get(id)
+                    .map(|sights| (*id, sights.clone()))
+            })
+            .collect();
+        for (id, mut sights) in resolving {
+            self.record(tick, records, RecordKind::ClearPending { id });
+            if ids.contains(&id) {
+                let home = self.state.active[&id].home;
+                for sight in sights {
+                    let post_crash = !(live && sight.live) && self.recovery_ambiguous(id);
+                    self.hold_live(tick, records, id, post_crash);
+                    self.alert_with_recovery(
+                        tick,
+                        AlertKind::LocationCollision,
+                        id,
+                        sight.candidate.item,
+                        (sight.actor, post_crash),
+                        format!("{home:?} and {:?} both hold the ID", sight.candidate.home),
+                    );
+                }
+            } else {
+                let first = sights.remove(0);
+                self.record(
+                    tick,
+                    records,
+                    RecordKind::Move {
+                        id,
+                        entry: first.candidate,
+                    },
+                );
+                for sight in sights {
+                    self.record(tick, records, RecordKind::Pending { id, sight });
+                }
+            }
+        }
+    }
+
+    fn save(&mut self, shutdown: bool) {
+        if self.stopped {
+            return;
+        }
+        self.writer.collect_checkpoint(&mut self.state);
+        match self.writer.save(&mut self.state, shutdown) {
+            Ok(()) => {
+                if shutdown && let Err(err) = self.allocator.clean_shutdown() {
+                    log::error!("mark anti-dupe shutdown clean: {err}");
+                }
+            }
+            Err(err) if !self.writer.is_degraded() => log::error!("flush anti-dupe ledger: {err}"),
+            Err(_) => {}
+        }
+        self.stopped = shutdown;
+    }
+
+    fn append(&self, batch: Batch, records: Vec<RecordKind>) {
+        if !records.is_empty() {
+            // The writer reports a queue failure once, then stops accepting
+            // batches until a checkpoint captures the current state.
+            let _ = self.writer.append_batch(batch, records);
+        }
+    }
+}
+
+type View<'a> = HashMap<u64, (&'a Held, LocationKey)>;
+
+struct Observation<'a, 'b> {
+    tick: u64,
+    actor: Option<Actor>,
+    cause: Option<Cause>,
+    mint: MintSource,
+    before: &'a [Held],
+    view: &'b View<'a>,
+    loading: bool,
+    /// The view is of a place that comes back from storage, where a stale copy can be.
+    stored: bool,
+    previous_high_water: u64,
+}
+
+fn mint_source(origin: Origin, actor: Option<Actor>, cause: Option<Cause>) -> MintSource {
+    match (origin, actor, cause) {
+        (Origin::CopyOf(_), Some(Actor::Mod), _) => MintSource::Mod,
+        (Origin::CopyOf(_), _, _) => MintSource::Copy,
+        (Origin::Kept, _, _) => MintSource::Adopted,
+        (_, Some(Actor::Player { creative: true, .. }), _) => MintSource::Creative,
+        (_, Some(Actor::Command { .. }), _) | (_, _, Some(Cause::Command)) => MintSource::Command,
+        (_, _, Some(Cause::Click { menu, .. })) => MintSource::Menu(menu),
+        (_, Some(Actor::Mod), _) | (_, _, Some(Cause::ModWrite)) => MintSource::Mod,
+        _ => MintSource::Unattributed,
+    }
+}
+
+fn transaction_place(state: &State, view: &View<'_>, id: u64, mut loc: LocationKey) -> PlaceKey {
+    // Follow parents in the after view first so a moved container carries its nested stacks.
+    for _ in 0..view.len() {
+        if let LocationKey::Nested(parent, _) = loc
+            && let Some((_, parent_loc)) = view.get(&parent)
+            && loc != *parent_loc
+        {
+            loc = *parent_loc;
+        } else {
+            break;
+        }
+    }
+    let place = loc.place();
+    if let LocationKey::Nested(parent, _) = loc
+        && let Some(parent) = state.active.get(&parent)
+    {
+        return parent.place.clone();
+    }
+    if place.provisional()
+        && let Some(old) = state.active.get(&id)
+        && old.home.place() == place
+    {
+        return old.place.clone();
+    }
+    place
+}
+
+impl Sink for Ledger {
+    fn policy(&self) -> Policy {
+        let mut policy = Policy::default();
+        policy.track_stackables = self.config.track == Track::All;
+        policy.watched = self.watched.clone();
+        policy.quarantine = self.config.mode == Mode::Quarantine;
+        policy.mint_items = self.mint_items.clone();
+        policy
+    }
+
+    fn reserve(&self, count: u32) -> Range<u64> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped || count == 0 {
+            return 0..0;
+        }
+        match inner.allocator.reserve(count) {
+            Ok(range) => {
+                let start = StackId::from_raw(range.start).seq();
+                let end = start + u64::from(count);
+                if let Some((&previous, &previous_end)) = inner.reserved.last_key_value()
+                    && previous_end == start
+                {
+                    inner.reserved.insert(previous, end);
+                } else {
+                    inner.reserved.insert(start, end);
+                }
+                range
+            }
+            Err(err) => {
+                log::error!("reserve anti-dupe IDs: {err}");
+                0..0
+            }
+        }
+    }
+
+    fn transaction(&self, t: &Transaction<'_>) -> Verdict {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return Verdict::Allow;
+        }
+        let alerts_before = inner.alert_count;
+        if t.closed
+            && matches!(
+                t.actor,
+                Actor::Player {
+                    creative: false,
+                    ..
+                }
+            )
+        {
+            let mut counts = HashMap::<&str, i64>::new();
+            for stack in t.before {
+                *counts.entry(&stack.item).or_default() -= i64::from(stack.count);
+            }
+            for stack in t.after {
+                *counts.entry(&stack.item).or_default() += i64::from(stack.count);
+            }
+            for (item, delta) in counts {
+                if delta > 0 {
+                    inner.alert(
+                        t.tick,
+                        AlertKind::CountInflation,
+                        0,
+                        Arc::from(item),
+                        Some(t.actor),
+                        format!(
+                            "{:?} closed {:?} transaction gained {delta}",
+                            t.actor, t.cause
+                        ),
+                    );
+                }
+            }
+        }
+        let mut records = Vec::new();
+        let view = inner.observe_view(t.tick, Some(t.actor), true, t.after, &mut records);
+        let context = Observation {
+            tick: t.tick,
+            actor: Some(t.actor),
+            cause: Some(t.cause),
+            mint: t.mint,
+            before: t.before,
+            view: &view,
+            loading: false,
+            stored: false,
+            previous_high_water: inner.state.high_water_seq,
+        };
+        for before in t.before {
+            let id = before.id.raw();
+            let Some(sights) = inner.state.pending_collisions.get(&id) else {
+                continue;
+            };
+            let Some(home) = LocationKey::from_location(before.at) else {
+                continue;
+            };
+            let obsolete = if view.get(&id).is_some_and(|(_, after)| *after == home) {
+                None
+            } else {
+                sights
+                    .iter()
+                    .find(|sight| sight.candidate.home == home)
+                    .map(|sight| sight.candidate.place.clone())
+            };
+            if let Some(place) = obsolete {
+                inner.record(
+                    t.tick,
+                    &mut records,
+                    RecordKind::ClearCandidate { id, place },
+                );
+            }
+        }
+        for (&id, &(stack, loc)) in &view {
+            let place = transaction_place(&inner.state, &view, id, loc);
+            inner.sight(&context, stack, loc, place, &mut records);
+        }
+        for stack in t
+            .destroyed
+            .iter()
+            .chain(t.before.iter().filter(|_| t.closed))
+        {
+            let id = stack.id.raw();
+            if id == 0 || view.contains_key(&id) || inner.state.terminal.contains_key(&id) {
+                continue;
+            }
+            if let Some(home) = inner.state.active.get(&id) {
+                if LocationKey::from_location(stack.at) != Some(home.home) {
+                    continue;
+                }
+            } else {
+                match inner.acquire(stack.id, context.previous_high_water) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) => {
+                        log::error!("persist anti-dupe ID bound: {err}");
+                        continue;
+                    }
+                }
+            }
+            let into = t.before.iter().find_map(|other| {
+                let (after, _) = view.get(&other.id.raw())?;
+                (stack.item == other.item
+                    && after.count.checked_sub(other.count) == Some(stack.count))
+                .then_some(after.id.raw())
+            });
+            let record = if t.destroyed.iter().any(|stack| stack.id.raw() == id) {
+                RecordKind::Consume { id }
+            } else if let Some(into) = into {
+                RecordKind::Merge { id, into }
+            } else {
+                RecordKind::Retire { id }
+            };
+            inner.record(t.tick, &mut records, record);
+        }
+        let reconcile_player = match (t.actor, t.cause, t.player_view) {
+            (Actor::Player { uuid, .. }, Cause::Tick, _) if t.before.is_empty() => Some(uuid),
+            (Actor::Mod, Cause::ModWrite, player) => player,
+            _ => None,
+        };
+        if let Some(uuid) = reconcile_player {
+            let place = PlaceKey::Player(uuid);
+            let ids = view.keys().copied().collect();
+            inner.reconcile(t.tick, &place, &ids, true, &mut records);
+            let missing: Vec<_> = inner
+                .state
+                .homes
+                .get(&place)
+                .into_iter()
+                .flat_map(|home| home.difference(&ids))
+                .filter_map(|&id| {
+                    let mut entry = inner.state.active[&id].clone();
+                    if entry.missing_since_tick.is_some() {
+                        return None;
+                    }
+                    entry.missing_since_tick = Some(t.tick);
+                    Some(RecordKind::Move { id, entry })
+                })
+                .collect();
+            for record in missing {
+                inner.record(t.tick, &mut records, record);
+            }
+        }
+        let batch = Batch::transaction(t);
+        if matches!(
+            t.mint,
+            MintSource::Craft | MintSource::Smelt | MintSource::Trade
+        ) {
+            let mut gains = BTreeMap::<&str, (i64, Option<&Held>)>::new();
+            for stack in t.before {
+                gains.entry(&stack.item).or_default().0 -= i64::from(stack.count);
+            }
+            for stack in t.after {
+                let (gain, sample) = gains.entry(&stack.item).or_default();
+                *gain += i64::from(stack.count);
+                if sample.is_none() || matches!(stack.at, Location::PlayerSlot { .. }) {
+                    *sample = Some(stack);
+                }
+            }
+            for (_, (gain, sample)) in gains {
+                if gain > 0
+                    && let Some(stack) = sample
+                    && (stack.id.is_tracked() || self.mint_items.binary_search(&stack.item).is_ok())
+                {
+                    let minted = Minted {
+                        tick: t.tick,
+                        id: StackId::NONE,
+                        item: stack.item.clone(),
+                        count: gain.min(i64::from(u32::MAX)) as u32,
+                        source: t.mint,
+                        actor: t.actor,
+                        at: stack.at,
+                    };
+                    if !matches!(t.actor, Actor::Player { creative: true, .. }) {
+                        inner.velocity(&minted);
+                    }
+                    records.push(RecordKind::Minted(minted));
+                }
+            }
+        }
+        inner.append(batch, records);
+        if inner.alert_count > alerts_before {
+            Verdict::Flag
+        } else {
+            Verdict::Allow
+        }
+    }
+
+    fn census(&self, c: &Census<'_>) {
+        self.observe_census(c, None);
+    }
+
+    fn census_vehicle_restore(&self, c: &Census<'_>, player: u128, imported: &[Held]) {
+        self.observe_census(c, Some((player, imported)));
+    }
+
+    fn alerts(&self, out: &mut Vec<Alert>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.storage_alerts();
+        let Inner { writer, state, .. } = &mut *inner;
+        writer.collect_checkpoint(state);
+        out.append(&mut inner.alerts);
+    }
+
+    fn minted(&self, minted: &Minted) {
+        if minted.count == 0 || LocationKey::from_location(minted.at).is_none() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return;
+        }
+        if minted.id.is_tracked() {
+            if inner.state.active.contains_key(&minted.id.raw())
+                || inner.state.minted.contains_key(&minted.id.raw())
+                || inner.state.terminal.contains_key(&minted.id.raw())
+            {
+                return;
+            }
+            let high_water = inner.state.high_water_seq;
+            match inner.acquire(minted.id, high_water) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(err) => {
+                    log::error!("persist anti-dupe minted ID bound: {err}");
+                    return;
+                }
+            }
+        }
+        let mut records = Vec::new();
+        inner.record(
+            minted.tick,
+            &mut records,
+            RecordKind::Minted(minted.clone()),
+        );
+        inner.append(Batch::minted(minted), records);
+        inner.velocity(minted);
+    }
+
+    fn query(&self, ticket: u64, query: &Query) -> Report {
+        let mut inner = self.inner.lock().unwrap();
+        match *query {
+            Query::Status => {
+                inner.storage_alerts();
+                let mut missing = BTreeMap::<Arc<str>, usize>::new();
+                for entry in inner
+                    .state
+                    .active
+                    .values()
+                    .filter(|entry| entry.missing_since_tick.is_some())
+                {
+                    *missing.entry(entry.item.clone()).or_default() += 1;
+                }
+                let missing_count: usize = missing.values().sum();
+                let (segments, history_bytes) = self.history.stats();
+                let mut lines = vec![format!(
+                    "active={} missing={} terminal={} unsighted minted={} WAL={} bytes history={} bytes ({} segments) degraded={}",
+                    inner.state.active.len() - missing_count,
+                    missing_count,
+                    inner.state.terminal.len(),
+                    inner.state.minted.len(),
+                    inner.writer.wal_bytes(),
+                    history_bytes,
+                    segments,
+                    inner.writer.is_degraded()
+                )];
+                let label = if self.config.mode == Mode::Quarantine {
+                    "quarantined"
+                } else {
+                    "would quarantine"
+                };
+                let count = if inner.quarantine {
+                    inner.state.held.len()
+                } else {
+                    inner.dry_run.len()
+                };
+                lines.push(format!("{label} {count}"));
+                if inner.hold_limit_reached {
+                    lines.push(format!("Quarantine capacity reached ({MAX_HELD} IDs)."));
+                }
+                let [resurrection, collision, inflation, storage, velocity] = inner.alert_counts;
+                lines.push(format!("alerts: Resurrection={resurrection} LocationCollision={collision} CountInflation={inflation} StorageDegraded={storage} Velocity={velocity}"));
+                let mut missing: Vec<_> = missing.into_iter().collect();
+                missing.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+                lines.extend(
+                    missing
+                        .into_iter()
+                        .take(5)
+                        .map(|(item, count)| format!("missing {item}: {count}")),
+                );
+                lines.extend(inner.velocity.top());
+                Report { lines, done: true }
+            }
+            Query::Alerts { limit } => {
+                inner.storage_alerts();
+                let lines = inner
+                    .recent_alerts
+                    .iter()
+                    .rev()
+                    .take(limit.min(256))
+                    .map(|a| {
+                        format!(
+                            "{:?} {:#018x} {} tick={} actor={:?} post_crash={}: {}",
+                            a.kind,
+                            a.id.raw(),
+                            a.item,
+                            a.tick,
+                            a.actor,
+                            a.post_crash,
+                            a.detail
+                        )
+                    })
+                    .collect();
+                Report { lines, done: true }
+            }
+            Query::Quarantine(_) | Query::Release(_) => Report {
+                lines: vec!["An authenticated operator is required for quarantine changes.".into()],
+                done: true,
+            },
+            Query::Trace(id) => {
+                let id = id.raw();
+                let mut lines = if let Some(entry) = inner.state.active.get(&id) {
+                    vec![format!(
+                        "{id:#018x} item={} count={} home={:?} place={:?} parent={:#018x} missing={:?} mint_source={:?}",
+                        entry.item,
+                        entry.count,
+                        entry.home,
+                        entry.place,
+                        entry.parent,
+                        entry.missing_since_tick,
+                        inner.state.sources.get(&id)
+                    )]
+                } else if let Some(minted) = inner.state.minted.get(&id) {
+                    vec![format!("{id:#018x} unsighted mint {minted:?}")]
+                } else {
+                    vec![format!("{id:#018x} has no live entry.")]
+                };
+                let mut parents = Vec::new();
+                let mut current = id;
+                for _ in 0..16 {
+                    let Some(parent) = inner
+                        .state
+                        .active
+                        .get(&current)
+                        .map(|entry| entry.parent)
+                        .filter(|&parent| parent != 0)
+                    else {
+                        break;
+                    };
+                    parents.push((current, parent));
+                    current = parent;
+                }
+                let children = inner
+                    .state
+                    .children
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .take(wal::TRACE_CHILDREN + 1)
+                    .collect();
+                let queued = !inner.stopped
+                    && inner.writer.trace(wal::TraceRequest {
+                        ticket,
+                        id,
+                        parents,
+                        children,
+                    });
+                if !queued && !inner.stopped {
+                    lines.push("Anti-dupe history queries are busy. Retry shortly.".into());
+                }
+                wal::trace_summary(lines, !queued)
+            }
+            _ => Report {
+                lines: vec!["Unsupported anti-dupe query.".into()],
+                done: true,
+            },
+        }
+    }
+
+    fn query_as(&self, ticket: u64, query: &Query, tick: u64, actor: Actor) -> Report {
+        let (id, held) = match *query {
+            Query::Quarantine(id) => (id.raw(), true),
+            Query::Release(id) => (id.raw(), false),
+            _ => return self.query(ticket, query),
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let exists = inner.state.held.contains(&id);
+        let line = if !inner.quarantine {
+            "Quarantine mode is disabled.".into()
+        } else if !held && !exists {
+            format!("{id:#018x} not held.")
+        } else if held && exists {
+            format!("{id:#018x} already held.")
+        } else if held && StackId::from_raw(id).seq() == 0 {
+            format!("{id:#018x} is not a valid issued ID.")
+        } else if held
+            && !inner.state.active.contains_key(&id)
+            && !inner.state.minted.contains_key(&id)
+            && !inner.state.terminal.contains_key(&id)
+        {
+            format!("{id:#018x} is not a known issued ID.")
+        } else if held && inner.state.held.len() == MAX_HELD {
+            inner.hold_limit_reached = true;
+            format!("Quarantine capacity reached ({MAX_HELD} IDs).")
+        } else if inner.stopped || inner.writer.is_degraded() {
+            "Anti-dupe storage is unavailable.".into()
+        } else {
+            let record = if held {
+                RecordKind::Taint(id)
+            } else {
+                RecordKind::Release(id)
+            };
+            let batch = Batch {
+                actor: Some(actor),
+                cause: Some(Cause::Command),
+                ..Batch::census(tick)
+            };
+            match inner.writer.append_durable(batch, record) {
+                Ok(()) => {
+                    inner.state.apply(
+                        tick,
+                        &if held {
+                            RecordKind::Taint(id)
+                        } else {
+                            RecordKind::Release(id)
+                        },
+                    );
+                    inner.standing_dirty = true;
+                    let action = if held { "held" } else { "released" };
+                    format!("{id:#018x} {action}.")
+                }
+                Err(err) => format!("Quarantine change could not be saved: {err}"),
+            }
+        };
+        Report {
+            lines: vec![line],
+            done: true,
+        }
+    }
+
+    fn standing(&self, out: &mut Vec<(StackId, bool)>) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.quarantine || !inner.standing_dirty {
+            return;
+        }
+        out.extend(
+            inner
+                .state
+                .held
+                .difference(&inner.published_held)
+                .map(|&id| (StackId::from_raw(id), true)),
+        );
+        out.extend(
+            inner
+                .published_held
+                .difference(&inner.state.held)
+                .map(|&id| (StackId::from_raw(id), false)),
+        );
+        inner.published_held = inner.state.held.clone();
+        inner.standing_dirty = false;
+    }
+
+    fn reports(&self, out: &mut Vec<(u64, Report)>) {
+        self.history.reports(out);
+    }
+
+    fn alert_level(&self) -> u8 {
+        self.config.alert_level
+    }
+
+    fn flush(&self, why: Flush) {
+        let mut inner = self.inner.lock().unwrap();
+        match why {
+            Flush::Periodic => {}
+            Flush::Save => inner.save(false),
+            Flush::Shutdown => inner.save(true),
+            _ => {}
+        }
+    }
+}
+
+impl Ledger {
+    fn watched_counts(&self, held: &[Held], by_entity: bool) -> (WatchedCounts, VehicleCounts) {
+        // A zero records that the sealed view covered this item. A missing
+        // key in a previous seal has no baseline, including legacy counts.
+        let mut counts: WatchedCounts =
+            self.watched.iter().cloned().map(|item| (item, 0)).collect();
+        let mut vehicles = VehicleCounts::new();
+        let roots: HashMap<_, _> = held
+            .iter()
+            .filter(|stack| by_entity && stack.id.is_tracked())
+            .map(|stack| (stack.id.raw(), stack.at))
+            .collect();
+        for stack in held {
+            if stack.max <= 1 {
+                continue;
+            }
+            let Some(total) = counts.get_mut(&stack.item) else {
+                continue;
+            };
+            *total += u64::from(stack.count);
+            if by_entity {
+                let mut location = stack.at;
+                for _ in 0..roots.len() {
+                    let Location::Nested { within, .. } = location else {
+                        break;
+                    };
+                    let Some(&parent) = roots.get(&within.raw()) else {
+                        break;
+                    };
+                    location = parent;
+                }
+                if let Location::Entity { uuid, .. } = location {
+                    *vehicles
+                        .entry(uuid)
+                        .or_default()
+                        .entry(stack.item.clone())
+                        .or_default() += u64::from(stack.count);
+                }
+            }
+        }
+        (counts, vehicles)
+    }
+
+    fn observe_census(&self, c: &Census<'_>, restore: Option<(u128, &[Held])>) {
+        let Some(place) = PlaceKey::from_place(c.place) else {
+            return;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return;
+        }
+        let (watched, vehicles) = if self.watched.is_empty() {
+            (None, VehicleCounts::new())
+        } else {
+            let (counts, vehicles) = self.watched_counts(
+                c.held,
+                matches!(place, PlaceKey::Player(_) | PlaceKey::EntityChunk(..)),
+            );
+            (Some(counts), vehicles)
+        };
+        if matches!(c.pass, Pass::Load)
+            && let Some(counts) = &watched
+            && let Some(old) = inner
+                .state
+                .sealed_places
+                .get(&place)
+                .filter(|old| old.sealed)
+            && let Some(sealed) = &old.watched
+        {
+            let imported = restore
+                .filter(|_| matches!(place, PlaceKey::EntityChunk(..)))
+                .and_then(|(player, held)| {
+                    let from = inner.state.sealed_places.get(&PlaceKey::Player(player))?;
+                    Some((from, self.watched_counts(held, true).1))
+                });
+            let gains: Vec<_> = counts
+                .iter()
+                .filter_map(|(item, &actual)| {
+                    let prior = *sealed.get(item)?;
+                    let mut gain = actual.saturating_sub(prior);
+                    if gain > 0
+                        && let Some((from, imported)) = &imported
+                    {
+                        for (uuid, amounts) in imported {
+                            let Some(&offered) = amounts.get(item) else {
+                                continue;
+                            };
+                            let Some(&landed) =
+                                vehicles.get(uuid).and_then(|counts| counts.get(item))
+                            else {
+                                continue;
+                            };
+                            let Some(&saved) =
+                                from.vehicles.get(uuid).and_then(|counts| counts.get(item))
+                            else {
+                                continue;
+                            };
+                            let already_here = old
+                                .vehicles
+                                .get(uuid)
+                                .and_then(|counts| counts.get(item))
+                                .copied()
+                                .unwrap_or_default();
+                            gain = gain.saturating_sub(
+                                offered.min(landed).min(saved).saturating_sub(already_here),
+                            );
+                        }
+                    }
+                    (gain > 0).then(|| (item.clone(), gain))
+                })
+                .collect();
+            for (item, gain) in gains {
+                inner.alert(
+                    c.tick,
+                    AlertKind::CountInflation,
+                    0,
+                    item,
+                    None,
+                    format!("{place:?} loaded {gain} more than its sealed total"),
+                );
+            }
+        }
+        let mut records = Vec::new();
+        let loading = matches!(c.pass, Pass::Load);
+        // A summoned entity or a restored vehicle brings a load census of a chunk that never
+        // left: what reached that chunk since its last save is no stale copy.
+        let stored = loading && !inner.live.contains(&place);
+        match c.pass {
+            Pass::Unload => {
+                inner.live.remove(&place);
+            }
+            // A vehicle restored from its player's file can arrive before its chunk's own load.
+            _ if restore.is_none() => {
+                inner.live.insert(place.clone());
+            }
+            _ => {}
+        }
+        let view = inner.observe_view(c.tick, None, !loading, c.held, &mut records);
+        let ids: HashSet<u64> = view.keys().copied().collect();
+        inner.reconcile(c.tick, &place, &ids, !loading, &mut records);
+        let context = Observation {
+            tick: c.tick,
+            actor: None,
+            cause: None,
+            mint: MintSource::Unattributed,
+            before: &[],
+            view: &view,
+            loading,
+            stored,
+            previous_high_water: inner.state.high_water_seq,
+        };
+        for &(stack, loc) in view.values() {
+            inner.sight(&context, stack, loc, place.clone(), &mut records);
+        }
+        let current = inner.state.sealed_places.get(&place);
+        let missing = inner.state.homes.get(&place).is_some_and(|home| {
+            home.difference(&ids)
+                .any(|id| inner.state.active[id].missing_since_tick.is_none())
+        });
+        match c.pass {
+            Pass::Save
+                if missing
+                    || current.map_or(!ids.is_empty() || watched.is_some(), |old| {
+                        old.sealed
+                            || old.ids != ids
+                            || old.watched != watched
+                            || old.vehicles != vehicles
+                    }) =>
+            {
+                inner.record(
+                    c.tick,
+                    &mut records,
+                    RecordKind::Seal {
+                        place,
+                        ids,
+                        watched,
+                        vehicles,
+                    },
+                );
+            }
+            Pass::Load | Pass::Unload => {
+                let unloaded = matches!(c.pass, Pass::Unload);
+                if missing || current.is_some_and(|old| old.sealed != unloaded) {
+                    inner.record(
+                        c.tick,
+                        &mut records,
+                        RecordKind::Load {
+                            place,
+                            ids,
+                            unloaded,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+        inner.append(Batch::census(c.tick), records);
+    }
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        if let Ok(inner) = self.inner.get_mut() {
+            inner.save(true);
+        }
+    }
+}

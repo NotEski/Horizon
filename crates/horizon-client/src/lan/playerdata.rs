@@ -1,6 +1,7 @@
 //! Guests' saved state: `players/data/<uuid>.dat` in the vanilla player
 //! compound, through the same code that saves the host.
 use super::guest::{Guest, SavedBody};
+use super::provenance::maybe_disk_codec;
 use crate::{
     items::ItemStack,
     save::{Level, put, read_dat, uuid_from_tag, uuid_tag, write_dat},
@@ -55,6 +56,8 @@ pub fn exists(world: &Path, uuid: u128) -> bool {
 
 /// The key `ServerPlayer.addAdditionalSaveData` stores the `WardenSpawnTracker` under.
 pub const WARDEN_TRACKER_KEY: &str = "warden_spawn_tracker";
+const RETAINED_CURSOR: &str = "horizon:retained_cursor";
+const RETAINED_INPUTS: &str = "horizon:retained_inputs";
 
 /// Put a player's `warden_spawn_tracker` into the compound `store` writes from
 /// (`guest.saved`), so a save keeps it rather than the older one loaded with
@@ -83,6 +86,15 @@ pub fn load(
     world: &Path,
     prototypes: &crate::item_data::ItemPrototypes,
 ) -> bool {
+    load_disk(guest, world, prototypes, false)
+}
+
+pub fn load_disk(
+    guest: &mut Guest,
+    world: &Path,
+    prototypes: &crate::item_data::ItemPrototypes,
+    provenance: bool,
+) -> bool {
     let file = path(world, guest.uuid);
     let Some(tag) = read_dat(&file).or_else(|| read_dat(&file.with_extension("dat_old"))) else {
         return false;
@@ -93,9 +105,11 @@ pub fn load(
         saturation: 5.0,
         ..Level::default()
     };
-    level.read_player(&tag);
-    level.player_extra = Some(tag);
-    apply(guest, &level, prototypes);
+    maybe_disk_codec(provenance, || {
+        level.read_player(&tag);
+        level.player_extra = Some(tag);
+        apply(guest, &level, prototypes);
+    });
     true
 }
 
@@ -288,6 +302,25 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         .map(|s| [s[0] + 0.5, s[1], s[2] + 0.5]);
     guest.respawn_elsewhere = level.respawn_elsewhere.clone();
     guest.saved = level.player_extra.clone();
+    guest.carried = level
+        .player_extra
+        .as_ref()
+        .and_then(|tag| tag.get(RETAINED_CURSOR))
+        .and_then(crate::save::item_from_nbt)
+        .map(clean);
+    guest.retained_cursor = guest.carried.is_some();
+    guest.retained_inputs = match level
+        .player_extra
+        .as_ref()
+        .and_then(|tag| tag.get(RETAINED_INPUTS))
+    {
+        Some(Tag::List(items)) => items
+            .iter()
+            .filter_map(crate::save::item_from_nbt)
+            .map(clean)
+            .collect(),
+        _ => Vec::new(),
+    };
     let attachments = match attachment_compound(
         guest
             .saved
@@ -338,6 +371,12 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
     }
     for (slot, item, count, damage) in &level.inventory {
         let mut stack = ItemStack {
+            stack_id: level
+                .inventory_provenance
+                .as_ref()
+                .and_then(|ids| ids.get(slot))
+                .copied()
+                .unwrap_or_default(),
             item: Arc::from(item.as_str()),
             count: *count,
             damage: *damage,
@@ -363,9 +402,12 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
     }
 }
 
-/// The shared player compound for logout and autosave snapshots, and for
-/// `player-export`'s record (`arrivals::export_record`).
+/// The cross-server export's player compound (`arrivals::export_record`).
 pub fn player_tag(guest: &Guest) -> Tag {
+    encode_player_tag(guest)
+}
+
+fn encode_player_tag(guest: &Guest) -> Tag {
     let mut level = Level {
         player_uuid: Some(uuid_ints(guest.uuid)),
         ..Level::default()
@@ -376,8 +418,18 @@ pub fn player_tag(guest: &Guest) -> Tag {
 
 /// Save a leaving guest, including its saved vehicle tree. True if its file was written.
 pub fn save(guest: &Guest, world: &Path) -> bool {
+    save_disk(guest, world, false)
+}
+
+pub fn save_disk(guest: &Guest, world: &Path, provenance: bool) -> bool {
     let file = path(world, guest.uuid);
-    match write_dat(&file, player_tag(guest)) {
+    let tag = maybe_disk_codec(provenance, || encode_player_tag(guest));
+    let write = if provenance {
+        crate::save::write_dat_durable
+    } else {
+        write_dat
+    };
+    match write(&file, tag) {
         Ok(()) => true,
         Err(e) => {
             log::warn!("Horizon: {} is not saved: {e}", file.display());
@@ -389,9 +441,16 @@ pub fn save(guest: &Guest, world: &Path) -> bool {
 /// [`save`], synced to the disk and saying whether the file was written: a hand-over's commit
 /// point (`player-confirm`) answers only once it is.
 pub fn save_now(guest: &Guest, world: &Path) -> Result<(), String> {
+    save_now_disk(guest, world, false)
+}
+
+pub fn save_now_disk(guest: &Guest, world: &Path, provenance: bool) -> Result<(), String> {
     let file = path(world, guest.uuid);
-    crate::save::write_dat_durable(&file, player_tag(guest))
-        .map_err(|e| format!("{} is not saved: {e}", file.display()))
+    crate::save::write_dat_durable(
+        &file,
+        maybe_disk_codec(provenance, || encode_player_tag(guest)),
+    )
+    .map_err(|e| format!("{} is not saved: {e}", file.display()))
 }
 
 /// An immutable player snapshot. Compression and all filesystem work belong to
@@ -401,6 +460,7 @@ struct Snapshot {
     name: String,
     file: PathBuf,
     tag: Tag,
+    durable: bool,
 }
 
 pub struct SavedPlayer {
@@ -409,7 +469,12 @@ pub struct SavedPlayer {
 }
 
 fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
-    write_dat(&snapshot.file, snapshot.tag)
+    let write = if snapshot.durable {
+        crate::save::write_dat_durable
+    } else {
+        write_dat
+    };
+    write(&snapshot.file, snapshot.tag)
         .map(|()| SavedPlayer {
             uuid: snapshot.uuid,
             name: snapshot.name,
@@ -435,12 +500,31 @@ pub struct Autosaves {
 
 impl Autosaves {
     pub fn enqueue(&mut self, guest: &Guest, world: &Path) {
+        self.enqueue_disk(guest, world, false);
+    }
+
+    /// Observe a seal only after an active provenance save has written the same view.
+    pub fn enqueue_disk(&mut self, guest: &Guest, world: &Path, provenance: bool) -> bool {
         let snapshot = Snapshot {
             uuid: guest.uuid,
             name: guest.name.clone(),
             file: path(world, guest.uuid),
-            tag: player_tag(guest),
+            tag: maybe_disk_codec(provenance, || encode_player_tag(guest)),
+            durable: provenance,
         };
+        if provenance {
+            return match write_snapshot(snapshot) {
+                Ok(player) => {
+                    self.ready.push(player);
+                    true
+                }
+                Err(error) => {
+                    log::warn!("Horizon: {error}");
+                    self.error = Some(error);
+                    false
+                }
+            };
+        }
         if self.writer.is_none() {
             let (send, receive) = std::sync::mpsc::channel::<Snapshot>();
             let (complete, done) = std::sync::mpsc::channel();
@@ -461,7 +545,7 @@ impl Autosaves {
             match writer.send.send(snapshot) {
                 Ok(()) => {
                     self.pending += 1;
-                    return;
+                    return true;
                 }
                 Err(error) => {
                     let completed = self.completed(true);
@@ -477,10 +561,14 @@ impl Autosaves {
             snapshot
         };
         match write_snapshot(snapshot) {
-            Ok(player) => self.ready.push(player),
+            Ok(player) => {
+                self.ready.push(player);
+                true
+            }
             Err(error) => {
                 log::warn!("Horizon: {error}");
                 self.error = Some(error);
+                false
             }
         }
     }
@@ -488,8 +576,17 @@ impl Autosaves {
     /// Serialize a newer logout snapshot after every queued autosave.
     /// Returns the completed autosaves and whether the logout snapshot was written.
     pub fn save_after(&mut self, guest: &Guest, world: &Path) -> (Vec<SavedPlayer>, bool) {
+        self.save_after_disk(guest, world, false)
+    }
+
+    pub fn save_after_disk(
+        &mut self,
+        guest: &Guest,
+        world: &Path,
+        provenance: bool,
+    ) -> (Vec<SavedPlayer>, bool) {
         let saved = self.completed(true);
-        (saved, save(guest, world))
+        (saved, save_disk(guest, world, provenance))
     }
 
     /// Drain completions on the tick thread; `wait` is the durability barrier
@@ -593,6 +690,29 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     let extra = level
         .player_extra
         .get_or_insert_with(|| Tag::Compound(Default::default()));
+    if let Tag::Compound(map) = extra {
+        if guest.retained_cursor
+            && let Some(stack) = &guest.carried
+        {
+            map.insert(RETAINED_CURSOR.into(), crate::save::item_to_nbt(stack));
+        } else {
+            map.remove(&RETAINED_CURSOR.into());
+        }
+        if guest.retained_inputs.is_empty() {
+            map.remove(&RETAINED_INPUTS.into());
+        } else {
+            map.insert(
+                RETAINED_INPUTS.into(),
+                Tag::List(
+                    guest
+                        .retained_inputs
+                        .iter()
+                        .map(crate::save::item_to_nbt)
+                        .collect(),
+                ),
+            );
+        }
+    }
     if let Tag::Compound(map) = extra
         && attachment_compound(map.get(&ATTACHMENTS_KEY.into())).is_ok()
     {
@@ -684,11 +804,16 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     level.ender_items = guest.ender_items.clone();
     level.inventory.clear();
     level.inventory_components.clear();
+    level.inventory_provenance = horizon_core::provenance::in_disk_codec().then(Default::default);
+    let ids = &mut level.inventory_provenance;
     let mut put = |slot: u8, stack: &Option<ItemStack>| {
         if let Some(s) = stack {
             level
                 .inventory
                 .push((slot, s.item.to_string(), s.count, s.damage));
+            if let Some(ids) = ids {
+                ids.insert(slot, s.stack_id);
+            }
             if let Some(extra) = &s.extra {
                 level.inventory_components.insert(slot, extra.clone());
             }

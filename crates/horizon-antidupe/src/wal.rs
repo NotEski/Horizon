@@ -1,0 +1,1181 @@
+//! Durable allocation, WAL frames and compact checkpoints. The game thread owns ID reservations;
+//! the writer thread owns WAL appends, syncs and checkpoint replacement.
+mod codec;
+mod history;
+
+pub(crate) use history::{History, TRACE_CHILDREN, TraceRequest, trace_summary};
+
+use crate::ledger::{ActiveEntry, PendingCollision, PlaceKey, State, VehicleCounts, WatchedCounts};
+use horizon_core::provenance::{Actor, Cause, MintSource, Minted, StackId, Transaction};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, BufWriter, Read, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const VERSION: u8 = 1;
+const V2: u8 = 2;
+const BATCH_VERSION: u8 = 3;
+const MB: u64 = 1024 * 1024;
+const MAX_SEQ: u64 = StackId::from_raw(u64::MAX).seq();
+const ID_BLOCK: u64 = 4096;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+const STATE_FILE: &str = "id_state.bin";
+const SNAPSHOT_FILE: &str = "snapshot.bin";
+const WAL_FILE: &str = "wal.log";
+
+#[derive(Debug)]
+pub(crate) enum RecordKind {
+    Minted(Minted),
+    Taint(u64),
+    Release(u64),
+    Mint {
+        id: u64,
+        entry: ActiveEntry,
+        source: MintSource,
+        actor: Option<Actor>,
+    },
+    Split {
+        id: u64,
+        entry: ActiveEntry,
+        source: MintSource,
+        actor: Option<Actor>,
+    },
+    Merge {
+        id: u64,
+        into: u64,
+    },
+    Move {
+        id: u64,
+        entry: ActiveEntry,
+    },
+    Consume {
+        id: u64,
+    },
+    Retire {
+        id: u64,
+    },
+    Load {
+        place: PlaceKey,
+        ids: HashSet<u64>,
+        unloaded: bool,
+    },
+    Seal {
+        place: PlaceKey,
+        ids: HashSet<u64>,
+        watched: Option<WatchedCounts>,
+        vehicles: VehicleCounts,
+    },
+    Pending {
+        id: u64,
+        sight: PendingCollision,
+    },
+    ClearPending {
+        id: u64,
+    },
+    ClearCandidate {
+        id: u64,
+        place: PlaceKey,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Batch {
+    pub(crate) tick: u64,
+    pub(crate) actor: Option<Actor>,
+    pub(crate) cause: Option<Cause>,
+    pub(crate) mint: MintSource,
+}
+
+impl Batch {
+    pub(crate) fn census(tick: u64) -> Self {
+        Self {
+            tick,
+            actor: None,
+            cause: None,
+            mint: MintSource::Unattributed,
+        }
+    }
+
+    pub(crate) fn transaction(t: &Transaction<'_>) -> Self {
+        Self {
+            tick: t.tick,
+            actor: Some(t.actor),
+            cause: Some(t.cause),
+            mint: t.mint,
+        }
+    }
+
+    pub(crate) fn minted(m: &Minted) -> Self {
+        Self {
+            tick: m.tick,
+            actor: Some(m.actor),
+            cause: None,
+            mint: m.source,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    checkpoint: u64,
+    history: u64,
+    age: Duration,
+}
+
+impl From<&crate::Config> for Limits {
+    fn from(config: &crate::Config) -> Self {
+        Self {
+            checkpoint: config.checkpoint_mb.saturating_mul(MB),
+            history: config.history_mb.saturating_mul(MB),
+            age: Duration::from_secs(config.history_days.saturating_mul(86_400)),
+        }
+    }
+}
+
+pub(crate) struct Allocator {
+    dir: PathBuf,
+    instance: u16,
+    next: u64,
+    bound: u64,
+    _lock: File,
+}
+
+impl Allocator {
+    pub(crate) fn recovery_bound(&self) -> u64 {
+        self.bound
+    }
+
+    fn open(dir: &Path, instance: u16) -> io::Result<(Self, bool)> {
+        fs::create_dir_all(dir)?;
+        // Persist the directory entry too when the store is opened for the first time.
+        if let Some(world) = dir.parent() {
+            sync_dir(world)?;
+            if let Some(parent) = world.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_dir(parent)?;
+            }
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("ledger.lock"))?;
+        lock.try_lock().map_err(io::Error::from)?;
+        let (bound, clean) = match fs::read(dir.join(STATE_FILE)) {
+            Ok(bytes) => {
+                let body = verify_crc(&bytes)?;
+                if body.len() != 12 || body[0] != VERSION || body[11] > 1 {
+                    return Err(invalid("invalid ID state"));
+                }
+                let old_instance = u16::from_le_bytes(body[1..3].try_into().unwrap());
+                if old_instance != instance {
+                    return Err(invalid(format!(
+                        "antidupe.instance is {instance}, but this world uses {old_instance}; restore that setting"
+                    )));
+                }
+                let bound = u64::from_le_bytes(body[3..11].try_into().unwrap());
+                if bound > MAX_SEQ {
+                    return Err(invalid("ID state exceeds available sequence numbers"));
+                }
+                (bound, body[11] == 1)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if dir.join(WAL_FILE).try_exists()? || dir.join(SNAPSHOT_FILE).try_exists()? {
+                    return Err(invalid("missing id_state.bin for existing ledger"));
+                }
+                (0, true)
+            }
+            Err(err) => return Err(err),
+        };
+        Ok((
+            Self {
+                dir: dir.to_owned(),
+                instance,
+                next: bound + 1,
+                bound,
+                _lock: lock,
+            },
+            !clean,
+        ))
+    }
+
+    fn persist(&self, bound: u64, clean: bool) -> io::Result<()> {
+        let mut bytes = vec![VERSION];
+        bytes.extend_from_slice(&self.instance.to_le_bytes());
+        bytes.extend_from_slice(&bound.to_le_bytes());
+        bytes.push(u8::from(clean));
+        append_crc(&mut bytes);
+        atomic_write(&self.dir, STATE_FILE, &bytes)
+    }
+
+    pub(crate) fn reserve(&mut self, count: u32) -> io::Result<Range<u64>> {
+        if count == 0 {
+            return Ok(0..0);
+        }
+        let count = u64::from(count);
+        let last = self.next + count - 1;
+        // Range<u64> cannot represent a range ending just after u64::MAX.
+        let max = MAX_SEQ - u64::from(self.instance == 4095);
+        if last > max {
+            return Err(io::Error::other("anti-dupe ID space exhausted"));
+        }
+        if last > self.bound {
+            let bound = (self.next - 1 + count.max(ID_BLOCK)).min(max);
+            self.persist(bound, false)?;
+            self.bound = bound;
+        }
+        let start = StackId::new(self.instance, self.next).raw();
+        self.next = last + 1;
+        Ok(start..start + count)
+    }
+
+    pub(crate) fn skip_through(&mut self, seq: u64) -> io::Result<()> {
+        if seq > self.bound {
+            self.persist(seq, false)?;
+            self.bound = seq;
+        }
+        self.next = self.next.max(seq + 1);
+        Ok(())
+    }
+
+    pub(crate) fn clean_shutdown(&self) -> io::Result<()> {
+        self.persist(self.bound, true)
+    }
+}
+
+pub(crate) fn open_with_config(
+    dir: &Path,
+    instance: u16,
+    config: &crate::Config,
+) -> io::Result<(State, Allocator, Writer, bool)> {
+    open_inner(
+        dir,
+        instance,
+        Duration::from_millis(config.flush_ms),
+        config.into(),
+    )
+}
+
+fn open_inner(
+    dir: &Path,
+    instance: u16,
+    flush_period: Duration,
+    limits: Limits,
+) -> io::Result<(State, Allocator, Writer, bool)> {
+    let (allocator, mut post_crash) = Allocator::open(dir, instance)?;
+    // Publish the ID state first so an interrupted initial open can be retried.
+    allocator.persist(allocator.bound, false)?;
+    let (mut state, generation) = match fs::read(dir.join(SNAPSHOT_FILE)) {
+        Ok(bytes) => codec::read_snapshot(verify_crc(&bytes)?, instance)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (State::new(instance), 0),
+        Err(err) => return Err(err),
+    };
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(WAL_FILE))?;
+    let replay = replay(&mut file, &mut state, generation)?;
+    // No saved holder remains resident across a process restart.
+    for saved in state.sealed_places.values_mut() {
+        saved.sealed = true;
+    }
+    if state.high_water_seq > allocator.bound {
+        return Err(invalid(
+            "ledger high-water mark exceeds the durable ID bound",
+        ));
+    }
+    // The file can be empty after a crash between truncation and the new generation marker.
+    match replay {
+        Replay::Current => drop(file),
+        Replay::Reset(old) => {
+            drop(file);
+            if let Some(old) = old {
+                history::archive(dir, old)?;
+            }
+            replace_wal(dir, generation)?;
+        }
+        Replay::Torn { valid, marker } => {
+            log::warn!("truncating torn anti-dupe WAL tail at byte {valid}");
+            file.set_len(valid)?;
+            file.sync_all()?;
+            if !marker {
+                reset_wal(&mut file, generation)?;
+            }
+            post_crash = true;
+        }
+    }
+    let file = OpenOptions::new().append(true).open(dir.join(WAL_FILE))?;
+    let writer = Writer::start(dir.to_owned(), file, generation, flush_period, limits)?;
+    Ok((state, allocator, writer, post_crash))
+}
+
+#[cfg(test)]
+pub(crate) fn open(
+    dir: &Path,
+    instance: u16,
+    period: Duration,
+) -> io::Result<(State, Allocator, Writer, bool)> {
+    open_inner(dir, instance, period, (&crate::Config::default()).into())
+}
+
+enum Replay {
+    Current,
+    Reset(Option<u64>),
+    Torn { valid: u64, marker: bool },
+}
+
+fn replay(file: &mut File, state: &mut State, generation: u64) -> io::Result<Replay> {
+    scan(file, Some(generation), |batch, record| {
+        state.apply(batch.tick, &record);
+    })
+}
+
+fn scan(
+    file: &mut File,
+    generation: Option<u64>,
+    visit: impl FnMut(Batch, RecordKind),
+) -> io::Result<Replay> {
+    let len = file.metadata()?.len();
+    scan_prefix(file, len, generation, visit)
+}
+
+#[cfg(test)]
+pub(crate) fn assert_audited_release(dir: &Path, id: u64, tick: u64) {
+    let mut file = File::open(dir.join(WAL_FILE)).unwrap();
+    let mut found = false;
+    scan(&mut file, None, |batch, record| {
+        if matches!(record, RecordKind::Release(expected) if expected == id) {
+            assert_eq!(batch.tick, tick);
+            assert!(matches!(
+                batch.actor,
+                Some(Actor::Command { by: Some(123) })
+            ));
+            assert!(matches!(batch.cause, Some(Cause::Command)));
+            found = true;
+        }
+    })
+    .unwrap();
+    assert!(found);
+}
+
+fn scan_prefix(
+    file: &mut File,
+    len: u64,
+    generation: Option<u64>,
+    mut visit: impl FnMut(Batch, RecordKind),
+) -> io::Result<Replay> {
+    if len == 0 {
+        return Ok(Replay::Reset(None));
+    }
+    let mut reader = BufReader::new(file);
+    let mut valid = 0u64;
+    while valid < len {
+        let marker = valid != 0;
+        let remaining = len - valid;
+        if remaining < 9 {
+            return Ok(Replay::Torn { valid, marker });
+        }
+        let mut header = [0; 5];
+        reader.read_exact(&mut header)?;
+        if header[0] != VERSION && (!marker || !matches!(header[0], V2 | BATCH_VERSION)) {
+            return Err(invalid(format!(
+                "unsupported anti-dupe WAL version {}",
+                header[0]
+            )));
+        }
+        let size = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
+        if size as u64 + 9 > remaining {
+            let mut rest = vec![0; (remaining - 5) as usize];
+            reader.read_exact(&mut rest)?;
+            if length_damaged(header, &rest) {
+                return Err(invalid("anti-dupe WAL frame length is damaged"));
+            }
+            return Ok(Replay::Torn { valid, marker });
+        }
+        if size > MAX_FRAME {
+            return Err(invalid("anti-dupe WAL record is too large"));
+        }
+        let mut bytes = header.to_vec();
+        bytes.resize(5 + size + 4, 0);
+        reader.read_exact(&mut bytes[5..])?;
+        let end = valid + bytes.len() as u64;
+        let body = match verify_crc(&bytes) {
+            Ok(bytes) => &bytes[5..],
+            Err(_) if end == len => return Ok(Replay::Torn { valid, marker }),
+            Err(err) => return Err(err),
+        };
+        if !marker {
+            let old = codec::read_marker(body)?;
+            if let Some(generation) = generation {
+                if old < generation {
+                    // Keep the snapshot's included WAL intact for history.
+                    return Ok(Replay::Reset(Some(old)));
+                }
+                if old != generation {
+                    return Err(invalid("anti-dupe WAL is newer than its snapshot"));
+                }
+            }
+        } else if matches!(header[0], V2 | BATCH_VERSION) {
+            // Validate the complete batch before applying any of its records.
+            let (batch, records) = codec::read_batch(header[0], body)?;
+            for record in records {
+                visit(batch, record);
+            }
+        } else {
+            let (tick, record) = codec::read_record(body)?;
+            visit(Batch::census(tick), record);
+        }
+        valid = end;
+    }
+    Ok(Replay::Current)
+}
+
+/// A frame that ends past the file is a torn tail, unless its length is one bit away from
+/// a whole frame: that frame was written and damaged later, and the records after it,
+/// holds among them, must not be cut off as its tail. `rest` is the file after `header`.
+fn length_damaged(header: [u8; 5], rest: &[u8]) -> bool {
+    let size = u32::from_le_bytes(header[1..].try_into().unwrap());
+    (0..u32::BITS).any(|bit| {
+        let size = (size ^ (1 << bit)) as usize;
+        let Some(crc) = rest.get(size..size + 4) else {
+            return false;
+        };
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&[header[0]]);
+        hasher.update(&(size as u32).to_le_bytes());
+        hasher.update(&rest[..size]);
+        hasher.finalize().to_le_bytes() == crc
+    })
+}
+
+fn write_frame(file: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    write_versioned_frame(file, VERSION, payload)
+}
+
+fn write_versioned_frame(file: &mut impl Write, version: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(invalid("anti-dupe WAL record is too large"));
+    }
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    frame.push(version);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    append_crc(&mut frame);
+    file.write_all(&frame)
+}
+
+fn reset_wal(file: &mut File, generation: u64) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.set_len(0)?;
+    // Keep the old generation distinguishable from the new one even across a power loss here.
+    file.sync_all()?;
+    file.seek(SeekFrom::Start(0))?;
+    write_frame(file, &codec::marker(generation))?;
+    file.sync_all()
+}
+
+fn append_crc(bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(&crc32fast::hash(bytes).to_le_bytes());
+}
+
+fn verify_crc(bytes: &[u8]) -> io::Result<&[u8]> {
+    let (data, crc) = bytes
+        .split_at_checked(bytes.len().saturating_sub(4))
+        .unwrap();
+    if crc.len() != 4 || crc32fast::hash(data).to_le_bytes() != crc {
+        return Err(invalid("anti-dupe storage CRC mismatch"));
+    }
+    Ok(data)
+}
+
+fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, dir.join(name))?;
+    sync_dir(dir)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+pub(super) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+enum Work {
+    Append {
+        batch: Batch,
+        wall_ms: u64,
+        records: Vec<RecordKind>,
+        durable: Option<mpsc::Sender<io::Result<()>>>,
+    },
+    Barrier(mpsc::Sender<io::Result<bool>>),
+    Trace(TraceRequest),
+    Checkpoint {
+        state: Box<State>,
+        shutdown: bool,
+        ack: mpsc::Sender<io::Result<Vec<u64>>>,
+    },
+}
+
+#[derive(Default)]
+struct WriterHealth {
+    degraded: bool,
+    failures: Vec<String>,
+    wal_bytes: u64,
+}
+
+impl WriterHealth {
+    fn fail(&mut self, path: &Path, action: &str, err: &io::Error) {
+        if !self.degraded {
+            self.degraded = true;
+            let detail = format!(
+                "anti-dupe storage at {} degraded during {action}: {err}",
+                path.display()
+            );
+            log::error!("{detail}");
+            self.failures.push(detail);
+        }
+    }
+}
+
+pub(crate) struct Writer {
+    dir: PathBuf,
+    tx: Option<SyncSender<Work>>,
+    join: Option<JoinHandle<()>>,
+    health: Arc<Mutex<WriterHealth>>,
+    history: History,
+    checkpoint: Option<Receiver<io::Result<Vec<u64>>>>,
+}
+
+impl Writer {
+    fn start(
+        dir: PathBuf,
+        file: File,
+        generation: u64,
+        period: Duration,
+        limits: Limits,
+    ) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(256);
+        let health = Arc::new(Mutex::new(WriterHealth {
+            wal_bytes: file.metadata()?.len(),
+            ..WriterHealth::default()
+        }));
+        let history = History::start(dir.join("history"))?;
+        let index_writer = history.index_writer(limits)?;
+        let trace_history = history.clone();
+        let worker_health = health.clone();
+        let worker_dir = dir.clone();
+        let join = thread::Builder::new()
+            .name("horizon-antidupe-wal".into())
+            .spawn(move || {
+                run_writer(
+                    worker_dir,
+                    BufWriter::new(file),
+                    generation,
+                    period,
+                    rx,
+                    worker_health,
+                    (limits, index_writer, trace_history),
+                )
+            })?;
+        Ok(Self {
+            dir,
+            tx: Some(tx),
+            join: Some(join),
+            health,
+            history,
+            checkpoint: None,
+        })
+    }
+
+    pub(crate) fn append_batch(&self, batch: Batch, records: Vec<RecordKind>) -> io::Result<()> {
+        self.enqueue_append(batch, records, None)
+    }
+
+    pub(crate) fn append_durable(&self, batch: Batch, record: RecordKind) -> io::Result<()> {
+        let (ack, reply) = mpsc::channel();
+        self.enqueue_append(batch, vec![record], Some(ack))?;
+        reply.recv().map_err(|_| writer_stopped())?
+    }
+
+    fn enqueue_append(
+        &self,
+        batch: Batch,
+        records: Vec<RecordKind>,
+        durable: Option<mpsc::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
+        if self.is_degraded() {
+            return Err(io::Error::other("anti-dupe WAL is degraded"));
+        }
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
+        tx.try_send(Work::Append {
+            batch,
+            wall_ms,
+            records,
+            durable,
+        })
+        .map_err(|err| {
+            let err = match err {
+                mpsc::TrySendError::Full(_) => io::Error::other("anti-dupe WAL queue is full"),
+                mpsc::TrySendError::Disconnected(_) => writer_stopped(),
+            };
+            self.health
+                .lock()
+                .unwrap()
+                .fail(&self.dir, "WAL enqueue", &err);
+            err
+        })
+    }
+
+    pub(crate) fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub(crate) fn trace(&self, request: TraceRequest) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(Work::Trace(request)).is_ok())
+    }
+
+    pub(crate) fn wal_bytes(&self) -> u64 {
+        self.health.lock().unwrap().wal_bytes
+    }
+
+    pub(crate) fn collect_checkpoint(&mut self, state: &mut State) {
+        if let Some(reply) = &self.checkpoint {
+            match reply.try_recv() {
+                Ok(Ok(compacted)) => {
+                    for id in compacted {
+                        state.terminal.remove(&id);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                _ => {}
+            }
+            self.checkpoint = None;
+        }
+    }
+
+    pub(crate) fn save(&mut self, state: &mut State, shutdown: bool) -> io::Result<()> {
+        if !shutdown {
+            let (ack, reply) = mpsc::channel();
+            self.send(Work::Barrier(ack))?;
+            let checkpoint = reply.recv().map_err(|_| writer_stopped())?;
+            self.collect_checkpoint(state);
+            if !checkpoint? {
+                return Ok(());
+            }
+        }
+        let reply = self.queue_checkpoint(state, shutdown)?;
+        if shutdown {
+            let result = reply.recv().map_err(|_| writer_stopped())?.map(|_| ());
+            self.join();
+            result
+        } else {
+            self.checkpoint = Some(reply);
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint(&mut self, state: &State, shutdown: bool) -> io::Result<()> {
+        self.queue_checkpoint(state, shutdown)?
+            .recv()
+            .map_err(|_| writer_stopped())?
+            .map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append(&self, tick: u64, records: Vec<RecordKind>) -> io::Result<()> {
+        self.append_batch(Batch::census(tick), records)
+    }
+
+    fn queue_checkpoint(
+        &self,
+        state: &State,
+        shutdown: bool,
+    ) -> io::Result<Receiver<io::Result<Vec<u64>>>> {
+        let (ack, reply) = mpsc::channel();
+        self.send(Work::Checkpoint {
+            state: Box::new(state.for_checkpoint()),
+            shutdown,
+            ack,
+        })?;
+        Ok(reply)
+    }
+
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.health.lock().unwrap().degraded
+    }
+
+    pub(crate) fn take_failures(&self) -> Vec<String> {
+        std::mem::take(&mut self.health.lock().unwrap().failures)
+    }
+
+    fn send(&self, work: Work) -> io::Result<()> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("anti-dupe WAL writer stopped"))?
+            .send(work)
+            .map_err(|_| io::Error::other("anti-dupe WAL writer stopped"))
+    }
+
+    fn join(&mut self) {
+        self.tx.take();
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            log::error!("anti-dupe WAL writer panicked");
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+fn sync_wal(wal: &mut BufWriter<File>) -> io::Result<()> {
+    wal.flush()?;
+    wal.get_ref().sync_all()
+}
+
+fn writer_stopped() -> io::Error {
+    io::Error::other("anti-dupe WAL writer stopped")
+}
+
+fn run_writer(
+    dir: PathBuf,
+    mut wal: BufWriter<File>,
+    mut generation: u64,
+    period: Duration,
+    rx: Receiver<Work>,
+    health: Arc<Mutex<WriterHealth>>,
+    (limits, index_writer, trace_history): (Limits, history::IndexWriter, History),
+) {
+    let mut synced_at = Instant::now();
+    let mut dirty = false;
+    let mut degraded = false;
+    let mut wal_generation = generation;
+    let report = |action, err: &io::Error| health.lock().unwrap().fail(&dir, action, err);
+    let mut maintained_at = Instant::now();
+    loop {
+        if synced_at.elapsed() >= period {
+            if dirty && !degraded {
+                if let Err(err) = sync_wal(&mut wal) {
+                    report("WAL sync", &err);
+                    degraded = true;
+                }
+                dirty = false;
+            }
+            synced_at = Instant::now();
+        }
+        if maintained_at.elapsed() >= Duration::from_secs(60) {
+            index_writer.refresh();
+            maintained_at = Instant::now();
+        }
+        match rx.recv_timeout(period.saturating_sub(synced_at.elapsed())) {
+            Ok(Work::Append {
+                batch,
+                wall_ms,
+                records,
+                durable,
+            }) => {
+                let result = if degraded || durable.is_some() && health.lock().unwrap().degraded {
+                    Err(io::Error::other("anti-dupe WAL is degraded"))
+                } else {
+                    codec::batch(batch, wall_ms, &records).and_then(|payload| {
+                        if durable.is_some() {
+                            // Flush preceding history first. On a failed admin write,
+                            // discard its buffered bytes and restore the preceding tail.
+                            sync_wal(&mut wal)?;
+                            let end = wal.get_ref().metadata()?.len();
+                            let file = wal.get_ref().try_clone()?;
+                            if let Err(err) = write_versioned_frame(&mut wal, BATCH_VERSION, &payload)
+                                .and_then(|()| sync_wal(&mut wal))
+                            {
+                                let old = std::mem::replace(&mut wal, BufWriter::new(file));
+                                let _ = old.into_parts();
+                                if let Err(rollback) = wal.get_ref().set_len(end)
+                                    .and_then(|()| wal.get_ref().sync_all())
+                                {
+                                    log::error!("restore anti-dupe WAL after failed operator write: {rollback}");
+                                }
+                                return Err(err);
+                            }
+                            synced_at = Instant::now();
+                            dirty = false;
+                        } else {
+                            write_versioned_frame(&mut wal, BATCH_VERSION, &payload)?;
+                            dirty = true;
+                        }
+                        health.lock().unwrap().wal_bytes += payload.len() as u64 + 9;
+                        Ok(())
+                    })
+                };
+                if let Err(err) = &result {
+                    report("WAL append", err);
+                    degraded = true;
+                }
+                if let Some(ack) = durable {
+                    let _ = ack.send(result);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Work::Barrier(ack)) => {
+                if dirty && !degraded {
+                    if let Err(err) = sync_wal(&mut wal) {
+                        report("WAL save barrier", &err);
+                        degraded = true;
+                    }
+                    dirty = false;
+                }
+                synced_at = Instant::now();
+                let health = health.lock().unwrap();
+                let _ = ack.send(Ok(degraded
+                    || health.degraded
+                    || health.wal_bytes > limits.checkpoint));
+            }
+            Ok(Work::Trace(request)) => {
+                // The writer owns the rotation boundary. Open a separate
+                // read handle here so the query can keep that inode and only
+                // scan bytes that precede this request.
+                if dirty
+                    && !degraded
+                    && let Err(err) = wal.flush()
+                {
+                    report("WAL trace flush", &err);
+                    degraded = true;
+                }
+                let active = File::open(dir.join(WAL_FILE)).and_then(|file| {
+                    let bytes = file.metadata()?.len();
+                    Ok(history::ActiveWal {
+                        file,
+                        bytes,
+                        generation: wal_generation,
+                    })
+                });
+                trace_history.submit(request, active);
+            }
+            Ok(Work::Checkpoint {
+                state,
+                shutdown,
+                ack,
+            }) => {
+                if dirty
+                    && !degraded
+                    && let Err(err) = sync_wal(&mut wal)
+                {
+                    report("WAL sync", &err);
+                    degraded = true;
+                }
+                let result = codec::snapshot(&state)
+                    .and_then(|data| commit_snapshot(&dir, &mut generation, wal_generation, &data));
+                match result {
+                    Ok(file) => {
+                        let bytes = file.metadata().map_or(18, |meta| meta.len());
+                        let _ = std::mem::replace(&mut wal, BufWriter::new(file)).into_parts();
+                        wal_generation = generation;
+                        if degraded {
+                            log::info!("anti-dupe storage at {} recovered", dir.display());
+                        }
+                        degraded = false;
+                        {
+                            let mut health = health.lock().unwrap();
+                            health.degraded = false;
+                            health.wal_bytes = bytes;
+                        }
+                        dirty = false;
+                        synced_at = Instant::now();
+                        let compacted = state
+                            .terminal
+                            .keys()
+                            .copied()
+                            .filter(|id| StackId::from_raw(*id).instance() == state.instance)
+                            .collect();
+                        index_writer.refresh();
+                        let _ = ack.send(Ok(compacted));
+                    }
+                    Err(err) => {
+                        report("checkpoint", &err);
+                        degraded = true;
+                        let _ = ack.send(Err(err));
+                    }
+                }
+                if shutdown {
+                    let _ = wal.into_parts();
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if dirty
+                    && !degraded
+                    && let Err(err) = sync_wal(&mut wal)
+                {
+                    report("final WAL sync", &err);
+                }
+                let _ = wal.into_parts();
+                return;
+            }
+        }
+    }
+}
+
+fn commit_snapshot(
+    dir: &Path,
+    generation: &mut u64,
+    wal_generation: u64,
+    data: &[u8],
+) -> io::Result<File> {
+    let next = generation
+        .checked_add(1)
+        .ok_or_else(|| invalid("snapshot generation exhausted"))?;
+    let mut bytes = Vec::with_capacity(data.len() + 13);
+    bytes.push(VERSION);
+    bytes.extend_from_slice(&next.to_le_bytes());
+    bytes.extend_from_slice(data);
+    append_crc(&mut bytes);
+    atomic_write(dir, SNAPSHOT_FILE, &bytes)?;
+    *generation = next;
+    // If interrupted here, open() sees the old marker and archives it before
+    // resetting. Never truncate the old inode after publishing its history link.
+    history::archive(dir, wal_generation)?;
+    replace_wal(dir, next)?;
+    OpenOptions::new().append(true).open(dir.join(WAL_FILE))
+}
+
+fn replace_wal(dir: &Path, generation: u64) -> io::Result<()> {
+    let mut marker = Vec::new();
+    write_frame(&mut marker, &codec::marker(generation))?;
+    atomic_write(dir, WAL_FILE, &marker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provenance_save_recovers_a_failed_below_threshold_wal() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-antidupe-writer-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let period = Duration::from_secs(60);
+            let (mut state, mut allocator, writer, _) = open(&root, 0, period).unwrap();
+            let generation = 0;
+            drop(writer);
+            // A read-only file descriptor deterministically fails actual WAL writes.
+            let readonly = File::open(root.join(WAL_FILE)).unwrap();
+            let mut writer = Writer::start(
+                root.clone(),
+                readonly,
+                generation,
+                period,
+                (&crate::Config::default()).into(),
+            )
+            .unwrap();
+            let id = allocator.reserve(2).unwrap().start;
+            writer
+                .append_batch(Batch::census(1), vec![RecordKind::Retire { id }])
+                .unwrap();
+            state.apply(1, &RecordKind::Retire { id });
+            assert!(writer.wal_bytes() < MB);
+            writer.save(&mut state, false).unwrap();
+            writer
+                .checkpoint
+                .take()
+                .expect("degraded save queues recovery below the threshold")
+                .recv()
+                .unwrap()
+                .unwrap();
+            assert!(!writer.is_degraded());
+            assert_eq!(writer.take_failures().len(), 1);
+            assert!(writer.take_failures().is_empty());
+            writer
+                .append_batch(Batch::census(2), vec![RecordKind::Retire { id: id + 1 }])
+                .unwrap();
+            drop(writer);
+            drop(allocator);
+            let (recovered, _, _, _) = open(&root, 0, period).unwrap();
+            assert_eq!(recovered.high_water_seq, id + 1);
+            assert!(recovered.terminal.contains_key(&(id + 1)));
+        });
+        for name in [WAL_FILE, SNAPSHOT_FILE, STATE_FILE, "ledger.lock"] {
+            if let Err(err) = fs::remove_file(root.join(name)) {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[cfg(test)]
+mod provenance_format_tests {
+    use super::*;
+    use horizon_core::provenance::Destroy;
+
+    #[test]
+    fn provenance_full_wal_queue_degrades_without_a_reader() {
+        let dir = std::env::temp_dir().join(format!("horizon-wal-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let writer = Writer {
+            dir: dir.clone(),
+            tx: Some(tx),
+            join: None,
+            health: Default::default(),
+            history: History::start(dir.join("history")).unwrap(),
+            checkpoint: None,
+        };
+        writer
+            .append_batch(Batch::census(1), vec![RecordKind::Taint(1)])
+            .unwrap();
+        let err = writer
+            .append_batch(Batch::census(2), vec![RecordKind::Release(1)])
+            .unwrap_err();
+        assert!(err.to_string().contains("queue is full"));
+        assert!(writer.is_degraded());
+        assert_eq!(writer.take_failures().len(), 1);
+        drop(rx);
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provenance_wal_replays_v1_v2_and_roundtrips_v3_metadata() {
+        let path =
+            std::env::temp_dir().join(format!("horizon-wal-versions-{}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        write_frame(&mut file, &codec::marker(0)).unwrap();
+
+        // Original v1/v2 encodings independent of today's writer.
+        let mut v1 = Vec::new();
+        v1.extend(21_u64.to_le_bytes());
+        v1.extend(1000_u64.to_le_bytes());
+        v1.push(7); // Retire
+        v1.extend(42_u64.to_le_bytes());
+        write_versioned_frame(&mut file, VERSION, &v1).unwrap();
+        let mut v2 = v1[..16].to_vec();
+        v2.extend(1_u32.to_le_bytes());
+        v2.push(4); // Consume
+        v2.extend(43_u64.to_le_bytes());
+        write_versioned_frame(&mut file, V2, &v2).unwrap();
+
+        let header = Batch {
+            tick: 22,
+            actor: Some(Actor::Player {
+                uuid: 99,
+                creative: false,
+                op: 3,
+            }),
+            cause: Some(Cause::Destroy(Destroy::Burn)),
+            mint: MintSource::Smelt,
+        };
+        let payload = codec::batch(header, 1001, &[RecordKind::Consume { id: 44 }]).unwrap();
+        write_versioned_frame(&mut file, BATCH_VERSION, &payload).unwrap();
+        use std::io::Seek;
+        file.rewind().unwrap();
+        let mut batches = Vec::new();
+        let mut state = State::new(0);
+        assert!(matches!(
+            scan(&mut file, Some(0), |batch, record| {
+                batches.push(batch);
+                state.apply(batch.tick, &record);
+            })
+            .unwrap(),
+            Replay::Current
+        ));
+        assert_eq!(state.high_water_seq, 44);
+        assert_eq!(state.terminal.len(), 3);
+        assert_eq!(
+            batches.iter().map(|batch| batch.tick).collect::<Vec<_>>(),
+            [21, 21, 22]
+        );
+        assert!(matches!(
+            batches[2].actor,
+            Some(Actor::Player {
+                uuid: 99,
+                creative: false,
+                op: 3
+            })
+        ));
+        assert!(matches!(
+            batches[2].cause,
+            Some(Cause::Destroy(Destroy::Burn))
+        ));
+        assert!(matches!(batches[2].mint, MintSource::Smelt));
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn provenance_history_prunes_by_age_and_keeps_newest_within_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-wal-retention-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let period = Duration::from_secs(60);
+        let mut limits = Limits {
+            checkpoint: 0,
+            history: 512 * MB,
+            age: Duration::from_secs(30 * 86400),
+        };
+        for tick in 1..=3 {
+            let (mut state, mut ids, mut writer, _) = open_inner(&dir, 0, period, limits).unwrap();
+            let id = ids.reserve(1).unwrap().start;
+            let record = RecordKind::Retire { id };
+            state.apply(tick, &record);
+            writer.append(tick, vec![record]).unwrap();
+            writer.save(&mut state, true).unwrap();
+        }
+        let history = dir.join("history");
+        let old = File::options()
+            .write(true)
+            .open(history.join("0.wal"))
+            .unwrap();
+        old.set_modified(SystemTime::now() - Duration::from_secs(31 * 86400))
+            .unwrap();
+        // Startup maintenance ages the first segment out without a checkpoint.
+        let (_, _, writer, _) = open_inner(&dir, 0, period, limits).unwrap();
+        drop(writer);
+        assert!(!history.join("0.wal").exists() && !history.join("0.idx").exists());
+        assert!(history.join("1.wal").is_file() && history.join("1.idx").is_file());
+        limits.history = fs::metadata(history.join("2.wal")).unwrap().len() + 8;
+        let (_, _, writer, _) = open_inner(&dir, 0, period, limits).unwrap();
+        drop(writer);
+        assert!(!history.join("1.wal").exists() && !history.join("1.idx").exists());
+        assert!(history.join("2.wal").is_file() && history.join("2.idx").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
