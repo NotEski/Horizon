@@ -5,7 +5,7 @@ import select
 import subprocess
 import sys
 
-# The first display tried, as tools/ci/linux-runner.sh picks its own: well above the ones a
+# The first display tried, as the retired GitHub runner on playhorizon picked its own: well above the ones a
 # desktop session uses.
 FIRST = 90
 TRIES = 20

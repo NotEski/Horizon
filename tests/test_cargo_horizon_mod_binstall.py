@@ -1,7 +1,7 @@
 """`cargo binstall` finds every cargo-horizon-mod archive the release ships (#2120).
 
-`[package.metadata.binstall]` and `.github/workflows/cargo-horizon-mod.yml` are two halves of one contract: the
-manifest names a file per target, the workflow uploads it. These check the halves still fit, without a network.
+`[package.metadata.binstall]` and the cargo-horizon-mod jobs of `.gitlab/ci/crates.yml` are two halves of one
+contract: the manifest names a file per target, the jobs build and upload it. These check the halves still fit, without a network.
 """
 
 import tempfile
@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 import tools.horizon_mod_binstall as binstall
+from tests import gitlab_ci
 
 class BinstallTests(unittest.TestCase):
     def test_the_manifest_names_one_archive_per_platform_in_this_release(self):
@@ -45,14 +46,19 @@ class BinstallTests(unittest.TestCase):
 
             self.assertTrue(any("not" in problem for problem in binstall.check(directory, "cargo-horizon-mod-v9.9.9")))
 
-    def test_a_pull_request_builds_one_linux_archive_and_a_tag_or_manual_run_builds_all(self):
-        rows = binstall.platforms("pull_request")
-        self.assertEqual([row["target"] for row in rows], ["x86_64-unknown-linux-gnu"])
-        self.assertTrue(rows[0]["run"])
-        self.assertTrue(rows[0]["os"].startswith("ubuntu"))
-        for event in ("push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assertEqual(binstall.platforms(event), binstall.PLATFORMS)
+    def test_each_platform_has_its_tag_only_job_on_its_runner(self):
+        jobs = gitlab_ci.jobs()
+        templates = gitlab_ci.config()
+        for row in binstall.PLATFORMS:
+            with self.subTest(target=row["target"]):
+                job = jobs[f"cargo-horizon-mod-{row['target']}"]
+                self.assertEqual(job["tags"], templates[row["runner"]]["tags"])
+                self.assertIn(f"build {row['target']} {str(row['run']).lower()}", " ".join(job["script"]))
+                self.assertIn(f"dist/cargo-horizon-mod-{row['target']}.tar.gz", job["artifacts"]["paths"])
+                # A merge request's build runs on the checks runners instead (cargo-horizon-mod-check).
+                self.assertFalse(any("merge_request_event" in rule.get("if", "") for rule in job["rules"]))
+        self.assertEqual({need for need in jobs["cargo-horizon-mod-publish"]["needs"]},
+                         {f"cargo-horizon-mod-{row['target']}" for row in binstall.PLATFORMS})
 
 
 if __name__ == "__main__":

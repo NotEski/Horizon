@@ -46,13 +46,12 @@ class ParityIssuesTests(unittest.TestCase):
         self.assertEqual(issues.mass_issues(listed), [9, 12])
         calls = []
 
-        def call(*arguments, dry_run=False):
-            calls.append(arguments)
+        def call(number, body, dry_run=False):
+            calls.append((number, body))
 
         self.assertEqual(issues.close_mass_issues(listed, "c" * 40, "run", call=call), [9, 12])
-        self.assertEqual([c[0:2] for c in calls], [("issue", "close"), ("issue", "close")])
-        self.assertEqual([c[2] for c in calls], ["9", "12"])
-        self.assertIn("No mass failure", calls[0][4])
+        self.assertEqual([number for number, _ in calls], [9, 12])
+        self.assertIn("No mass failure", calls[0][1])
         # No open mass issue: nothing is closed.
         calls.clear()
         self.assertEqual(issues.close_mass_issues(listed[:1], "c" * 40, "run", call=call), [])

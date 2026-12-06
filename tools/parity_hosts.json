@@ -26,18 +26,18 @@
     "remote_fireball": "fails here even alone, at bare main 3b19c386c (2 of 2 runs and the retry), and passes on the Mac mini: the guest's egg is seen in 2 of 6 samples. CPU-starved: the whole horizon-ci slice (runner on 4-7, workers on 0-3) shares a 700% quota and was throttled in 27% of periods, so lavapipe frames and screenshots outlast the projectile's flight - 2026-10-27",
     "remote_fireworks": "fails here even alone, at bare main 3b19c386c (2 of 2 runs and the retry), and passes on the Mac mini: the guest's sparks are gone by its trail screenshot (same CPU starvation as remote_fireball; a private Xvfb on CPUs 0-3 did not help) - 2026-10-27"
    },
-   "note": "a partner's server (Ubuntu, 8 EPYC threads, 30 GB, Detroit; tailnet only), its CI runner has CPUs 4-7, so workers get 0-3 (as tools/remote.sh runs do) and 3 jobs, in the CI runner's environment, slice and Xvfb screen (tools/ci/linux-runner.sh); the always-on Linux host since the ThinkPad stopped running harnesses (2026-10-26)"
+   "note": "a partner's server (Ubuntu, 8 EPYC threads, 30 GB, Detroit; tailnet only), its CI runner has CPUs 4-7, so workers get 0-3 (as tools/remote.sh runs do) and 3 jobs, in the environment, slice and Xvfb screen the retired GitHub runner left in ~/.actions-runners/horizon (kept for this host and tools/remote.sh: docs/ci-runners.md, \"Retiring the GitHub runners\"); the always-on Linux host since the ThinkPad stopped running harnesses (2026-10-26)"
   },
   "hosted": {
-   "note": "Not a worker: the hosted runners without a GPU that .github/workflows/parity-hosted.yml uses. tools/parity_plan.py --hosted leaves these out, and local_only, named_only and (but with --known-failing, as main's full runs) known_failing too, and lists them as not run there.",
+   "note": "Not a worker: runners without a GPU or the vanilla sounds (the hosted parity runs, gone with GitHub Actions). tools/parity_plan.py --hosted leaves these out, and local_only, named_only and (but with --known-failing, as main's full runs) known_failing too, and lists them as not run there.",
    "exclude": {
-    "ambient_sound": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
-    "audio_attributes": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
-    "music": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
-    "situational_music": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
-    "sound_engine": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
-    "sound_event": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
-    "subtitle": "needs the vanilla sounds, which the hosted runners' data leaves out (tools/ci/fetch-vanilla-data.sh)",
+    "ambient_sound": "needs the vanilla sounds, which the hosted runners' data leaves out",
+    "audio_attributes": "needs the vanilla sounds, which the hosted runners' data leaves out",
+    "music": "needs the vanilla sounds, which the hosted runners' data leaves out",
+    "situational_music": "needs the vanilla sounds, which the hosted runners' data leaves out",
+    "sound_engine": "needs the vanilla sounds, which the hosted runners' data leaves out",
+    "sound_event": "needs the vanilla sounds, which the hosted runners' data leaves out",
+    "subtitle": "needs the vanilla sounds, which the hosted runners' data leaves out",
     "pack_screen": "needs the vanilla languages besides en_us, which the hosted runners' data leaves out",
     "creative": "its oracle loads fr_fr beside en_us (localized tooltip search), which the hosted runners' data leaves out: EmptyTranslationsException on 2026-11-23",
     "entity_model": "reads the decompiled client sources, which the hosted runners' data leaves out",

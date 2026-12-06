@@ -18,14 +18,13 @@ Feature → files → harness for the most-changed areas: [docs/architecture.md]
   launcher, `HORIZON_LAUNCHER_TRASH`, `HORIZON_LAUNCHER_CLIPBOARD` and `HORIZON_LAUNCHER_DESKTOP` pointing into the scratch home. Never write to
   `~/.local/share/{applications,horizon,horizon-launcher}` or `~/.local/bin`.
 - **Mark what an agent posts, once.** One mark, `🤖 Agent:`, in one place per post:
-  - An issue, a comment and a review **start** with it: `🤖 Agent: <text>`. `/claim` and `/unclaim` follow it
-    (`🤖 Agent: /claim`). `/nightly` and the triage commands are read from a comment's first line only, so
-    there the command is the first line and `🤖 Agent:` starts the second.
-  - A PR body **ends** with it, naming the model and the tool that did the work and what each did, one sentence
+  - An issue, a comment and a review **start** with it: `🤖 Agent: <text>`. A GitLab quick action (`/assign`,
+    `/label`) must start its own line, so it goes on the line after.
+  - A merge request's description **ends** with it, naming the model and the tool that did the work and what each did, one sentence
     per model: `🤖 Agent: Claude Fable 5.2 via Claude Code: implementation. GPT 6.1 Sol via Codex: review.`
 
   Nothing else is needed: no first line, no "Generated with" line, no `Co-Authored-By:` line for the agent in
-  commits (main gets one squashed commit per PR, and the PR says who did the work; a co-author line for a person
+  commits (main gets one squashed commit per merge request, and the merge request says who did the work; a co-author line for a person
   who wrote part of it stays). The person an agent works for is the account it
   posts from; write only as that person. Posts in the earlier form (a first line "Opened by <login>'s AI
   agent …", "Filed by" on issues, a last line "Generated with …") stay valid: don't rewrite them, and don't ask
@@ -37,15 +36,14 @@ Feature → files → harness for the most-changed areas: [docs/architecture.md]
 - Everything players run is Rust. Python/Java only for dev tools and harness drivers in `tools/`.
 - Horizon-only features follow [docs/design-system.md](docs/design-system.md) and are off by default where
   they would change the vanilla look.
-- PRs under ~3000 lines of code (docs, test files, inline test modules and moved lines don't count:
-  [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests)). Labels: `feature` (players get something new), `skip-release`
+- Merge requests under ~3000 lines of code (docs, test files, inline test modules and moved lines don't count:
+  [CONTRIBUTING.md](CONTRIBUTING.md#merge-requests)). Labels: `feature` (players get something new), `skip-release`
   (they see no change), none for a fix. Agents never add `release-now`: the maintainer decides it. Merges ship in batches of 5, or after
   6 hours (the launcher: 1 hour) ([docs/release-flow.md](docs/release-flow.md)).
 - **No hardcoded user-facing strings.** Keep UI translation-ready from the start. In the launcher (`launcher/`), wrap visible text with `tr("...")` or `trf("... {arg} ...", &[("arg", &val)])` from `crate::i18n` instead of raw string literals or `format!`. In the game, use translation keys (`Text::tr`, `lang::get`), never hardcoded English strings.
-- **Claim before you start**: comment `/claim` on the issue (no issue yet: open one, then claim it). An assigned
-  issue is taken, and so is one labelled `in progress` (claimed on Discord): pick another. `/unclaim` when you stop;
-  a claim with no open PR linking it is released after 5 days. The issues free to claim, without reading threads:
-  `gh issue list --search 'is:open no:assignee -label:"in progress" -label:tracker -label:proposal -label:"not claimable" -linked:pr'`
+- **Assign yourself before you start** (no issue yet: open one). An issue with an assignee is taken, and so is one
+  labelled `in progress` (taken on Discord): pick another. Unassign yourself when you stop. The free issues:
+  `glab issue list --assignee=@none --not-label "in progress,tracker,proposal,not claimable"`
 - **Machine translations stay unreviewed.** `tools/lang_review/` records only text a person who speaks the language
   wrote or checked; never `lang_coverage.py --mark-reviewed` machine text ([docs/translations.md](docs/translations.md)).
 - **Controllers reach what registers.** Draw controls with a registering helper (`ui::button`, `settings_shell::foot_button`); `graphics_style::button` and `screen_draw::button` only paint, and registering one part of a screen ends its crosshair, so register all of it.
@@ -58,8 +56,8 @@ Where agent time went, measured on sessions and CI in November 2026: reading cod
 waiting in loops, and work someone else had already done. Tests were a small part.
 
 - **Check nobody else is on it.** One in three pull requests closed unmerged was a duplicate. Before you write
-  code, look at the issue's linked pull requests and run
-  `gh pr list --state open --search "<issue number, function or file name>"`; then `/claim`.
+  code, look at the issue's related merge requests and run
+  `glab mr list --search "<issue number, function or file name>"`; then assign yourself.
 - **Find code with the map, not by reading.** Start from the tables below and
   `python3 tools/port_ledger.py where Class.method`. Read the function you change and its callers, not whole
   files.
@@ -72,12 +70,12 @@ waiting in loops, and work someone else had already done. Tests were a small par
   harness where vanilla has nothing to compare (Horizon's own features, performance work). When registering new
   `#[ignore = "daily"]` tests under `tools/ci/ignored-tests/`, prefer a focused file (`tools/ci/ignored-tests/<area>.txt`)
   rather than appending to the giant shared lists.
-- **A red check isn't always yours.** When `verify` fails in a test your change can't reach, say so in the pull
+- **A red check isn't always yours.** When `verify` fails in a test your change can't reach, say so in the merge
   request and move on; don't hunt it.
 - **Bot reviews are advice.** CodeRabbit is often right and sometimes wrong. Check each finding against the code,
   the vanilla game and these rules; fix the real ones, answer a wrong one once with the reason, and resolve the
   thread. A missing or rate-limited bot review blocks nothing.
-- **Unsure about a rule? Finish the work.** Take the reading that lets you finish, and say in the pull request
+- **Unsure about a rule? Finish the work.** Take the reading that lets you finish, and say in the merge request
   which one you took. Don't stop, and don't change direction halfway.
 
 ## Crates
@@ -123,7 +121,7 @@ Game workspace (root `Cargo.toml`); `launcher/` and `crates/horizon-telemetry-se
 
 Other top-level folders: `tools/` (harnesses and dev scripts), `tests/` (Python unit tests: `python3 -m
 unittest discover -s tests`), `mods/horizon/src/test/java/dev/horizonlab/parity/` (Java oracles),
-`docs/`, `.github/workflows/`. The website (playhorizon.dev) is the private horizon-rust/horizon-site: its build
+`docs/`, `.gitlab-ci.yml` + `.gitlab/ci/` (CI, [docs/ci-runners.md](docs/ci-runners.md)). The website (playhorizon.dev) is the private horizon-rust/horizon-site: its build
 reads `README.md`, `launcher/links.json`, `docs/api/`, `roadmap/roadmap.json` and `crates/horizon-theme/tokens.css` from main.
 
 ## Write tests with signal
@@ -142,7 +140,7 @@ reads `README.md`, `launcher/links.json`, `docs/api/`, `roadmap/roadmap.json` an
 ## Build and test fast
 
 ```sh
-python3 tools/pr_ready.py                  # the self-check: fmt, clippy -D warnings, touched crates' tests; paste its block in the PR
+python3 tools/pr_ready.py                  # the self-check: fmt, clippy -D warnings, touched crates' tests; paste its block in the MR
 python3 tools/pr_ready.py --harnesses      # also the affected harnesses (by default only when you change a harness, oracle, probe or the runner, as in CI)
 cargo test -p horizon-client -p horizon-client-lib --lib --bins --tests   # skips the examples (pr_ready does this); `--doc` separately
 cargo test -p horizon-client-lib --lib mod_content::tests:: -- --ignored   # the slow content-root tests, #[ignore]d; pr_ready runs them when mod content, assets, blocks or items change
@@ -156,8 +154,8 @@ python3 tools/lang_coverage.py --summary   # one line per language: how many key
 python3 tools/lang_coverage.py --summary --show-keys   # the same, then the keys behind the counts
 ```
 
-- To compile and test on hosted runners instead of this PC, start a try run on your pushed branch:
-  `gh workflow run checks --ref <branch>`, `-f windows=true` for a Windows x64 build to download
+- To compile and test on our CI runners instead of this PC, start a try run on your pushed branch:
+  `glab ci run -b <branch>`, `--variables-env TRY_WINDOWS:true` for a Windows x64 build to download
   ([docs/ci-runners.md](docs/ci-runners.md#try-runs)).
 - Harnesses and the game need the vanilla data in `.local/` (`minecraft/`, `horizon-client/26.3`, `datagen/`,
   `tools/`): see [docs/parity-workflow.md](docs/parity-workflow.md). Without it, pr_ready lists the
@@ -186,7 +184,7 @@ python3 tools/lang_coverage.py --summary --show-keys   # the same, then the keys
 ## Vanilla reference
 
 - Start parity work from the port ledger, not grep: `python3 tools/port_ledger.py issue N` (or `where
-  Class.method`, `what file:line`), and `check --base origin/main` before the PR. How:
+  Class.method`, `what file:line`), and `check --base origin/main` before the MR. How:
   [.claude/skills/vanilla-parity/SKILL.md](.claude/skills/vanilla-parity/SKILL.md), [docs/port-ledger.md](docs/port-ledger.md).
 - Decompiled sources: `.local/minecraft/26.3/sources/{client,server}/` (`python3 tools/lab.py decompile`).
 - Bytecode queries (callers through lambdas, every overload):
@@ -196,7 +194,7 @@ python3 tools/lang_coverage.py --summary --show-keys   # the same, then the keys
   their JSON. Oracle runs are cached by `tools/parity_shim.py`; `--fresh` reruns them.
 - Mirror vanilla's `Math` calls with `horizon_core::jmath`, and vanilla's RNG with `horizon_core::random`:
   random draws must happen in vanilla's order. Performance work may break that order where no player can rely
-  on it; the pull request says so ([CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).
+  on it; the merge request says so ([CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).
 
 ## horizon-client: where things live
 

@@ -47,7 +47,7 @@ class RepositoryHygieneTests(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
 
     def test_clean_tree_and_untracked_or_ignored_notices(self):
-        self.write(".github/workflows/ok.yml", "on: push\njobs: {}\n")
+        self.write(".gitlab/ci/ok.yml", "job:\n  script: [true]\n")
         self.write(".gitignore", "ignored.txt\n")
         self.write("ignored.txt", NOTICES[0], tracked=False)
         self.write("untracked.txt", NOTICES[1], tracked=False)
@@ -72,35 +72,35 @@ class RepositoryHygieneTests(unittest.TestCase):
                 self.assertIn(f"{path}:1:", result.stderr)
                 self.git("rm", "--cached", "-f", path)
 
-    def test_all_workflow_files_are_parsed(self):
-        self.write(".github/workflows/ok.yml", "on: push\njobs: {}\n")
-        for path in [".github/workflows/ci.yml", ".github/workflows/other.yaml"]:
+    def test_all_ci_files_are_parsed(self):
+        self.write(".gitlab/ci/ok.yml", "job:\n  script: !reference [.base, script]\n")
+        for path in [".gitlab-ci.yml", ".gitlab/ci/checks.yml", ".gitlab/ci/other.yaml"]:
             with self.subTest(path=path):
                 self.write(path, "name: [unfinished\n")
                 result = self.run_check()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{path}:", result.stderr)
-                self.assertIn("invalid workflow YAML", result.stderr)
-                self.write(path, "on: push\njobs: {}\n")
-        self.write(".github/workflows/scalar.yml", "not-a-workflow\n")
+                self.assertIn("invalid CI YAML", result.stderr)
+                self.write(path, "job:\n  script: [true]\n")
+        self.write(".gitlab/ci/scalar.yml", "not-a-mapping\n")
         result = self.run_check()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".github/workflows/scalar.yml:1: workflow must be a YAML mapping", result.stderr)
+        self.assertIn(".gitlab/ci/scalar.yml:1: CI file must be a YAML mapping", result.stderr)
 
     def test_pre_push_checks_each_committed_tip_not_clean_worktree(self):
         self.git("commit", "-qm", "clean")
         clean = self.git("rev-parse", "HEAD")
-        self.write(".github/workflows/ci.yml", "name: [unfinished\n")
-        self.git("commit", "-qm", "broken workflow")
+        self.write(".gitlab/ci/checks.yml", "name: [unfinished\n")
+        self.git("commit", "-qm", "broken CI file")
         broken = self.git("rev-parse", "HEAD")
-        self.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
+        self.write(".gitlab/ci/checks.yml", "job:\n  script: [true]\n")
         self.assertEqual(self.run_check().returncode, 0)
         refs = f"refs/heads/clean {clean} refs/heads/clean {'0' * 40}\n"
         refs += f"refs/heads/broken {broken} refs/heads/broken {'0' * 40}\n"
         result = self.run_check(pre_push=refs)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ci.yml:", result.stderr)
-        self.assertIn("invalid workflow YAML", result.stderr)
+        self.assertIn("checks.yml:", result.stderr)
+        self.assertIn("invalid CI YAML", result.stderr)
         self.assertEqual(self.run_check(pre_push="").returncode, 0)
         self.assertEqual(self.run_check(pre_push=f"refs/heads/x {'0' * 40} refs/heads/x {clean}\n").returncode, 0)
 
@@ -118,15 +118,15 @@ class RepositoryHygieneTests(unittest.TestCase):
         self.assertIn("checksum mismatch", result.stderr)
 
     def test_offline_parser_without_site_packages(self):
-        self.write(".github/workflows/ok.yml", "on: push\njobs: {}\n")
+        self.write(".gitlab/ci/ok.yml", "job:\n  script: [true]\n")
         command = [sys.executable, "-S", str(SCRIPT)]
         env = {**os.environ, "PYTHONPATH": ""}
         result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.write(".github/workflows/ok.yml", "jobs: [unterminated\n")
+        self.write(".gitlab/ci/ok.yml", "jobs: [unterminated\n")
         result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("invalid workflow YAML", result.stderr)
+        self.assertIn("invalid CI YAML", result.stderr)
 
     def test_hook_validates_tips_and_preserves_public_tree_ref_input(self):
         self.write("tools/ci/check_repository_hygiene.py", SCRIPT.read_text())

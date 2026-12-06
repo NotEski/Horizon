@@ -53,14 +53,14 @@ class PolicyFiles(unittest.TestCase):
                           ("c::fixture", "fixture.yml", "manual")])
         self.assertEqual(ignored_tests.known_failures()[("pkg", "a::bench")], "manual")
         for row, refusal in (("pkg a::bench by-hand manual\n", "WHY"), ("pkg a::bench somebody manual # x\n", "WHO"),
-                             ("pkg a::bench nothing.yml manual # x\n", "no workflow")):
+                             ("pkg a::bench nothing.yml manual # x\n", "no CI file")):
             self.write("manual-pkg.txt", row)
             self.assertIn(refusal, self.exit_message(ignored_tests.listed_entries))
 
     def test_a_rejected_catalogue_does_not_install_a_shared_diagnostic_budget(self):
         self.write("manual-pkg.txt", "pkg a::test excluded.yml manual # requires an external fixture\n")
         with patch.object(ignored_tests, "_active_budget", None):
-            self.assertIn("no workflow", self.exit_message(lambda: ignored_tests.main(["pkg"])))
+            self.assertIn("no CI file", self.exit_message(lambda: ignored_tests.main(["pkg"])))
             self.assertIsNone(ignored_tests._active_budget)
 
     def test_a_test_in_two_files_names_both(self):

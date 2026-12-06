@@ -1,0 +1,220 @@
+# The launcher's own releases (docs/release-flow.md), built by tools/ci/gitlab/launcher.sh: Linux (the .tar.gz it
+# updates itself from and an AppImage), macOS on Apple Silicon and Intel (Horizon.app zipped and a .dmg, Developer ID
+# and notarized on a real run), Windows x64 and ARM64 (each ZIP and its per-user setup .exe). tools/release_train.py
+# decides as for the game. A release is launcher@X.Y.Z on the release line in .gitlab/release-line.txt
+# (docs/versioning.md); the version and the tag are given to the build, no bump commits. Never marked latest.
+# A run is real on the default branch only: after a push there that changes what the launcher is built from (the
+# paths below, tools/release_train.py's LAUNCHER_PATHS), every 10 minutes (a schedule with HORIZON_PIPELINE=launcher
+# and DRY_RUN=false: a release waiting for merges to settle goes out) and by hand. A push to `launcher` or
+# `launcher-*` builds and signs with a throwaway key; so does any other run. RELEASES_PAUSED=1 stops releases.
+#   glab ci run -b <branch> --variables-env HORIZON_PIPELINE:launcher                  # dry run: builds, publishes nothing
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:launcher,DRY_RUN:false,FORCE:true
+# The builds read the CurseForge key (the launcher-build environment): it is built into every launcher players
+# download, so anyone can read it from the binary; tests/test_ci_runners.py lets it reach the build runners by name.
+
+.launcher-paths: &launcher-paths
+  - launcher/**/*
+  - crates/horizon-addresses/**/*
+  - crates/horizon-anticheat/**/*
+  - crates/horizon-assets/**/*
+  - crates/horizon-bench/**/*
+  - crates/horizon-chat-filter/**/*
+  - crates/horizon-core/**/*
+  - crates/horizon-cosmetics/**/*
+  - crates/horizon-friends/**/*
+  - crates/horizon-game-discovery/**/*
+  - crates/horizon-guest-stack/**/*
+  - crates/horizon-hooks/**/*
+  - crates/horizon-java-properties/**/*
+  - crates/horizon-mcp/**/*
+  - crates/horizon-mod-api-gen/**/*
+  - crates/horizon-mod-api-macros/**/*
+  - crates/horizon-mod-package/**/*
+  - crates/horizon-mod-runtime/**/*
+  - crates/horizon-mod-source/**/*
+  - crates/horizon-mod-surface/**/*
+  - crates/horizon-mod-vocab/**/*
+  - crates/horizon-perf-format/**/*
+  - crates/horizon-platform/**/*
+  - crates/horizon-port-pack/**/*
+  - crates/horizon-prepare/**/*
+  - crates/horizon-protocol/**/*
+  - crates/horizon-release-sign/**/*
+  - crates/horizon-server-files/**/*
+  - crates/horizon-server-launch/**/*
+  - crates/horizon-shader-api/**/*
+  - crates/horizon-system/**/*
+  - crates/horizon-telemetry/**/*
+  - crates/horizon-theme/**/*
+  - crates/horizon-threads/**/*
+  - crates/horizon-world/**/*
+  - packaging/icons/**/*
+  - packaging/linux/**/*
+  - packaging/macos/**/*
+  - .gitlab/ci/launcher.yml
+  - tools/ci/gitlab/launcher*.sh
+
+.launcher-rules:
+  rules:
+    - if: $HORIZON_PIPELINE == "launcher"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *launcher-paths
+
+.launcher-real:
+  rules:
+    - if: $CI_COMMIT_REF_NAME != $CI_DEFAULT_BRANCH
+      when: never
+    - if: $HORIZON_PIPELINE == "launcher" && $DRY_RUN == "false"
+    - if: $CI_PIPELINE_SOURCE == "push" && $HORIZON_PIPELINE != "launcher"
+      changes: *launcher-paths
+
+.launcher-dry:
+  rules:
+    - if: $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH && $HORIZON_PIPELINE == "launcher" && $DRY_RUN == "false"
+      when: never
+    - if: $HORIZON_PIPELINE == "launcher"
+
+launcher-decide:
+  extends: [.mac-release, .launcher-rules]
+  stage: scope
+  needs: []
+  timeout: 10m
+  resource_group: launcher-release
+  script:
+    - bash tools/ci/gitlab/launcher.sh decide
+  artifacts:
+    expire_in: 30 days
+    paths: [decision.json]
+    reports:
+      dotenv: launcher.env
+
+.launcher-build:
+  extends: .launcher-rules
+  stage: build
+  needs: [launcher-decide]
+  timeout: 90m
+  environment:
+    name: launcher-build
+    action: access
+  # From copies: the leg checks out the decided commit, which replaces the checkout's own tools/ci/.
+  script:
+    - cp tools/ci/gitlab/launcher.sh tools/ci/gitlab/launcher-smoke.sh "$RUNNER_TEMP/"
+    - bash "$RUNNER_TEMP/launcher.sh" build "$LEG"
+  artifacts:
+    expire_in: 3 days
+    paths: [launcher/out/]
+
+launcher-linux:
+  extends: [.release-linux, .launcher-build]
+  variables:
+    LEG: linux
+    APT_PACKAGES: libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev patchelf file
+
+launcher-macos:
+  extends: [.mac-macos, .launcher-build]
+  variables:
+    LEG: macos
+
+launcher-macos-x64:
+  extends: [.mac-macos, .launcher-build]
+  variables:
+    LEG: macos-x64
+
+.launcher-build-windows:
+  extends: [.windows-release, .launcher-build]
+  script:
+    - Copy-Item tools/ci/gitlab/launcher.sh, tools/ci/gitlab/launcher-smoke.sh $env:RUNNER_TEMP
+    - bash "$($env:RUNNER_TEMP -replace '\\','/')/launcher.sh" build $env:LEG; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+launcher-windows:
+  extends: .launcher-build-windows
+  variables:
+    LEG: windows
+
+# New: its failure never holds the other platforms' release; ARM64 launchers keep their version until one has it.
+launcher-windows-arm64:
+  extends: .launcher-build-windows
+  allow_failure: true
+  variables:
+    LEG: windows-arm64
+
+.launcher-built: &launcher-built
+  - launcher-decide
+  - launcher-linux
+  - launcher-macos
+  - launcher-macos-x64
+  - launcher-windows
+  - launcher-windows-arm64
+
+# The only job with the release key (the `release` environment, real runs only): main's sign_release.sh hashes the
+# archives with the machine's sha256sum and OpenSSL.
+launcher-sign:
+  extends: [.mac-release, .launcher-real]
+  stage: sign
+  needs: *launcher-built
+  timeout: 10m
+  environment:
+    name: release
+    action: access
+  variables:
+    OPENSSL: /opt/homebrew/opt/openssl@3/bin/openssl
+  script:
+    - bash tools/ci/gitlab/launcher.sh sign
+  artifacts:
+    expire_in: 3 days
+    paths: [launcher/out/SHA256SUMS, launcher/out/SHA256SUMS.sig]
+
+launcher-sign-dry:
+  extends: [.release-linux, .launcher-dry]
+  stage: sign
+  needs: *launcher-built
+  timeout: 10m
+  variables:
+    APT_PACKAGES: openssl
+  script:
+    - bash tools/ci/gitlab/launcher.sh sign
+  artifacts:
+    expire_in: 3 days
+    paths: [launcher/out/SHA256SUMS, launcher/out/SHA256SUMS.sig, launcher/out/ephemeral.pub]
+
+# The notes and the signature checked as launchers check it, on every run; no secret.
+launcher-release:
+  extends: [.release-linux, .launcher-rules]
+  stage: publish
+  needs:
+    - launcher-decide
+    - launcher-linux
+    - launcher-macos
+    - launcher-macos-x64
+    - launcher-windows
+    - launcher-windows-arm64
+    - job: launcher-sign
+      optional: true
+    - job: launcher-sign-dry
+      optional: true
+  timeout: 15m
+  script:
+    - bash tools/ci/gitlab/launcher.sh release
+  artifacts:
+    expire_in: 3 days
+    paths: [notes/]
+
+launcher-publish:
+  extends: [.mac-release, .launcher-real]
+  stage: publish
+  needs:
+    - launcher-decide
+    - launcher-linux
+    - launcher-macos
+    - launcher-macos-x64
+    - launcher-windows
+    - launcher-windows-arm64
+    - launcher-sign
+    - launcher-release
+  timeout: 15m
+  resource_group: launcher-publish
+  environment:
+    name: publish
+    action: access
+  script:
+    - bash tools/ci/gitlab/launcher.sh publish

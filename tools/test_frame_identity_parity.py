@@ -55,7 +55,7 @@ Vanilla look the picture is HDR off's, and with Horizon's the SDR screenshot is 
 scaled down to it, its hue kept, white HUD shows at UI Brightness and nothing passes the peak.
 
 Both builds draw on the same adapter: Mesa's lavapipe where its Vulkan driver is installed (Linux), else the machine's
-default. When the base and the change differ only in files no game binary is built from (tools/, tests/, .github/,
+default. When the base and the change differ only in files no game binary is built from (tools/, tests/, .gitlab/,
 Markdown outside crates/), the base reuses the change's binaries: the comparison is then of two runs of one build.
 Each session also checks, in each build, that it drew what it is for (the pack changes the picture, HDR shots have
 their -hdr.png, the visibility buffer's line is in the session's whole log, timed passes were timed), so a pack that
@@ -105,7 +105,7 @@ SEED = '7'
 # 🤖 Agent: changes under these, and Markdown outside crates/, build no game binary, so the base can reuse the
 # change's. Not all of docs/: horizon-port-pack embeds docs/modpacks/atm10-mods.csv. Not all of tools/ either:
 # horizon-mod-api-gen generates Rust from tools/native-hook-fragments/ (BUILT_FROM_TOOLS).
-NO_BINARY = ('tools/', 'tests/', '.github/')
+NO_BINARY = ('tools/', 'tests/', '.gitlab/', '.gitlab-ci.yml')
 BUILT_FROM_TOOLS = ('tools/native-hook-fragments/',)
 BUILD = fast_bins.command('horizon-client', 'horizon-ctl')
 # 🤖 Agent: Where the overworld scenes are built, high above seed 7's spawn, so terrain below hardly shows.

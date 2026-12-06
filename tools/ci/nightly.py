@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
-"""The Nightly, the only build Horizon ships (.github/workflows/nightly-build.yml, docs/release-flow.md "Nightly").
+"""The Nightly, the only build Horizon ships (.gitlab/ci/nightly.yml, docs/release-flow.md "Nightly").
 
-    nightly.py pick [--force]      which commit tonight's nightly builds: GitHub outputs and nightly-notes.md
+    nightly.py pick [--force]      which commit tonight's nightly builds: the dotenv $NIGHTLY_DOTENV names (PICK_*)
+                                   and nightly-notes.md
     nightly.py rotate              renames the current `nightly` pre-release to nightly-<its date>, frees the tag
     nightly.py prune [--days 7]    deletes the nightly-<date> pre-releases and tags older than that, nothing else
-    nightly.py prune-builds [--days 7]   deletes the nightly/build-<date>-<n> branches older than that, but the
-                                   newest and any a published nightly points to (Ludovic, 2026-10-27)
-    nightly.py keep-source <sha> <date>  tags the nightly's commit nightly-source/<date>-<short>, for good
+    nightly.py prune-builds [--days 7]   deletes this project's nightly/build-<date>-<n> branches older than that, but
+                                   the newest and any a published nightly points to (Ludovic, 2026-10-27)
+    nightly.py keep-source <sha> <date>  pushes the nightly's commit to GitHub as nightly-source/<date>-<short>, for
+                                   good: the release's target, and what native mods pin
+    nightly.py push-tag <sha> <tag>  pushes an SDK's (sdk-<sha>), a launcher's or cargo-horizon-mod's commit to GitHub as the
+                                   release's tag, before the release is made
     nightly.py sdk-archives        the assets the SDK's packing legs make (tools/prebuilt_game.py gather), one per line
     nightly.py sdk-assets          every asset a complete sdk-<sha> release holds: those, sdk.json and the signed sums
     nightly.py sdk-index <sha> <out>     writes sdk-<sha>'s sdk.json to <out>, checked against its SHA256SUMS
     nightly.py sdk-previous <sha> <out>  prints the SDK published before <sha> on its history, and writes its
                                    surface.json to <out>, checked; prints nothing when there is none
     nightly.py base <sha>          checks <sha> by the Nightly's base rule (green_base, with DRY_RUN and
-                                   NIGHTLY_OFF_MAIN) and prints it in full: prebuilt-game.yml's commit gets that rule
+                                   NIGHTLY_OFF_MAIN) and prints it in full: the prebuilt-game pipeline's commit gets it
 
 A nightly builds main plus the pull requests the trusted reviewers picked (the set: tools/ci/nightly_set.py), merged
 in their order and pushed as nightly/build-<date>-<n>; with no set, main alone. Main is its newest commit where
 this repository's checks passed (`checks` and `parity-main`), as for a release
 (release_train.green_main_head), or NIGHTLY_BASE when the caller gives that commit. It is published as the
 `nightly` pre-release; the previous one stays a week as nightly-<date>.
-On horizon-rust/horizon the Nightly is exactly main's commit (PR picks are refused), and the SDK built for that commit
-(`sdk-<sha>`, published first by nightly-build.yml) is its pair: its sdk.json goes into the Nightly's signed sums.
-Its notes list what reached main since the previous nightly, then the picked pull requests. Runs from main's
-checkout with `gh`; it reads and merges the branches with git and never runs anything from them.
+On horizon-rust/horizon the Nightly is exactly main's commit (merge request picks are refused), and the SDK built for
+that commit (`sdk-<sha>`, published first by the same pipeline) is its pair: its sdk.json goes into the Nightly's signed
+sums. Its notes list what reached main since the previous nightly, then the picked merge requests. Runs from main's
+checkout; it reads and merges the branches with git and never runs anything from them.
+
+Two places: this GitLab project holds the code (main, dry-run/*, nightly/build-*, nightly-state); GitHub Releases of
+horizon-rust/horizon (RELEASE_REMOTE), where players' launchers still download from, hold the releases and their tags
+(nightly, nightly-<date>, nightly-source/*, sdk-<sha>). Releases are made with `gh` and GH_TOKEN (the publish
+environment's GITHUB_RELEASE_TOKEN); reads need no token.
 
 Each nightly ships its exact source: horizon-source.tar.gz (`git archive` of the commit, signed with the builds) on
 the release, and the tag nightly-source/<date>-<short>, which no prune deletes. Native mods pin a nightly's commit
@@ -42,11 +51,16 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+import urllib.error
+import urllib.request
+from urllib.parse import quote
 
 if __package__:  # imported as tools.ci.nightly (the tests)
+    from . import gitlab_api
     from . import nightly_set as ns
     from .. import release_train as train
 else:  # run as tools/ci/nightly.py: its folder is on the path
+    import gitlab_api
     import nightly_set as ns
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import release_train as train
@@ -78,10 +92,15 @@ def is_ancestor(a: str, b: str) -> bool:
     return subprocess.run(["git", "merge-base", "--is-ancestor", a, b]).returncode == 0
 
 
+# The GitHub repository whose releases players download, as a git remote for its tags.
+RELEASE_REMOTE = f"https://github.com/{train.RELEASE_REPO}.git"
+
+
 def output(**values: str) -> None:
-    with open(os.environ.get("GITHUB_OUTPUT", "/dev/stdout"), "a") as f:
+    """The pick's answers for the jobs after it: PICK_<NAME>=value lines in the dotenv report $NIGHTLY_DOTENV."""
+    with open(os.environ.get("NIGHTLY_DOTENV", "/dev/stdout"), "a") as f:
         for k, v in values.items():
-            f.write(f"{k}={v}\n")
+            f.write(f"PICK_{k.upper()}={v}\n")
 
 
 PLAYERS = ("The launcher installs it by itself; your worlds stay as they are. A Nightly can include pull requests "
@@ -118,7 +137,7 @@ def notes(today: str, chosen: Ref, main: Ref, picked: list[dict], left_out: list
         parts.append("### Fixed\n" + "\n".join(map(train.bullet, fixed)))
     if picked:
         parts.append(f"### Not merged yet ({len(picked)})\n" + "\n".join(
-            f"- {ns.plain(e['title'])} (#{e['number']}) by {e['author']}, at {e['head'][:7]}, picked by {e['asked_by']}"
+            f"- {ns.plain(e['title'])} (!{e['number']}) by {e['author']}, at {e['head'][:7]}, picked by {e['asked_by']}"
             for e in picked))
     if left_out:
         parts.append(f"### Left out ({len(left_out)})\n" + "\n".join(f"- {ns.plain(why)}" for why in left_out))
@@ -145,7 +164,7 @@ def refresh(entries: list[dict], get, patterns: list[str]) -> tuple[list[dict], 
     for e in entries:
         pr = get(e["number"])
         if pr is not None and pr.state == "merged":
-            left_out.append(f"#{e['number']} {e['title']}: merged, so it's in main")
+            left_out.append(f"!{e['number']} {e['title']}: merged, so it's in main")
         elif why := ns.check(pr, e["number"], patterns):
             left_out.append(f"{why}: left out")
         else:
@@ -165,45 +184,41 @@ def requested(spec: str, get) -> list[dict]:
 
 
 def stop(repo: str, issue: str, text: str) -> None:
-    """Says why the build stopped, where it was asked for, and fails the job."""
+    """Says why the build stopped and fails the job (repo and issue are kept for the callers' shape)."""
     print(text)
-    if issue and repo:
-        ns.answer(repo, issue, text)
     sys.exit(1)
 
 
 def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force: bool, dry_run: bool) -> None:
     """main + the set, merged with git only (nightly_set.assemble), pushed as nightly/build-<date>-<n>."""
-    repo, issue = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("NIGHTLY_ISSUE", "")
-    token, event = os.environ.get("GH_TOKEN", ""), os.environ.get("GITHUB_EVENT_NAME", "")
+    repo, issue = os.environ.get("CI_PROJECT_PATH", ""), ""
+    token, event = os.environ.get("GITLAB_TOKEN", ""), os.environ.get("CI_PIPELINE_SOURCE", "")
     patterns = ns.guarded_patterns(Path(ns.CODEOWNERS).read_text() if Path(ns.CODEOWNERS).exists() else "")
     gone = set(ns.fetch_heads([(e["number"], e["head"]) for e in prs]))
     kept = []
     for e in prs:
         if e["number"] in gone:
-            left_out.append(f"#{e['number']} {e['title']}: its head {e['head'][:7]} is gone; ask for it again")
+            left_out.append(f"!{e['number']} {e['title']}: its head {e['head'][:7]} is gone; ask for it again")
         elif bad := [f for f in ns.changed_files(main.sha, e["head"]) if ns.guarded(f, patterns)]:
-            left_out.append(f"#{e['number']} {e['title']}: changes `{bad[0]}`, which only Ludovic merges")
+            left_out.append(f"!{e['number']} {e['title']}: changes `{bad[0]}`, which only Ludovic merges")
         else:
             kept.append(e)
     try:
         sha = ns.assemble(main.sha, [(e["number"], e["head"]) for e in kept])
     except ns.Conflict as c:
-        state, _, _ = ns.load_state()
-        asked_in = issue or next((x["issue"] for x in reversed(state.get("log", [])) if x.get("issue")), "")
-        stop(repo, asked_in, f"the build stopped: {c.text()}")
+        stop(repo, "", f"the build stopped: {c.text()}")
     if repo == "horizon-rust/horizon" and sha != main.sha:
         stop(repo, issue, f"the build stopped: final source {sha} is not main's commit {main.sha}, the one an SDK is built for.")
-    previous = git("ls-remote", "--tags", "origin", "refs/tags/nightly").split("\t")[0] or None
+    previous = git("ls-remote", "--tags", RELEASE_REMOTE, "refs/tags/nightly").split("\t")[0] or None
     build = force or previous != sha
     name = "(unchanged)"
     if build:
         if dry_run:
-            run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
+            run, attempt = os.environ.get("CI_PIPELINE_ID", ""), os.environ.get("CI_JOB_ID", "")
             if not re.fullmatch(r"[0-9]+", run) or not re.fullmatch(r"[0-9]+", attempt):
-                stop(repo, "", "a dry run requires its workflow run and attempt identity")
+                stop(repo, "", "a dry run requires its pipeline and job ids")
             # Temporary checkout transport, never a real build or saved selection.
-            # The workflow cleans this isolated ref even if pick fails after pushing it.
+            # The pipeline's cleanup job deletes this isolated ref even if pick fails after pushing it.
             name = f"nightly/dry-run-{run}-{attempt}"
         else:
             done = ns.builds_today(today)
@@ -213,10 +228,10 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
             name = ns.next_build(today, done)
         if not ns.push(sha, name, token):
             stop(repo, issue, f"could not push {name}")
-        if dry_run:  # at once, so the workflow's cleanup deletes it even if pick fails after this
+        if dry_run:  # at once, so the pipeline's cleanup deletes it even if pick fails after this
             output(pushed=name)
         record = {"ref": name, "sha": sha, "main": main.sha, "at": dt.datetime.now(dt.timezone.utc).isoformat(
-            timespec="seconds"), "event": event, "dry_run": dry_run, "run": os.environ.get("GITHUB_RUN_ID", ""),
+            timespec="seconds"), "event": event, "dry_run": dry_run, "run": os.environ.get("CI_PIPELINE_ID", ""),
             "prs": [{k: e[k] for k in ("number", "head", "title", "author", "asked_by")} for e in kept],
             "left_out": left_out}
         if not dry_run:
@@ -225,9 +240,9 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
     with open("nightly-notes.md", "w") as f:
         f.write(notes(today, chosen, main, kept, left_out, merged_since(previous, main.sha), train.known_issues()))
     output(build=str(build).lower(), sha=sha, short=sha[:7], source=name, date=today, version=f"nightly-{today}",
-           nightly=f"{today} {sha[:7]}", source_tag=source_tag(today, sha))
+           source_tag=source_tag(today, sha))
     print(f"{'build' if build else 'skip (unchanged since the last nightly)'}: {name} {sha}, main {main.sha[:7]}"
-          + "".join(f" + #{e['number']}" for e in kept))
+          + "".join(f" + !{e['number']}" for e in kept))
 
 
 def package_format() -> int:
@@ -250,10 +265,9 @@ SDK_ASSETS = SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
 
 def ready_sdk_shas() -> set[str]:
     """Snapshot of the complete published `sdk-<sha>` releases; API failures fail closed."""
-    releases = train.gh_json("api", "--paginate", "--slurp",
-                             f"repos/{train.REPO}/releases?per_page=100")
+    releases = train.github("releases?per_page=100", paginate=True)
     return {release["tag_name"].removeprefix("sdk-")
-            for page in releases for release in page
+            for release in releases
             if not release["draft"] and re.fullmatch(r"sdk-[0-9a-f]{40}", release["tag_name"])
             and set(SDK_ASSETS) <= {asset["name"] for asset in release["assets"]}}
 
@@ -276,16 +290,27 @@ def signature_check(sha: str, folder: Path, names: list[str]) -> list[str]:
     """The command that checks sdk-<sha>'s SHA256SUMS signature in `folder` as the launcher does (horizon-release-sign,
     with this repository's keys and the tag the signature must name), and the bytes of `names` against it."""
     return ["cargo", "run", "--locked", "--quiet", "-p", "horizon-release-sign", "--", "verify",
-            "--repository", train.REPO, "--tag", f"sdk-{sha}",
+            "--repository", train.RELEASE_REPO, "--tag", f"sdk-{sha}",
             *(argument for name in names for argument in ("--only", name)), str(folder)]
+
+
+def download(tag: str, name: str, path: Path) -> None:
+    """A release asset of RELEASE_REPO, read anonymously (the repository is public): no job needs a token for it."""
+    url = f"https://github.com/{train.RELEASE_REPO}/releases/download/{quote(tag, safe='')}/{quote(name, safe='')}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "horizon-ci"}),
+                                    timeout=120) as response:
+            path.write_bytes(response.read())
+    except (urllib.error.URLError, OSError) as error:
+        raise SystemExit(f"{tag}'s {name}: {error}")
 
 
 def released(sha: str, name: str) -> bytes:
     """The asset `name` of sdk-<sha>, once its SHA256SUMS signature is this repository's for `sdk-<sha>` and its bytes match
     them ([`signature_check`])."""
     with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", f"sdk-{sha}", "--repo", train.REPO, "--dir", folder,
-           "--pattern", name, "--pattern", "SHA256SUMS", "--pattern", "SHA256SUMS.sig")
+        for asset in (name, "SHA256SUMS", "SHA256SUMS.sig"):
+            download(f"sdk-{sha}", asset, Path(folder) / asset)
         data = (Path(folder) / name).read_bytes()
         if not listed(name, data, (Path(folder) / "SHA256SUMS").read_text()):
             raise SystemExit(f"sdk-{sha}'s {name} does not match its SHA256SUMS")
@@ -364,16 +389,16 @@ def green_base(repo: str, issue: str, base: str = "") -> Ref:
 
 DRY_RUN_PREFIX = "dry-run/"
 BRANCHES = "refs/nightly-base/"
-HOW = (f"Push the commit to {DRY_RUN_PREFIX}<name>, dispatch the workflow from main with base=<full sha> (the "
-       "prebuilt game's: commit=<full sha>) and off_main=true, and delete the branch afterwards.")
+HOW = (f"Push the commit to {DRY_RUN_PREFIX}<name>, run the pipeline on main with NIGHTLY_BASE=<full sha> (the "
+       "prebuilt game's: PREBUILT_COMMIT=<full sha>) and NIGHTLY_OFF_MAIN=true, and delete the branch afterwards.")
 
 
 def off_main_base(repo: str, issue: str, base: str) -> Ref:
     """A dry run's base off main (the `off_main` input): a commit a dry-run/* branch holds. Only people with push
     rights create those, and pushing there is them saying "this commit may be dry-run built"; other branches don't
-    count, since some hold outside code nobody reviewed (fork snapshots, Dependabot's). GitHub serves a fork's commits
-    by SHA from this repository too, so having or fetching the commit proves nothing: only the dry-run/* heads are
-    fetched, fresh, and one of them must contain it; the SHA itself and refs/pull/* are never fetched."""
+    count, since some hold outside code nobody reviewed (fork snapshots). A forge can serve a fork's commits by SHA
+    from this project too, so having or fetching the commit proves nothing: only the dry-run/* heads are fetched,
+    fresh, and one of them must contain it; the SHA itself and refs/merge-requests/* are never fetched."""
     git("fetch", "--quiet", "--no-tags", "--prune", "origin", f"+refs/heads/{DRY_RUN_PREFIX}*:{BRANCHES}*")
     found = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
                            capture_output=True, text=True)
@@ -392,24 +417,26 @@ def pick(force: bool) -> None:
     refs = ["+refs/heads/main:refs/remotes/origin/main"]
     # A new repository has no Nightly yet. Only fetch the tag when the remote advertises it;
     # main's fetch and every network error still fail normally.
-    if git("ls-remote", "--tags", "origin", "refs/tags/nightly").strip():
-        refs.append("+refs/tags/nightly:refs/tags/nightly")
     git("fetch", "--quiet", "origin", *refs)
+    # The published Nightly's tag is on GitHub, beside its release. A new repository has no Nightly yet: only fetch
+    # the tag when GitHub advertises it; main's fetch and every network error still fail normally.
+    if git("ls-remote", "--tags", RELEASE_REMOTE, "refs/tags/nightly").strip():
+        git("fetch", "--quiet", "--no-tags", RELEASE_REMOTE, "+refs/tags/nightly:refs/tags/nightly")
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
-    main = green_base(repo, os.environ.get("NIGHTLY_ISSUE", ""))
+    repo, token = os.environ.get("CI_PROJECT_PATH", ""), os.environ.get("GITLAB_TOKEN", "")
+    main = green_base(repo, "")
     dry_run = os.environ.get("DRY_RUN") == "true"
     if repo == "horizon-rust/horizon":
         if os.environ.get("NIGHTLY_PRS", "").strip():
-            stop(repo, os.environ.get("NIGHTLY_ISSUE", ""), "a Nightly builds main's commit, the one its SDK is built for, not PR picks")
+            stop(repo, "", "a Nightly builds main's commit, the one its SDK is built for, not merge request picks")
         return build_set(main, [], [], today, force, dry_run)
     if spec := os.environ.get("NIGHTLY_PRS", "").strip():  # a dry run's own set; the saved one stays
-        return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run)
+        return build_set(main, requested(spec, ns.lookup()), [], today, force, dry_run)
     state, _, _ = ns.load_state()
     prs, left_out = state.get("prs", []), []
-    if prs and os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not dry_run:
+    if prs and os.environ.get("CI_PIPELINE_SOURCE") == "schedule" and not dry_run:
         patterns = ns.guarded_patterns(Path(ns.CODEOWNERS).read_text() if Path(ns.CODEOWNERS).exists() else "")
-        get = ns.lookup(repo)
+        get = ns.lookup()
 
         def fresh(st: dict, builds: str):
             kept, out = refresh(st.get("prs", []), get, patterns)
@@ -431,7 +458,7 @@ def archive_mod_index(dated: str) -> None:
 
     def verify(version: str, folder: Path) -> None:
         subprocess.run(["cargo", "run", "--locked", "--quiet", "-p", "horizon-release-sign", "--", "verify",
-                        "--repository", train.REPO, "--tag", version, "--signature", "SHA256SUMS.v2.sig",
+                        "--repository", train.RELEASE_REPO, "--tag", version, "--signature", "SHA256SUMS.v2.sig",
                         "--only", SDK_INDEX, str(folder)], check=True)
 
     with tempfile.TemporaryDirectory() as scratch:
@@ -477,7 +504,7 @@ def rotate() -> None:
             archive_mod_index(dated)
         gh("release", "delete", dated, "--cleanup-tag", "--yes")  # a second nightly the same day replaces the first
     gh("release", "edit", "nightly", "--tag", dated)
-    gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/tags/nightly", check=False)
+    gh("api", "-X", "DELETE", f"repos/{train.RELEASE_REPO}/git/refs/tags/nightly", check=False)
     print(f"nightly -> {dated}")
 
 
@@ -517,10 +544,10 @@ def stale_builds(branches: dict[str, str], published: set[str], today: dt.date, 
                   and dt.date.fromisoformat(BUILD.match(name).group(1)) < cutoff)
 
 
-def remote_refs(pattern: str) -> dict[str, str]:
-    """origin's refs matching `pattern`: short name -> commit (annotated tags peeled)."""
+def remote_refs(pattern: str, remote: str = "origin") -> dict[str, str]:
+    """`remote`'s refs matching `pattern`: short name -> commit (annotated tags peeled)."""
     refs: dict[str, str] = {}
-    for line in git("ls-remote", "origin", pattern).splitlines():
+    for line in git("ls-remote", remote, pattern).splitlines():
         sha, ref = line.split("\t", 1)
         name = ref.removeprefix("refs/heads/").removeprefix("refs/tags/")
         if name.endswith("^{}"):
@@ -531,29 +558,39 @@ def remote_refs(pattern: str) -> dict[str, str]:
 
 
 def prune_builds(days: int) -> None:
-    """Deletes old nightly/build-* branches on origin through the API, one line per deletion (the run summary)."""
+    """Deletes this project's old nightly/build-* branches through the API (GITLAB_TOKEN), one line per deletion."""
     branches = remote_refs("refs/heads/nightly/build-*")
-    tags = {name: sha for name, sha in remote_refs("refs/tags/nightly*").items()
+    tags = {name: sha for name, sha in remote_refs("refs/tags/nightly*", RELEASE_REMOTE).items()
             if name == "nightly" or DATED.match(name)}
     today = dt.datetime.now(dt.timezone.utc).date()
     doomed = stale_builds(branches, set(tags.values()), today, days)
     for name in doomed:
-        gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/heads/{name}")
+        gitlab_api.delete(f"repository/branches/{quote(name, safe='')}")
         print(f"- deleted `{name}` ({branches[name][:7]})")
     print(f"{len(doomed)} of {len(branches)} nightly/build-* branches deleted (kept: the newest, the published "
           f"nightlies' and the last {days} days')")
 
 
 def keep_source(sha: str, today: str) -> None:
-    """Tags the published nightly's commit for good (source_tag); a rerun of the same build finds it there."""
-    tag = source_tag(today, sha)
-    there = remote_refs(f"refs/tags/{tag}").get(tag)
+    """Tags the nightly's commit for good (source_tag) on GitHub: the release's `--target` must be a commit GitHub has,
+    and native mods fetch it from there."""
+    push_tag(sha, source_tag(today, sha))
+
+
+def push_tag(sha: str, tag: str) -> None:
+    """Pushes `sha` to GitHub as the tag `tag` with GH_TOKEN (the code lives on GitLab; the releases stay on GitHub).
+    A rerun of the same build finds the tag; a tag naming another commit stops it."""
+    there = remote_refs(f"refs/tags/{tag}", RELEASE_REMOTE).get(tag)
     if there == sha:
         print(f"`{tag}` already names {sha[:7]}")
         return
     if there:
         raise SystemExit(f"`{tag}` names {there[:7]}, not {sha[:7]}")
-    gh("api", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}")
+    import base64
+    basic = base64.b64encode(f"x-access-token:{os.environ['GH_TOKEN']}".encode()).decode()
+    subprocess.run(["git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}", "push",
+                    "--quiet", "--no-verify", RELEASE_REMOTE, f"{sha}:refs/tags/{tag}"], check=True,
+                   env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     print(f"tagged {sha[:7]} `{tag}`")
 
 
@@ -577,6 +614,9 @@ def main() -> None:
     keep = sub.add_parser("keep-source")
     keep.add_argument("sha")
     keep.add_argument("date")
+    tag = sub.add_parser("push-tag")
+    tag.add_argument("sha")
+    tag.add_argument("tag")
     args = ap.parse_args()
     if args.cmd == "pick":
         pick(args.force)
@@ -587,7 +627,7 @@ def main() -> None:
     elif args.cmd == "sdk-assets":
         print("\n".join(SDK_ASSETS))
     elif args.cmd == "base":
-        print(green_base(os.environ.get("GITHUB_REPOSITORY", ""), "", args.sha.strip()).sha)
+        print(green_base(os.environ.get("CI_PROJECT_PATH", ""), "", args.sha.strip()).sha)
     elif args.cmd == "sdk-index":
         args.out.write_bytes(published_index(args.sha))
     elif args.cmd == "sdk-previous":
@@ -600,6 +640,11 @@ def main() -> None:
         prune_builds(args.days)
     elif args.cmd == "keep-source":
         keep_source(args.sha, args.date)
+    elif args.cmd == "push-tag":
+        if not re.fullmatch(r"[0-9a-f]{40}", args.sha) or not re.fullmatch(
+                r"sdk-[0-9a-f]{40}|(launcher-v|launcher@|cargo-horizon-mod-v)\d+\.\d+\.\d+", args.tag):
+            raise SystemExit("push-tag takes a full commit SHA and an sdk-<sha>, launcher or cargo-horizon-mod tag")
+        push_tag(args.sha, args.tag)
     else:
         prune(args.days)
 

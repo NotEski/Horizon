@@ -360,7 +360,7 @@ set `HORIZON_LAUNCHER_NO_SELF_UPDATE=1` to keep launcher updates with the packag
 
 Launcher releases are automatic ([docs/release-flow.md](../docs/release-flow.md)): when main changes the
 launcher, `horizon-prepare` or `horizon-theme`, the `launcher` workflow builds Linux, macOS, Windows x64 and
-Windows ARM64 and publishes `launcher@X.Y.Z` (the next patch on the release line in `.github/release-line.txt`;
+Windows ARM64 and publishes `launcher@X.Y.Z` (the next patch on the release line in `.gitlab/release-line.txt`;
 a `feature` label lists the change under "New" rather than bumping the minor version) with `horizon-launcher-linux-x86_64.tar.gz`,
 `horizon-launcher-linux-x86_64.AppImage`, `horizon-launcher-macos-arm64.zip`,
 `horizon-launcher-macos-x64.zip` (Intel Macs), `horizon-launcher-windows-x64.zip` and

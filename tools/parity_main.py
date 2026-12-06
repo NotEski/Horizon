@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""parity-main (.github/workflows/parity-main.yml): the vanilla harnesses run on main, a batch of merges at a time.
+"""parity-main (.gitlab/ci/parity.yml): the vanilla harnesses run on main, a batch of merges at a time.
 
     python3 tools/parity_main.py base               # the commit this run checks from: main's last green parity-main
     python3 tools/parity_main.py verdict BASE       # after a failure: the run's verdict, the failed harnesses run again
@@ -13,7 +13,7 @@ run's when PARITY_RUN_ID is set) and runs them again at HEAD: it exits 0 when th
 pass), else 1, and writes verdict-<PARITY_RUN_ID>.json (each failed harness's tries, and the repeat flakers: those
 not on known_flaky that needed that rerun to pass in 3 of the last 10 runs). The gate runs it; `bisect` does the same and, where some
 fail again, checks out the first-parent merges between BASE and HEAD by halves and runs only those harnesses, then
-names, for each of them that fails again at HEAD and passes at BASE, the first merge it fails on (written to $GITHUB_STEP_SUMMARY and, with --comment, on its pull request). HEAD is checked out again at the end.
+names, for each of them that fails again at HEAD and passes at BASE, the first merge it fails on (printed and, with --comment, noted on its merge request). HEAD is checked out again at the end.
 
 The search has --budget minutes: the job's limit otherwise cuts it off with nothing said (seven runs between
 2026-11-09 and 11-11, searching up to 1,500 merges). When they are spent it says between which merges each harness
@@ -33,7 +33,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = os.environ.get("GITHUB_REPOSITORY", "horizon-rust/horizon")
+sys.path.insert(0, str(ROOT / "tools" / "ci"))
+import gitlab_api  # noqa: E402
 LAST_RUN = ROOT / ".local" / "parity-runner" / "last-run.json"
 # {"since": the base, "results": {commit: {harness: it failed there}}, "named": {harness: the merge commented on}}
 BISECT = ROOT / ".local" / "parity-runner" / "bisect.json"
@@ -55,13 +56,11 @@ def git(*arguments, check=True):
 
 
 def green_runs():
-    """Head commits of main's passing parity-main runs, newest first."""
-    result = subprocess.run(["gh", "run", "list", "--repo", REPO, "--workflow", "parity-main", "--branch", "main",
-                             "--status", "success", "--limit", "30", "--json", "headSha"], capture_output=True, text=True)
-    if result.returncode:
-        print(f"note: no parity-main history ({result.stderr.strip()})", file=sys.stderr)
-        return []
-    return [run["headSha"] for run in json.loads(result.stdout or "[]")]
+    """Head commits of main's passing parity-main runs, newest first, read as they are needed."""
+    try:
+        yield from gitlab_api.green_commits("parity-main", limit=30)
+    except (gitlab_api.Error, OSError) as error:
+        print(f"note: no more parity-main history ({error})", file=sys.stderr)
 
 
 def base(head="HEAD", runs=None):
@@ -119,9 +118,6 @@ def earlier_search(since):
 
 def report(line):
     print(line)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write(f"### {line}\n")
 
 
 def hosts_entries(key):
@@ -271,8 +267,8 @@ def verdict(since, timeout):
     except Exception as error:  # noqa: BLE001
         print(f"note: no flake history ({error!r})", file=sys.stderr)
     try:
-        write_whole(path, {"head": head, "base": since, "run_id": os.environ.get("GITHUB_RUN_ID"),
-                           "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "exit_code": code,
+        write_whole(path, {"head": head, "base": since, "run_id": os.environ.get("CI_PIPELINE_ID"),
+                           "run_attempt": os.environ.get("CI_JOB_ID"), "exit_code": code,
                            "harnesses": harnesses, "repeat_flakers": [name for name, _ in flakers]})
     except Exception as error:  # noqa: BLE001
         print(f"note: {path.name} not written ({error!r})", file=sys.stderr)
@@ -384,15 +380,19 @@ def bisect(since, timeout, comment, budget=90):
         git("checkout", "-q", "--detach", head)
     for culprit, hit in blames:
         subject = git("log", "-1", "--format=%s", culprit).stdout.strip()
-        number = re.search(r"Merge pull request #(\d+)", subject) or re.search(r"\(#(\d+)\)$", subject)
+        number = re.search(r"\([!#](\d+)\)$", subject)  # (!N) on GitLab, (#N) before the move
         report(f"parity-main: {', '.join(hit)} first fail at {culprit[:9]} ({subject}), "
                f"of {len(commits)} merges since {since[:9]}.")
         hit = [name for name in hit if state["named"].get(name) != culprit]
         if comment and number and hit:
-            url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{REPO}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+            url = os.environ.get("CI_PIPELINE_URL", "")
             body = (f"🤖 Agent: parity-main found that this merge breaks {', '.join(f'`{name}`' for name in hit)} on main "
                     f"(bisected over {len(commits)} merges: {url}). Releases wait until parity-main passes again.")
-            if subprocess.run(["gh", "pr", "comment", number.group(1), "--repo", REPO, "--body", body]).returncode == 0:
+            try:
+                gitlab_api.comment("merge_requests", int(number.group(1)), body)
+            except (gitlab_api.Error, OSError) as error:
+                print(f"note: no comment on !{number.group(1)} ({error})", file=sys.stderr)
+            else:
                 state["named"].update({name: culprit for name in hit})
                 BISECT.write_text(json.dumps(state), encoding="utf-8")
     return 1

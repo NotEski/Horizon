@@ -41,7 +41,7 @@ own lockfile (`--locked`).
 renamed test would otherwise match nothing and pass. Every test runs, then the step fails if any did.
 `--daily-tests PACKAGE TARGET` prints the tests one target's daily rows list, one per line (the Windows daily job
 runs horizon-mod-package's with `-- --ignored --exact`).
-`--report FILE` also writes the run's verdict as JSON for the daily run's summary (tools/ci/daily_summary.py): each
+`--report FILE` also writes the run's verdict as JSON for a run's summary: each
 problem's package, test identity, kind, panic location and policy file, the tests that passed, and the runs that
 did not complete with why (stopped()). It is written before each run too, naming that run as in progress, so a job
 stopped at its time limit still leaves one. It holds only names and numbers this script prints anyway, never test
@@ -107,9 +107,9 @@ DAILY_TARGET = re.compile(r"^(?:lib|(?:bin|test):[\w-]+)$")
 # Why a test is a daily test (CONTRIBUTING.md "CI tiers"): slower than 2 s, or what it needs.
 DAILY_REASONS = ("slow", "game-boot", "resources", "child-process", "network", "wasm-fixture")
 # Who runs a `manual` row's test, never the daily shards: a person, its parent test (a child process it starts), or
-# a workflow of .github/workflows/ by file name.
+# a CI file of .gitlab/ci/ by file name.
 MANUAL_RUNNERS = re.compile(r"^(?:by-hand|subprocess|[\w.-]+\.ya?ml)$")
-WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".gitlab" / "ci"
 # The daily reasons that need the prepared vanilla data, and the other marks that do (`--without-data` leaves them out).
 DATA_REASONS = ("resources", "game-boot")
 DATA_MARKS = ("harness", "gpu")
@@ -237,7 +237,7 @@ def listed_entries():
                     sys.exit(f"{file}:{number}: expected `PACKAGE TEST WHO manual # WHY`, WHO `by-hand`, `subprocess` "
                              "or a workflow file name, and WHY saying why it never runs in the daily shards")
                 if MANUAL_RUNNERS.match(line[2]) and line[2].endswith((".yml", ".yaml")) and not (WORKFLOWS / line[2]).is_file():
-                    sys.exit(f"{file}:{number}: no workflow .github/workflows/{line[2]}")
+                    sys.exit(f"{file}:{number}: no CI file .gitlab/ci/{line[2]}")
             elif line[3:4] == ["daily"]:
                 if len(line) != 5 or not DAILY_TARGET.match(line[2]) or line[4] not in DAILY_REASONS:
                     sys.exit(f"{file}:{number}: expected `PACKAGE TEST TARGET daily REASON`, TARGET `lib`, "

@@ -41,8 +41,8 @@ class SelectionTests(unittest.TestCase):
         self.assertIsNone(self.graph.scope(["crates/base/src/a.rs", "crates/other/src/a.rs"]))
 
     def test_a_change_outside_every_package_runs_everything(self):
-        for path in ["Cargo.lock", "Cargo.toml", ".cargo/config.toml", "clippy.toml", ".github/workflows/ci.yml",
-                     ".github/PULL_REQUEST_TEMPLATE.md", "tools/ci/test_scope.py", "tools/pr_ready.py",
+        for path in ["Cargo.lock", "Cargo.toml", ".cargo/config.toml", "clippy.toml", ".gitlab/ci/checks.yml",
+                     ".gitlab/merge_request_templates/Default.md", "tools/ci/test_scope.py", "tools/pr_ready.py",
                      "native-hooks.json", "third_party/naga/src/lib.rs", "crates/not-a-member/src/lib.rs"]:
             with self.subTest(path=path):
                 self.assertIsNone(self.graph.scope(["crates/other/src/a.rs", path]))

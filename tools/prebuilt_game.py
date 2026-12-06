@@ -548,7 +548,7 @@ def build(out: Path, server: bool) -> None:
     rpath = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"] if sys.platform == "linux" else []
     # Encoded flags take precedence over RUSTFLAGS in Cargo.
     environment = {key: value for key, value in os.environ.items() if key != "CARGO_ENCODED_RUSTFLAGS"}
-    # --timings writes target/prebuilt/cargo-timings/, outside the package; the workflow uploads it on its own.
+    # --timings writes target/prebuilt/cargo-timings/, outside the package; the job keeps it as an artifact.
     common = [*(["--timings"] if os.environ.get(TIMINGS) else []), "--target", host, "--profile", PROFILE,
               "--message-format", "json-render-diagnostics"]
     if server:
@@ -1203,10 +1203,7 @@ def exports(out: Path) -> None:
         if names > EXPORT_WARNING:
             warning = (f"{library.name} exports {names:,} names, {EXPORT_LIMIT - names:,} short of Windows' "
                        f"{EXPORT_LIMIT:,}: cut exported names before adding points or internals (#589)")
-            print(f"::warning::{warning}")
-            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-                with open(summary, "a", encoding="utf-8") as file:
-                    file.write(f"- {warning}\n")
+            print(f"warning: {warning}")
         if names > EXPORT_FAILURE:
             over.append(f"{library.name} ({names:,})")
     if over:

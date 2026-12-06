@@ -4,7 +4,7 @@
 Prints `packages=-p a -p b ...`, or `packages=` when the whole workspace must run (main and nightly never call this).
 A package is selected when a changed file is in its directory, when it depends (normal, dev or build) on a selected one,
 or when it reads the changed file at run time from outside its own directory (READERS: tests read other crates' files).
-A change outside every package directory, such as Cargo.lock, .github/ or tools/, selects the whole workspace.
+A change outside every package directory, such as Cargo.lock, .gitlab/ or tools/, selects the whole workspace.
 """
 
 import argparse
@@ -168,7 +168,7 @@ class Workspace:
             owners = self.owners(path)
             chosen |= owners
             # Documentation nobody builds from, unless a test reads it (READERS) or a crate owns it.
-            inert = (path.startswith("docs/") or path.endswith(".md")) and not path.startswith(".github/")
+            inert = (path.startswith("docs/") or path.endswith(".md")) and not path.startswith(".gitlab/")
             if not owners and not inert:
                 return None
         todo = list(chosen)

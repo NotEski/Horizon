@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Keeps the .git of a runner's persistent checkout from growing without bound.
 #
-#   bash tools/ci/git-slim.sh [checkout]      # default: $GITHUB_WORKSPACE, else the current directory
+#   bash tools/ci/git-slim.sh [checkout]      # default: $CI_PROJECT_DIR, else the current directory
 #
-# Why: our self-hosted runners keep their checkout between jobs, and actions/checkout runs `git config gc.auto 0` in it
-# and then fetches into it (every branch and tag, plus the pull request's merge commit) at every job. Nothing ever
-# repacks, so each fetch adds a pack, and a fetch cut short by a cancelled job or a runner restart leaves its
-# `tmp_pack_*` behind. On 2026-11-03 playhorizon's light runners held 6822 packs (50 GB) each; on 2026-11-09 the desktop's
-# checks runners held 1051 packs (checks-3: 111 GB, checks-1: 33 GB) and filled its disk.
+# Why: the Mac mini's and the Windows box's shell runners keep their checkout between jobs and fetch into it at every
+# job (every branch a job asks for, plus merge requests' refs). A fetch cut short by a cancelled job or a runner restart
+# leaves its `tmp_pack_*` behind, and packs pile up faster than git's own auto gc folds them. With GitHub's runners on
+# 2026-11-03 playhorizon's light runners held 6822 packs (50 GB) each; on 2026-11-09 the desktop's checks runners held
+# 1051 packs (checks-3: 111 GB, checks-1: 33 GB) and filled its disk.
 #
-# Run it where nothing fetches at the same time: before a job's checkout (a runner hook: ACTIONS_RUNNER_HOOK_JOB_STARTED)
-# or when the runner is idle (tools/ci/runner-gc.sh). It never touches the working tree, the build folders or a ref.
+# Run it where nothing fetches at the same time: before a job's fetch (the runner's pre_get_sources_script, which the
+# setup scripts point at a copy taken from main) or when the runner is idle (tools/ci/runner-gc.sh). It never touches
+# the working tree, the build folders or a ref.
 #   - `tmp_pack_*` and `tmp_idx_*` files older than TMP_MIN minutes (default 30) go: no fetch is running to own them.
 #   - A .git over MAX_GIT_MB (default 5120) is collected with `git gc --prune=now`: one pack again, the objects no ref
 #     reaches (the pull requests' merge commits of earlier jobs, force-pushed branches) gone.
@@ -19,7 +20,7 @@
 # Prints one line per action; exits 0 when there is nothing to do or the folder is no repository.
 set -euo pipefail
 
-dir=${1:-${GITHUB_WORKSPACE:-.}}
+dir=${1:-${CI_PROJECT_DIR:-.}}
 max_mb=${MAX_GIT_MB:-5120}
 max_packs=${MAX_PACKS:-40}
 tmp_min=${TMP_MIN:-30}

@@ -400,28 +400,17 @@ class StackTests(unittest.TestCase):
             self.assertFalse(planted.is_symlink())
             self.assertEqual(sorted(path.name for path in outside.iterdir()), ['kept.txt'])
 
-    def test_slices_say_they_staged_only_once_they_have_and_also_beside_a_lost_slice(self):
+    def test_slices_stage_only_their_own_results_also_beside_a_lost_slice(self):
         import argparse
-        import os
-        # A stand-in fuzzer: a result for every seed but 72; says which of the runner's variables it was given.
+        # A stand-in fuzzer: a result for every seed but 72.
         stub = ('import os, sys\n'
                 'args = sys.argv[1:]\n'
                 'seed, work = args[args.index("--seed") + 1], args[args.index("--work-dir") + 1]\n'
-                'print("given", sorted(name for name in os.environ if name.startswith("GITHUB_")))\n'
                 'if seed != "72":\n'
                 '    open(os.path.join(work, "found.json"), "w").write(\'FOUND\')\n').replace('FOUND', FOUND)
-        before = dict(os.environ)
         with stand_in(stub) as (probe, folder):
             real_staged = probe.staged
-            output, out = folder / 'step-output', folder / 'out'
-            output.touch()
-            # As on a runner: the five files a step speaks to the runner through, and what only describes the run.
-            for name in [name for name in os.environ if name.startswith('GITHUB_')]:
-                del os.environ[name]
-            os.environ.update({name: str(folder / name.lower()) for name in probe.STEP_FILES},
-                              GITHUB_OUTPUT=str(output), GITHUB_ACTIONS='true', GITHUB_REPOSITORY='horizon-rust/horizon')
-            self.assertEqual(sorted(probe.STEP_FILES), ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE',
-                                                        'GITHUB_STEP_SUMMARY'])
+            out = folder / 'out'
             arguments = argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[71, 72], shrink_rounds=0,
                                            ordinary=True, binary=folder / 'game', limit=60, out=out)
             try:
@@ -434,26 +423,16 @@ class StackTests(unittest.TestCase):
                 probe.staged = stops
                 with self.assertRaises(RuntimeError):
                     probe.slices(arguments)
-                self.assertEqual(output.read_text(encoding='utf-8'), '')
                 self.assertEqual(list(out.rglob('*.json')), [])
-                # It stages, one slice lost: it fails, and has said what it staged.
+                # It stages, one slice lost: it fails, and keeps what the other slice found.
                 probe.staged = real_staged
                 with self.assertRaises(SystemExit) as lost:
                     probe.slices(arguments)
                 self.assertIn('[72]', str(lost.exception.code))
             finally:
                 probe.staged = real_staged
-                os.environ.clear()
-                os.environ.update(before)
-            self.assertEqual(output.read_text(encoding='utf-8'), f'staged={probe.digest(out)}\n')
-            self.assertRegex(probe.digest(out), r'^[0-9a-f]{64}$')
             self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('*') if path.is_file()),
                              ['slice-71/found.json', 'slice-71/output.txt', 'slice-72/output.txt'])
-            # No slice is given a step file; the rest stays.
-            self.assertIn("given ['GITHUB_ACTIONS', 'GITHUB_REPOSITORY']",
-                          (out / 'slice-72/output.txt').read_text(encoding='utf-8'))
-            (out / 'slice-72/output.txt').write_text('changed', encoding='utf-8')
-            self.assertNotIn(probe.digest(out), output.read_text(encoding='utf-8'))
 
     def test_a_result_with_the_fuzzers_own_lengths_and_witness_results_is_whole_and_counted(self):
         from tools import parity_fuzz_probe as probe

@@ -1094,10 +1094,10 @@ status = "later"
 area = "project"
 plain = """Safer releases: changes to the release machinery need the owner's review, and AI agents use a smaller \
 identity of their own instead of a personal account."""
-dev = """`.github/CODEOWNERS` lists the workflows, the release and signing tools, the update-checking code and the \
-installers (#1015); the branch protection that makes it count waits for the `horizon-agent` GitHub App, \
-which reads and writes code, pull requests and issues but can't change settings, workflows, secrets or \
-members, and whose tokens last an hour. It needs the owner to create the App and switch the protection on \
+dev = """`.gitlab/CODEOWNERS` lists the CI configuration, the release and signing tools, the update-checking code and the \
+installers (#1015); code owner approval on `main` makes it count. Agents get their own GitLab identity \
+(the Developer role: push branches, open merge requests and issues, no merge to `main`, no settings or \
+protected variables). It needs the owner to create that identity and switch the approval on \
 (docs/security.md)."""
 links = ["docs/security.md"]
 

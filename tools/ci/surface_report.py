@@ -7,10 +7,9 @@ game compares them, which `crates/horizon-mod-api/examples/wire_layouts.rs` prin
 base's are read from the build folder's store (`--store-layouts`, which only main's pushes fill, one file per commit;
 a symlink, another schema, no calls or a call count other than the one written beside them is a miss) or built by checking the base
 out in place, with its own copy of the example, then the head again. A base without the example is compared by source
-alone, with a warning. A pull request that changes the gate's own code gets a warning line that the result needs a
-maintainer's look. The base comes from the event: on `pull_request` the checkout is
-GitHub's merge commit, whose first parent is the base; on a dispatch with `pr`, GitHub's compare API gives the merge
-base of that pull request's head and its base branch. Only that one commit is fetched (`--depth 1`), and only its
+alone, with a warning. A merge request that changes the gate's own code gets a warning line that the result needs a
+maintainer's look. The base is SURFACE_BASE (tools/ci/gitlab/base.sh: a merge request's target commit), else on a
+merge request the merged result's first parent. Only that one commit is fetched (`--depth 1`), and only its
 `crates/` and `tools/layering` are unpacked.
 
 It fails for a new change note that names an id that did not change or cannot be read, and, with `gate = true` in
@@ -29,7 +28,6 @@ import sys
 import tempfile
 import time
 import tomllib
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,9 +36,6 @@ LAYOUTS_EXAMPLE = "crates/horizon-mod-api/examples/wire_layouts.rs"
 LAYOUTS_SCHEMA = 1
 # Stored compiled layouts kept in the build folder, newest first; one is about 200 KB.
 LAYOUTS_KEPT = 300
-# GitHub refuses a step summary over 1 MiB; the full report stays in the step log.
-# Counted in bytes of UTF-8, frame included.
-SUMMARY_LIMIT = 200_000
 
 
 def gate(config: Path) -> bool:
@@ -56,27 +51,15 @@ def merge_parent(commit_text: str) -> str | None:
     return parents[0] if len(parents) == 2 else None
 
 
-def base_commit(event: str, pr: str, git, api) -> tuple[str | None, str]:
-    """The commit to compare against, or None with the reason."""
-    if event == "pull_request":
+def base_commit(event: str, base: str, git) -> tuple[str | None, str]:
+    """The commit to compare against, or None with the reason: SURFACE_BASE when the job names one
+    (tools/ci/gitlab/base.sh), else a merge request's merged result's first parent."""
+    if base:
+        return base, ""
+    if event == "merge_request_event":
         parent = merge_parent(git("cat-file", "-p", "HEAD"))
-        return (parent, "") if parent else (None, "the checkout is not a pull request's merge commit")
-    if event == "workflow_dispatch" and pr:
-        # The checked-out revision, not the pull request's head now: a push after the run
-        # picked its revision would give a base from another history.
-        head = git("rev-parse", "HEAD").strip()
-        pull = api(f"pulls/{pr}")
-        compare = api(f"compare/{pull['base']['ref']}...{head}")
-        return compare["merge_base_commit"]["sha"], ""
+        return (parent, "") if parent else (None, "the checkout is not a merge request's merged result")
     return None, f"no base for a {event or 'local'} run"
-
-
-def github_api(path: str) -> dict:
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}",
-        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(request, timeout=20) as answer:
-        return json.load(answer)
 
 
 def git(*args: str) -> str:
@@ -174,8 +157,8 @@ def compiled_layouts(sha: str, work: Path, store: Path | None, build=build_layou
 
 def store_layouts(store: Path, build=build_layouts, run_git=git) -> Path:
     """Stores the checked-out commit's compiled layouts in store, keeping the newest LAYOUTS_KEPT. Only a push to
-    main stores, so no pull request's code can leave a baseline for another."""
-    if (os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_REF")) != ("push", "refs/heads/main"):
+    main stores, so no merge request's code can leave a baseline for another."""
+    if (os.environ.get("CI_PIPELINE_SOURCE"), os.environ.get("CI_COMMIT_BRANCH")) != ("push", "main"):
         raise SystemExit("compiled layouts are stored only by a push to main")
     if store.is_symlink():
         raise SystemExit(f"{store} is a symlink")
@@ -191,29 +174,29 @@ def store_layouts(store: Path, build=build_layouts, run_git=git) -> Path:
     return path
 
 
-# The gate's own code: a pull request that changes it is checked by the code it changes.
+# The gate's own code: a merge request that changes it is checked by the code it changes.
 GATE_PATHS = ("tools/ci/surface_report.py", "tools/ci/surface.toml", "crates/horizon-mod-surface/",
               "crates/horizon-mod-api-gen/src/bin/horizon-stage.rs", LAYOUTS_EXAMPLE)
-WORKFLOW = ".github/workflows/ci.yml"
+WORKFLOW = "tools/ci/gitlab/verify-mod-api.sh"
 
 
 def gate_steps(workflow: str) -> list[str]:
-    """The workflow's steps that run this script."""
-    return [step for step in workflow.split("\n      - ") if "tools/ci/surface_report.py" in step]
+    """The job script's lines that run this script."""
+    return [line for line in workflow.splitlines() if "tools/ci/surface_report.py" in line]
 
 
 def gate_changed(sha: str, run_git=git) -> str:
-    """A warning line when the pull request changes the gate's own code, else ''."""
+    """A warning line when the merge request changes the gate's own code, else ''."""
     try:
         paths = [path for path in run_git("diff", "--name-only", sha, "HEAD", "--").splitlines()
                  if path.startswith(GATE_PATHS)]
         if gate_steps(run_git("show", f"{sha}:{WORKFLOW}")) != gate_steps(run_git("show", f"HEAD:{WORKFLOW}")):
             paths.append(f"{WORKFLOW} (the surface report's steps)")
     except subprocess.CalledProcessError as error:
-        return f"Warning: could not tell whether this pull request changes the gate's own code ({error}).\n"
+        return f"Warning: could not tell whether this merge request changes the gate's own code ({error}).\n"
     if not paths:
         return ""
-    return (f"Warning: this pull request changes the gate's own code ({', '.join(paths)}), so this result needs a "
+    return (f"Warning: this merge request changes the gate's own code ({', '.join(paths)}), so this result needs a "
             "maintainer's look.\n")
 
 
@@ -266,24 +249,6 @@ def unchecked(gate_on: bool, why: str) -> tuple[int, str]:
     return 0, f"No surface report: {why}.\n"
 
 
-def summary(text: str) -> str:
-    """The report for the job summary, at most SUMMARY_LIMIT bytes of UTF-8 in all."""
-    head, foot = "### Mod API surface\n\n```text\n", "```\n"
-    # Room for the frame and for the line saying what was cut.
-    budget = SUMMARY_LIMIT - len((head + foot).encode()) - 64
-    data = text.encode()
-    if len(data) > budget:
-        kept = data[:budget]
-        line_end = kept.rfind(b"\n")
-        # A line longer than the budget is cut inside itself, on a character boundary.
-        kept = kept[: line_end + 1] if line_end >= 0 else kept
-        shown = kept.decode(errors="ignore")
-        rest = text[len(shown) :].count("\n")
-        lines = "line" if rest == 1 else "lines"
-        text = shown.rstrip("\n") + f"\n… cut here; {rest} more {lines} in the step log\n"
-    return head + text + foot
-
-
 def main() -> int:
     if sys.argv[1:2] == ["--store-layouts"]:
         print(f"Stored {store_layouts(Path(sys.argv[2]))}")
@@ -294,7 +259,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
         work = Path(directory)
         try:
-            sha, why = base_commit(os.environ.get("EVENT", ""), os.environ.get("PR", ""), git, github_api)
+            sha, why = base_commit(os.environ.get("CI_PIPELINE_SOURCE", ""), os.environ.get("SURFACE_BASE", ""), git)
             if sha:
                 (work / "base").mkdir()
                 unpack(sha, work / "base")
@@ -318,12 +283,6 @@ def main() -> int:
         else:
             code, text = unchecked(gate_on, why)
     print(text, end="")
-    for line in text.splitlines():
-        if line.startswith("Warning: "):
-            print(f"::warning::{line.removeprefix('Warning: ')}")
-    if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(summary_path, "a") as out:
-            out.write(summary(text))
     return code
 
 

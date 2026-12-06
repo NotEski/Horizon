@@ -1,0 +1,24 @@
+# The game's release train, by hand (docs/release-flow.md): "Run pipeline" on main with HORIZON_PIPELINE=release.
+# tools/release_train.py decides, for a commit whose checks and parity-main both passed: a Nightly when 5 merge requests
+# merged since the published Nightly changed what players run and the newest merged 5 minutes ago, when the oldest has
+# waited 6 hours, or at once for one labelled release-now. RELEASES_PAUSED=1 (a CI/CD variable) stops it; so does an
+# open issue labelled release-blocker, forced runs too. One Nightly build at a time, at most 12 a day. With
+# DRY_RUN=false on main it starts the nightly-build pipeline; any other run only decides.
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:release                                   # dry run
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:release,DRY_RUN:false,FORCE:true          # a Nightly now
+# It decides a release, so it runs on the Mac mini (protected refs only), and holds no secret: it reads GitLab and
+# GitHub Releases without a token and starts the pipeline with the job's own token.
+release-decide:
+  extends: .mac-release
+  stage: build
+  needs: []
+  timeout: 10m
+  resource_group: release-train
+  rules:
+    - if: $HORIZON_PIPELINE == "release"
+  script:
+    - bash tools/ci/gitlab/release.sh
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [decision.json]

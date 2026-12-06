@@ -23,14 +23,15 @@ removed (#19576), and a base that still writes them compares without them. The m
     python3 tools/check_mod_api_unchanged.py --target-dir DIR     # the Cargo build folder of the working tree (default: target)
     python3 tools/check_mod_api_unchanged.py --compare OLD NEW    # compare two snapshot folders, build nothing
     python3 tools/check_mod_api_unchanged.py --snapshots DIR      # use DIR's stored snapshot of the base if it has one
-    python3 tools/check_mod_api_unchanged.py --store-snapshot DIR # CI, main's pushes and the merge queue: keep HEAD's
+    python3 tools/check_mod_api_unchanged.py --store-snapshot DIR # a folder only main's builds write: keep HEAD's
 
 `--store-snapshot` builds and runs the generator on HEAD and keeps its output in DIR/<commit>, beside a marker that
 records the key (STORE_FORMAT, the commit, the checkout's `rustc -vV`, HORIZON_POINT_NAMES, RUSTC, RUSTUP_TOOLCHAIN),
 the checkout's path and every file's SHA-256, with a digest over all of it; it writes under a temporary name and
-renames, and keeps the newest KEEP_SNAPSHOTS. A staged copy (`.horizon-source-staged`) stores nothing. CI passes DIR on
-the build folder's sticky disk, which only main's pushes and the merge queue save, so a pull request (whose own copy of
-this script runs) can never leave a snapshot there; this script also refuses to store unless SAVE_BUILD_DISK is `true`.
+renames, and keeps the newest KEEP_SNAPSHOTS. A staged copy (`.horizon-source-staged`) stores nothing. Only a folder no merge
+request's job can write may hold snapshots (GitLab CI uses none: the checks runners' build folders are shared, so a
+merge request builds its base); this script refuses to store unless SAVE_BUILD_DISK is `true`, and never in a merge
+request's pipeline.
 With `--snapshots`, a snapshot whose marker matches its digest and the base's key, and whose files all match their
 hashes, stands in for the base's build; anything else is a miss and the base is built as below. The commit decides the
 generator's source, its Cargo.lock and the tree it reads; the rest of the key covers what does not come from the commit.
@@ -805,9 +806,9 @@ def marker_digest(key, root, files):
 
 
 def may_store(env=None):
-    """Only where the disk is saved (SAVE_BUILD_DISK: main's pushes and the merge queue), never in a pull request."""
+    """Only where the caller says the folder is main's own (SAVE_BUILD_DISK=true), never in a merge request."""
     env = os.environ if env is None else env
-    return env.get("SAVE_BUILD_DISK") == "true" and env.get("GITHUB_EVENT_NAME") != "pull_request"
+    return env.get("SAVE_BUILD_DISK") == "true" and env.get("CI_PIPELINE_SOURCE") != "merge_request_event"
 
 
 def store_snapshot(store, out, key, root, keep=KEEP_SNAPSHOTS):
@@ -879,7 +880,7 @@ def store_head(store, target):
     before."""
     if not may_store():
         print("Mod API check failed: --store-snapshot runs only where the build folder's disk is saved "
-              "(SAVE_BUILD_DISK=true, not a pull request); nothing stored.")
+              "(SAVE_BUILD_DISK=true, not a merge request); nothing stored.")
         return 2
     print(f"Build folder {target}, snapshots {store}")
     print(f"Snapshot of HEAD ({ROOT})", flush=True)

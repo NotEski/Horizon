@@ -188,7 +188,7 @@ def main() -> int:
                 f'  append `{current[0] + 1} {value}` to {VERSIONS}\n'
                 '  (if the change is only a nondeterminism this tool should ignore, teach canonical() instead)')
     for problem in found:
-        print(f'::error::{problem}' if os.environ.get('GITHUB_ACTIONS') else f'error: {problem}', file=sys.stderr)
+        print(f'error: {problem}', file=sys.stderr)
     if not found:
         print(f'prepared output: OUTPUT_VERSION {current[0]} ({count} files, {value[:16]})')
     return 1 if found else 0

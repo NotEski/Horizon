@@ -5,7 +5,7 @@
 # is in 1Password (the Agents vault, read with the fleet's service account), so a job unlocks
 # it without anyone typing anything. See packaging/macos/README.md.
 #
-#   packaging/macos/keychain.sh unlock         # a job's first macOS step: unlock, check, export the env
+#   packaging/macos/keychain.sh unlock         # a job's first macOS step: unlock, check, write $KEYCHAIN_ENV
 #   packaging/macos/keychain.sh lock           # its last
 #   packaging/macos/keychain.sh create         # once: the keychain, with the password from 1Password
 #   packaging/macos/keychain.sh import P12     # once, from the Mac's own Terminal: the identity
@@ -43,8 +43,9 @@ case "${1:-}" in
     xcrun notarytool history --keychain-profile "$profile" --keychain "$kc" > /dev/null ||
       { echo "::error::no notarytool profile $profile in $kc (packaging/macos/keychain.sh notary)"; exit 1; }
     echo "Unlocked $kc: \"$identity\" and the notarytool profile $profile"
-    if [[ -n "${GITHUB_ENV:-}" ]]; then
-      { echo "MACOS_SIGN_KEYCHAIN=$kc"; echo "MACOS_NOTARY_PROFILE=$profile"; } >> "$GITHUB_ENV"
+    # For the job's later steps: KEYCHAIN_ENV names a file it sources (tools/ci/gitlab/launcher.sh).
+    if [[ -n "${KEYCHAIN_ENV:-}" ]]; then
+      { echo "MACOS_SIGN_KEYCHAIN=$kc"; echo "MACOS_NOTARY_PROFILE=$profile"; } >> "$KEYCHAIN_ENV"
     fi
     ;;
   lock)

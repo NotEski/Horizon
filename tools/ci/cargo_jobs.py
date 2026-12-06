@@ -6,7 +6,7 @@ The runner's cgroup (v2, or v1) holds its CPU quota and memory limit. Each concu
 `--cap` applies the answer to the whole job, so no build or test inside it runs at the host's
 size (`nproc` there reports every core of the host, not the runner's quota): it writes Cargo's
 `build.jobs` into a config above the checkout, which every Cargo run under the checkout reads,
-scripts' included, and exports `RUST_TEST_THREADS`, `CI_JOBS` and `CI_CPUS` for test harnesses.
+scripts' included, and writes `RUST_TEST_THREADS`, `CI_JOBS` and `CI_CPUS` to $RUNNER_TEMP/cargo-jobs.env for the job to source.
 A config file rather than `CARGO_BUILD_JOBS`: sccache hashes `CARGO_*` variables, and a job count
 there would split the runners' compiler cache from the boxes'.
 """
@@ -76,6 +76,6 @@ if __name__ == "__main__":
     cpus, memory = limits(args.cgroup)
     chosen = jobs(cpus, memory, args.job_mib)
     if args.cap:
-        cap(chosen, cpus, Path(os.environ["GITHUB_WORKSPACE"]), Path(os.environ["GITHUB_ENV"]))
+        cap(chosen, cpus, Path(os.environ["CI_PROJECT_DIR"]), Path(os.environ["RUNNER_TEMP"]) / "cargo-jobs.env")
     print(f"runner cpus={cpus} memory_mib={memory >> 20} job_mib={args.job_mib} jobs={chosen}", file=sys.stderr)
     print(chosen)

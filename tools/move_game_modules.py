@@ -134,7 +134,7 @@ def main():
             original = data.decode('utf-8')
         except UnicodeDecodeError:
             continue
-        if not (old.startswith(('crates/', 'tests/', 'tools/', 'docs/', '.github/', 'scripts/')) or old.endswith('.md')):
+        if not (old.startswith(('crates/', 'tests/', 'tools/', 'docs/', '.gitlab/', 'scripts/')) or old.endswith('.md')):
             continue
         expected = moved_source(original) if old == game else original
         expected = metadata.get(old, '') + rewrite(expected, old, moves)

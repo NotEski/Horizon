@@ -435,4 +435,4 @@ the supervisor (a missing feature, or no need), so that the supervisor covers wh
 
 ### 9.3 Issues anyone can take
 
-Open issues on the server's theme: `gh issue list --search 'is:open server in:title no:assignee'`.
+Open issues on the server's theme: `glab issue list --assignee=@none --search server --in title`.

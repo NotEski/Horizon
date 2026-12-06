@@ -4,7 +4,7 @@
 Compares the working tree (committed, uncommitted and untracked files) with the merge-base against the base branch and
 uses tools/ci/test_scope.py's crate selection (CI's verify tests the whole workspace instead: its build folder
 holds main's workspace build, which a `-p` selection would not reuse). A change outside every crate, such as Cargo.lock, .cargo/ or
-.github/, selects the whole workspace. The launcher is its own workspace: tools/pr_ready.py checks it.
+.gitlab/, selects the whole workspace. The launcher is its own workspace: tools/pr_ready.py checks it.
 """
 
 import argparse
@@ -34,7 +34,7 @@ def plan(workspace, paths):
     """([commands], [explanation lines]) for the changed paths."""
     chosen = workspace.scope(paths)
     if chosen is None:
-        why = ["the whole workspace: a changed file belongs to no crate (Cargo.lock, .cargo/, .github/, tools/ ...)"]
+        why = ["the whole workspace: a changed file belongs to no crate (Cargo.lock, .cargo/, .gitlab/, tools/ ...)"]
         return [
             ["cargo", "fmt", "--all", "--", "--check"],
             ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],

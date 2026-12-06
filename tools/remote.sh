@@ -8,7 +8,7 @@
 #   tools/remote.sh --list                          # checkouts on the host, their size and last use
 #   tools/remote.sh --gc [DAYS]                     # remove checkouts unused for DAYS (default 2)
 #
-# The host fetches the commit from GitHub itself: commit and push first (uncommitted changes are not sent, and
+# The host fetches the commit from GitLab itself: commit and push first (uncommitted changes are not sent, and
 # nothing else leaves this machine: no files, no credentials, no environment). Each name (default: the worktree's
 # folder) keeps one checkout there, ~/remote-work/<name>, with its own target/: the next run checks out the new
 # commit over it, so only what changed rebuilds (sccache shares the registry crates between names). One run per
@@ -57,7 +57,7 @@ fi
 if [ -z "$(git -C "$tree" branch -r --contains "$sha" 2>/dev/null)" ]; then
   git -C "$tree" fetch -q origin 2>/dev/null || true
   [ -n "$(git -C "$tree" branch -r --contains "$sha" 2>/dev/null)" ] ||
-    { echo "remote.sh: ${sha:0:9} is not on GitHub yet: push it first (the host fetches from GitHub)" >&2; exit 2; }
+    { echo "remote.sh: ${sha:0:9} is not on GitLab yet: push it first (the host fetches from GitLab)" >&2; exit 2; }
 fi
 command=$(printf '%q ' "$@")
 
@@ -87,7 +87,7 @@ elif ! flock -s -n 8; then
   flock -s 8
 fi
 if [ ! -d "$name/.git" ]; then
-  git clone -q --filter=blob:none --no-checkout https://github.com/horizon-rust/horizon "$name" 8>&- 9>&-
+  git clone -q --filter=blob:none --no-checkout https://gitlab.com/horizon-rust/horizon.git "$name" 8>&- 9>&-
 fi
 cd "$name"
 # The lock's descriptor stays out of everything started here (8>&- 9>&-): a daemon one of them starts (sccache's server,

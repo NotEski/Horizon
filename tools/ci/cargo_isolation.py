@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Before the first cargo call of a self-hosted game-build.yml job: refuse cargo configuration from outside the
-checkout, then give the job an empty cargo home of its own.
+"""Before the first cargo call of a Nightly build job on the Mac mini (tools/ci/gitlab/game-build.sh): refuse cargo
+configuration from outside the checkout, then give the job an empty cargo home of its own.
 
 Fails, saying what it found, when an ancestor of the checkout (its parent up to /) holds .cargo/config or
 .cargo/config.toml, or when a variable that changes what cargo or rustc run is set. It prints paths, cargo's own
 table names and variable names only, never a value: these logs are public and a cargo config can hold registry
-tokens. The checkout's own .cargo/config.toml is the repository's. On success it empties $RUNNER_TEMP/cargo-home
-and writes CARGO_HOME to $GITHUB_ENV.
+tokens. The checkout's own .cargo/config.toml is the repository's. On success it empties $RUNNER_TEMP/cargo-home,
+which the caller then exports as CARGO_HOME.
 
-game-build.yml runs this file from its own commit, never from the checkout it guards, with macOS's /usr/bin/python3
+game-build.sh runs a copy taken from the pipeline's commit (main's) before it checks out the commit it builds, never
+the checkout it guards, with macOS's /usr/bin/python3
 (3.9 with the Command Line Tools) as `python3 -I -S`: so standard library only, no site, nothing from the checkout,
 and nothing newer than Python 3.9 except tomllib, which is optional (without it a config is "could not be parsed").
 
@@ -158,15 +159,9 @@ def main(argv):
     except Exception:
         print("::error::could not create the run's cargo home")
         return 1
-    try:
-        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-            env.write(f"CARGO_HOME={home}\n")
-    except Exception:
-        print("::error::could not write the run's environment file")
-        return 1
     if job_count_allowed(environ):
         print(f"allowed: {JOBS}")
-    # game-build.yml accepts the run only when this is its last line: an empty or cut-off download prints nothing.
+    # game-build.sh accepts the run only when this is its last line: an empty or cut-off download prints nothing.
     print(CLEAN)
     return 0
 

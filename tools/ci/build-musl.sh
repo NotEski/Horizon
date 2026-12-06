@@ -1,9 +1,9 @@
 #!/bin/sh
-# Called inside rust:alpine3.22 by game-build.yml, without release credentials.
+# The musl build job of the Nightly (.gitlab/ci/nightly.yml), inside rust:alpine3.22, without release credentials.
 set -eu
 
 apk add --no-cache build-base pkgconf linux-headers alsa-lib-dev eudev-dev python3 git bash
-git config --global --add safe.directory /work
+git config --global --add safe.directory "${CI_PROJECT_DIR:-/work}"
 # Match the shared release/SDK pin, not the image's bundled Rust or the moving stable channel.
 bash tools/ci/rustup_install.sh --profile minimal --component llvm-tools
 export RUSTUP_TOOLCHAIN="$(cat tools/ci/rust-version)"

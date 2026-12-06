@@ -26,7 +26,7 @@ class RustChangesTests(unittest.TestCase):
         ]))
         for path in [
             "crates/horizon-client/src/game.rs", "xtask/src/main.rs", "Cargo.lock",
-            ".cargo/config.toml", ".github/workflows/ci.yml", "tools/ci/rust_changes.py",
+            ".cargo/config.toml", ".gitlab/ci/checks.yml", "tools/ci/rust_changes.py",
             "tools/release_train.py", "tools/ci/sign_release.sh", "tools/native-hook-fragments/a.json",
             "tools/parity_hosts.json", "mods/horizon/src/x.py",
             "research-lock.json", "crates/horizon-theme/tokens.css", "unknown-file",
@@ -42,17 +42,9 @@ class RustChangesTests(unittest.TestCase):
         for path in ["launcher/src/main.rs", "launcher/Cargo.lock", "crates/horizon-port-pack/src/net.rs",
                      "crates/horizon-mcp/src/lib.rs", "crates/horizon-mod-api-gen/src/injection.rs",
                      "crates/horizon-theme/src/lib.rs", "Cargo.toml", "Cargo.lock",
-                     ".github/workflows/ci.yml"]:
+                     ".gitlab/ci/checks.yml"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_launcher(["README.md", path]))
-
-    def test_the_rust_parts_setup_script_runs_every_part_that_calls_it(self):
-        # verify's launcher, lint, server build and Rust tests set up with it; a change to it alone runs them all.
-        ci = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
-        self.assertIn("tools/ci/install_rust.sh", ci)
-        self.assertTrue(needs_launcher(["tools/ci/install_rust.sh"]))
-        self.assertTrue(needs_rust(["tools/ci/install_rust.sh"]))
-        self.assertEqual(selections([("M", "tools/ci/install_rust.sh")])["rust_required"], True)
 
     def test_the_server_build_clippy_follows_the_client_crates_and_manifests(self):
         for path in ["crates/horizon-world/src/lib.rs", "crates/horizon-perf/src/lib.rs", "tools/parity.py",
@@ -61,7 +53,7 @@ class RustChangesTests(unittest.TestCase):
                 self.assertFalse(needs_server_build([path]))
         for path in ["crates/horizon-client/src/game.rs", "crates/horizon-client-render/src/hud.rs",
                      "crates/horizon-client-core/src/lang.rs", "crates/horizon-world/Cargo.toml", "Cargo.lock",
-                     "Cargo.toml", ".cargo/config.toml", ".github/workflows/ci.yml", "tools/ci/rust_changes.py"]:
+                     "Cargo.toml", ".cargo/config.toml", ".gitlab/ci/checks.yml", "tools/ci/rust_changes.py"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_server_build(["docs/setup.md", path]))
 
@@ -71,13 +63,13 @@ class RustChangesTests(unittest.TestCase):
             "crates/horizon-mod-wasm/src/module_cache_windows_tests.rs",
             "crates/horizon-mod-wasm/Cargo.toml", "Cargo.toml", "Cargo.lock",
             ".cargo/config.toml", "rust-toolchain.toml", "tools/ci/rust-version",
-            ".github/workflows/ci.yml", "tools/ci/rust_changes.py",
+            ".gitlab/ci/checks.yml", "tools/ci/rust_changes.py",
         ]:
             with self.subTest(path=path):
                 self.assertTrue(needs_windows_wasm_cache(["docs/setup.md", path]))
         for path in ["docs/setup.md", "crates/horizon-world/src/lib.rs", "crates/horizon-mod-api/Cargo.toml",
                      "crates/horizon-mod-wasm-tool/src/lib.rs", "launcher/Cargo.toml",
-                     "tests/test_ci_runners.py", ".github/workflows/launcher.yml"]:
+                     "tests/test_ci_runners.py", ".gitlab/ci/launcher.yml"]:
             with self.subTest(path=path):
                 self.assertFalse(needs_windows_wasm_cache([path]))
         self.assertFalse(needs_windows_wasm_cache([]))
@@ -115,7 +107,7 @@ class RustChangesTests(unittest.TestCase):
 
     def test_tooling_keeps_watched_markdown_and_non_documentation(self):
         for path in [
-            "tools/README.md", "tests/fixtures/example.md", ".github/pull_request_template.md",
+            "tools/README.md", "tests/fixtures/example.md", ".gitlab/merge_request_templates/Default.md",
             "docs/modding/src/introduction.md", "roadmap/journal/example.md",
             "README.md", "ROADMAP.md", "docs/README.md",
             "crates/horizon-client/src/game.rs", "packaging/server/start.sh", "research-lock.json",
@@ -145,7 +137,7 @@ class RustChangesTests(unittest.TestCase):
         self.assertEqual(selections([("M", "docs/setup.md")]), {
             "rust_required": False, "launcher_required": False, "tooling_required": False,
         })
-        for path in ["Cargo.lock", "tools/ci/rust_changes.py", ".github/workflows/ci.yml"]:
+        for path in ["Cargo.lock", "tools/ci/rust_changes.py", ".gitlab/ci/checks.yml"]:
             selected = selections([("M", path)])
             self.assertTrue(selected["rust_required"])
             self.assertTrue(selected["launcher_required"])
@@ -269,7 +261,7 @@ class ModApiSelectionTests(unittest.TestCase):
                      "crates/horizon-mod-api-gen/src/points.rs", "crates/horizon-mod-api-macros/src/lib.rs",
                      "tools/check_mod_api_unchanged.py", "tools/mod_api_removed_internals.txt",
                      "crates/horizon-world/Cargo.toml", "Cargo.lock",
-                     UNKNOWN_CHANGE, ".github/workflows/ci.yml", "tools/ci/surface_report.py",
+                     UNKNOWN_CHANGE, ".gitlab/ci/checks.yml", "tools/ci/surface_report.py",
                      "tools/ci/surface.toml", "crates/horizon-mod-vocab/changes/a-note.toml",
                      "crates/horizon-core/src/nbt.rs"]:
             with self.subTest(path=path):

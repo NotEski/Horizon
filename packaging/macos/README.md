@@ -1,6 +1,6 @@
 # The macOS launcher: Horizon.app in a .dmg
 
-`package.sh BINARY VERSION OUTDIR` (run by `.github/workflows/launcher.yml` on macOS) makes:
+`package.sh BINARY VERSION OUTDIR` (run by `tools/ci/gitlab/launcher.sh` on the Mac mini) makes:
 
 - `Horizon.app`: `Contents/MacOS/horizon-launcher`, `Contents/Info.plist` (this folder's, bundle
   id `dev.horizon.launcher`, macOS 11 or later), `Contents/Resources/horizon.icns`
@@ -24,7 +24,7 @@ Releases are signed with Ludovic's **Developer ID** ("Developer ID Application: 
   launcher updates itself from and the .dmg both hold it stapled; then the .dmg is signed,
   notarized and stapled. The script ends with what Gatekeeper says of each, which must read
   `accepted` and `source=Notarized Developer ID`.
-- the game (`.github/workflows/release.yml`): `horizon-client`, `horizon-ctl` and
+- the game (`tools/ci/gitlab/game-build.sh`): `horizon-client`, `horizon-ctl` and
   `horizon-prepare` are signed right after they are built (so the checks and the 1500-frame smoke
   run use them as players will), and the zip is notarized. Programs outside a bundle can't hold a
   ticket: Gatekeeper asks Apple online the first time each one runs.

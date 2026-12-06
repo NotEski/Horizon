@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Reject captured-tool notices in tracked files and malformed workflow YAML.
+"""Reject captured-tool notices in tracked files and malformed CI YAML (.gitlab-ci.yml, .gitlab/ci/*.yml).
 
 Run from the repository root. Untracked and ignored files are deliberately outside
 this check. No paths are exempt; literal examples in tests are assembled in pieces.
-Workflow diagnostics use Git's repository-relative names on every host.
+CI file diagnostics use Git's repository-relative names on every host.
 Uses the pinned, checksummed offline parser under tools/ci/vendor/.
 """
 
@@ -56,15 +56,19 @@ def check(revision=None):
     except ImportError as error:
         print(f"repository hygiene: cannot load vendored YAML parser: {error}", file=sys.stderr)
         return 1
-    command = (["git", "ls-tree", "-r", "--name-only", "-z", revision, "--", ".github/workflows/"]
-               if revision else ["git", "ls-files", "-z", "--", ".github/workflows/"])
+    # GitLab's own tag (`!reference [job, key]`) is part of the format: read it as a plain list.
+    class Loader(yaml.SafeLoader):
+        pass
+    Loader.add_constructor("!reference", lambda loader, node: loader.construct_sequence(node))
+    command = (["git", "ls-tree", "-r", "--name-only", "-z", revision, "--", ".gitlab-ci.yml", ".gitlab/ci/"]
+               if revision else ["git", "ls-files", "-z", "--", ".gitlab-ci.yml", ".gitlab/ci/"])
     paths = subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout.split(b"\0")
     for raw in paths:
         if not raw:
             continue
         git_path = raw.decode("utf-8")
         path = Path(git_path)
-        if path.parent != Path(".github/workflows") or path.suffix not in {".yml", ".yaml"}:
+        if git_path != ".gitlab-ci.yml" and (path.parent != Path(".gitlab/ci") or path.suffix not in {".yml", ".yaml"}):
             continue
         try:
             if revision:
@@ -74,16 +78,16 @@ def check(revision=None):
             else:
                 source = path.open(encoding="utf-8")
             with source:
-                document = yaml.safe_load(source)
+                document = yaml.load(source, Loader=Loader)
         except (yaml.YAMLError, UnicodeError, OSError) as error:
             mark = getattr(error, "problem_mark", None)
             line = mark.line + 1 if mark is not None else 1
-            print(f"repository hygiene: {git_path}:{line}: invalid workflow YAML: {error}",
+            print(f"repository hygiene: {git_path}:{line}: invalid CI YAML: {error}",
                   file=sys.stderr)
             failed = True
             continue
         if not isinstance(document, dict):
-            print(f"repository hygiene: {git_path}:1: workflow must be a YAML mapping", file=sys.stderr)
+            print(f"repository hygiene: {git_path}:1: CI file must be a YAML mapping", file=sys.stderr)
             failed = True
     return int(failed)
 
