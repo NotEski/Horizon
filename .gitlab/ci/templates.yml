@@ -125,7 +125,8 @@
 .windows-shell:
   interruptible: true
   before_script:
-    - $env:Path = "C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;$env:Path"
+    # Each account has its own rustup (its profile's .cargo\bin): a service doesn't get its account's own PATH.
+    - $env:Path = "$env:USERPROFILE\.cargo\bin;C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;$env:Path"
     - $env:RUNNER_TEMP = (New-Item -ItemType Directory -Force -Path "$env:CI_BUILDS_DIR\.horizon-tmp\$env:CI_JOB_ID").FullName
   after_script:
     - Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:CI_BUILDS_DIR\.horizon-tmp\$env:CI_JOB_ID"
