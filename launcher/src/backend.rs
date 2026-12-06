@@ -1497,17 +1497,11 @@ fn write_checked(
     horizon_release_sign::check(name, sha256, &hash.hex())
 }
 
+/// Unpacking a game or launcher archive within limits, with no path or link out of its folder.
+pub(crate) mod extract;
+
 fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
-    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
-    if url.ends_with(".tar.gz") {
-        tar::Archive::new(flate2::read::GzDecoder::new(file))
-            .unpack(to)
-            .map_err(|e| e.to_string())
-    } else {
-        zip::ZipArchive::new(file)
-            .and_then(|mut z| z.extract(to))
-            .map_err(|e| e.to_string())
-    }
+    extract::unpack(archive, url, to)
 }
 
 /// Downloads one release, checks it against its signed checksums and unpacks it; `progress` gets
