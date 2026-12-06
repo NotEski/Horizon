@@ -4999,6 +4999,54 @@ mod orb_lava_tests {
         }
     }
 
+    /// `ExperienceOrb.tick` applies the blocks' effects after its move and before its drag,
+    /// a bubble column's among them: an orb at rest in a column over soul sand rises 5e-4
+    /// (the water's buoyancy), then the column adds 0.06 and the drag keeps 0.98 of it
+    /// (vanilla 26.3: Motion y 0.05929000117721967 after the first tick). Over magma it
+    /// drags down instead.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_in_a_bubble_column_is_lifted_or_dragged() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            for (floor, drag, up) in [("minecraft:soul_sand", "false", true), ("minecraft:magma_block", "true", false)] {
+                let mut column = registry
+                    .state(registry.default_state("minecraft:bubble_column").unwrap())
+                    .unwrap()
+                    .clone();
+                column.properties.insert("drag".into(), drag.into());
+                let column = registry.id(&column).unwrap();
+                world.set(20, 3, 20, registry.default_state(floor).unwrap()).unwrap();
+                for y in 4..8 {
+                    world.set(20, y, 20, column).unwrap();
+                }
+                let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+                orb.tick_among(
+                    world,
+                    facts,
+                    collision,
+                    None,
+                    true,
+                    &mut || 0.0,
+                    None,
+                    fluids,
+                    crate::test_resources::server_loop_context(),
+                    &mut |_, _| {},
+                    &[],
+                );
+                if up {
+                    assert!(
+                        (orb.velocity.y - 0.05929000117721967).abs() < 1.0e-9,
+                        "lifted: {}",
+                        orb.velocity.y
+                    );
+                } else {
+                    assert!(orb.velocity.y < -0.02, "dragged: {}", orb.velocity.y);
+                }
+            }
+        });
+    }
+
     /// `Entity.baseTick`: a server orb with `remainingFireTicks > 0` is hurt for
     /// 1 on every tick where the counter is a multiple of 20, and the counter
     /// drops by 1 each tick. `Fire: 100` meets that at 100, 80, 60, 40 and 20,
