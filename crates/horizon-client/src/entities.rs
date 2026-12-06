@@ -5195,6 +5195,51 @@ mod orb_lava_tests {
         });
     }
 
+    /// `BubbleColumnBlock.entityInside` acts only on a precise visit: a column cell the final
+    /// box meets (or any on a long move). An orb rising 0.06 out of the lower of two column
+    /// cells it spans is pushed once, by the cell it ends in (vanilla 26.3 hand row 995401:
+    /// Motion y 0.11760000097453592 on that tick, not 0.1764).
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_rising_out_of_a_column_cell_is_pushed_by_the_cell_it_ends_in() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(20, 3, 20, registry.default_state("minecraft:soul_sand").unwrap())
+                .unwrap();
+            for y in 4..8 {
+                world.set(20, y, 20, column).unwrap();
+            }
+            let mut orb = sample_orb(Vec3::new(20.5, 4.96, 20.5), 5);
+            orb.velocity = Vec3::new(0.0, 0.06, 0.0);
+            orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(orb.position.y > 5.0, "it left the lower cell: {:?}", orb.position);
+            assert!(
+                (orb.velocity.y - 0.11760000097453592).abs() < 1.0e-6,
+                "one push: {}",
+                orb.velocity.y
+            );
+        });
+    }
+
     /// `Entity.baseTick`: a server orb with `remainingFireTicks > 0` is hurt for
     /// 1 on every tick where the counter is a multiple of 20, and the counter
     /// drops by 1 each tick. `Fire: 100` meets that at 100, 80, 60, 40 and 20,
