@@ -34,7 +34,7 @@ from pathlib import Path
 from time import sleep
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nightly_set as ns  # noqa: E402  (accounts by ID, CODEOWNERS' patterns, the gh call)
+import github_accounts as ns  # noqa: E402  (accounts by ID, CODEOWNERS' patterns, the gh call)
 
 Refused = ns.Refused
 GRANTS = ".github/merge-reviewers.txt"

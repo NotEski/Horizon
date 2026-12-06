@@ -2,9 +2,14 @@
 
 GitHub checks this when it expands the call, before any job runs, whatever a nested job's `if:` says, so a
 mismatch fails the whole run at startup (dry runs included) and cannot be seen before it reaches main."""
+import sys
 import unittest
+from pathlib import Path
 
-from tests.test_ci_concurrency import ROOT, yaml
+ROOT = Path(__file__).resolve().parents[1]
+# The repository guard's offline parser, not a runner package.
+sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml  # noqa: E402
 
 WORKFLOWS = ROOT / ".github/workflows"
 LEVELS = {"none": 0, "read": 1, "write": 2}

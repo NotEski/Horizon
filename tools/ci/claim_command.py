@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nightly_set as ns  # noqa: E402  (the same trusted reviewers and owner)
+import github_accounts as ns  # noqa: E402  (the same trusted reviewers and owner)
 
 PREFIX = "🤖 Claims: "
 MAX_CLAIMS = 8

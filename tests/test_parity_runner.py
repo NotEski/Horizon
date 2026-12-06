@@ -487,9 +487,7 @@ class ParityRunnerTests(unittest.TestCase):
         (state / "prebuild-timings-6-1" / "cargo-01.html").write_text("an earlier run's copy")
         if prepare:
             prepare(target, state)
-        # GITHUB_OUTPUT: a test run in CI must not write the job's real one.
-        environment = {"FAKE_CARGO_ARGV": str(argv), "PARITY_RUN_ID": "7-1",
-                       "GITHUB_OUTPUT": str(temp / "github-output")}
+        environment = {"FAKE_CARGO_ARGV": str(argv), "PARITY_RUN_ID": "7-1"}
         if switch:
             environment[parity.PREBUILD_TIMINGS] = "1"
         if role:
@@ -581,9 +579,6 @@ class ParityRunnerTests(unittest.TestCase):
                          "the run that wrote none gets no report, neither its predecessor's nor an earlier run's")
         self.assertEqual(sorted(path.name for path in folder.iterdir()),
                          ["cargo-01.html", "cargo-03.html", "prebuild-calls.txt"])
-        # The upload step's signal: exactly one fixed output line.
-        self.assertEqual((state.parent / "github-output").read_text(encoding="utf-8"),
-                         "prebuild_timings=ready\n")
         cache = "compiler cache, change in the machine's whole sccache server since the last reading: not in use"
         lines = ["cargo 1/3: dev one: Ns, 0 crates compiled", f"cargo 1/3 {cache}",
                  "cargo 2/3: dev none: Ns, 0 crates compiled", f"cargo 2/3 {cache}",
@@ -775,7 +770,6 @@ class ParityRunnerTests(unittest.TestCase):
                             ("prebuild-timings-7-1", "an earlier collection could not be removed, no timings published")):
             with self.subTest(folder):
                 (built, _), runs, events, state, _ = self.prebuild_with_fake_cargo(["one"], prepare=taken(folder))
-                self.assertFalse((state.parent / "github-output").exists(), "no signal: the upload step is skipped")
                 self.assertTrue(built)
                 self.assertEqual(runs, [["one"]])
                 printed = self.printed(events)
@@ -818,13 +812,11 @@ class ParityRunnerTests(unittest.TestCase):
     def test_the_timing_reports_are_held_to_their_cap_largest_first(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "STATE_DIR", Path(temp, "state")), \
                 mock.patch.object(parity, "PREBUILD_TIMINGS_CAP", 150), \
-                mock.patch.dict(os.environ, {"PARITY_RUN_ID": "7-1", "GITHUB_OUTPUT": str(Path(temp, "output"))}):
+                mock.patch.dict(os.environ, {"PARITY_RUN_ID": "7-1"}):
             timings = self.collection(temp, ["a" * 20], {"cargo-01.html": 40, "cargo-02.html": 60, "cargo-03.html": 20,
                                                          "cargo-04.html": 50})
             timings.finish()
             self.assertFalse(os.path.lexists(timings.folder))
-            self.assertEqual(Path(temp, "output").read_text(encoding="utf-8"),
-                             "prebuild_timings=ready\n")
             sizes = {path.name: path.stat().st_size for path in timings.published.iterdir()}
             calls = (timings.published / "prebuild-calls.txt").read_text(encoding="utf-8")
         self.assertEqual(calls, "a" * 20 + "\ntiming reports left out to stay under 0 MB: cargo 02, 04\n")
@@ -891,13 +883,12 @@ class ParityRunnerTests(unittest.TestCase):
         for case, (stray, failure) in failures.items():
             with self.subTest(case), tempfile.TemporaryDirectory() as temp, \
                     mock.patch.object(parity, "STATE_DIR", Path(temp, "state")), \
-                    mock.patch.dict(os.environ, {"PARITY_RUN_ID": "7-1", "GITHUB_OUTPUT": str(Path(temp, "output"))}), \
+                    mock.patch.dict(os.environ, {"PARITY_RUN_ID": "7-1"}), \
                     mock.patch("builtins.print") as printed:
                 timings = self.collection(temp, ["cargo 1/1: dev one"], {"cargo-01.html": 40, **stray})
                 with failure:
                     timings.finish()
                 self.assertEqual(list(Path(temp, "state").iterdir()), [], "nothing published, the working folder gone")
-                self.assertFalse(Path(temp, "output").exists(), "no signal: the upload step is skipped")
                 self.assertTrue(printed.call_args.args[0].startswith(
                     "  prebuild timings: could not finish, no timings published ("))
 
@@ -1294,7 +1285,7 @@ class ShimDecisionSummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "decisions.jsonl"
             path.write_text(text)
-            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}), mock.patch("builtins.print") as said:
+            with mock.patch("builtins.print") as said:
                 parity.report_decisions(path)
         return "\n".join(str(call.args[0]) if call.args else "" for call in said.call_args_list)
 
@@ -1773,7 +1764,8 @@ class OracleReuseTests(unittest.TestCase):
         self.assertEqual(self.oracle(HORIZON_PHASE="full", HORIZON_ORDER=str(order)), 1)
         # Variables that change between runs of the same call stay out of it.
         self.assertEqual(self.oracle(HORIZON_PHASE="full", HORIZON_ORDER=str(order), TERM="dumb", PARITY_RUN_ID="7",
-                                     GITHUB_RUN_ID="8", HORIZON_HOME="/elsewhere", BASE_SHA="c0ffee", GH_TOKEN="t",
+                                     CI_JOB_ID="8", HORIZON_HOME="/elsewhere", BASE_SHA="c0ffee", GH_TOKEN="t",
+                                     HORIZON_PIPELINE_NAME="main: a title", FF_SCRIPT_SECTIONS="true",
                                      XDG_SESSION_ID="3"), 1)
         self.assertEqual(self.reasons(), ["no-record", "hit"])
         # The same file name with other content: Horizon writes HORIZON_ORDER's file.
@@ -1783,20 +1775,6 @@ class OracleReuseTests(unittest.TestCase):
         self.assertEqual(self.oracle(HORIZON_PHASE="terrain", HORIZON_ORDER=str(order), SOMETHING_NEW="1"), 4)
         self.assertEqual(self.oracle(HORIZON_PHASE="terrain", HORIZON_ORDER=str(order), SOMETHING_NEW="1"), 4)
         self.assertEqual(self.reasons(), ["environment", "environment", "environment", "hit"])
-
-    def test_a_call_on_another_hosted_runner_replays(self):
-        # A Blacksmith runner sets these per VM (its name and id, its Turborepo cache's address and token, and two
-        # undocumented ones): two runners' calls that differ only in them are the same call.
-        first = dict(PETNAME="calm-otter", VM_ID="vm-1", TURBO_API="http://10.0.0.1:1", TURBO_TOKEN="a",
-                     GIT_MIRROR_PROXY_URL="http://10.0.0.1:3", METADATA_PORT="1")
-        second = dict(PETNAME="brisk-heron", VM_ID="vm-2", TURBO_API="http://10.0.0.2:2", TURBO_TOKEN="b",
-                      GIT_MIRROR_PROXY_URL="http://10.0.0.2:4", METADATA_PORT="2")
-        self.assertEqual(self.oracle(**first), 1)
-        self.assertEqual(self.oracle(**second), 1)
-        # Only those names: a variable that merely starts like one is still in the key.
-        self.assertEqual(self.oracle(**second, TURBO_TEAM="x"), 2)
-        self.assertEqual(self.last()["variables"], ["TURBO_TEAM"])
-        self.assertEqual(self.reasons(), ["no-record", "hit", "environment"])
 
     def test_a_record_cut_short_is_a_miss_and_not_a_failure(self):
         # As a cache entry restored in part leaves it: the call runs again, records anew, then replays.
@@ -2008,8 +1986,8 @@ class OracleReuseTests(unittest.TestCase):
     def test_an_environment_miss_names_every_variable_that_differs(self):
         # Against the last run of the same command line: one changed, one added, one gone, and an ignored one that
         # changed too, which is not named. Names only: no value reaches the line.
-        self.assertEqual(self.oracle(HORIZON_PHASE="full", HORIZON_A="1", HORIZON_GONE="x", VM_ID="vm-1"), 1)
-        self.assertEqual(self.oracle(HORIZON_PHASE="terrain", HORIZON_A="1", HORIZON_NEW="y", VM_ID="vm-2"), 2)
+        self.assertEqual(self.oracle(HORIZON_PHASE="full", HORIZON_A="1", HORIZON_GONE="x", CI_JOB_ID="1"), 1)
+        self.assertEqual(self.oracle(HORIZON_PHASE="terrain", HORIZON_A="1", HORIZON_NEW="y", CI_JOB_ID="2"), 2)
         line = self.last()
         self.assertEqual(line["reason"], "environment")
         self.assertEqual(line["variables"], ["HORIZON_GONE", "HORIZON_NEW", "HORIZON_PHASE"])
@@ -2457,14 +2435,11 @@ class KnownFlakyTests(unittest.TestCase):
                                               rounds={"dedicated_server": 2})
         self.assertEqual((results["dedicated_server"]["status"], len(started)), ("fail", 2))
 
-    def test_retries_reach_the_job_summary(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            summary = Path(tmp) / "summary.md"
-            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
-                    mock.patch("builtins.print"):
-                parity.report_retries({"dedicated_server": {"status": "pass", "retried": "known flaky"},
-                                       "food": {"status": "pass"}}, {"dedicated_server": "timer"})
-            text = summary.read_text()
+    def test_retries_reach_the_job_log(self):
+        with mock.patch("builtins.print") as said:
+            parity.report_retries({"dedicated_server": {"status": "pass", "retried": "known flaky"},
+                                   "food": {"status": "pass"}}, {"dedicated_server": "timer"})
+        text = "\n".join(str(call.args[0]) for call in said.call_args_list if call.args)
         self.assertIn("RETRIED dedicated_server: failed, then passed on its one retry (known flaky: timer", text)
         self.assertNotIn("food", text)
 

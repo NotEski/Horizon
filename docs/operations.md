@@ -9,85 +9,80 @@ How decisions are made is in [GOVERNANCE.md](../GOVERNANCE.md); how a change rea
 
 | Who | Can |
 | --- | --- |
-| **Horizon Team** (GitHub team `horizon-team`, write access) | Review, label and merge pull requests; approve a fork's workflow runs; re-run failed jobs; start workflows by hand (`gh workflow run`); add `release-blocker` to an issue; merge in horizon-mods (form pull requests too) and upload its `staging` files |
-| **Trusted reviewers** (`.github/trusted-reviewers.txt`) | `/nightly`, `/close`, `/reopen`, `/label`, `/unlabel`, `/unclaim` by comment ([release-flow.md](release-flow.md#trusted-reviewers)) |
-| **Merge reviewers** (`.github/merge-reviewers.txt`) | `/merge` by comment on someone else's pull request, inside the folders and until the day their line names ([release-flow.md](release-flow.md#merge-reviewers)) |
+| **Horizon Team** (GitLab group `horizon-rust/horizon-team`, Maintainer) | Review, label and merge merge requests; run a fork's merge request pipeline in the project; retry failed jobs; run pipelines by hand (`glab ci run`, Build → Pipelines → "Run pipeline"); add `release-blocker` to an issue; merge in horizon-mods (form merge requests too) and upload its `staging` files |
+| **Group leads** (Reporter) | Label, close and reopen issues, label merge requests, set assignees |
 | **Council** (🏛️ Council on Discord) | Decide by poll (`/vote`, `/poll start`); emergency actions (GOVERNANCE.md 4.6) |
-| **Organisation owners** (Ludovic and rdbtCVS since 2026-11-11, council poll P28) | Repository variables and secrets (`SELF_HOSTED_CI`, `RELEASES_PAUSED`), branch protection, adding people to GitHub teams, merging past a missing review, the security advisories |
-| **Code owners** (`.github/CODEOWNERS`: the team `horizon-rust/council`, P35) | Approve pull requests that touch `.github/`, `tools/ci/`, the release, signing and update code |
+| **Group owners** (Ludovic and rdbtCVS since 2026-11-11, council poll P28) | CI/CD variables and secrets (`RELEASES_PAUSED` and the protected ones: [ci-runners.md](ci-runners.md#environments-and-their-variables)), protected branches, runners, pipeline schedules, adding people to groups, the security advisories |
+| **Code owners** (`.gitlab/CODEOWNERS`: the group `horizon-rust/council`, P35) | Approve merge requests that touch `.gitlab/`, `.gitlab-ci.yml`, `tools/ci/`, the release, signing and update code |
 
-The organisation has two owners since the council's poll P28, so the last two rows no longer wait for one person.
+The group has two owners since the council's poll P28, so the last two rows no longer wait for one person.
 
-## Merging a pull request
+## Merging a merge request
 
 Nobody merges automatically. A Team member:
 
-1. Reads the whole diff. For a fork, do it before approving its workflow runs (they wait under **Actions**:
-   "Approve and run") and before adding `run-parity`.
-2. Waits for `verify`, the one required check. A pull request that changes no Rust finishes it in about a minute.
-3. Merges with a merge commit once `verify` passed, no change request is open and every comment has been read. A
-   "don't merge" from anyone holds it. Never merge your own pull request, never use `gh pr merge --auto`, never
-   force-push a contributor's branch (merge main into it instead).
+1. Reads the whole diff. For a fork, do it before running its pipeline in the project (the merge request's
+   Pipelines tab: "Run pipeline") and before adding `run-parity`.
+2. Waits for the pipeline, the one required check ("Pipelines must succeed"). A merge request that changes no Rust
+   finishes it in a few minutes.
+3. Merges (it joins the merge train) once the pipeline passed, no request for changes is open and every thread has
+   been read. A "don't merge" from anyone holds it. Never merge your own merge request, never "Set to auto-merge"
+   one you haven't read, never force-push a contributor's branch (merge main into it instead).
 
-Risky pull requests (saves, the network or server thread, world generation, the launcher's installs and updates,
+Risky merge requests (saves, the network or server thread, world generation, the launcher's installs and updates,
 the harnesses, anything over ~3000 lines of code) get `needs-proof` and wait until someone has played the change: both
 single-player paths, a LAN guest, a screenshot for anything visible. The list is in
 [release-flow.md](release-flow.md#merging).
 
-A pull request that touches a CODEOWNERS path needs a code owner's approving review: GitHub keeps its merge button
-locked until then. Leave it open and say in the thread that it waits for a code owner.
+A merge request that touches a CODEOWNERS path needs a code owner's approval: GitLab keeps its merge button locked
+until then. Leave it open and say in the thread that it waits for a code owner.
 
-Pull requests opened by the maintainer's agents (author `ludovic111`, body starting "Opened by Ludovic's AI agent"
-or ending with a "🤖 Agent:" line)
-are ordinary pull requests: review and merge them like any other, or close them if they went stale. Closing keeps
-the branch.
+Merge requests opened by the maintainer's agents (author `ludovic111`, or a description ending with a "🤖 Agent:"
+line) are ordinary merge requests: review and merge them like any other, or close them if they went stale. Closing
+keeps the branch.
 
 ## Releases
 
-Everything below runs by itself on GitHub; you only step in when something is wrong.
+Everything below runs on GitLab's pipelines (players still download from GitHub Releases); you only step in when something is wrong.
 
-- **The Nightly** is the only build players get. The train (`release.yml`, every 10 minutes) starts one after 5
-  player-facing merges, or when the oldest has waited 6 hours, or at once for a pull request labelled
-  `release-now`. Only a commit where both `checks` and `parity-main` passed ships. Its build also builds and
+- **The Nightly** is the only build players get. The train (`.gitlab/ci/release.yml`, run by hand since 2026-11-15:
+  `glab ci run -b main --variables-env HORIZON_PIPELINE:release,DRY_RUN:false`) starts one after 5 player-facing
+  merges, or when the oldest has waited 6 hours, or at once for a merge request labelled `release-now`. Only a commit where both `checks` and `parity-main` passed ships. Its build also builds and
   publishes the mod SDK of that commit ([release-flow](release-flow.md#mod-sdk)). Who may add `release-now` is the
   council's choice; until it decides, leave the label to the maintainer.
 - **Stopping Nightlies:** open an issue about the problem and label it `release-blocker`. Nothing is published
   while it is open, forced builds included. Close it when the fix is on main.
-- **Rolling back:** revert the pull request and merge the revert. Players can pick an earlier build on the
+- **Rolling back:** revert the merge request and merge the revert. Players can pick an earlier build on the
   launcher's Versions page meanwhile.
-- **The reviewers' picks:** `/nightly status` shows the set, `/nightly clear` builds main alone.
-- **Launcher releases** follow the same train (`launcher.yml`).
+- **Launcher releases** follow the same train (`.gitlab/ci/launcher.yml`, its schedule every 10 minutes).
 
 The Nightly's macOS builds, its smoke test and parity-main run on the maintainer's Mac mini. While it is off,
 **no Nightly and no launcher release can be published**: players keep the last ones, which keep working. See below.
 
-## Self-hosted runners are offline
+## Runners are offline
 
-Some jobs run only on the maintainer's machines, because they need his own copy of Minecraft or a Mac
-([ci-runners.md](ci-runners.md)). When those machines are off, those jobs wait up to a day and then fail. The
-**runner watch** opens one issue, "CI: self-hosted runners are not taking jobs", within about 2 hours, listing what
-is waiting, and closes it once the runners are back.
+Every job runs on our own machines ([ci-runners.md](ci-runners.md)); there is no hosted fallback. A job whose runner
+is offline waits in `pending` until it comes back. Settings → CI/CD → Runners shows which are online.
 
-| Runner label | What waits | What to do |
+| Runner tag | What waits | What to do |
 | --- | --- | --- |
-| `horizon-light` (bots) | Triage and claim commands, labels, overlap notes, the Mojang check | An organisation owner sets `SELF_HOSTED_CI` to `off` (Settings → Secrets and variables → Actions → Variables). Then everything runs on GitHub |
-| `horizon-checks` | `verify` of pull requests ending in 0, approved forks' included | Same switch (`off` or `light`), then re-run the waiting checks. Forks' pull requests see no repository variable, so they wait for these runners |
-| `horizon-game` | A pull request's own parity job | It isn't required: merge on `verify`, and label pull requests that touch gameplay `needs-proof` |
-| `horizon-parity-main` | parity-main on main | Nothing can be done on GitHub. Nightlies wait for the last commit it passed on |
-| `horizon-nightly`, `horizon-release` | The Nightly's and the launcher's macOS builds | Nothing can be done on GitHub. No Nightly or launcher release until the Mac is back |
+| `horizon-checks`, `horizon-light` (CI VPS) | Every merge request's pipeline | Nothing merges until the VPS is back: tell the group owners |
+| `horizon-game` (playhorizon) | A merge request's own parity job, try runs' JFR analysis | The parity job runs only for harness changes and labels: remove the label and merge on `verify`, and label merge requests that touch gameplay `needs-proof` |
+| `horizon-parity-main`, `horizon-nightly`, `horizon-release`, `horizon-macos` (Mac mini) | parity-main, the Nightly, launcher releases, macOS builds | No Nightly or launcher release until the Mac is back; Nightlies wait for the last commit parity-main passed on |
+| `horizon-windows`, `horizon-windows-release` (Windows box) | Native clippy and the wasm cache tests on Windows, the Windows release builds | Until the box exists these stay pending: see [ci-runners.md](ci-runners.md#when-a-runner-is-offline) |
 
-What keeps working without them: `verify` and merging, triage and labels (once `SELF_HOSTED_CI=off`), Kira, the
-website, the mods registry and its checks, the official server.
+What keeps working without them: merging (once the VPS is up), labels and assignees, Kira, the website, the mods
+registry and its checks, the official server.
 
-What the council decides about it (which pull requests may still merge without the vanilla harnesses, and who could
+What the council decides about it (which merge requests may still merge without the vanilla harnesses, and who could
 host a runner with their own Minecraft) is a poll, not a rule on this page.
 
 ## Mojang republished the version
 
-The hourly `mojang republish` workflow opens an issue "Mojang republished 26.3: <hash>" when Mojang changes the
-version file the game is pinned to. If its text says the jars are unchanged, a pull request that pastes the snippet
+The hourly `mojang-republish` pipeline schedule opens an issue "Mojang republished 26.3: <hash>" when Mojang changes the
+version file the game is pinned to. If its text says the jars are unchanged, a merge request that pastes the snippet
 from the issue into `research-lock.json` fixes it. New players can't prepare the game until a Nightly with that fix
-is out, so label that pull request `release-now` (or ask the council to) once it merged.
+is out, so label that merge request `release-now` (or ask the council to) once it merged.
 
 ## The mods registry (horizon-rust/horizon-mods)
 
@@ -121,9 +116,9 @@ council member tells the panel holders and the host.
 
 ## Security problems
 
-- **Reports** come through GitHub's private vulnerability reporting ([security.md](security.md#reporting-a-security-problem)).
-- **A leaked secret, a malicious pull request or mod, a hijacked account:** any two council members act at once
-  (GOVERNANCE.md 4.6): label an issue `release-blocker` to stop Nightlies, `/nightly clear` the picks, close the pull
+- **Reports** come through a confidential GitLab issue ([security.md](security.md#reporting-a-security-problem)).
+- **A leaked secret, a malicious merge request or mod, a hijacked account:** any two council members act at once
+  (GOVERNANCE.md 4.6): label an issue `release-blocker` to stop Nightlies, close the merge
   request, take the mod down, remove the account's roles, and ask the account holder to rotate the secret. Record it
   with `/emergency` in Kira once that command exists, else in #council.
 

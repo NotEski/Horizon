@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The self-check to run before asking for review: one command, one block to paste into the pull request.
+"""The self-check to run before asking for review: one command, one block to paste into the merge request.
 
     python3 tools/pr_ready.py                       # on this machine, against origin/main
     python3 tools/pr_ready.py --base upstream/main  # a fork: against the main repository's main
@@ -13,14 +13,14 @@ mods, plus the server build when horizon-client is affected); the tests of the t
 CI's workspace-wide run gives them; the launcher (its own workspace) the same way when CI's launcher job would run
 (tools/ci/rust_changes.py --launcher); crates/horizon-theme/tokens.css against horizon-theme; Cargo.lock changing
 only with a Cargo.toml; the Python tests (always, as in CI) and the public-tree check; and the vanilla harnesses the
-changes can affect, picked as CI's parity job picks them (tools/parity.py --changed). As in CI (parity-scope in
-.github/workflows/ci.yml), the harnesses run only when the branch changes a harness, an oracle, a probe or the
-runner; otherwise they are listed and left to parity-main, which runs them on main. --harnesses runs them anyway.
+changes can affect, picked as CI's parity job picks them (tools/parity.py --changed). As in CI (the parity job's
+`changes:` in .gitlab/ci/parity.yml), the harnesses run only when the branch changes a harness, an oracle, a probe or
+the runner; otherwise they are listed and left to parity-main, which runs them on main. --harnesses runs them anyway.
 Harnesses run where the vanilla data is (a prepared .local/ here, or the Mac mini); elsewhere they are listed for CI.
 Tests select library, binary and integration targets explicitly, followed by doc tests, so unrelated example
 executables are not built and linked again.
 
-It prints one Markdown block for the pull request's body (stdout) and exits non-zero when a check fails.
+It prints one Markdown block for the merge request's body (stdout) and exits non-zero when a check fails.
 Progress, and the end of a failed check's output, go to stderr (--verbose: all of it).
 """
 
@@ -66,10 +66,11 @@ HOST_SETUP = {
 # workspace (as its second runner does), so the vanilla data, preparations, recorded harness dependencies, passes and
 # machine slots are CI's; the parity state and probe builds stay per checkout.
 HARNESS_SETUP = {
-    "macmini": """export RUNNER_WORKSPACE="$HOME/.actions-runners/horizon/_work/horizon" RUNNER_TEMP="$(mktemp -d)"
-export GITHUB_PATH="$RUNNER_TEMP/path" GITHUB_ENV="$RUNNER_TEMP/env"
-bash tools/ci/runner-env.sh || exit 1
-while read -r entry; do PATH="$entry:$PATH"; done < "$GITHUB_PATH"; set -a; . "$GITHUB_ENV"; set +a
+    "macmini": """export RUNNER_WORKSPACE="$(ls -d "$HOME"/.horizon-ci/builds/*/*/horizon-rust 2>/dev/null | head -1)"
+[ -n "$RUNNER_WORKSPACE" ] || { echo "no GitLab runner workspace under ~/.horizon-ci/builds"; exit 1; }
+export RUNNER_TEMP="$(mktemp -d)"
+envs=$(bash tools/ci/runner-env.sh) || exit 1
+eval "$envs"
 bash tools/ci/vanilla-data.sh || exit 1
 state="$HOME/.cache/pr-ready/$(basename "$PWD")"
 mkdir -p "$state/parity-runner" "$state/parity-target"
@@ -159,7 +160,7 @@ def area(path):
         return None
     if path.startswith(("launcher/", "crates/horizon-prepare/")):
         return "launcher"
-    if path.startswith((".github/", "tools/ci/")):
+    if path.startswith((".gitlab/", "tools/ci/")) or path == ".gitlab-ci.yml":
         return "CI"
     if path.startswith("crates/horizon-theme/"):
         return None  # the design system feeds the game, the launcher and the website (its tokens.css) alike
@@ -167,7 +168,7 @@ def area(path):
 
 
 def reviewed(path):
-    """Whether a path's lines count towards a pull request's size: documentation and tests don't."""
+    """Whether a path's lines count towards a merge request's size: documentation and tests don't."""
     return not is_doc(path) and not path.startswith("tests/") and not re.search(r"(^|/)tests?/|/test_\w+\.py$", path)
 
 
@@ -195,16 +196,16 @@ def suggested_label(paths, exporter_paths=frozenset()):
     return "`skip-release`"
 
 
-# CI's parity-scope (.github/workflows/ci.yml): a pull request runs its harnesses itself only when it changes a
+# CI's parity job (`changes:` in .gitlab/ci/parity.yml): a merge request runs its harnesses itself only when it changes a
 # harness, an oracle, a probe or the runner. parity-main runs the others on main, a batch of merges at a time.
 PARITY_SCOPE = re.compile(
     r"^(tools/test_[a-z0-9_]+_parity\.py|tools/(parity[a-z_]*|lab)\.py|tools/parity_hosts\.json|mods/horizon/src/test/"
     r"|crates/[^/]+/examples/|crates/horizon-client/src/game/[a-z_]*(fixture|harness)\.rs"
-    r"|\.github/workflows/parity[a-z-]*\.yml)")
+    r"|\.gitlab/ci/parity\.yml|tools/ci/gitlab/parity\.sh)")
 
 
 def runs_parity(changed):
-    """Whether CI's parity job would run for a pull request that changes these files."""
+    """Whether CI's parity job would run for a merge request that changes these files."""
     return any(PARITY_SCOPE.match(path) for path in changed)
 
 
@@ -521,7 +522,7 @@ def parity_summary(output):
     return text
 
 
-# CI's lint (.github/workflows/ci.yml verify): collect warnings across the whole graph before rejecting them.
+# CI's lint (.gitlab/ci/checks.yml, verify-lint): collect warnings across the whole graph before rejecting them.
 CI_CLIPPY = "python3 tools/ci/check_warnings.py cargo clippy --keep-going --workspace --all-targets --locked"
 CI_CLIPPY_SERVER = "python3 tools/ci/check_warnings.py cargo clippy --keep-going -p horizon-client -p horizon-game -p horizon-mod-host --all-targets --locked --no-default-features"
 
@@ -663,7 +664,7 @@ def plan(args, base, changed, crates_of, libraries, dependencies):
     local_data = (ROOT / ".local" / "minecraft").exists() and (ROOT / ".local" / "horizon-client").exists()
     in_scope = args.harnesses or runs_parity(changed)
     if not args.quick and not in_scope:
-        # What CI does with this pull request: nothing here, parity-main on main.
+        # What CI does with this merge request: nothing here, parity-main on main.
         harness.status = "list"
         why = "no harness, oracle, probe or runner change; --harnesses runs them here"
         if affected is None:
@@ -961,7 +962,7 @@ def block(args, base, merge_base, changed, counts, steps, label, elapsed, revisi
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default="origin/main", help="what the pull request merges into (default origin/main)")
+    parser.add_argument("--base", default="origin/main", help="what the merge request merges into (default origin/main)")
     parser.add_argument("--host", default="local", choices=sorted(HOST_SETUP),
                         help="where builds, tests and harnesses run: local, or a fleet machine through ~/fleet/rbuild")
     parser.add_argument("--quick", action="store_true", help="list the affected harnesses instead of running them")

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.ci import merge_command as mc
-from tools.ci import nightly_set as ns
+from tools.ci import github_accounts as ns
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
@@ -573,7 +573,7 @@ class AnswerTests(unittest.TestCase):
         lines = "\n".join(['{"body":"%s","created_at":"2026-11-23T09:00:00Z"}' % done.replace('"', '\\"'),
                            '{"body":"🤖 Merge: refused, x (asked by @duzzl)","created_at":"2026-11-23T10:00:00Z"}',
                            '{"body":"%s","created_at":"2026-11-20T09:00:00Z"}' % done.replace('"', '\\"')])
-        with mock.patch.object(mc.ns, "gh", return_value=lines):  # the script's own import of nightly_set
+        with mock.patch.object(mc.ns, "gh", return_value=lines):  # the script's own import of github_accounts
             self.assertEqual(mc.merges_by(mc.Api("horizon-rust/horizon"), REVIEWER, NOW), 1)
 
     def test_a_ready_pull_request_reads_as_one(self):
@@ -702,7 +702,7 @@ class WorkflowTests(unittest.TestCase):
     def test_it_fetches_every_file_the_script_reads(self):
         # It checks out main sparsely: a file left out reads as missing and every `/merge` fails.
         checkout = self.TEXT[self.TEXT.index("sparse-checkout: |"):self.TEXT.index("sparse-checkout-cone-mode")]
-        for path in (mc.GRANTS, ns.CODEOWNERS, "tools/ci/nightly_set.py", "tools/ci/merge_command.py"):
+        for path in (mc.GRANTS, ns.CODEOWNERS, "tools/ci/github_accounts.py", "tools/ci/merge_command.py"):
             self.assertIn(path, checkout)
 
     def test_it_passes_both_tokens(self):

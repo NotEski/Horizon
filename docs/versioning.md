@@ -21,7 +21,7 @@ the release line. What follows describes the `vX.Y.Z` game tags as they were.
 | Release title | `Horizon 0.2.3: <what changed>` | `Horizon launcher 0.2.1` |
 | The program says | `horizon-server 0.2.3`, `v0.2.3` in crash reports | `horizon-launcher 0.2.1` |
 
-- **The line** (`MAJOR.MINOR`) is in `.github/release-line.txt`, one line such as `0.2`. Ludovic decides when it
+- **The line** (`MAJOR.MINOR`) is in `.gitlab/release-line.txt`, one line such as `0.2`. Ludovic decides when it
   moves; moving it is a one-line pull request (`0.3`), and the new line's first releases (`v0.3.0`,
   `launcher@0.3.0`) go out as soon as it merges. Without the file, the release train keeps the tags from before
   0.2. A `feature` label no longer bumps anything: it only lists the change under **New**.
@@ -96,5 +96,5 @@ the fleet's `release-kick` and the orchestrator's heartbeat prompts.
 
 - Once 0.2 is published, dated tags can never be used again: every reader ranks them below `v0.2.0`.
 - After `launcher-v0.17.0`, no other `launcher-v` release may ever go out: old launchers would take it.
-- `.github/release-line.txt` must never be removed.
+- `.gitlab/release-line.txt` must never be removed.
 - The bridges (`launcher-v0.17.0` and the last dated game release) must never be withdrawn or deleted.

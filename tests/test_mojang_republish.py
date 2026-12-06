@@ -67,8 +67,8 @@ class Plan(unittest.TestCase):
             self.assertEqual(mr.accepted(LOCK["minecraft"], sha1), lab.manifest_accepted(LOCK, sha1))
 
     def test_open_issues_filters_by_title_prefix(self):
-        listed = '[{"number":1,"title":"Mojang republished 26.3: cccc3333"},{"number":2,"title":"Other"}]'
-        self.assertEqual(mr.open_issues_titled("26.3", runner=lambda *a, **k: listed),
+        listed = [{"iid": 1, "title": "Mojang republished 26.3: cccc3333"}, {"iid": 2, "title": "Other"}]
+        self.assertEqual(mr.open_issues_titled("26.3", search=lambda prefix: listed),
                          {"Mojang republished 26.3: cccc3333": 1})
 
 

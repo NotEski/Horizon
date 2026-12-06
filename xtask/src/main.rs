@@ -4,7 +4,7 @@
 //! horizon-prepare and horizon-server (built beside it: cargo build --release -p horizon-game -p horizon-client-lib
 //! --bins -p horizon-prepare -p horizon-server), the exporters horizon-prepare compiles, its sources (the launcher compares
 //! them to its own), and PLAY.txt. It holds none of Minecraft's files: players prepare those
-//! from their own copy. .github/workflows/release.yml makes the release folders with it.
+//! from their own copy. The release pipelines (tools/ci/gitlab/game-build.sh) make the release folders with it.
 //! First build the shared wasm standard library beside the programs with
 //! `cargo run --locked -p cargo-horizon-mod -- wasm-std PROGRAM_FOLDER/horizon-wasm-std.wasm`.
 //! Both package routes require and copy it; preflight never silently omits it.

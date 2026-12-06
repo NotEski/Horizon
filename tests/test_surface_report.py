@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-import urllib.error
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,29 +27,18 @@ SINGLE = "tree t\nparent aaaa\nauthor x\n\nA commit\n"
 
 
 class BaseCommitTests(unittest.TestCase):
-    def test_a_pull_request_compares_against_its_merge_commits_first_parent(self):
-        sha, _ = surface_report.base_commit("pull_request", "", lambda *a: MERGE, None)
+    def test_the_named_base_wins(self):
+        self.assertEqual(surface_report.base_commit("merge_request_event", "dddd", None), ("dddd", ""))
+
+    def test_a_merge_request_compares_against_its_merged_results_first_parent(self):
+        sha, _ = surface_report.base_commit("merge_request_event", "", lambda *a: MERGE)
         self.assertEqual(sha, "aaaa")
-        sha, why = surface_report.base_commit("pull_request", "", lambda *a: SINGLE, None)
+        sha, why = surface_report.base_commit("merge_request_event", "", lambda *a: SINGLE)
         self.assertIsNone(sha)
-        self.assertIn("not a pull request's merge commit", why)
-
-    def test_a_dispatch_asks_for_the_merge_base_of_the_checked_out_revision(self):
-        asked = []
-
-        def api(path):
-            asked.append(path)
-            if path == "pulls/12":
-                # The pull request has moved on since the run picked its revision.
-                return {"base": {"ref": "main"}, "head": {"sha": "eeee"}}
-            return {"merge_base_commit": {"sha": "dddd"}}
-
-        git = lambda *a: "cccc\n" if a == ("rev-parse", "HEAD") else ""
-        sha, _ = surface_report.base_commit("workflow_dispatch", "12", git, api)
-        self.assertEqual((sha, asked), ("dddd", ["pulls/12", "compare/main...cccc"]))
+        self.assertIn("not a merge request's merged result", why)
 
     def test_a_push_has_no_base(self):
-        sha, why = surface_report.base_commit("push", "", None, None)
+        sha, why = surface_report.base_commit("push", "", None)
         self.assertIsNone(sha)
         self.assertEqual(why, "no base for a push run")
 
@@ -296,12 +284,12 @@ class LayoutsTests(unittest.TestCase):
 
     def test_only_a_push_to_main_stores_and_the_newest_are_kept(self):
         store = self.dir / "kept"
-        for event in ({}, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"},
-                      {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/feature"}):
+        for event in ({}, {"CI_PIPELINE_SOURCE": "merge_request_event"},
+                      {"CI_PIPELINE_SOURCE": "push", "CI_COMMIT_BRANCH": "feature"}):
             with mock.patch.dict(os.environ, event, clear=True), self.assertRaises(SystemExit):
                 surface_report.store_layouts(store, build=lambda: LAYOUTS, run_git=lambda *args: "a\n")
         self.assertFalse(store.exists())
-        main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        main = {"CI_PIPELINE_SOURCE": "push", "CI_COMMIT_BRANCH": "main"}
         with mock.patch.dict(os.environ, main), mock.patch.object(surface_report, "LAYOUTS_KEPT", 2):
             for sha in ("a", "b", "c"):
                 surface_report.store_layouts(store, build=lambda: LAYOUTS, run_git=lambda *args: f"{sha}\n")
@@ -310,10 +298,7 @@ class LayoutsTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in store.iterdir()), ["c.json", "d.json"])
 
 
-STEP = '''      - name: The mod API keeps what mods built before it use
-        run: python3 tools/ci/surface_report.py
-'''
-WORKFLOW_TEXT = "jobs:\n  verify:\n    steps:\n      - name: Other\n        run: true\n" + STEP
+WORKFLOW_TEXT = "#!/usr/bin/env bash\ntrue\npython3 tools/ci/surface_report.py\n"
 
 
 class GateChangedTests(unittest.TestCase):
@@ -325,95 +310,56 @@ class GateChangedTests(unittest.TestCase):
         return surface_report.gate_changed("base", run_git=git)
 
     def test_a_change_to_the_gates_code_is_flagged(self):
-        self.assertEqual(self.changed(["crates/horizon-world/src/a.rs", ".github/workflows/ci.yml"]), "")
+        self.assertEqual(self.changed(["crates/horizon-world/src/a.rs", "tools/ci/gitlab/verify-mod-api.sh"]), "")
         for path in ["tools/ci/surface_report.py", "crates/horizon-mod-surface/src/boundary.rs",
                      "crates/horizon-mod-api/examples/wire_layouts.rs", "tools/ci/surface.toml"]:
             with self.subTest(path=path):
                 line = self.changed(["README.md", path])
-                self.assertTrue(line.startswith(f"Warning: this pull request changes the gate's own code ({path}), "),
+                self.assertTrue(line.startswith(f"Warning: this merge request changes the gate's own code ({path}), "),
                                 line)
 
     def test_a_change_to_the_gates_step_is_flagged_and_another_steps_is_not(self):
-        other = WORKFLOW_TEXT.replace("run: true", "run: false")
-        self.assertEqual(self.changed([".github/workflows/ci.yml"], other), "")
+        other = WORKFLOW_TEXT.replace("true", "false")
+        self.assertEqual(self.changed(["tools/ci/gitlab/verify-mod-api.sh"], other), "")
         step = WORKFLOW_TEXT.replace("surface_report.py\n", "surface_report.py || true\n")
-        self.assertIn(".github/workflows/ci.yml (the surface report's steps)",
-                      self.changed([".github/workflows/ci.yml"], step))
-
-
-class SummaryTests(unittest.TestCase):
-    def size(self, out: str) -> int:
-        return len(out.encode())
-
-    def test_a_long_report_is_cut_at_a_line_end(self):
-        text = "".join(f"- fn:item{i} (added)\n" for i in range(20_000))
-        out = surface_report.summary(text)
-        self.assertLessEqual(self.size(out), surface_report.SUMMARY_LIMIT)
-        self.assertRegex(out, r"\(added\)\n… cut here; \d+ more lines in the step log\n```\n$")
-        self.assertEqual(surface_report.summary("short\n"), "### Mod API surface\n\n```text\nshort\n```\n")
-
-    def test_a_cut_inside_a_multi_byte_character_keeps_whole_characters(self):
-        # "é" is two bytes, so the byte budget is half the characters and lands inside one.
-        for pad in ("", "x"):
-            out = surface_report.summary(pad + "é" * 200_000 + "\nnext\n")
-            self.assertLessEqual(self.size(out), surface_report.SUMMARY_LIMIT)
-            self.assertGreater(self.size(out), surface_report.SUMMARY_LIMIT - 200)
-            self.assertNotIn("\ufffd", out)
-            self.assertIn("é\n… cut here; 2 more lines in the step log\n", out)
-
-    def test_one_line_longer_than_the_cap_is_cut(self):
-        out = surface_report.summary("a" * 300_000 + "\n")
-        self.assertLessEqual(self.size(out), surface_report.SUMMARY_LIMIT)
-        self.assertGreater(out.count("a"), 199_000)
-        self.assertTrue(out.endswith("a\n… cut here; 1 more line in the step log\n```\n"))
+        self.assertIn("tools/ci/gitlab/verify-mod-api.sh (the surface report's steps)",
+                      self.changed(["tools/ci/gitlab/verify-mod-api.sh"], step))
 
 
 class MainTests(unittest.TestCase):
-    """main(): the base it fetches, what it prints, what it writes to the job summary."""
+    """main(): the base it fetches and what it prints."""
 
-    def run_main(self, event="pull_request", pr="", **patches):
+    def run_main(self, event="merge_request_event", **patches):
         with tempfile.TemporaryDirectory() as directory:
-            summary_file = Path(directory) / "summary.md"
-            env = {"HORIZON_STAGE_TOOL": "/no/tool", "EVENT": event, "PR": pr,
-                   "GITHUB_STEP_SUMMARY": str(summary_file), "RUNNER_TEMP": directory}
+            env = {"HORIZON_STAGE_TOOL": "/no/tool", "CI_PIPELINE_SOURCE": event, "SURFACE_BASE": "",
+                   "RUNNER_TEMP": directory}
             with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as out, \
                     contextlib.ExitStack() as stack:
                 for name, value in patches.items():
                     stack.enter_context(mock.patch.object(surface_report, name, value))
                 code = surface_report.main()
-            return code, out.getvalue(), summary_file.read_text()
+            return code, out.getvalue()
 
     def test_an_unfetchable_base_fails_the_gate_and_passes_without_it(self):
         def git(*args):
             raise subprocess.CalledProcessError(128, ["git", *args])
 
-        code, out, summary = self.run_main(git=git, gate=lambda _: False)
+        code, out = self.run_main(git=git, gate=lambda _: False)
         self.assertEqual(code, 0)
         self.assertTrue(out.startswith("No surface report: the base could not be fetched: "), out)
-        self.assertIn("No surface report", summary)
-        code, out, summary = self.run_main(git=git, gate=lambda _: True)
+        code, out = self.run_main(git=git, gate=lambda _: True)
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith("No surface comparison: the base could not be fetched: "), out)
         self.assertIn(". The gate fails without one.\n", out)
-        self.assertIn("No surface comparison", summary)
 
     def test_no_base_commit_fails_the_gate(self):
-        code, out, _ = self.run_main(base_commit=lambda *a: (None, "the checkout is not a merge commit"),
-                                     gate=lambda _: True)
+        code, out = self.run_main(base_commit=lambda *a: (None, "the checkout is not a merge commit"),
+                                  gate=lambda _: True)
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith("No surface comparison: the checkout is not a merge commit. "
                                        "The gate fails without one.\n"), out)
 
-    def test_a_dispatch_whose_api_call_fails_reports_and_passes(self):
-        def api(path):
-            raise urllib.error.URLError("no route")
-
-        code, out, _ = self.run_main("workflow_dispatch", "7", github_api=api, git=lambda *a: "cccc\n",
-                                     gate=lambda _: False)
-        self.assertEqual(code, 0)
-        self.assertIn("the base could not be fetched", out)
-
-    def test_a_report_is_printed_written_and_its_code_returned(self):
+    def test_a_report_is_printed_and_its_code_returned(self):
         fetched, asked = [], []
 
         def report(tool, base, head, work, gate_on, layouts):
@@ -422,7 +368,7 @@ class MainTests(unittest.TestCase):
 
         def compiled(sha, work, store):
             return True, f"The base's compiled layouts: stored ({sha}).\n"
-        code, out, summary = self.run_main(
+        code, out = self.run_main(
             base_commit=lambda *a: ("abcd", ""),
             unpack=lambda sha, into: fetched.append(sha),
             compiled_layouts=compiled,
@@ -432,19 +378,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(asked, [(True, "The base's compiled layouts: stored (abcd).\n")])
         self.assertRegex(out, r"^Surface: breaking\nBase abcd; fetch \d+\.\ds, compiled layouts \d+\.\ds, "
                               r"total \d+\.\ds\n$")
-        self.assertTrue(summary.startswith("### Mod API surface\n\n```text\nSurface: breaking\nBase abcd"))
 
-    def test_a_warning_leads_the_report_and_is_annotated(self):
-        code, out, summary = self.run_main(
+    def test_a_warning_leads_the_report(self):
+        code, out = self.run_main(
             base_commit=lambda *a: ("abcd", ""),
             unpack=lambda sha, into: None,
-            gate_changed=lambda sha: "Warning: this pull request changes the gate's own code (x).\n",
+            gate_changed=lambda sha: "Warning: this merge request changes the gate's own code (x).\n",
             report=lambda *a: (0, "Surface: identical\n"))
         self.assertEqual(code, 0)
-        self.assertTrue(out.startswith("Warning: this pull request changes the gate's own code (x).\n"
+        self.assertTrue(out.startswith("Warning: this merge request changes the gate's own code (x).\n"
                                        "Surface: identical\n"), out)
-        self.assertTrue(out.endswith("::warning::this pull request changes the gate's own code (x).\n"), out)
-        self.assertIn("```text\nWarning: this pull request changes the gate's own code (x).\n", summary)
 
 if __name__ == "__main__":
     unittest.main()

@@ -620,7 +620,7 @@ class PrReadyTests(unittest.TestCase):
                                                   "docs/native-client.md"}, 120), [])
         self.assertEqual(pr_ready.scope_warnings({"crates/horizon-theme/src/lib.rs", "launcher/src/theme.rs"}, 10), [])
         warnings = pr_ready.scope_warnings({"crates/horizon-client/src/game.rs", "launcher/src/main.rs",
-                                            ".github/workflows/ci.yml"}, 3200)
+                                            ".gitlab/ci/checks.yml"}, 3200)
         self.assertEqual(len(warnings), 2)
         self.assertIn("3200 lines of code: over 3000", warnings[0])
         self.assertEqual(warnings[1], "mixes CI, game, launcher")
@@ -772,7 +772,7 @@ class PrReadyTests(unittest.TestCase):
         for path in ("tools/test_food_parity.py", "tools/parity.py", "tools/lab.py", "tools/parity_hosts.json",
                      "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaFoodOracle.java",
                      "crates/horizon-world/examples/food_probe.rs", "crates/horizon-client/src/game/sculk_fixture.rs",
-                     ".github/workflows/parity-main.yml"):
+                     ".gitlab/ci/parity.yml", "tools/ci/gitlab/parity.sh"):
             with self.subTest(path=path):
                 self.assertTrue(pr_ready.runs_parity(code | {path}))
         with mock.patch.object(pr_ready, "affected_here", return_value=["food", "light"]):

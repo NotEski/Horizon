@@ -1,3 +1,5 @@
+# DORMANT: GitHub CI is not active and this file does nothing. GitLab CI runs Horizon (.gitlab-ci.yml, .gitlab/ci/);
+# change that, not this. Kept to turn GitHub back on: docs/ci-runners.md "The GitHub CI (dormant)".
 # Maintainer-dispatched Blacksmith Testbox for running fast Rust builds, clippy, and tests
 # against local changes before pushing (docs/ci-runners.md#testbox):
 #   blacksmith testbox warmup testbox.yml --ref testbox/<name> --idle-timeout 5

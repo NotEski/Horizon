@@ -11,10 +11,10 @@ else (videos, Discord and other community material) lives elsewhere.
 
 **Where to start: [playhorizon.dev/hub](https://playhorizon.dev/hub).** It shows what is being done now and next
 ([ROADMAP.md](ROADMAP.md) in the repository), the work board, good first tasks, and the forms to report a bug or
-suggest something. A pull request for a roadmap item carries its `roadmap:<id>` label; ideas go to the suggestion
+suggest something. A merge request for a roadmap item carries its `roadmap:<id>` label; ideas go to the suggestion
 queue (the hub, or `/suggest` on Discord) rather than to issues, which are for bugs.
 
-**Mod-related pull requests are opened here, like every other.** That covers the mod API, native hooks and events
+**Mod-related merge requests are opened here, like every other.** That covers the mod API, native hooks and events
 for mods, native mods, content mods (`.hmod`), mixins, wasm mods, `cargo horizon-mod`, `horizon-mods`, mod builds and
 the registry, and their docs ([mods](docs/mods.md), [native mods](docs/native-mods.md)).
 
@@ -45,8 +45,8 @@ and compares their outputs.
 
 - **Read the vanilla code before writing Horizon's.** `tools/rea_vanilla.py` queries the pinned game bytecode:
   `python3 tools/rea_vanilla.py method net.minecraft.world.level.block.DispenserBlock dispenseFrom`.
-  Say in your pull request which vanilla classes and methods you followed.
-- **One version: 26.3.** Parity work targets 26.3 until its parity is good, redstone first. Don't open pull requests
+  Say in your merge request which vanilla classes and methods you followed.
+- **One version: 26.3.** Parity work targets 26.3 until its parity is good, redstone first. Don't open merge requests
   that move Horizon to a newer Minecraft version for now; to join servers on a newer version, put a Via proxy
   (ViaVersion, ViaProxy) in front of them.
 - **Ports of vanilla behaviour come with a harness**, new or extended, so the next change can't silently break
@@ -82,7 +82,7 @@ exact random calls. It has to work together with normal Minecraft:
   random number a mob gets.
 - **Vanilla's slow paths aren't copied.** When vanilla spends a lot of FPS or TPS on something that can reach the
   same result faster, Horizon does it faster. Copying a performance problem isn't parity.
-- **Say what changes.** The pull request names the vanilla behaviour it no longer reproduces exactly, why players
+- **Say what changes.** The merge request names the vanilla behaviour it no longer reproduces exactly, why players
   won't notice it or why it's worth it, and how it was checked: numbers before and after, and the harnesses that
   still pass. A change players could notice, such as a different tick order on a busy server, goes behind a setting.
 
@@ -110,7 +110,7 @@ Horizon under that licence. If you aren't sure, ask on Discord first.
 
 ## Before asking for review
 
-Run the self-check and paste the block it prints into your pull request:
+Run the self-check and paste the block it prints into your merge request:
 
 ```sh
 python3 tools/pr_ready.py --base upstream/main   # or origin/main if you work on the main repository
@@ -135,102 +135,97 @@ Most of Horizon's translations were written by machine and stay marked unreviewe
 language checks them. To report a wrong string or review your language, see [docs/translations.md](docs/translations.md)
 and #translations on Horizon's Discord. Never mark machine-written text as reviewed.
 
-## Claim before you start
+## Take an issue before you start
 
-Work is tracked in GitHub issues, and an issue that is assigned is taken (so is one with the `in progress` label:
-claimed on Discord with Kira's `/claim`): pick another, or ask its holder in the thread. Before you start, comment
-**`/claim`** on the issue; you are assigned at once, no role needed. No issue for your work yet? Open one (a line is
-enough), then claim it. `/unclaim` gives it back. Issues labelled `tracker`, `proposal` or `not claimable` aren't
-claimed whole: claim one of the issues a tracker lists, or open one for the part you take. For the first hour after
-an issue is filed only its author can claim it, so whoever found a problem gets to fix it (issues filed by bots have no such hour).
+Work is tracked in GitLab issues, and an issue that has an assignee is taken (so is one with the `in progress` label:
+taken on Discord): pick another, or ask its holder in the thread. Before you start, assign yourself (`/assign me` in
+a comment, or ask in the thread if you can't). No issue for your work yet? Open one (a line is enough), then take it.
+Unassign yourself when you stop. Issues labelled `tracker`, `proposal` or `not claimable` aren't taken whole: take
+one of the issues a tracker lists, or open one for the part you take. Open a draft merge request early, and look at
+the open ones (`glab mr list --search "<issue number, function or file name>"`) before you write the same work twice.
+Agents take issues the same way.
 
-A claim with no open pull request linking the issue (`Fixes #123` in the description, or a draft) is released after
-5 days, with a comment: open a draft early. You can hold 8 open issues at a time, not counting the ones your
-pull requests already fix. Agents claim the same way.
+## Merge requests
 
-When your pull request changes the same functions as another open one, or closes the same issue, a bot comment names
-it (edited on every push, never repeated): talk to its author in the thread before you both finish the same work.
-
-## Pull requests
-
-- **One change per pull request**, under about 3000 lines of code; split bigger work into pieces that each make
-  sense alone. Smaller pull requests get reviewed and merged faster. Bigger than that:
-  [large pull requests](#large-pull-requests). What counts: lines added plus lines removed, outside Markdown (`.md`)
+- **One change per merge request**, under about 3000 lines of code; split bigger work into pieces that each make
+  sense alone. Smaller merge requests get reviewed and merged faster. Bigger than that:
+  [large merge requests](#large-merge-requests). What counts: lines added plus lines removed, outside Markdown (`.md`)
   files and test files (any `tests/` or `test/` folder, and `test_*.py`). Tests inside a source file
   (`#[cfg(test)]` modules) don't count, and neither do lines moved unchanged (same text, whitespace ignored, runs of
   3 or more lines), so a refactor that moves code can be far bigger than 3000 lines.
-  pr_ready counts it the same way and warns when a pull request is over.
+  pr_ready counts it the same way and warns when a merge request is over.
 - **Small fixes of one kind are one change.** The same defect in several tools, or several small fixes to one tool
-  or harness, go in one pull request that lists each issue it fixes (`Fixes #1, Fixes #2`).
+  or harness, go in one merge request that lists each issue it fixes (`Fixes #1, Fixes #2`).
 - **Fill in the template**: what and why, the vanilla reference, the pr_ready block, screenshots for anything you
   can see.
-- **Prove an in-game change before you open the pull request.** If players would see or feel the change in the
+- **Prove an in-game change before you open the merge request.** If players would see or feel the change in the
   game (gameplay, mobs, blocks, items, rendering, UI, multiplayer, saves), the description shows it working on the
-  pull request's own head commit: what was wrong, what you did in the game to check it, and what happened. Attach
+  merge request's own head commit: what was wrong, what you did in the game to check it, and what happened. Attach
   before and after screenshots or a short video, or the `lan_e2e`, harness or `horizon-ctl` commands you ran with
   their output. A unit test alone doesn't count, and neither does a proof from an older commit. Without it the pull
   request gets `needs-proof` and waits for review until the proof is there. Tooling, docs, tests and refactors that
   change nothing in the game don't need it.
-- **Tick "Allow edits by maintainers".** When something small is left (a lint, a rebase, a nit) we push the fixup
+- **Tick "Allow commits from members who can merge to the target branch".** When something small is left (a lint, a rebase, a nit) we push the fixup
   ourselves instead of sending it back to you; only design questions come back.
 - **Once we've pushed to your branch, merge main into it; don't rebase or force-push.** A rebase or force-push
   replaces our commits with yours and erases the fixes we added (it happened on #5188 and #5203). Tell your agent
   too: `git merge origin/main`, never `git rebase` or `git push --force` on a branch a maintainer has touched. If
-  our fixes get erased anyway, we finish the work in our own pull request that keeps your commits and credits you.
+  our fixes get erased anyway, we finish the work in our own merge request that keeps your commits and credits you.
 - **Title: `kind(area): what changes`**, so the queue reads at a glance: `parity(mobs): a ghast's fireball uses its
   ExplosionPower`, `perf(launcher): download the game's files in parallel`, `bug(saves): keep /attribute modifiers
   through a save`. The kind is one of the words below; the area is an area label, several with commas
   (`perf(chunks,rendering): ...`), or leave it out (`docs: ...`). Release notes drop the prefix.
-- **Tick its kind** in the template: `parity` (Horizon now does what vanilla does), `bug` (a crash or breakage),
-  `perf`, `feature` (new for players), `extra` (Horizon-only, off by default), `tooling` or `docs`. A workflow sets
-  that label from the box, else from the title, and area labels (`launcher`, `mobs`, `worldgen`, `rendering`, `translations`...)
-  from the title and the paths you change. A size label (`size: XS` up to 50 lines, `S` 150, `M` 500, `L` 3000,
-  `XL` over) counts the lines GitHub shows as added and removed outside Markdown and test files: what counts above,
-  but with moved lines and inline tests, which the label can't tell apart.
+- **Label its kind**: `parity` (Horizon now does what vanilla does), `bug` (a crash or breakage), `perf`, `feature`
+  (new for players), `extra` (Horizon-only, off by default), `tooling` or `docs`, and its area labels (`launcher`,
+  `mobs`, `worldgen`, `rendering`, `translations`...). Set them when you open it (`/label ~parity` in a comment works too); we fix them in review.
   `label:parity` is the list of real progress toward vanilla.
 - **Release labels** (we set them if you can't): `feature` also puts it under "New" in the release notes,
   `skip-release` when players see no change (tooling, docs, tests), nothing for a fix. `release-now` is for crash
   fixes that shouldn't wait. pr_ready suggests one.
 
-Who reviews and merges: the Horizon Team, on CI for ordinary pull requests; an in-game change waits for the proof
+Who reviews and merges: the Horizon Team, on CI for ordinary merge requests; an in-game change waits for the proof
 above, and risky ones (saves, network, world generation, the launcher's updates) also for a local proof from us
 ([merging](docs/release-flow.md#merging)).
-Prefer `COMMENT` reviews for routine suggestions so fixed PRs are not stuck waiting on one person; reserve
-`REQUEST_CHANGES` for hard blockers. If a `CHANGES_REQUESTED` review predates the fixing commits and every point
-is verified fixed on the current head, another `@horizon-rust/horizon-team` reviewer may dismiss that stale review
-(citing the fixing commit SHA) after approving. When registering new `#[ignore = "daily"]` tests, prefer a focused
+Prefer plain comments for routine suggestions so fixed merge requests are not stuck waiting on one person; reserve
+"Request changes" for hard blockers. If a request for changes predates the fixing commits and every point is
+verified fixed on the current head, another `@horizon-rust/horizon-team` reviewer may approve over it (citing the
+fixing commit SHA). When registering new `#[ignore = "daily"]` tests, prefer a focused
 `tools/ci/ignored-tests/<area>.txt` file over appending to a shared `daily-horizon-client*.txt` list so concurrent
-PRs do not collide.
-A bot, CodeRabbit, also comments when a pull request opens. Treat it like any reviewer: fix what's right, say why
-when it isn't, and resolve the thread. It can't block a merge; `@coderabbitai review` asks it to look again.
+merge requests do not collide.
+A review bot may also comment. Treat it like any reviewer: fix what's right, say why when it isn't, and resolve
+the thread. It can't block a merge.
 
 Every merge to main is released automatically ([release flow](docs/release-flow.md)), so main always stays playable.
 How agents, checks, releases and signed updates keep this safe: [security](docs/security.md).
 
-### Large pull requests
+### Large merge requests
 
-3000 lines of code ([what counts](#pull-requests)) stays the default. A pull request that can't be split below it
+3000 lines of code ([what counts](#merge-requests)) stays the default. A merge request that can't be split below it
 starts from a spec:
 
 1. **Open an issue with the spec** before the code: what changes, the files it touches, the behaviour players and
    other code will see, and the tests or harnesses that prove it.
 2. **A maintainer approves the spec** in the issue. Code written before that may have to change or wait.
-3. **The pull request links the approved issue** (`Spec: #123` in the description) and stays within it; a change of
+3. **The merge request links the approved issue** (`Spec: #123` in the description) and stays within it; a change of
    plan goes back to the issue first.
 4. **An agent check compares the code with the spec**, run by the maintainers' agents: anything the spec doesn't
    cover, or that it promises and the code doesn't do, comes back to you.
-5. **Then the normal review**, as for any pull request.
+5. **Then the normal review**, as for any merge request.
 
-## Parity checks on forks
+## Checks on forks
 
-The `verify` check (formatting, lints, tests) runs on every pull request. The `parity` check runs the affected
-harnesses on a maintainer's machine, which holds the game files, so it never runs a fork's code on its own: a
-maintainer reads your change, then adds the `run-parity` label, which runs it once on your current commit. After
-new pushes, we add it again.
+A fork's merge request runs its pipeline in the fork, where our runners aren't. A maintainer reads your change,
+then runs the pipeline in Horizon's project (the merge request's Pipelines tab, "Run pipeline"): `verify`
+(formatting, lints, tests) and, with the `run-parity` label, the `parity` check, which runs the affected harnesses
+on a machine that holds the game files. After new pushes, we run it again. No pipeline of a merge request ever
+sees a secret ([CI runners](docs/ci-runners.md)).
+
+The GitHub workflows in `.github/` are not active: GitLab CI is the only CI. Leave them alone; they are kept in
+case Horizon moves back ([CI runners](docs/ci-runners.md#the-github-ci-dormant)).
 
 ## Talk to us
 
-[Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://github.com/horizon-rust/horizon/issues)
-for bugs. To take something on, `/claim` its issue ([above](#claim-before-you-start)).
+[Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://gitlab.com/horizon-rust/horizon/-/issues)
+for bugs. To take something on, assign yourself its issue ([above](#take-an-issue-before-you-start)).
 
 How Horizon is run, and how people join the Team or lead a group: [GOVERNANCE.md](GOVERNANCE.md).

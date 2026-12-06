@@ -15,7 +15,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from tools import prebuilt_game
-from tests.test_ci_concurrency import yaml
+from tests.gitlab_ci import yaml
 from tests.symlinks import symlink_or_skip
 
 COMMIT = "c" * 40
@@ -955,7 +955,7 @@ class PrebuiltContentsTests(unittest.TestCase):
             output = io.StringIO()
             with self.subTest(large), contextlib.redirect_stdout(output):
                 prebuilt_game.exports(root)
-            warnings = [line for line in output.getvalue().splitlines() if line.startswith("::warning::")]
+            warnings = [line for line in output.getvalue().splitlines() if line.startswith("warning: ")]
             self.assertEqual(len(warnings), 1)
             self.assertIn(f"{large}.dll exports 52,429 names", warnings[0])
             self.assertEqual(output.getvalue().count("exported names (Windows' limit"), 2)

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Decides when Horizon releases, names the release and writes its notes (.github/workflows/release.yml).
+"""Decides when Horizon releases, names the release and writes its notes (.gitlab/ci/release.yml).
 
     python3 tools/release_train.py decide --kind game [--head SHA] [--force]
     python3 tools/release_train.py decide --kind launcher
     python3 tools/release_train.py notes --kind game --tag v2026.10.15 --out dist/notes
     python3 tools/release_train.py gate --kind game --smoke dist/smoke-test.json [--blockers]   # before publishing
 
-The game ships only the Nightly since 2026-10-28 (Ludovic): when `decide --kind game` says so, release.yml starts
-`nightly build` on the commit it decided (tools/ci/nightly.py), and "the last release" is the published Nightly.
+The game ships only the Nightly since 2026-10-28 (Ludovic): when `decide --kind game` says so, the release pipeline
+starts the nightly-build pipeline on the commit it decided (tools/ci/nightly.py), and "the last release" is the published Nightly.
 A kind releases when a pull request merged into main since its last published release changed one of its
 player-facing paths (GAME_PATHS, LAUNCHER_RELEASE_PATHS), once BATCH of them are waiting and the newest merged at least
 DEBOUNCE ago (a burst of merges becomes one release), or once the oldest has waited MAX_WAIT (LAUNCHER_MAX_WAIT for the launcher: a lone fix still ships),
 or at once when one of those pull requests is labelled release-now. Pull requests labelled skip-release (work players don't see) don't count
-towards a release and aren't listed in the notes. RELEASES_PAUSED=1 (a repository variable) stops automatic releases,
+towards a release and aren't listed in the notes. RELEASES_PAUSED=1 (a CI/CD variable) stops automatic releases,
 and an open issue labelled release-blocker stops game releases, even forced ones, until it is closed.
 
-Tags (docs/versioning.md): with a release line in .github/release-line.txt (MAJOR.MINOR, e.g. 0.2), game releases
+Tags (docs/versioning.md): with a release line in .gitlab/release-line.txt (MAJOR.MINOR, e.g. 0.2), game releases
 are vMAJOR.MINOR.PATCH and launcher releases launcher@MAJOR.MINOR.PATCH, each the patch after the last tag of its kind
 on the line (MAJOR.MINOR.0 first: a line's first release goes out without waiting for a pull request). Without the
 file, the tags from before 0.2: vYYYY.MM.DD, then .01, .02 the same UTC day, and launcher-vX.Y.Z, the patch after
@@ -28,7 +28,13 @@ passed and no release-blocker is open. Notes cover everything since the last pub
 pre-releases of the old Alpha channel (v0.2.1 on) don't count, so the first release after them lists all of
 it since v0.2.0. See docs/release-flow.md.
 
-Prints the decision as JSON and writes it to $GITHUB_OUTPUT when set. Needs git history and the gh CLI.
+Merge requests, their labels and the release-blocker issues come from GitLab (tools/ci/gitlab_api.py); the published
+releases from GitHub Releases, where players' launchers still download from (anonymous reads, or GH_TOKEN). A merge
+request is found on main by its commit's subject, `Title (!N)` (the project's squash and merge commit templates), or
+`(#N)` and `Merge pull request #N` from before the move to GitLab, whose pull requests kept their numbers.
+
+Prints the decision as JSON, and writes RELEASE, RELEASE_TAG, RELEASE_HEAD and RELEASE_URGENT to the dotenv file
+$RELEASE_TRAIN_DOTENV names, for the jobs after it. Needs git history.
 """
 
 import argparse
@@ -39,9 +45,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = os.environ.get("GITHUB_REPOSITORY", "horizon-rust/horizon")
+sys.path.insert(0, str(ROOT / "tools" / "ci"))
+import gitlab_api  # noqa: E402
+
+# The GitHub repository whose releases players' launchers download (docs/release-flow.md): only read here.
+RELEASE_REPO = os.environ.get("GH_REPO", "horizon-rust/horizon")
+GITHUB_API = "https://api.github.com"
 # The maintainer, left out of the notes' thanks (the repository's owner is the horizon-rust organization).
 MAINTAINER = "ludovic111"
 # Releases ship in batches, so players get a few releases a day rather than one per merge: BATCH player-facing pull
@@ -58,7 +71,7 @@ PROPER = {"Horizon", "Horizon's", "Minecraft", "Mojang", "Microsoft", "Java", "X
           "Linux", "LAN", "Kira", "Discord", "Wayland", "Hyprland", "F3", "GUI", "UI"}
 EXPORTERS = "mods/horizon/src/test/java/dev/horizonlab/parity/"
 # The release line (docs/versioning.md): MAJOR.MINOR. Without the file, releases keep the tags from before 0.2.
-LINE_FILE = ROOT / ".github" / "release-line.txt"
+LINE_FILE = ROOT / ".gitlab" / "release-line.txt"
 SEMVER = r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
 # Semver's majors stay below this; a date tag's first number is a year.
 FIRST_YEAR = 1000
@@ -169,8 +182,26 @@ def run(*command, check=True, text=True):
     return result.stdout
 
 
-def gh_json(*arguments):
-    return json.loads(run("gh", *arguments) or "null")
+def github(path, paginate=False):
+    """A read of RELEASE_REPO on GitHub (`releases`, `releases/tags/nightly`): None for a 404, every page's items
+    with paginate. Anonymous, or with GH_TOKEN where the job has one."""
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "horizon-ci"}
+    if os.environ.get("GH_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"
+    url, items = f"{GITHUB_API}/repos/{RELEASE_REPO}/{path}", []
+    while url:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+                data, link = json.loads(response.read()), response.headers.get("Link", "")
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and not paginate:
+                return None
+            raise SystemExit(f"GitHub {path}: HTTP {error.code}") from None
+        if not paginate:
+            return data
+        items += data
+        url = next((part.split(";")[0].strip(" <>") for part in link.split(",") if 'rel="next"' in part), None)
+    return items
 
 
 def exporters():
@@ -278,11 +309,11 @@ def next_launcher_tag(tags, minor, line=None):
 
 
 def merged_pull_requests(base, head):
-    """(number, merge commit) of the pull requests merged into main between base and head, oldest first."""
+    """(number, commit on main) of the merge requests merged into main between base and head, oldest first."""
     found = []
     for line in run("git", "log", "--first-parent", "--reverse", "--format=%H%x09%s", f"{base}..{head}").splitlines():
         commit, _, subject = line.partition("\t")
-        match = re.match(r"Merge pull request #(\d+) ", subject) or re.search(r"\(#(\d+)\)$", subject)
+        match = re.match(r"Merge pull request #(\d+) ", subject) or re.search(r"\([!#](\d+)\)$", subject)
         if match:
             found.append((int(match.group(1)), commit))
     return found
@@ -299,55 +330,47 @@ def changed_paths(commit):
     return [os.fsdecode(path) for path in raw.split(b"\0") if path]
 
 
-def merged_pull_request_metadata():
-    """Repository-owned merge identities and note fields, without one network call per PR."""
-    owner, name = REPO.split("/")
-    query = """
-    query($owner: String!, $name: String!, $endCursor: String) {
-      repository(owner: $owner, name: $name) {
-        pullRequests(first: 100, states: MERGED, after: $endCursor) {
-          nodes {
-            number title url mergedAt mergeCommit { oid } author { login }
-            labels(first: 100) { nodes { name } }
-            closingIssuesReferences(first: 100) { nodes { number } }
-          }
-          pageInfo { hasNextPage endCursor }
-        }
-      }
-    }
-    """
-    pages = gh_json("api", "graphql", "--paginate", "--slurp",
-                    "-F", f"owner={owner}", "-F", f"name={name}", "-f", f"query={query}")
+# GitLab's closing pattern in a merge request's description: "Closes #12", "fixes #3, #4 and #5".
+CLOSING = re.compile(r"\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?):?"
+                     r"((?:\s*(?:,|and)?\s*#\d+\b)+)", re.I)
+
+
+def closed_issues(description):
+    return sorted({int(number) for found in CLOSING.findall(description or "") for number in re.findall(r"#(\d+)", found)})
+
+
+def merged_pull_request_metadata(numbers):
+    """The merged merge requests among `numbers`, keyed by (number, commit) for each commit that can stand for one on
+    main (its merge, squash or head commit): a hundred to a call, never one call each."""
     owned = {}
-    for page in pages:
-        for data in page["data"]["repository"]["pullRequests"]["nodes"]:
-            # A historical merge commit can have been removed by a force-push. It cannot
-            # match a reachable candidate; GraphQL explicitly permits a null commit.
-            if data["mergeCommit"] is None:
-                continue
-            owned[(data["number"], data["mergeCommit"]["oid"])] = {
-                "number": data["number"],
+    numbers = sorted(set(numbers))
+    for start in range(0, len(numbers), gitlab_api.PAGE):
+        for data in gitlab_api.pages("merge_requests", state="merged", target_branch="main",
+                                     **{"iids[]": numbers[start:start + gitlab_api.PAGE]}):
+            record = {
+                "number": data["iid"],
                 "title": data["title"].strip(),
-                "url": data["url"],
-                "labels": sorted(label["name"] for label in data["labels"]["nodes"]),
-                "issues": sorted(issue["number"] for issue in data["closingIssuesReferences"]["nodes"]),
-                "author": (data["author"] or {}).get("login", ""),
-                "merged_at": dt.datetime.fromisoformat(data["mergedAt"].replace("Z", "+00:00")),
+                "url": data["web_url"],
+                "labels": sorted(data.get("labels") or []),
+                "issues": closed_issues(data.get("description")),
+                "author": (data.get("author") or {}).get("username", ""),
+                "merged_at": dt.datetime.fromisoformat(data["merged_at"].replace("Z", "+00:00")),
             }
+            for key in ("merge_commit_sha", "squash_commit_sha", "sha"):
+                if data.get(key):
+                    owned[(data["iid"], data[key])] = record
     return owned
 
 
 def published_releases():
     """Published releases with their tags and dates: no drafts, and no pre-releases (the old Alpha channel's)."""
-    releases = gh_json("api", f"repos/{REPO}/releases?per_page=100", "--paginate", "--slurp")
-    flat = [release for page in releases for release in page]
-    return [release for release in flat if not release["draft"] and not release["prerelease"]]
+    return [release for release in github("releases?per_page=100", paginate=True)
+            if not release["draft"] and not release["prerelease"]]
 
 
 def open_blockers():
-    """The numbers of the open issues labelled release-blocker (pull requests left out)."""
-    issues = gh_json("api", f"repos/{REPO}/issues?labels={BLOCKER}&state=open&per_page=100", "--paginate", "--slurp")
-    return sorted(issue["number"] for page in issues for issue in page if "pull_request" not in issue)
+    """The numbers of the open issues labelled release-blocker."""
+    return sorted(issue["iid"] for issue in gitlab_api.open_issues(BLOCKER))
 
 
 def smoke_problem(report):
@@ -456,7 +479,7 @@ def bullet(pr):
     """A pull request as a line of notes: its title (written for people), its number and the issues it closes."""
     title = re.sub(r"\s*\((?:fixes|closes) #\d+\)|,? stacked on #\d+", "", plain(pr["title"])).strip().rstrip(".")
     issues = "".join(f", fixes #{issue}" for issue in pr["issues"])
-    return f"- {title} (#{pr['number']}{issues})"
+    return f"- {title} (!{pr['number']}{issues})"
 
 
 def known_issues(path=ROOT / "docs" / "known-issues.md"):
@@ -526,43 +549,26 @@ def notes(kind, version, prs, issues, previous=None):
     return title, "\n\n".join(parts) + "\n"
 
 
-# The workflow that builds and publishes a Nightly. NIGHTLY_CAP is tools/ci/nightly_set.py's MAX_BUILDS_PER_DAY: past
-# it, the train waits for the next UTC day unless a pull request is labelled release-now or the run is forced.
-NIGHTLY_WORKFLOW = "nightly-build.yml"
+# NIGHTLY_CAP is tools/ci/nightly_set.py's MAX_BUILDS_PER_DAY: past it, the train waits for the next UTC day unless a
+# merge request is labelled release-now or the run is forced.
 NIGHTLY_CAP = 12
 
 
 def published_nightly():
     """The published Nightly (the `nightly` pre-release) as {tag_name, published_at}, or None."""
-    out = run("gh", "api", f"repos/{REPO}/releases/tags/nightly", "--jq", "{tag_name, published_at}", check=False)
-    return json.loads(out) if out.strip() else None
-
-
-# How far back `nightly_building` looks, and the most runs it lists. GitHub allows a run to be rerun for 30 days and
-# the rerun keeps the run's creation date (a real cut's `sdk-publish` rerun after parity-main passes), so any run
-# created in the last 35 days may be active again. GitHub returns at most 1000 runs for a filtered listing; a full
-# one counts as building.
-NIGHTLY_ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
-NIGHTLY_LOOKBACK_DAYS = 35
-NIGHTLY_LISTING = 1000
+    release = github("releases/tags/nightly")
+    return {"tag_name": release["tag_name"], "published_at": release["published_at"]} if release else None
 
 
 def nightly_building(now):
-    """The run of `nightly build` under way or waiting, if any: the train starts no second one. One listing of every
-    run created in the lookback, so a run moving between states is seen in exactly one of them, and newer finished
-    runs (dry runs no longer wait in line) can't hide an active one. A full listing may be cut off: it counts as
-    building. A dry run counts too: its own concurrency group, but its macOS jobs share the Mac's one nightly
-    runner."""
-    since = (now - dt.timedelta(days=NIGHTLY_LOOKBACK_DAYS)).date().isoformat()
-    runs = gh_json("run", "list", "--repo", REPO, "--workflow", NIGHTLY_WORKFLOW, "--created", f">={since}",
-                   "--limit", str(NIGHTLY_LISTING), "--json", "databaseId,status")
-    if not isinstance(runs, list):
-        # gh prints `[]` for no runs; blank or anything else is a listing that failed, never "nothing is building".
-        raise SystemExit(f"gh run list {NIGHTLY_WORKFLOW}: no run listing ({runs!r})")
-    active = next((entry["databaseId"] for entry in runs if entry["status"] in NIGHTLY_ACTIVE), None)
-    if active is None and len(runs) >= NIGHTLY_LISTING:
-        return f"unknown: {len(runs)} runs since {since} fill the listing, so one may be hidden"
-    return active
+    """The nightly-build pipeline under way or waiting, if any (a job named nightly-* that waits or runs): the train
+    starts no second one. A dry run counts too: its macOS jobs share the Mac's one nightly runner. A listing that
+    fails stops the decision, never reads as "nothing is building"."""
+    try:
+        active = gitlab_api.active_jobs("nightly-")
+    except (gitlab_api.Error, OSError) as error:
+        raise SystemExit(f"no pipeline listing: {error}") from None
+    return active[0]["pipeline"]["id"] if active else None
 
 
 def nightly_builds_today(today):
@@ -578,7 +584,7 @@ def nightly_decision(release, reason, prs, building, built_today, force=False, c
     if not release:
         return False, reason, urgent
     if building:
-        return False, f"a Nightly is being built (run {building}): the next decision takes what it leaves", urgent
+        return False, f"a Nightly is being built (pipeline {building}): the next decision takes what it leaves", urgent
     if built_today >= cap and not urgent:
         return False, f"{built_today} Nightlies today already, the most a day takes: the next goes out after 00:00 UTC", urgent
     return True, reason, urgent
@@ -599,9 +605,8 @@ def merged_between(kind, base, head):
     candidates = merged_pull_requests(base, head)
     if not candidates:
         return []
-    # Merge subjects survive imports and PR numbers are repository-local. Fetch this
-    # repository's merge identities AND note fields in one fully paginated query.
-    owned = merged_pull_request_metadata()
+    # A subject's number counts only where this project's merge request of that number landed as that commit.
+    owned = merged_pull_request_metadata([number for number, _ in candidates])
     prs = []
     for number, commit in candidates:
         if (number, commit) not in owned:
@@ -612,12 +617,10 @@ def merged_between(kind, base, head):
     return prs
 
 
-def passed_on(workflow, sha):
-    """Whether the newest finished push run of workflow on main for commit sha passed."""
-    runs = gh_json("run", "list", "--repo", REPO, "--workflow", workflow, "--branch", "main", "--event", "push",
-                   "--commit", sha, "--limit", "5", "--json", "status,conclusion")
-    done = [entry for entry in runs if entry["status"] == "completed" and entry["conclusion"] != "cancelled"]
-    return bool(done) and done[0]["conclusion"] == "success"
+def passed_on(job, sha):
+    """Whether `job` passed on main's newest finished pipeline of commit sha: "checks" for every verify job of its push
+    pipeline, else that job (parity-main)."""
+    return gitlab_api.checks_passed(sha) if job == "checks" else gitlab_api.job_passed(job, sha)
 
 
 def green_main_head(parity=False):
@@ -626,29 +629,21 @@ def green_main_head(parity=False):
     merges, so the commits a run skipped are covered by the next one, and a superseded run counts for nothing. A
     later batch that failed holds only the merges after that commit, which the green one doesn't contain."""
     if parity:
-        # Only the successful runs: while merges land, one run at a time finishes (the pending one is replaced at
-        # every push), and a later failed or timed-out batch must not starve the Nightly of the commit an earlier
-        # run passed (2026-11-02: no Nightly for 30 h while main had a green commit parity-main had passed).
-        runs = gh_json("run", "list", "--repo", REPO, "--workflow", "parity-main", "--branch", "main", "--event",
-                       "push", "--status", "success", "--limit", "20", "--json", "headSha,status,conclusion")
-        for entry in runs:
-            if entry["status"] == "completed" and entry["conclusion"] == "success" and passed_on("checks", entry["headSha"]):
-                return entry["headSha"]
-        return None
-    # 50, not 10: a busy hour of merges cancels many runs, which pushes the last finished one out of a short window.
-    runs = gh_json("run", "list", "--repo", REPO, "--workflow", "checks", "--branch", "main", "--event", "push",
-                   "--limit", "50", "--json", "headSha,status,conclusion")
-    for entry in runs:
-        if entry["status"] == "completed" and entry["conclusion"] != "cancelled":
-            return entry["headSha"] if entry["conclusion"] == "success" else None
-    return None
+        # Only the passing runs: a later failed or timed-out batch must not starve the Nightly of the commit an
+        # earlier run passed (2026-11-02: no Nightly for 30 h while main had a green commit parity-main had passed).
+        return next((sha for sha in gitlab_api.green_commits("parity-main", limit=40) if gitlab_api.checks_passed(sha)),
+                    None)
+    # 50: a busy hour of merges cancels many pipelines, which pushes the last finished one out of a short window.
+    newest = gitlab_api.newest_finished_checks(limit=50)
+    return newest[0] if newest and newest[1] else None
 
 
 def write_outputs(values):
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+    """The decision for the jobs after this one: a dotenv report (RELEASE, RELEASE_TAG...)."""
+    if os.environ.get("RELEASE_TRAIN_DOTENV"):
+        with open(os.environ["RELEASE_TRAIN_DOTENV"], "a") as out:
             for name, value in values.items():
-                out.write(f"{name}={value}\n")
+                out.write(f"{'RELEASE' if name == 'release' else 'RELEASE_' + name.upper()}={value}\n")
 
 
 def main():
@@ -671,9 +666,6 @@ def main():
         line = f"Not publishing: {problem}" if problem else "Ready to publish: the smoke test passed" + (
             " and no release-blocker is open" if args.blockers else "")
         print(json.dumps(report) if report else "", line, sep="\n")
-        if os.environ.get("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-                summary.write(f"### {line}\n")
         return 1 if problem else 0
 
     # Game releases ship only a commit the vanilla harnesses passed on (parity-main, docs/release-flow.md).
@@ -683,7 +675,7 @@ def main():
         result = {"release": False, "reason": "main's latest checks did not pass" + (
             " or parity-main did not pass on them" if parity else "")}
         print(json.dumps(result, indent=1))
-        write_outputs({"release": "false", "reason": result["reason"]})
+        write_outputs({"release": "false"})
         return 0
     head = run("git", "rev-parse", head).strip()
     nightly = published_nightly() if args.kind == "game" else None
@@ -724,8 +716,7 @@ def main():
         "pull_requests": [{key: pr[key] for key in ("number", "title", "labels", "paths")} for pr in prs],
     }
     print(json.dumps(result, indent=1))
-    write_outputs({"release": str(release).lower(), "reason": reason, "tag": tag, "head": head,
-                   "urgent": str(urgent).lower()})
+    write_outputs({"release": str(release).lower(), "tag": tag, "head": head, "urgent": str(urgent).lower()})
     return 0
 
 

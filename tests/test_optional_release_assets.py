@@ -24,13 +24,13 @@ POSIX_BASH = BASH is not None and not (
     os.name == "nt" and os.path.basename(os.path.dirname(os.path.normcase(BASH))) in ("system32", "windowsapps"))
 
 
-def run_step(containing):
-    workflow = (ROOT / ".github/workflows/nightly-build.yml").read_text()
-    for match in re.finditer(r"^        run: \|\n((?:          .*\n|\n)+)", workflow, re.MULTILINE):
-        script = "\n".join(line[10:] for line in match[1].splitlines())
-        if containing in script:
-            return script
-    raise AssertionError(f"no workflow step containing {containing}")
+def nightly(root: Path, step: str, env: dict):
+    """tools/ci/gitlab/nightly.sh STEP, run from a scratch checkout holding it and sign_release.sh."""
+    for script in ("tools/ci/gitlab/nightly.sh", "tools/ci/sign_release.sh"):
+        (root / script).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / script, root / script)
+    return subprocess.run([BASH, "tools/ci/gitlab/nightly.sh", step], cwd=root, env=env, text=True,
+                          capture_output=True)
 
 
 @unittest.skipUnless(POSIX_BASH and shutil.which("openssl") and shutil.which("sha256sum"),
@@ -45,16 +45,11 @@ class OptionalReleaseAssetsTests(unittest.TestCase):
                 present = REQUIRED | {name for i, name in enumerate(OPTIONAL) if mask & (1 << i)}
                 for name in present:
                     (dist / name).write_text(name)
-                script_dir = root / "tools/ci"
-                script_dir.mkdir(parents=True)
-                shutil.copy(ROOT / "tools/ci/sign_release.sh", script_dir)
-                # The steps' own env from nightly-build.yml: SHORT is the commit the title and
-                # SHA256SUMS.v2.sig name (ALSO_FOR, nightly-<date>-<short>).
-                env = dict(os.environ, EPHEMERAL="yes", SHA="0123456789abcdef", SHORT="0123456", DATE="2026-11-04",
-                           ALSO_FOR="nightly-2026-11-04-0123456", SOURCE_TAG="nightly-test",
-                           RELEASE_SIGNING_KEY="", RELEASE_SIGNING_KEY_NEXT="")
-                signed = subprocess.run([BASH, "-e", "-c", run_step("sign_release.sh nightly")],
-                                        cwd=root, env=env, text=True, capture_output=True)
+                # nightly-pick's answers (nightly.env): SHORT is the commit the title and SHA256SUMS.v2.sig name.
+                pick = dict(os.environ, PICK_BUILD="true", PICK_SHA="0123456789abcdef", PICK_SHORT="0123456",
+                            PICK_DATE="2026-11-04", PICK_SOURCE_TAG="nightly-source/2026-11-04-0123456",
+                            CI_DEFAULT_BRANCH="main", CI_COMMIT_REF_NAME="main")
+                signed = nightly(root, "sign", dict(pick, DRY_RUN="true"))
                 self.assertEqual(signed.returncode, 0, signed.stderr)
                 # `name` or `*name`: sha256sum on Windows (Git Bash) marks binary mode with `*`.
                 sums = {name.removeprefix("*"): digest for digest, name in
@@ -63,30 +58,25 @@ class OptionalReleaseAssetsTests(unittest.TestCase):
                 self.assertTrue((dist / "SHA256SUMS.sig").stat().st_size)
                 self.assertTrue((dist / "SHA256SUMS.v2.sig").stat().st_size)
                 (dist / "smoke-test.json").write_text("{}")
-                (dist / "nightly-notes.md").write_text("test")
-                # Isolate GitHub and tag rotation; validate the exact attachment arguments
-                # produced by the real workflow, including paths with display labels.
-                stubs = '''
-python3() { :; }
-gh() {
-  for arg in "$@"; do
-    case "$arg" in dist/*)
-      file=${arg%%#*}
-      test -f "$file" || return 1
-      printf '%s\\n' "$file" >> published
-    esac
-  done
-}
-'''
-                published = subprocess.run([BASH, "-e", "-c", stubs + run_step("gh release create nightly")],
-                                           cwd=root, env=env, text=True, capture_output=True)
+                (root / "nightly-notes.md").write_text("test")
+                # A real run's publish, with GitHub, cargo and the release tools stood in for: what it attaches.
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                for tool in ("cargo", "python3"):
+                    (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
+                (bin_dir / "gh").write_text(
+                    "#!/bin/sh\nfor arg; do case \"$arg\" in dist/*) file=${arg%%#*}; test -f \"$file\" || exit 1;"
+                    " echo \"$file\" >> published;; esac; done\n")
+                for tool in bin_dir.iterdir():
+                    tool.chmod(0o755)
+                published = nightly(root, "publish", dict(pick, DRY_RUN="false", GITHUB_RELEASE_TOKEN="test",
+                                                          PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}"))
                 self.assertEqual(published.returncode, 0, published.stderr)
                 files = {Path(name).name for name in (root / "published").read_text().splitlines()}
-                self.assertEqual(files, present | {"SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.v2.sig", "smoke-test.json",
-                                                   "nightly-notes.md"})
+                self.assertEqual(files, present | {"SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.v2.sig",
+                                                   "smoke-test.json"})
                 for name in set(OPTIONAL) - present:
-                    self.assertIn(f"::warning::{name} is missing", signed.stdout)
-                    self.assertIn(f"::warning::{name} is missing", published.stdout)
+                    self.assertIn(f"warning: {name} is missing", signed.stdout)
 
     def test_sign_release_covers_sdk_archive_bytes_and_index(self):
         # Verify the signing helper's shared archive/index contract for both

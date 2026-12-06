@@ -4,7 +4,7 @@
 //! repository.
 //!
 //!     horizon-release-sign verify --tag v2026.10.19 [--key <base64>] [--signature <file>] [--only <file>]... [--publishing] <folder>
-//!     horizon-release-sign keygen --public-out key.pub | gh secret set RELEASE_SIGNING_KEY --env release
+//!     horizon-release-sign keygen --public-out key.pub | glab variable set RELEASE_SIGNING_KEY --scope release --protected --masked
 //!
 //! `verify` checks SHA256SUMS.sig (or `--signature`, e.g. a Nightly's SHA256SUMS.v2.sig with
 //! `--tag nightly-<date>-<commit>`) and every file SHA256SUMS lists with the keys built in from
@@ -145,7 +145,7 @@ fn check_folder(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Prints a new private key to stdout, which must be a pipe (into `gh secret set`), never a
+/// Prints a new private key to stdout, which must be a pipe (into `glab variable set`), never a
 /// terminal, and writes its public key to `--public-out`.
 fn keygen(args: &[String]) -> Result<(), String> {
     let (public_out, _) = options(args, "--public-out");
@@ -155,7 +155,7 @@ fn keygen(args: &[String]) -> Result<(), String> {
         .ok_or("keygen needs --public-out <file>")?;
     if std::io::stdout().is_terminal() {
         return Err(
-            "keygen writes the private key to its output: pipe it into `gh secret set`".into(),
+            "keygen writes the private key to its output: pipe it into `glab variable set`".into(),
         );
     }
     let (key, secret) = SigningKey::generate()?;

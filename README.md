@@ -67,8 +67,6 @@
 </p>
 
 <p align="center">
-  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280"></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://coderabbit.link/horizon">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/coderabbit-dark.png">

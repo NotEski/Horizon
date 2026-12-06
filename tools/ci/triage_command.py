@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nightly_set as ns  # noqa: E402  (the same list, owner and paused rule as /nightly)
+import github_accounts as ns  # noqa: E402  (the same list, owner and paused rule as /nightly)
 
 MAX_PER_DAY = 60
 PREFIX = "🤖 Triage: "

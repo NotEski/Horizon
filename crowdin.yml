@@ -1,8 +1,8 @@
 # Horizon's own text, translated and proofread in Crowdin (docs/translations.md). Vanilla's text is
 # not here: it comes from the player's own Minecraft install.
 #
-# No token and no project id: .github/workflows/crowdin.yml passes CROWDIN_PROJECT_ID and
-# CROWDIN_PERSONAL_TOKEN from the repository's secrets, and a run by hand exports them the same way.
+# No token and no project id: the crowdin job (.gitlab/ci/scheduled.yml) passes CROWDIN_PROJECT_ID and
+# CROWDIN_PERSONAL_TOKEN from the crowdin environment's variables, and a run by hand exports them the same way.
 project_id_env: CROWDIN_PROJECT_ID
 api_token_env: CROWDIN_PERSONAL_TOKEN
 base_path: "."

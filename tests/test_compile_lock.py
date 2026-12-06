@@ -25,8 +25,7 @@ try:
 except ImportError:
     HAS_FLOCK = False
 needs_flock = unittest.skipUnless(HAS_FLOCK and os.name == "posix", "flock and process groups (POSIX)")
-MAC = {"RUNNER_ENVIRONMENT": "self-hosted", "GITHUB_RUN_ID": "77", "GITHUB_WORKFLOW": "parity",
-       "GITHUB_JOB": "parity", "RUNNER_NAME": "mac-runner"}
+MAC = {"GITLAB_CI": "true", "CI_JOB_ID": "77", "CI_JOB_NAME": "parity", "CI_RUNNER_DESCRIPTION": "mac-runner"}
 
 
 def process_gone(pid, seconds=5.0):
@@ -83,7 +82,7 @@ class CompileLockTests(unittest.TestCase):
         self.lines = []
 
     def turn(self, role, job=None, sleep=None, folder=None, environ=None, platform="darwin"):
-        environ = dict(MAC if environ is None else environ, **({"GITHUB_JOB": job} if job else {}))
+        environ = dict(MAC if environ is None else environ, **({"CI_JOB_NAME": job} if job else {}))
         return Turn(role, folder=folder or self.folder, environ=environ, platform=platform, clock=self.clock,
                     sleep=sleep or self.clock.sleep, say=self.lines.append)
 
@@ -102,7 +101,7 @@ class CompileLockTests(unittest.TestCase):
     def test_taken_and_released(self):
         turn = self.turn("pr")
         self.assertTrue(turn.acquire())
-        self.assertIn("parity / parity - role pr run 77 runner mac-runner pid ", Path(self.folder, "holder").read_text())
+        self.assertIn("parity - role pr job 77 runner mac-runner pid ", Path(self.folder, "holder").read_text())
         self.clock.now += 90
         turn.release()
         self.assertEqual(self.lines, ["  compile lock: taken, no wait", "  compile lock: released after 1.5 min"])
@@ -122,14 +121,14 @@ class CompileLockTests(unittest.TestCase):
 
     @needs_flock
     def test_a_bounded_wait_goes_ahead_and_names_the_holder(self):
-        self.holder_process("main", dict(MAC, GITHUB_WORKFLOW="parity-main", GITHUB_JOB="parity-main"))
+        self.holder_process("main", dict(MAC, CI_JOB_NAME="parity-main"))
         waiter = self.turn("build", job="build macos")
         self.assertFalse(waiter.acquire())
         self.assertEqual(self.clock.slept, WAIT["build"])
-        self.assertTrue(self.lines[0].startswith("  compile lock: waiting: parity-main / parity-main - role main run "
+        self.assertTrue(self.lines[0].startswith("  compile lock: waiting: parity-main - role main job "
                                                  "77 runner mac-runner pid "))
         self.assertTrue(self.lines[-1].startswith("  compile lock: waited 60 min, this job's limit; compiling "
-                                                  "without the turn while parity-main / parity-main - role main"))
+                                                  "without the turn while parity-main - role main"))
         self.assertEqual(len(self.lines), 2)
 
     @needs_flock
@@ -394,7 +393,7 @@ class CompileLockTests(unittest.TestCase):
             "  compile lock: gave the turn back after 30.0 min: a job ahead of pull requests is waiting",
             f"  compile lock: waiting: {blocker}"])
         self.assertTrue(self.lines[2].startswith(f"  compile lock: waited 20 min, the rest of this prebuild's 60 min; "
-                                                 f"compiling without the turn while {blocker}; parity / build macos - "
+                                                 f"compiling without the turn while {blocker}; build macos - "
                                                  "role build"), self.lines)
         self.assertEqual(len(self.lines), 3)
         self.lines.clear()
@@ -619,7 +618,7 @@ class CompileLockTests(unittest.TestCase):
     def test_a_priority_jobs_waits_share_one_budget(self):
         # parity-main holds the turn throughout. A Mac build's first wait takes 40 min, its second gets the 20 left,
         # its third none: one try, then compiling without the turn. An unreadable record counts as 0 waited.
-        self.holder_process("main", dict(MAC, GITHUB_WORKFLOW="parity-main", GITHUB_JOB="parity-main"))
+        self.holder_process("main", dict(MAC, CI_JOB_NAME="parity-main"))
         temp = Path(self.temp.name)
         environ = dict(MAC, RUNNER_TEMP=str(temp))
         budget = temp / compile_lock.BUDGET_FILE
@@ -679,7 +678,7 @@ class CompileLockTests(unittest.TestCase):
         self.assertEqual(compile_lock.clean("##[error]x\n::y\x1b[0m"), "##?error?x?::y??0m")
 
     def test_a_no_op_off_the_mac(self):
-        cases = [(MAC, "linux"), (MAC, "win32"), (dict(MAC, RUNNER_ENVIRONMENT="github-hosted"), "darwin"),
+        cases = [(MAC, "linux"), (MAC, "win32"), (dict(MAC, GITLAB_CI=""), "darwin"),
                  ({}, "darwin")]
         for environ, platform in cases:
             turn = Turn("main", environ=environ, platform=platform, say=self.lines.append)
@@ -717,7 +716,7 @@ class CompileLockTests(unittest.TestCase):
 
     def test_the_wrapper_says_once_that_it_takes_no_turn_off_the_mac(self):
         environ = {key: value for key, value in os.environ.items()
-                   if key not in ("HORIZON_COMPILE_LOCK_DIR", "RUNNER_ENVIRONMENT")}
+                   if key not in ("HORIZON_COMPILE_LOCK_DIR", "GITLAB_CI")}
         result = subprocess.run([sys.executable, str(ROOT / "tools/compile_lock.py"), "pr", "--", sys.executable,
                                  "-c", "raise SystemExit(5)"], env=environ, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 5)
@@ -851,67 +850,6 @@ class CompileLockTests(unittest.TestCase):
 
     def test_the_module_runs_on_the_macs_system_python(self):
         ast.parse(Path(compile_lock.__file__).read_text(encoding="utf-8"), feature_version=(3, 9))
-
-    def test_the_mac_compiles_take_their_turn(self):
-        with mock.patch("sys.path", [str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"), *sys.path]):
-            import yaml
-
-        def load(name):
-            return yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
-        game = load("game-build.yml")
-        self.assertEqual(game["env"]["HORIZON_COMPILE_LOCK_ROLE"], "build")  # vanilla-data.sh's preparer build too
-        jobs = game["jobs"]
-        # Each Mac cargo compile is its step's entry process (exec), in the turn: the preparer, the game, xtask.
-        wrapped = "exec bash tools/ci/compile-lock.sh build -- cargo build --release --locked -p horizon-prepare"
-        steps = [step.get("run", "") for step in jobs["exporters"]["steps"]]
-        self.assertTrue(any(run.rstrip().endswith(wrapped) for run in steps))
-        compiles = [run for run in steps if "cargo build" in run]
-        self.assertEqual(len(compiles), 1, "no other cargo build in exporters")
-        build = {step.get("name"): step for step in jobs["build"]["steps"]}
-        game_build = build["Build the official game, horizon-ctl, horizon-prepare and horizon-server"]["run"]
-        self.assertIn('if [ -f tools/ci/compile-lock.sh ]; then lock="bash tools/ci/compile-lock.sh build --"',
-                      game_build)
-        self.assertIn('if [ "${{ matrix.mac }}" = true ]; then', game_build)
-        self.assertIn("exec $lock cargo build --release --locked", game_build)
-        xtask = build["The packaging tool, compiled in its turn"]
-        self.assertEqual(xtask["if"], "matrix.mac")
-        self.assertTrue(xtask["run"].rstrip().endswith("exec bash tools/ci/compile-lock.sh build -- cargo build "
-                                                       "--locked -p xtask"))
-        names = list(build)
-        self.assertLess(names.index("The packaging tool, compiled in its turn"), names.index("Package"))
-        # Room for the job's 60 min of waiting: 150 min for exporters, 180 for the Mac build legs.
-        self.assertEqual(jobs["exporters"]["timeout-minutes"], 150)
-        self.assertTrue(jobs["build"]["timeout-minutes"].startswith("${{ matrix.mac && 180 ||"))
-        main = load("parity-main.yml")["jobs"]["parity-main"]
-        # 20 min of waiting and the 240 min prebuild limit (tools/parity.py) leave setup and the harnesses 100.
-        self.assertEqual(main["timeout-minutes"], 360)
-        self.assertEqual(main["env"]["HORIZON_COMPILE_LOCK_ROLE"], "main")
-        harnesses = next(step for step in main["steps"] if step.get("id") == "harnesses")
-        self.assertIn("\nexec python3 tools/parity.py --changed", harnesses["run"])
-        verdict = next(step for step in main["steps"] if "verdict" in step.get("run", ""))
-        self.assertEqual(verdict["env"]["HORIZON_COMPILE_LOCK_ROLE"], "off")
-        parity = [step.get("run", "") for step in load("parity.yml")["jobs"]["parity"]["steps"]]
-        self.assertEqual(len([run for run in parity if run.startswith("exec python3 tools/parity.py")]), 2)
-        # The launcher's Mac leg on main: tests and launcher in one turn, before the steps that run them; branch
-        # builds (GitHub's Macs) never run it.
-        launcher = load("launcher.yml")["jobs"]["build"]
-        names = [step.get("name") for step in launcher["steps"]]
-        turn = launcher["steps"][names.index("The launcher and its tests, compiled in their turn")]
-        self.assertEqual(turn["if"], "matrix.mac && needs.decide.outputs.main == 'true'")
-        self.assertIn("exec bash ../tools/ci/compile-lock.sh build -- bash -c \"$compile\"", turn["run"])
-        self.assertIn("cargo test --release --locked --no-run", turn["run"])
-        self.assertLess(names.index("The launcher and its tests, compiled in their turn"),
-                        names.index("Test every launcher target in a scratch home"))
-        # 90 min on the Mac mini (main); GitHub's Macs (branch builds) keep 60.
-        self.assertEqual(launcher["timeout-minutes"],
-                         "${{ matrix.mac && needs.decide.outputs.main == 'true' && 90 || matrix.mac && 60 || 40 }}")
-        vanilla = (ROOT / "tools/ci/vanilla-data.sh").read_text(encoding="utf-8")
-        self.assertIn('in_turn="bash tools/ci/compile-lock.sh ${HORIZON_COMPILE_LOCK_ROLE:-pr} --"', vanilla)
-        self.assertEqual(vanilla.count("$in_turn "), 2)
-        # `lock` stays the preparation lock's folder, which the mkdir fallback's EXIT trap removes.
-        self.assertEqual([line.strip() for line in vanilla.splitlines() if line.strip().startswith("lock=")],
-                         ['lock="$shared/prepared/.lock"'])
-        self.assertEqual(vanilla.count("cargo build"), 2, "no cargo build outside the turn")
 
 
 if __name__ == "__main__":

@@ -854,7 +854,7 @@ Safer releases: changes to the release machinery need the owner's review, and AI
 
 <details><summary>Technical</summary>
 
-`.github/CODEOWNERS` lists the workflows, the release and signing tools, the update-checking code and the installers ([#1015](https://github.com/horizon-rust/horizon/issues/1015)); the branch protection that makes it count waits for the `horizon-agent` GitHub App, which reads and writes code, pull requests and issues but can't change settings, workflows, secrets or members, and whose tokens last an hour. It needs the owner to create the App and switch the protection on ([docs/security.md](docs/security.md)).
+`.gitlab/CODEOWNERS` lists the CI configuration, the release and signing tools, the update-checking code and the installers ([#1015](https://github.com/horizon-rust/horizon/issues/1015)); code owner approval on `main` makes it count. Agents get their own GitLab identity (the Developer role: push branches, open merge requests and issues, no merge to `main`, no settings or protected variables). It needs the owner to create that identity and switch the approval on ([docs/security.md](docs/security.md)).
 
 </details>
 

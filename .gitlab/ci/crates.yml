@@ -1,0 +1,233 @@
+# Checks and builds of crates outside verify's parts: their own workspaces, the perf page's wasm, the mod tool's
+# archives and the shared std member, the pack load bench. Merge requests run them only when they touch the paths
+# listed; main's pushes too where the old workflows did. All on the CI VPS (no secret) but cargo-horizon-mod's
+# release, whose tag pipeline builds on the release runners: the VPS's protected one, the Mac and the Windows box.
+
+# The submission service is its own workspace (crates/horizon-mod-registry), so verify doesn't build it: this does,
+# when it or horizon-mod-package (the checks it shares with the launcher and the game) changes.
+mod-registry:
+  extends: .checks
+  stage: verify
+  needs: []
+  timeout: 20m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)
+      changes: [crates/horizon-mod-package/**/*, crates/horizon-mod-registry/**/*, .gitlab/ci/crates.yml]
+  script:
+    - rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+    - cd crates/horizon-mod-registry
+    - cargo +stable fmt --check
+    - cargo +stable clippy --all-targets --locked -- -D warnings
+    - cargo +stable test --locked
+
+# The telemetry ingest server's own workspace (crates/horizon-telemetry-server).
+telemetry-server:
+  extends: .checks
+  stage: verify
+  needs: []
+  timeout: 20m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)
+      changes: [crates/horizon-telemetry/**/*, crates/horizon-telemetry-server/**/*, .gitlab/ci/crates.yml]
+  script:
+    - rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+    - cd crates/horizon-telemetry-server
+    - cargo +stable fmt --check
+    - cargo +stable clippy --all-targets --locked -- -D warnings
+    - cargo +stable test --locked
+
+# The perf page's wasm (docs/perf-platform.md): the C ABI, called natively, prints the bytes the CLI prints, and the
+# wasm the page loads builds.
+perf-wasm:
+  extends: .checks
+  stage: verify
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)
+      changes: [crates/horizon-perf/**/*, crates/horizon-perf-format/**/*, crates/horizon-bench/**/*, xtask/**/*,
+                Cargo.lock, Cargo.toml, .gitlab/ci/crates.yml]
+  script:
+    - rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+    - cargo +stable test -p horizon-perf --features wasm --test wasm
+    - cargo +stable run -p xtask -- perf-wasm
+    - rm -rf perf-wasm && cp -R "$CARGO_TARGET_DIR/perf-wasm" perf-wasm
+  artifacts:
+    expire_in: 7 days
+    paths: [perf-wasm/]
+
+# The shared wasm std member's symbol names don't depend on the host (cargo-horizon-mod gives std crates a host-free
+# disambiguator): built on Linux and on Windows, compared.
+.wasm-std-host:
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [crates/cargo-horizon-mod/**/*, crates/horizon-mod-wasm/**/*, tools/ci/rust-version,
+                tools/ci/wasm_names.py, Cargo.toml, Cargo.lock, .cargo/**/*, tools/ci/gitlab/game-build.sh,
+                .gitlab/ci/crates.yml]
+
+wasm-std-linux:
+  extends: [.checks-ubuntu, .wasm-std-host]
+  variables:
+    RUST_COMPONENTS: rust-src
+    RUST_TARGETS: wasm32-unknown-unknown
+  script:
+    - mkdir -p wasm-std/linux
+    - cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/linux/horizon-wasm-std.wasm
+  artifacts:
+    expire_in: 3 days
+    paths: [wasm-std/linux/]
+
+wasm-std-windows:
+  extends: [.windows, .wasm-std-host]
+  rules:
+    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+      when: never
+    - !reference [.wasm-std-host, rules]
+  script:
+    - $toolchain = (Get-Content tools/ci/rust-version).Trim()
+    - rustup toolchain install $toolchain --profile minimal --component rust-src --target wasm32-unknown-unknown
+    - New-Item -ItemType Directory -Force -Path wasm-std/windows | Out-Null
+    - cargo "+$toolchain" run --locked -p cargo-horizon-mod -- wasm-std wasm-std/windows/horizon-wasm-std.wasm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  artifacts:
+    expire_in: 3 days
+    paths: [wasm-std/windows/]
+
+wasm-std-compare:
+  extends: [.light, .wasm-std-host]
+  rules:  # compares with the Windows build, so only where it runs
+    - if: $WINDOWS_RUNNER != "on"
+      when: never
+    - !reference [.wasm-std-host, rules]
+  needs: [wasm-std-linux, wasm-std-windows]
+  timeout: 5m
+  script:
+    - python3 -I tools/ci/wasm_names.py wasm-std/linux/horizon-wasm-std.wasm wasm-std/windows/horizon-wasm-std.wasm
+
+# `cargo binstall --git https://gitlab.com/horizon-rust/horizon cargo-horizon-mod` (#2120) downloads the archive
+# attached to the GitHub release `cargo-horizon-mod-v<version>`. A protected tag of that name builds every row of
+# tools/horizon_mod_binstall.py's PLATFORMS (one job each, cargo-horizon-mod-<target>) and publishes them; a merge
+# request that touches the tool builds the Linux x64 archive on the checks runners (cargo-horizon-mod-check).
+.cargo-horizon-mod-paths: &cargo-horizon-mod-paths
+  - crates/cargo-horizon-mod/**/*
+  - tools/horizon_mod_binstall.py
+  - .gitlab/ci/crates.yml
+  - tools/ci/gitlab/cargo-horizon-mod.sh
+
+# A merge request's build of the Linux x64 archive, on the checks runners: it publishes nothing.
+cargo-horizon-mod-check:
+  extends: .checks-ubuntu
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *cargo-horizon-mod-paths
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh build x86_64-unknown-linux-gnu true
+
+cargo-horizon-mod-x86_64-unknown-linux-gnu:
+  extends: .release-linux
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh build x86_64-unknown-linux-gnu true
+  artifacts:
+    expire_in: 7 days
+    paths: [dist/cargo-horizon-mod-x86_64-unknown-linux-gnu.tar.gz]
+
+cargo-horizon-mod-aarch64-unknown-linux-gnu:
+  extends: .release-linux
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+  variables:
+    APT_PACKAGES: gcc-aarch64-linux-gnu
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh build aarch64-unknown-linux-gnu false
+  artifacts:
+    expire_in: 7 days
+    paths: [dist/cargo-horizon-mod-aarch64-unknown-linux-gnu.tar.gz]
+
+cargo-horizon-mod-x86_64-pc-windows-msvc:
+  extends: .windows-release
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh build x86_64-pc-windows-msvc true; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  artifacts:
+    expire_in: 7 days
+    paths: [dist/cargo-horizon-mod-x86_64-pc-windows-msvc.tar.gz]
+
+cargo-horizon-mod-x86_64-apple-darwin:
+  extends: .mac-macos
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh build x86_64-apple-darwin true
+  artifacts:
+    expire_in: 7 days
+    paths: [dist/cargo-horizon-mod-x86_64-apple-darwin.tar.gz]
+
+cargo-horizon-mod-aarch64-apple-darwin:
+  extends: .mac-macos
+  stage: build
+  needs: []
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh build aarch64-apple-darwin true
+  artifacts:
+    expire_in: 7 days
+    paths: [dist/cargo-horizon-mod-aarch64-apple-darwin.tar.gz]
+
+cargo-horizon-mod-publish:
+  extends: .mac-release
+  stage: publish
+  needs:
+    - cargo-horizon-mod-x86_64-unknown-linux-gnu
+    - cargo-horizon-mod-aarch64-unknown-linux-gnu
+    - cargo-horizon-mod-x86_64-pc-windows-msvc
+    - cargo-horizon-mod-x86_64-apple-darwin
+    - cargo-horizon-mod-aarch64-apple-darwin
+  timeout: 10m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+  environment:
+    name: publish
+    action: access
+  script:
+    - bash tools/ci/gitlab/cargo-horizon-mod.sh publish
+
+# How long resource packs take to load (crates/horizon-client-render/examples/pack_load_bench.rs, generated packs, no
+# game files), on the branch and then on PACK_BENCH_BASE with the branch's copy of the bench, on the same runner: a
+# push to a pack-bench/* branch, or HORIZON_PIPELINE=pack-bench by hand.
+pack-bench:
+  extends: .checks
+  stage: build
+  needs: []
+  timeout: 90m
+  rules:
+    - if: $HORIZON_PIPELINE == "pack-bench"
+  variables:
+    CARGO_TERM_COLOR: never
+  script:
+    - bash tools/ci/gitlab/pack-bench.sh
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [pack-bench.md]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parity measured by gaps: the player-visible differences the port ledger found, and how many are still open.
 
-    parity_gaps.py count            the open and closed rows of each gap list (GitHub issues #3512 to #3521)
+    parity_gaps.py count            the open and closed rows of each gap list (issues #3512 to #3521)
     parity_gaps.py readme           prints the status page's gap block (docs/status.md) as it would be now
     parity_gaps.py readme --write   rewrites it (the block under "Project status" and the badge), then commit it
 
@@ -46,10 +46,10 @@ def fetch() -> list[dict]:
     """[{number, area, open, closed}] for the gap lists; a closed issue counts as all done."""
     out = []
     for n in ISSUES:
-        raw = subprocess.run(["gh", "api", f"repos/{REPO}/issues/{n}", "--jq", "{title, body, state}"],
+        raw = subprocess.run(["glab", "api", f"projects/{REPO.replace('/', '%2F')}/issues/{n}"],
                              capture_output=True, text=True, check=True).stdout
         issue = json.loads(raw)
-        still, done = rows(issue["body"])
+        still, done = rows(issue.get("description") or "")
         if issue["state"] == "closed":
             still, done = 0, still + done
         out.append({"number": n, "area": area(issue["title"]), "open": still, "closed": done})

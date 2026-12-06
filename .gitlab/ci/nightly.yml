@@ -1,0 +1,315 @@
+# The Nightly, the only build Horizon ships (docs/release-flow.md "Nightly"): HORIZON_PIPELINE=nightly-build, which
+# the release train starts (release-decide, with NIGHTLY_BASE) or a maintainer runs by hand:
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:nightly-build,DRY_RUN:false             # now
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:nightly-build,DRY_RUN:false,FORCE:true  # even if unchanged
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:nightly-build                           # a dry run
+#   glab ci run -b main --variables-env HORIZON_PIPELINE:nightly-build,NIGHTLY_OFF_MAIN:true,NIGHTLY_BASE:<sha>
+#                                                     # a commit off main that a dry-run/* branch holds (dry run only)
+# Main is its newest commit where checks and parity-main passed (or NIGHTLY_BASE); no Nightly is published while a
+# release-blocker is open. It is published as the `nightly` pre-release on GitHub Releases, which every launcher and
+# `horizon-server update` install; the previous one stays a week as nightly-<date>. A run is real only with
+# DRY_RUN=false on the default branch; any other is a dry run that signs with a throwaway key and publishes nothing.
+#
+# Why the signing key never meets code it hasn't reviewed:
+# - nightly-pick chooses the commit (tools/ci/nightly.py pick) and reports it in nightly.env (PICK_*, SDK_*); the
+#   jobs after it read that.
+# - The build legs (tools/ci/gitlab/game-build.sh) hold no secret: Linux in fresh ubuntu:22.04 and Alpine containers on the VPS's protected runner,
+#   Windows on the box's release runner, macOS on the Mac's horizon-nightly runner with a fresh cargo home, no cargo
+#   configuration from outside the checkout and no compiler cache.
+# - nightly-sign is the only job with RELEASE_SIGNING_KEY (the `release` environment). It runs the pipeline's own
+#   tools/ci/sign_release.sh, which hashes the archives with the machine's sha256sum and OpenSSL: it never runs them.
+#   The signed message names the channel ("horizon release nightly"), so a Nightly's signature can't pass for another.
+# - nightly-publish (the `publish` environment's GitHub token) checks the signatures with horizon-release-sign as
+#   launchers do, then the smoke test and the release-blockers, and only then moves the tag. It never runs a build.
+# - The source ships with the build: nightly-pick writes horizon-source.tar.gz with `git archive`, nightly-sign signs
+#   it with the builds, and nightly-publish attaches it and tags the commit nightly-source/<date>-<short> for good.
+
+.nightly-rules:
+  rules:
+    - if: $HORIZON_PIPELINE == "nightly-build"
+
+.nightly-publishing:
+  rules:
+    - if: $HORIZON_PIPELINE == "nightly-build" && $DRY_RUN == "false" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+
+.nightly-dry:
+  rules:
+    - if: $HORIZON_PIPELINE == "nightly-build" && $DRY_RUN == "false" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+      when: never
+    - if: $HORIZON_PIPELINE == "nightly-build"
+
+# Picks, pushes the build branch and saves the set (the gitlab-write environment's token). One pick at a time.
+nightly-pick:
+  extends: [.mac-release, .nightly-rules]
+  stage: scope
+  needs: []
+  timeout: 15m
+  resource_group: nightly-pick
+  environment:
+    name: gitlab-write
+    action: access
+  script:
+    - bash tools/ci/gitlab/nightly.sh pick
+  artifacts:
+    expire_in: 3 days
+    paths: [nightly-notes.md, dist/horizon-source.tar.gz]
+    reports:
+      dotenv: nightly.env
+
+# A build leg: the script and the cargo guard are copied from the pipeline's commit before the leg checks out PICK_SHA.
+.nightly-leg:
+  extends: .nightly-rules
+  stage: build
+  timeout: 3h
+  variables:
+    HORIZON_NO_SCCACHE: "1"
+  script:
+    - '[ "$PICK_BUILD" = true ] || { echo "Nothing to build tonight"; exit 0; }'
+    - cp tools/ci/gitlab/game-build.sh tools/ci/cargo_isolation.py "$RUNNER_TEMP/"
+    - bash "$RUNNER_TEMP/game-build.sh" "$LEG"
+
+.nightly-leg-windows:
+  extends: [.windows-release, .nightly-leg]
+  script:
+    - if ($env:PICK_BUILD -ne "true") { Write-Output "Nothing to build tonight"; exit 0 }
+    - Copy-Item tools/ci/gitlab/game-build.sh, tools/ci/cargo_isolation.py $env:RUNNER_TEMP
+    - bash "$($env:RUNNER_TEMP -replace '\\','/')/game-build.sh" $env:LEG; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Where every platform's game finds its shared std member and the exporters it ships.
+.nightly-inputs: &nightly-inputs
+  - nightly-pick
+  - nightly-wasm-std
+  - nightly-exporters
+
+nightly-wasm-std:
+  extends: [.release-linux, .nightly-leg]
+  needs: [nightly-pick]
+  timeout: 30m
+  variables:
+    LEG: wasm-std
+  artifacts:
+    expire_in: 3 days
+    paths: [wasm-std/]
+
+# The Mac holds the maintainer's own pinned Minecraft jars; only our compiled classes leave it.
+nightly-exporters:
+  extends: [.mac-nightly, .nightly-leg]
+  needs: [nightly-pick]
+  timeout: 150m
+  variables:
+    LEG: exporters
+  artifacts:
+    expire_in: 3 days
+    paths: [exporters/]
+
+nightly-linux:
+  extends: [.release-linux, .nightly-leg]
+  needs: *nightly-inputs
+  timeout: 90m
+  variables:
+    LEG: linux
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/horizon-linux-x86_64.tar.gz, dist/horizon-server-linux-x86_64.tar.gz]
+
+# New, so a failure never holds the other platforms: the Nightly goes out without it (nightly.sh sign).
+nightly-linux-musl:
+  extends: [.base, .nightly-rules]
+  tags: [horizon-release-linux]
+  image: rust:alpine3.22
+  variables:
+    GIT_STRATEGY: clone
+  stage: build
+  needs: *nightly-inputs
+  timeout: 90m
+  interruptible: false
+  allow_failure: true
+  script:
+    - '[ "$PICK_BUILD" = true ] || { echo "Nothing to build tonight"; exit 0; }'
+    - apk add --no-cache bash git
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - git fetch --quiet --no-tags origin "+refs/heads/$PICK_SOURCE:refs/remotes/origin/$PICK_SOURCE"
+    - git checkout --quiet --force --detach "$PICK_SHA"
+    - export HORIZON_VERSION="$PICK_VERSION" HORIZON_NIGHTLY="$PICK_DATE $PICK_SHORT"
+    - sh tools/ci/build-musl.sh
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/horizon-linux-musl-x86_64.tar.gz]
+
+nightly-windows:
+  extends: .nightly-leg-windows
+  needs: *nightly-inputs
+  timeout: 90m
+  variables:
+    LEG: windows
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/horizon-windows-x64.zip]
+
+# Optional as musl is: ARM64 launchers install the x64 build when it is missing.
+nightly-windows-arm64:
+  extends: .nightly-leg-windows
+  needs: *nightly-inputs
+  timeout: 2h
+  allow_failure: true
+  variables:
+    LEG: windows-arm64
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/horizon-windows-arm64.zip]
+
+# The Polytone path regressions (#18051) on Windows, beside the Windows leg so its archive doesn't wait for them.
+nightly-polytone-windows:
+  extends: .nightly-leg-windows
+  needs: [nightly-pick]
+  timeout: 90m
+  variables:
+    LEG: polytone-windows
+
+# Apple Silicon, with a 1500-frame offscreen run of a new world (smoke-test.json, published with the Nightly), and
+# Intel, cross-built on the same Mac and checked under Rosetta 2 (#1161), optional as musl is.
+nightly-macos:
+  extends: [.mac-nightly, .nightly-leg]
+  needs: *nightly-inputs
+  variables:
+    LEG: macos
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/horizon-macos-arm64.zip, dist/smoke-test.json]
+
+nightly-macos-x64:
+  extends: [.mac-nightly, .nightly-leg]
+  needs: *nightly-inputs
+  allow_failure: true
+  variables:
+    LEG: macos-x64
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/horizon-macos-x64.zip]
+
+# The exact build's SDK index (dist/sdk.json): the published one, authenticated, or the dry run's own.
+nightly-sdk-index:
+  extends: [.release-linux, .nightly-rules]
+  stage: publish
+  needs:
+    - nightly-pick
+    - job: sdk-index
+      optional: true
+    - job: sdk-verify
+      optional: true
+    - job: sdk-publish
+      optional: true
+  timeout: 15m
+  script:
+    - bash tools/ci/gitlab/nightly.sh sdk-index
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/sdk.json]
+
+# Every archive, the source, the SDK index: what the Nightly's signature covers.
+nightly-sign:
+  extends: [.mac-release, .nightly-publishing]
+  stage: publish
+  needs:
+    - nightly-pick
+    - nightly-linux
+    - nightly-linux-musl
+    - nightly-windows
+    - nightly-windows-arm64
+    - nightly-polytone-windows
+    - nightly-macos
+    - nightly-macos-x64
+    - nightly-sdk-index
+  timeout: 15m
+  environment:
+    name: release
+    action: access
+  variables:
+    OPENSSL: /opt/homebrew/opt/openssl@3/bin/openssl
+  script:
+    - bash tools/ci/gitlab/nightly.sh sign
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/SHA256SUMS, dist/SHA256SUMS.sig, dist/SHA256SUMS.v2.sig]
+
+nightly-sign-dry:
+  extends: [.release-linux, .nightly-dry]
+  stage: publish
+  needs:
+    - nightly-pick
+    - nightly-linux
+    - nightly-linux-musl
+    - nightly-windows
+    - nightly-windows-arm64
+    - nightly-polytone-windows
+    - nightly-macos
+    - nightly-macos-x64
+    - nightly-sdk-index
+  timeout: 15m
+  variables:
+    APT_PACKAGES: openssl
+  script:
+    - bash tools/ci/gitlab/nightly.sh sign
+  artifacts:
+    expire_in: 3 days
+    paths: [dist/SHA256SUMS, dist/SHA256SUMS.sig, dist/SHA256SUMS.v2.sig, dist/ephemeral.pub]
+
+nightly-publish:
+  extends: [.mac-release, .nightly-publishing]
+  stage: publish
+  needs:
+    - nightly-pick
+    - nightly-linux
+    - nightly-linux-musl
+    - nightly-windows
+    - nightly-windows-arm64
+    - nightly-polytone-windows
+    - nightly-macos
+    - nightly-macos-x64
+    - nightly-sdk-index
+    - nightly-sign
+  timeout: 20m
+  resource_group: nightly-publish
+  environment:
+    name: publish
+    action: access
+  variables:
+    HORIZON_NO_SCCACHE: "1"
+  script:
+    - bash tools/ci/gitlab/nightly.sh publish
+
+nightly-publish-dry:
+  extends: [.release-linux, .nightly-dry]
+  stage: publish
+  needs:
+    - nightly-pick
+    - nightly-linux
+    - nightly-linux-musl
+    - nightly-windows
+    - nightly-windows-arm64
+    - nightly-polytone-windows
+    - nightly-macos
+    - nightly-macos-x64
+    - nightly-sdk-index
+    - nightly-sign-dry
+  timeout: 20m
+  script:
+    - bash tools/ci/gitlab/nightly.sh publish
+
+# A dry run's own nightly/dry-run-<pipeline>-<job> branch goes when the pipeline ends, failed too. Cancelling a pipeline
+# cancels this job as well: the next real run's nightly-pick deletes such a leftover (nightly.py prune-builds).
+nightly-dry-run-cleanup:
+  extends: .mac-release
+  stage: after
+  dependencies: [nightly-pick]
+  timeout: 5m
+  rules:
+    - if: $HORIZON_PIPELINE == "nightly-build" && $DRY_RUN == "false" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+      when: never
+    - if: $HORIZON_PIPELINE == "nightly-build"
+      when: always
+  environment:
+    name: gitlab-write
+    action: access
+  script:
+    - bash tools/ci/gitlab/nightly.sh cleanup

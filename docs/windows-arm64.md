@@ -1,7 +1,7 @@
 # Windows ARM64
 
 Horizon builds the game and launcher as native Windows ARM64 executables for
-`aarch64-pc-windows-msvc`. GitHub Actions builds and checks them on a Windows ARM64 runner.
+`aarch64-pc-windows-msvc`. CI builds them on the Windows box's runners ([CI runners](ci-runners.md)).
 
 ## Build from source
 
@@ -54,6 +54,6 @@ binary for the wrong game.
 On Windows ARM64, `Graphics API: Auto` tries DirectX 12 before Vulkan following a device-loss observed
 in testing. Vulkan remains selectable in settings.
 
-The `Windows ARM64 game and launcher` check in `ci.yml` runs only by hand
-(`gh workflow run checks --ref <branch> -f arm64=true`); the Nightly and launcher releases build these archives on
+The `try-windows-arm64` job in `.gitlab/ci/checks.yml` runs only by hand
+(`glab ci run -b <branch> --variables-env TRY_ARM64:true`); the Nightly and launcher releases build these archives on
 every run.

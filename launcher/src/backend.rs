@@ -5600,25 +5600,31 @@ pub fn {f}("
         assert!(update.asset.unwrap().0.ends_with(arm));
     }
 
-    /// Every asset a launcher looks for is one the release workflows build, sign and publish.
+    /// Every asset a launcher looks for is one the Nightly's pipeline builds, signs and publishes.
     #[test]
     fn game_platform_assets_are_published() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let read = |path: &str| fs::read_to_string(repo.join(path)).unwrap();
-        let build = read(".github/workflows/game-build.yml");
-        let nightly = read(".github/workflows/nightly-build.yml");
+        let build = read(".gitlab/ci/nightly.yml");
+        let nightly = read("tools/ci/gitlab/nightly.sh");
+        let (sign, publish) = nightly.split_once("\n  publish)").unwrap();
+        let sign = sign.split_once("\n  sign)").unwrap().1;
         for (os, arch, game, _launcher_asset) in PLATFORMS {
             assert!(
-                build.contains(&format!("asset: {game}")),
-                "game-build.yml builds no {game}"
+                build.contains(&format!("dist/{game}")),
+                "no Nightly build job keeps {game}"
             );
-            // Signed (SHA256SUMS), then published. Windows ARM64's and, for a snapshot, Intel
-            // macOS's build may fail without holding the release, so both steps name them again.
-            let named = nightly.matches(&format!("dist/{game}")).count();
-            let optional = matches!((os, arch), ("windows", "aarch64") | ("macos", "x86_64"));
+            // Signed (SHA256SUMS), then published. Windows ARM64's and Intel macOS's build may fail
+            // without holding the release, so only theirs are left out when missing.
             assert!(
-                named == 2 || (optional && named > 2),
-                "nightly-build.yml must sign and publish {game} ({os} {arch})"
+                sign.contains(game) && publish.contains(&format!("\"dist/{game}#")),
+                "nightly.sh must sign and publish {game} ({os} {arch})"
+            );
+            let optional = matches!((os, arch), ("windows", "aarch64") | ("macos", "x86_64"));
+            assert_eq!(
+                publish.contains(&format!("[ -f dist/{game} ]")),
+                optional,
+                "only an optional build is published when present ({game})"
             );
         }
     }

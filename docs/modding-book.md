@@ -90,6 +90,6 @@ proves every commit before it. A red is attributed by reading the error, with a 
 (through a branch pointing at it) when needed. A maintainer dispatches it on a PR branch that changes what it builds. That job is the answer; you don't
 need a local build.
 
-To run it yourself, on Linux or Windows, follow the steps of `.github/workflows/wasm-mods.yml` from the repository
+To run it yourself, on Linux or Windows, follow the steps the old `wasm-mods` workflow ran (in git history) from the repository
 root; the tool installs its pinned toolchain through rustup. To check one change, build only the member that uses
 it and run its test. The build rewrites files in the fixture folders; don't commit them.

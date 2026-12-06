@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hourly check: did Mojang republish the pinned version JSON (.github/workflows/mojang-republish.yml)?
+"""Hourly check: did Mojang republish the pinned version JSON (.gitlab/ci/scheduled.yml, mojang-republish)?
 
     python3 tools/ci/mojang_republish.py [--dry-run]
 
@@ -10,16 +10,19 @@ major version with the lock, then opens an issue "Mojang republished 26.3: <sha8
 paste into research-lock.json, and whether the jars are unchanged. An issue with that title, open or closed, is not opened again or commented on (no hourly noise).
 
 The lock holds no library hashes, so libraries cannot be verified from it: "jars unchanged" covers the two jars
-and the Java version only. Nothing from Mojang is stored; only hashes go in the issue. Needs the gh CLI;
---dry-run prints what it would do.
+and the Java version only. Nothing from Mojang is stored; only hashes go in the issue. Issues are this GitLab
+project's (tools/ci/gitlab_api.py: listed without a token, opened with GITLAB_TOKEN); --dry-run prints what it would
+do.
 """
 
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gitlab_api  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "research-lock.json"
@@ -77,19 +80,14 @@ def plan(lock, manifest, fetch, open_issues):
             "jars_unchanged": not changed}
 
 
-def gh(*arguments, dry_run=False):
-    if dry_run:
-        print("would run: gh " + " ".join(arguments[:4]) + " ...")
-        return ""
-    return subprocess.run(["gh", *arguments], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+def search_issues(prefix):
+    return gitlab_api.pages("issues", state="all", search=prefix.strip(), **{"in": "title"})
 
 
-def open_issues_titled(version, dry_run=False, runner=gh):
+def open_issues_titled(version, search=search_issues):
     """{title: number} of issues, open or closed, whose title starts with the republish prefix (no label needed)."""
     prefix = TITLE.format(version=version)
-    listed = json.loads(runner("issue", "list", "--state", "all", "--limit", "200", "--search",
-                               f'"{prefix.strip()}" in:title', "--json", "number,title") or "[]")
-    return {issue["title"]: issue["number"] for issue in listed if issue["title"].startswith(prefix)}
+    return {issue["title"]: issue["iid"] for issue in search(prefix) if issue["title"].startswith(prefix)}
 
 
 def main():
@@ -101,7 +99,7 @@ def main():
     version = lock["minecraft"]["version"]
     try:
         listed = open_issues_titled(version)
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (gitlab_api.Error, OSError):
         if not args.dry_run:
             raise
         listed = {}
@@ -111,7 +109,10 @@ def main():
         return 0
     print(f"{action['kind']}: {action['title']} (jars unchanged: {action['jars_unchanged']})")
     if action["kind"] == "open":
-        gh("issue", "create", "--title", action["title"], "--body", action["body"], dry_run=args.dry_run)
+        if args.dry_run:
+            print(f"would open the issue {action['title']}")
+        else:
+            gitlab_api.post("issues", {"title": action["title"], "description": action["body"]})
     if args.dry_run:
         print(action["body"])
     return 0

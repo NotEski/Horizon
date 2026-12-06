@@ -1,0 +1,92 @@
+# The vanilla harnesses (docs/parity-workflow.md). Merge requests leave most of them to parity-main, which runs them on
+# main a batch of merges at a time (releases wait for it). A merge request runs them itself when it changes a harness,
+# an oracle, a probe or the runner, or when it carries the run-parity, frame-identity or full-parity label (labels are
+# read when the pipeline starts: add one, then run the merge request's pipeline again).
+
+parity:
+  extends: .game
+  stage: verify
+  needs: []
+  # A change to core crates reruns ~350 harnesses: up to a few hours on playhorizon (4 harnesses at a time).
+  timeout: 6h
+  rules:
+    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)(run-parity|frame-identity|full-parity)(,|$)/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - tools/test_*_parity.py
+          - tools/parity*.py
+          - tools/lab.py
+          - tools/parity_hosts.json
+          - mods/horizon/src/test/**/*
+          - crates/*/examples/**/*
+          - crates/horizon-client/src/game/*fixture.rs
+          - crates/horizon-client/src/game/*harness.rs
+          - .gitlab/ci/parity.yml
+          - tools/ci/gitlab/parity.sh
+  script:
+    - bash tools/ci/gitlab/parity.sh
+  artifacts:
+    when: on_failure
+    expire_in: 3 days
+    paths: [.local/parity-runner/logs/]
+
+# Main's harnesses, a batch of merges at a time, on the Mac mini (tools/ci/gitlab/parity-main.sh). One run at a time;
+# a run main has already moved past ends at once with exit 3, an allowed failure that never counts as a pass.
+parity-main:
+  extends: .mac-parity-main
+  stage: verify
+  needs: []
+  timeout: 6h
+  resource_group: parity-main
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "parity-main" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  allow_failure:
+    exit_codes: [3]
+  script:
+    - bash tools/ci/gitlab/parity-main.sh
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [parity-main-artifacts/]
+
+# The nightly audit: every harness on main at 03:07 Paris time (a pipeline schedule with HORIZON_PIPELINE=nightly-audit
+# and DRY_RUN=false, docs/ci-runners.md#schedules), and an issue for each harness that regressed. On the Mac mini: it
+# writes issues with the gitlab-write environment's token.
+nightly-audit:
+  extends: .mac-parity-main
+  stage: verify
+  needs: []
+  timeout: 4h  # every harness (~80 min) plus lan_integration (~40 min an attempt under load, retried)
+  resource_group: nightly-audit
+  environment:
+    name: gitlab-write
+    action: access
+  rules:
+    - if: $HORIZON_PIPELINE == "nightly-audit" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - bash tools/ci/gitlab/nightly-audit.sh
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [nightly-parity-logs/]
+
+# The scenario fuzzer, started by hand (HORIZON_PIPELINE=parity-fuzz and the FUZZ_* variables) on any branch of this
+# project: the game runner's own data, no secret (tools/ci/gitlab/parity-fuzz.sh). Its results hold compared values
+# and commands: kept 3 days.
+parity-fuzz:
+  extends: .game
+  stage: verify
+  needs: []
+  timeout: 3h
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "parity-fuzz"
+  script:
+    - bash tools/ci/gitlab/parity-fuzz.sh
+  artifacts:
+    when: always
+    expire_in: 3 days
+    paths: [parity-fuzz/]

@@ -37,7 +37,7 @@ class ParityMainTests(unittest.TestCase):
 
     def bisect(self, broken_from, merges=4, budgets=None, scripted=None, late=None, known=None):
         """Run bisect over merges where each harness of broken_from fails from that merge's index on (None: never;
-        0: at the base too). Returns the exit code and the pull requests commented on; with budgets, one run after
+        0: at the base too). Returns the exit code and the merge requests commented on; with budgets, one run after
         another on the same runner, each as (exit code, comments, commits it ran harnesses at, what it reported).
         A harness of scripted fails as its list says, one entry a run, wherever it runs; the budget is spent once late() says so."""
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(parity_main, "ROOT", Path(tmp)):
@@ -45,7 +45,7 @@ class ParityMainTests(unittest.TestCase):
             git("init", "-q")
             for n in range(merges):
                 git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
-                    "-m", f"Merge pull request #{n} from x/y")
+                    "-m", f"Change {n} (!{n})")
             commits = git("rev-list", "--reverse", "HEAD").split()
             last_run = Path(tmp) / ".local/parity-runner/last-run.json"
             last_run.parent.mkdir(parents=True)
@@ -53,11 +53,9 @@ class ParityMainTests(unittest.TestCase):
             if known:
                 (Path(tmp) / "tools").mkdir()
                 (Path(tmp) / "tools/parity_hosts.json").write_text(json.dumps({"known_failing": known}))
-            real_run = parity_main.subprocess.run
             comments, ran, reported = [], [], []
-            # git runs for real in the scratch repo; a `gh pr comment` is only recorded, never sent.
-            fake_run = lambda command, **kwargs: (comments.append(command) or mock.Mock(returncode=0)
-                                                  if command[0] == "gh" else real_run(command, **kwargs))
+            # git runs for real in the scratch repo; a merge request note is only recorded, never sent.
+            note = lambda kind, iid, body: comments.append((str(iid), body))
             at = lambda: commits.index(git("rev-parse", "HEAD"))
             run = lambda names, timeout: ran.append(at()) or [
                 name for name in names if (scripted[name].pop(0) if name in (scripted or {}) else
@@ -66,14 +64,15 @@ class ParityMainTests(unittest.TestCase):
             with mock.patch.object(parity_main, "LAST_RUN", last_run), \
                  mock.patch.object(parity_main, "BISECT", last_run.with_name("bisect.json")), \
                  mock.patch.object(parity_main, "run_harnesses", run), \
-                 mock.patch.object(parity_main.subprocess, "run", fake_run),                  mock.patch.object(parity_main.time, "monotonic", lambda: 1e9 if late and late() else 0.0), \
+                 mock.patch.object(parity_main.gitlab_api, "comment", note), \
+                 mock.patch.object(parity_main.time, "monotonic", lambda: 1e9 if late and late() else 0.0), \
                  mock.patch("builtins.print", lambda *lines, **kwargs: reported.extend(lines)):
                 for budget in budgets or [90]:
                     del comments[:], ran[:], reported[:]
                     code = parity_main.bisect(commits[0], 60, comment=True, budget=budget)
                     self.assertEqual(git("rev-parse", "HEAD"), commits[-1], "HEAD checked out again")
-                    runs.append((code, [(command[3], command[-1].split("breaks ")[1].split(" on main")[0])
-                                        for command in comments], list(ran), [line[len("parity-main: "):]
+                    runs.append((code, [(iid, body.split("breaks ")[1].split(" on main")[0])
+                                        for iid, body in comments], list(ran), [line[len("parity-main: "):]
                                         for line in reported if line.startswith("parity-main: ")]))
             return runs if budgets else runs[0][:2]
 
@@ -154,7 +153,7 @@ class ParityMainTests(unittest.TestCase):
             git("init", "-q")
             for n in range(3):
                 git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
-                    "-m", f"Merge pull request #{n} from x/y")
+                    "-m", f"Change {n} (!{n})")
             commits = git("rev-list", "--reverse", "HEAD").split()
             runner = Path(tmp) / ".local/parity-runner"
             runner.mkdir(parents=True)
@@ -188,7 +187,7 @@ class ParityMainTests(unittest.TestCase):
                 return [name for name in names if fails.get(name) == "always" or
                         fails.get(name) == "head" and at() == len(commits) - 1]
             environment = {key: value for key, value in parity_main.os.environ.items()
-                           if key not in ("GITHUB_STEP_SUMMARY", "PARITY_RUN_ID")}
+                           if key != "PARITY_RUN_ID"}
             environment.update({"PARITY_RUN_ID": run_id} if run_id else {})
             since = commits[-1] if since_head else commits[0]
             with mock.patch.object(parity_main, "LAST_RUN", runner / "last-run.json"), \
@@ -317,61 +316,10 @@ class ParityMainTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_command("history", None)
 
-    def test_the_workflow_gives_the_verdict_and_leaves_the_search_out(self):
-        root = Path(__file__).resolve().parents[1]
-        # The repository's offline YAML parser, as tests/test_ci_concurrency.py uses it.
-        with mock.patch("sys.path", [str(root / "tools/ci/vendor/pyyaml-6.0.3.zip"), *sys.path]):
-            import yaml
-        workflow = yaml.safe_load((root / ".github/workflows/parity-main.yml").read_text(encoding="utf-8"))
-        job = workflow["jobs"]["parity-main"]
-        self.assertEqual(job["env"]["PARITY_RUN_ID"], "${{ github.run_id }}-${{ github.run_attempt }}")
-        commands = [step["run"].split() for step in job["steps"] if "run" in step]
-        self.assertIn(["python3", "tools/parity_main.py", "verdict", '"$BASE_SHA"'], commands)
-        self.assertFalse([command for command in commands if "bisect" in command], "the search is not in the gate run")
-        verdict = next(step for step in job["steps"] if "verdict" in step.get("run", ""))
-        self.assertEqual(verdict.get("timeout-minutes"), 50)
-        self.assertNotIn("continue-on-error", verdict, "the verdict step decides the run")
-        upload = next(step for step in job["steps"] if step.get("name") == "Upload the verdict")
-        self.assertTrue(upload["continue-on-error"], "the artifact service never decides the run")
-        self.assertEqual(upload["with"]["path"],
-                         ".local/parity-runner/verdict-${{ github.run_id }}-${{ github.run_attempt }}.json")
-
     def test_a_harness_a_commit_does_not_have_cannot_fail_there(self):
         with mock.patch.object(parity_main.subprocess, "run") as run:
             self.assertEqual(parity_main.run_harnesses(["not_a_harness_yet"], 60), [])
             run.assert_not_called()
-
-    def test_only_parity_mains_harness_step_keeps_the_prebuild_timings(self):
-        root = Path(__file__).resolve().parents[1]
-        with mock.patch("sys.path", [str(root / "tools/ci/vendor/pyyaml-6.0.3.zip"), *sys.path]):
-            import yaml
-        switch = "HORIZON_PARITY_PREBUILD_TIMINGS"
-        setting = [path.name for path in (root / ".github").rglob("*") if path.is_file()
-                   and switch in path.read_text(encoding="utf-8", errors="replace")]
-        self.assertEqual(setting, ["parity-main.yml"], "PR parity, nightly and parity-hosted upload nothing")
-        job = yaml.safe_load((root / ".github/workflows/parity-main.yml").read_text(encoding="utf-8"))["jobs"]["parity-main"]
-        names = [step.get("name") for step in job["steps"]]
-        harnesses = names.index("The harnesses the merges since then can affect")
-        self.assertEqual([index for index, step in enumerate(job["steps"]) if switch in step.get("env", {})],
-                         [harnesses], "the verdict's reruns build without it")
-        self.assertNotIn(switch, job["env"])
-        self.assertEqual(job["steps"][harnesses]["env"][switch], "1")
-        index = names.index("Upload the prebuild's timing reports")
-        upload = job["steps"][index]
-        # Right after the harnesses: the verdict steps that follow run only on a failure.
-        self.assertEqual(index, harnesses + 1)
-        self.assertLess(index, min(i for i, name in enumerate(names) if name and "verdict" in name))
-        # Only when the harness step's tools/parity.py says it published, and then this attempt's folder (which
-        # tools/parity.py names after PARITY_RUN_ID), never a path from the output, which cargo and the harnesses
-        # can write too; in it only the two kinds of file it holds.
-        self.assertEqual(job["steps"][harnesses]["id"], "harnesses")
-        folder = f".local/parity-runner/prebuild-timings-{job['env']['PARITY_RUN_ID']}"
-        self.assertEqual(upload["if"], "${{ !cancelled() && steps.harnesses.outputs.prebuild_timings == 'ready' }}")
-        self.assertNotIn("outputs", upload["with"]["path"])
-        self.assertTrue(upload["continue-on-error"], "the artifact service never decides the run")
-        self.assertEqual((upload["with"]["retention-days"], upload["with"]["if-no-files-found"]), (7, "ignore"))
-        self.assertEqual(upload["with"]["path"].splitlines(), [f"{folder}/cargo-*.html", f"{folder}/prebuild-calls.txt"])
-        self.assertEqual(upload["uses"], job["steps"][names.index("Upload the verdict")]["uses"])
 
 
 if __name__ == "__main__":

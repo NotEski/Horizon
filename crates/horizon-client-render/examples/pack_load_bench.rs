@@ -3,7 +3,7 @@
 //! high-resolution pack over vanilla's own textures. Each stage runs a few times; the median
 //! is printed as a Markdown table.
 //! `cargo run --profile fast -p horizon-client-render --example pack_load_bench [-- --scale 1]`
-//! (`.github/workflows/pack-bench.yml` runs it on a branch and on its base, side by side).
+//! (the `pack-bench` CI job, `.gitlab/ci/crates.yml`, runs it on a branch and on its base, side by side).
 use horizon_client_render::{
     gfx::PreparedTextures,
     hud::HudAtlas,

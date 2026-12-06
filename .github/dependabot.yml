@@ -1,7 +1,10 @@
+# Dormant with the rest of .github/: GitHub CI is not active, GitLab CI runs Horizon (docs/ci-runners.md).
+# open-pull-requests-limit 0 stops the version updates; delete that line when GitHub CI comes back.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    open-pull-requests-limit: 0
     schedule:
       interval: monthly
     groups:

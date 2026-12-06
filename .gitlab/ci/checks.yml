@@ -1,0 +1,223 @@
+# verify: every merge request, every merge train and every push to main, one job per part, side by side (stage
+# verify). The merge request's pipeline must succeed to merge ("Pipelines must succeed"): it replaces the GitHub
+# `verify` aggregate, since a part with nothing to do ends green at its first line (tools/ci/gitlab/part.sh) instead
+# of being skipped. A failed part is retried alone.
+# The merge train runs the tree, the Rust tests and the mod API (main plus the merge requests ahead of it); lint, the
+# server build, the launcher and native clippy ran on the merge request's own pipeline, and main's push runs them.
+# docs/ci-runners.md says where each part runs and why.
+
+# Which parts a change reaches (tools/ci/rust_changes.py), before the Rust parts start: scope.env, which every part
+# reads through `needs`.
+verify-scope:
+  extends: [.checks, .rules-checks]
+  stage: scope
+  before_script: !reference [.base, before_script]
+  timeout: 10m
+  script:
+    - bash tools/ci/gitlab/verify-scope.sh
+  artifacts:
+    reports:
+      dotenv: scope.env
+
+# The tree, the layers, the built-in addresses, the nested lock files and the Python tests. Some Python tests compile
+# Rust with a bare `rustc` (the image's default toolchain), and the GPU tests find no adapter (WGPU_BACKEND=dx12, a
+# backend Linux lacks), so they return early wherever the job runs (#8627).
+verify-tree:
+  extends: [.checks, .rules-checks]
+  stage: verify
+  needs: []
+  timeout: 30m
+  variables:
+    WGPU_BACKEND: dx12
+  script:
+    - TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
+    - '[ "$TESTED" = true ] && { echo "A merge train verified this commit: nothing to read again"; exit 0; }'
+    - bash tools/ci/gitlab/verify-tree.sh
+
+# Format and lint: not in the merge train (each merge request passed them on its own head, and main's push after the
+# merge still runs clippy). A commit a merge train verified skips the format check but still runs clippy.
+verify-lint:
+  extends: .checks
+  stage: verify
+  needs: [verify-scope]
+  timeout: 45m
+  rules:
+    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+      when: never
+    - !reference [.rules-checks, rules]
+  script:
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
+    - TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
+    - '[ "$TESTED" = true ] || cargo +stable fmt --all -- --check'
+    - cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+
+# Windows and macOS lint the server build and the OS-specific crates once Linux lint passed; no tests or release builds.
+# macOS runs on the Mac mini, whose runner takes only protected refs: main's pushes and try runs of protected branches.
+.native-clippy:
+  stage: verify
+  needs:
+    - verify-scope
+    - job: verify-lint
+      artifacts: false
+  timeout: 45m
+
+native-clippy-windows:
+  extends: [.windows, .native-clippy]
+  rules:
+    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+      when: never
+    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+      when: never
+    - !reference [.rules-checks, rules]
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e target/
+  script:
+    - bash tools/ci/gitlab/part.sh VERIFY_RUST; if ($LASTEXITCODE -eq 10) { exit 0 } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - rustup toolchain install stable --profile minimal --component clippy
+    - cargo +stable clippy --all-targets --locked --no-default-features -p horizon-client -p horizon-threads -p horizon-perf-format -p horizon-perf-share -p horizon-server -- -D warnings
+
+# No artifact from the checks pools reaches the Mac: it runs on protected refs only, where every part runs anyway, so it
+# needs no scope answer (verify-scope's dotenv).
+native-clippy-macos:
+  extends: [.mac-macos, .native-clippy]
+  needs:
+    - job: verify-lint
+      artifacts: false
+  rules:
+    - if: $CI_COMMIT_REF_PROTECTED != "true"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == ""
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e target/
+  script:
+    - rustup toolchain install stable --profile minimal --component clippy
+    - >-
+      bash tools/ci/compile-lock.sh build -- cargo +stable clippy --all-targets --locked --no-default-features
+      -p horizon-client -p horizon-threads -p horizon-perf-format -p horizon-perf-share -p horizon-server -- -D warnings
+
+# The server build (released as horizon-engine): the game without sound or controllers, its libraries and binaries.
+# Every merge request that changes Rust runs it (the merge train doesn't, so a change that breaks only the server
+# build must stop on its own merge request).
+verify-server:
+  extends: .checks
+  stage: verify
+  needs: [verify-scope]
+  timeout: 45m
+  rules:
+    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+      when: never
+    - !reference [.rules-checks, rules]
+  script:
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
+    - cargo +stable clippy -p horizon-client --lib --bins --locked --no-default-features -- -D warnings
+
+# The launcher's own workspace (launcher/Cargo.toml): a merge request that changes it or a crate it builds, and main's
+# pushes whose range does (two merge requests can each pass alone and break it together).
+verify-launcher:
+  extends: .checks
+  stage: verify
+  needs: [verify-scope]
+  timeout: 45m
+  rules:
+    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+      when: never
+    - !reference [.rules-checks, rules]
+  script:
+    - 'bash tools/ci/gitlab/part.sh VERIFY_LAUNCHER || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
+    - TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
+    - cd launcher
+    - '[ "$TESTED" = true ] || cargo +stable fmt --check'
+    - cargo +stable clippy --all-targets --locked -- -D warnings
+    # A commit a merge train verified is only built, so the build folder keeps main's build.
+    - if [ "$TESTED" = true ]; then cargo +stable test --locked --lib --bins --tests --no-run; else cargo +stable test --locked --lib --bins --tests; fi
+
+# The workspace's tests (tools/ci/gitlab/verify-test.sh), linked with mold. The variable replaces .cargo/config.toml's
+# rustflags, so it repeats the parallel front end (-Zthreads=8).
+verify-test:
+  extends: [.checks, .rules-checks]
+  stage: verify
+  needs: [verify-scope]
+  timeout: 45m
+  variables:
+    WGPU_BACKEND: dx12
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8
+  script:
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
+    - export TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
+    - bash tools/ci/gitlab/verify-test.sh
+    - mkdir -p cargo-timings && cp "$CARGO_TARGET_DIR"/cargo-timings/cargo-timing-*.html cargo-timings/ 2>/dev/null || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [cargo-timings/]
+
+# The generated mod API stays as it was, and the surface report finds no unnamed break (tools/ci/gitlab/verify-mod-api.sh).
+verify-mod-api:
+  extends: [.checks, .rules-checks]
+  stage: verify
+  needs: [verify-scope]
+  timeout: 45m
+  variables:
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8
+  script:
+    - 'bash tools/ci/gitlab/part.sh VERIFY_MOD_API || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
+    - bash tools/ci/gitlab/verify-mod-api.sh
+
+# The Wasm module cache uses Windows file handles and ACLs: its native tests, on merge requests that can reach it.
+verify-windows-wasm-cache:
+  extends: .windows
+  rules:
+    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+      when: never
+    - !reference [.rules-mr, rules]
+  stage: verify
+  needs: [verify-scope]
+  timeout: 30m
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e target/
+  script:
+    - bash tools/ci/gitlab/part.sh VERIFY_WINDOWS_WASM_CACHE; if ($LASTEXITCODE -eq 10) { exit 0 } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - $toolchain = "$(Get-Content tools/ci/rust-version)-x86_64-pc-windows-msvc"
+    - rustup toolchain install $toolchain --profile minimal
+    - cargo "+$toolchain" test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache
+
+# A try run's Windows part (TRY_WINDOWS=true): the game for Windows x64 as the Nightly's build makes it, for a maintainer
+# to download and run instead of building it on a PC, then the Wasm cache and the launcher's tests. No exporters, no
+# signing, no cache read or saved. The project is public: anyone can download the artifact for its 3 days.
+try-windows-x64:
+  extends: .windows
+  stage: build
+  needs: []
+  timeout: 90m
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "" && $TRY_WINDOWS == "true"
+  script:
+    - bash tools/ci/gitlab/windows-try.sh
+  artifacts:
+    name: horizon-windows-x64
+    expire_in: 3 days
+    paths: [dist/horizon-windows-x64/]
+
+# TRY_ARM64=true: the game and the launcher built for Windows ARM64 and their PE headers checked. On an x64 box the
+# programs can't start, so the start checks run only where the box is ARM64 (tools/ci/gitlab/windows-arm64.sh).
+try-windows-arm64:
+  extends: .windows
+  stage: build
+  needs: []
+  timeout: 120m
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "" && $TRY_ARM64 == "true"
+  script:
+    - bash tools/ci/gitlab/windows-arm64.sh
+
+# TRY_JFR=true: the JFR analysis against the JDK's own exporter, on the game runner (its image has the JDK).
+try-jfr-analysis:
+  extends: .game
+  stage: verify
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "" && $TRY_JFR == "true"
+  script:
+    - python3 tools/test_jfr.py
+    - python3 tools/test_jfr.py --gc zgc

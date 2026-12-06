@@ -261,11 +261,11 @@ it. Mods loaded as WebAssembly run as separate modules, not linked into the exec
 
 | Path | Today |
 |---|---|
-| The launcher's release builds, every platform and format: Linux `.tar.gz` and AppImage, macOS `.zip` and signed `.dmg`, Windows `.zip` and `horizon-launcher-setup*.exe` | `.github/workflows/launcher.yml` |
-| GitHub releases (`launcher@X.Y.Z`) | `launcher.yml`'s release job, `tools/release_train.py` |
+| The launcher's release builds, every platform and format: Linux `.tar.gz` and AppImage, macOS `.zip` and signed `.dmg`, Windows `.zip` and `horizon-launcher-setup*.exe` | `.gitlab/ci/launcher.yml` |
+| GitHub releases (`launcher@X.Y.Z`) | `launcher.yml`'s `launcher-publish` job, `tools/release_train.py` |
 | playhorizon.dev's download page | horizon-rust/horizon-site, reading `launcher/links.json` and the releases |
 | The launcher's self-update | `launcher/src/backend.rs` (`stage_update`), `launcher/src/update_handoff.rs`, `launcher/src/nightly.rs` |
-| The game builds the launcher installs, so the in-game part reaches every player | `.github/workflows/nightly-build.yml`, `release.yml`, `game-build.yml` |
+| The game builds the launcher installs, so the in-game part reaches every player | `.gitlab/ci/nightly.yml`, `release.yml`, `tools/ci/gitlab/game-build.sh` |
 | The links the launcher and the site read (Discord, sponsors, website, official server) | `launcher/links.json` |
 
 These stay without it: builds of this repository from source, horizon-plain, and `packaging/server/install.sh`

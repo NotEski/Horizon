@@ -1,3 +1,4 @@
+import contextlib
 import datetime as dt
 import os
 import subprocess
@@ -11,8 +12,6 @@ from unittest import mock
 
 from tools import release_train as train
 
-sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
-import yaml  # noqa: E402
 
 
 def owning_workspace(folder):
@@ -68,101 +67,97 @@ NOW = dt.datetime(2026, 10, 15, 12, 0, tzinfo=dt.timezone.utc)
 def pr(number, title="Fix a thing", labels=(), paths=("crates/horizon-client/src/game.rs",), issues=(), author="ludovic111",
        merged=dt.timedelta(hours=9)):
     return {"number": number, "title": title, "labels": list(labels), "paths": list(paths), "issues": list(issues),
-            "author": author, "url": f"https://github.com/horizon-rust/horizon/pull/{number}", "merged_at": NOW - merged}
+            "author": author, "url": f"https://gitlab.com/horizon-rust/horizon/-/merge_requests/{number}", "merged_at": NOW - merged}
 
 
-def merged_node(number, commit):
-    return {"number": number, "mergeCommit": {"oid": commit}, "title": " Fix a thing ",
-            "url": f"https://github.com/horizon-rust/horizon/pull/{number}",
-            "mergedAt": (NOW - dt.timedelta(hours=9)).isoformat(), "author": {"login": "contributor"},
-            "labels": {"nodes": []}, "closingIssuesReferences": {"nodes": []}}
+def merged_mr(number, commit, description=""):
+    """A merged merge request as GitLab's REST API lists it, landed on main as `commit` (squashed)."""
+    return {"iid": number, "sha": f"head-{number}", "merge_commit_sha": None, "squash_commit_sha": commit,
+            "title": " Fix a thing ", "web_url": f"https://gitlab.com/horizon-rust/horizon/-/merge_requests/{number}",
+            "merged_at": (NOW - dt.timedelta(hours=9)).isoformat().replace("+00:00", "Z"),
+            "author": {"username": "contributor"}, "labels": [], "description": description}
 
 
-def metadata_page(nodes):
-    return {"data": {"repository": {"pullRequests": {"nodes": nodes}}}}
+def listing(records):
+    """gitlab_api.pages over `records`, answering each `iids[]` query with the records it names; records each call."""
+    calls = []
+
+    def pages(path, **params):
+        calls.append((path, params))
+        return [record for record in records if record["iid"] in params["iids[]"]]
+    return calls, mock.patch.object(train.gitlab_api, "pages", pages)
 
 
 class ReleaseTrainTests(unittest.TestCase):
-    def test_repository_merge_identity_before_metadata(self):
-        for repository in ("horizon-rust/horizon", "someone/horizon"):
-            with self.subTest(repository=repository), mock.patch.object(train, "REPO", repository), \
-                    mock.patch.object(train, "run", return_value="root"), \
-                    mock.patch.object(train, "merged_pull_requests", return_value=[
-                        (27, "imported"), (28, "collision"), (28, "own")]), \
-                    mock.patch.object(train, "gh_json", return_value=[metadata_page([]),
-                        metadata_page([merged_node(28, "own")])]) as api, \
-                    mock.patch.object(train, "changed_paths", return_value=["launcher/src/main.rs"]):
-                last, prs = train.gather("launcher", "head", releases=[])
-                self.assertIsNone(last)
-                self.assertEqual([p["number"] for p in prs], [28])
-                api.assert_called_once()
-                args = api.call_args.args
-                self.assertEqual(args[:4], ("api", "graphql", "--paginate", "--slurp"))
-                self.assertIn(f"owner={repository.split('/')[0]}", args)
-                self.assertIn("name=horizon", args)
-                release, _ = train.decision("launcher", prs, NOW)
-                self.assertTrue(release)
-                _, body = train.notes("launcher", "launcher@0.2.0", prs, [])
-                self.assertIn("#28", body)
-                self.assertNotIn("#27", body)
-
-    def test_first_fork_release_with_only_imported_history(self):
-        with mock.patch.object(train, "run", return_value="root"), \
-                mock.patch.object(train, "merged_pull_requests", return_value=[(27, "imported")]), \
-                mock.patch.object(train, "gh_json", return_value=[metadata_page([])]):
+    def test_project_merge_identity_before_metadata(self):
+        # !27 is a number no merge request of this project landed as that commit; !28's subject is also on another
+        # commit. Only (28, own) is this project's.
+        calls, patch = listing([merged_mr(28, "own")])
+        with patch, mock.patch.object(train, "run", return_value="root"), \
+                mock.patch.object(train, "merged_pull_requests", return_value=[
+                    (27, "imported"), (28, "collision"), (28, "own")]), \
+                mock.patch.object(train, "changed_paths", return_value=["launcher/src/main.rs"]):
             last, prs = train.gather("launcher", "head", releases=[])
-            self.assertIsNone(last)
-            self.assertEqual(prs, [])
-            self.assertEqual(train.next_launcher_tag([], False, (0, 2)), "launcher@0.2.0")
-            self.assertTrue(train.decision("launcher", prs, NOW, new_line="0.2")[0])
-            self.assertFalse(train.decision("launcher", prs, NOW)[0])
-            _, body = train.notes("launcher", "launcher@0.2.0", prs, [])
-            self.assertNotIn("#27", body)
+        self.assertIsNone(last)
+        self.assertEqual([p["number"] for p in prs], [28])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["iids[]"], [27, 28])
+        self.assertEqual(calls[0][1]["state"], "merged")
+        self.assertTrue(train.decision("launcher", prs, NOW)[0])
+        _, body = train.notes("launcher", "launcher@0.2.0", prs, [])
+        self.assertIn("!28", body)
+        self.assertNotIn("!27", body)
+
+    def test_first_release_with_only_imported_history(self):
+        _, patch = listing([])
+        with patch, mock.patch.object(train, "run", return_value="root"), \
+                mock.patch.object(train, "merged_pull_requests", return_value=[(27, "imported")]):
+            last, prs = train.gather("launcher", "head", releases=[])
+        self.assertIsNone(last)
+        self.assertEqual(prs, [])
+        self.assertEqual(train.next_launcher_tag([], False, (0, 2)), "launcher@0.2.0")
+        self.assertTrue(train.decision("launcher", prs, NOW, new_line="0.2")[0])
+        self.assertFalse(train.decision("launcher", prs, NOW)[0])
 
     def test_release_metadata_errors_are_not_imports(self):
         with mock.patch.object(train, "merged_pull_requests", return_value=[(28, "own")]), \
-                mock.patch.object(train, "gh_json", side_effect=RuntimeError("API unavailable")):
-            with self.assertRaisesRegex(RuntimeError, "API unavailable"):
+                mock.patch.object(train.gitlab_api, "pages", side_effect=train.gitlab_api.Error("API unavailable")):
+            with self.assertRaisesRegex(train.gitlab_api.Error, "API unavailable"):
                 train.merged_between("launcher", "base", "head")
-        broken = merged_node(28, "own")
-        broken["mergedAt"] = "invalid date"
-        with mock.patch.object(train, "merged_pull_requests", return_value=[(28, "own")]), \
-                mock.patch.object(train, "gh_json", return_value=[metadata_page([broken])]):
+        broken = merged_mr(28, "own")
+        broken["merged_at"] = "invalid date"
+        _, patch = listing([broken])
+        with patch, mock.patch.object(train, "merged_pull_requests", return_value=[(28, "own")]):
             with self.assertRaises(ValueError):
                 train.merged_between("launcher", "base", "head")
 
-    def test_large_history_uses_paginated_metadata_without_per_pr_requests(self):
-        nodes = [merged_node(n, f"sha-{n}") for n in range(1, 301)]
-        nodes[0]["author"] = None
-        nodes[0]["labels"]["nodes"] = [{"name": "bug"}]
-        nodes[0]["closingIssuesReferences"]["nodes"] = [{"number": 9}, {"number": 3}]
-        pages = [metadata_page(nodes[i:i + 100]) for i in range(0, 300, 100)]
-        # Support the old N+1 implementation too: it returns the same records but must
-        # fail the request-count assertion, rather than failing on a changed fixture shape.
-        def response(*args):
-            if args[1] == "graphql":
-                return pages
-            if args[0] == "api":
-                return [[{"number": n["number"], "merge_commit_sha": n["mergeCommit"]["oid"],
-                          "merged_at": n["mergedAt"]} for n in nodes]]
-            node = nodes[int(args[2]) - 1].copy()
-            node["labels"] = node["labels"]["nodes"]
-            node["closingIssuesReferences"] = node["closingIssuesReferences"]["nodes"]
-            return node
-        with mock.patch.object(train, "merged_pull_requests", return_value=[
-                (n["number"], n["mergeCommit"]["oid"]) for n in nodes]), \
-                mock.patch.object(train, "gh_json", side_effect=response) as api, \
+    def test_a_large_history_reads_a_hundred_merge_requests_a_call(self):
+        records = [merged_mr(n, f"sha-{n}") for n in range(1, 301)]
+        records[0].update(author=None, labels=["bug"], description="Fixes #9, #3.\n\nSee #4 for the background.")
+        records[1].update(squash_commit_sha=None, merge_commit_sha="sha-2")  # merged with a merge commit
+        calls, patch = listing(records)
+        with patch, mock.patch.object(train, "merged_pull_requests", return_value=[
+                    (n, f"sha-{n}") for n in range(1, 301)]), \
                 mock.patch.object(train, "changed_paths", return_value=["launcher/src/main.rs"]):
             prs = train.merged_between("launcher", "base", "head")
         self.assertEqual(len(prs), 300)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(prs[0]["title"], "Fix a thing")
         self.assertEqual(prs[0]["issues"], [3, 9])
         self.assertEqual(prs[0]["labels"], ["bug"])
         self.assertEqual(prs[0]["author"], "")
-        self.assertEqual(prs[-1]["number"], 300)
+        self.assertEqual(prs[1]["number"], 2)
         self.assertEqual(prs[-1]["merged_at"], NOW - dt.timedelta(hours=9))
-        api.assert_called_once()
-        self.assertEqual(api.call_args.args[:4], ("api", "graphql", "--paginate", "--slurp"))
+
+    def test_merges_are_found_by_their_subjects(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(train, "ROOT", Path(tmp)):
+            git = lambda *arguments: subprocess.run(["git", *arguments], cwd=tmp, check=True, capture_output=True)
+            git("init", "-q")
+            for subject in ("Root", "Merge pull request #3 from a/b", "Old squash (#4)", "New squash (!5)",
+                            "A commit pushed straight to main"):
+                git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", subject)
+            root = train.run("git", "rev-list", "--max-parents=0", "HEAD").strip()
+            self.assertEqual([number for number, _ in train.merged_pull_requests(root, "HEAD")], [3, 4, 5])
 
     def test_the_launcher_paths_are_every_crate_the_launcher_builds_in(self):
         listed = {path for path in train.LAUNCHER_PATHS if path.startswith("crates/")}
@@ -228,44 +223,12 @@ class ReleaseTrainTests(unittest.TestCase):
             self.assertEqual({folder.relative_to(root).as_posix() for folder in path_closure(root / "app")},
                              {"app", "crates/middle", "crates/inherited", "crates/test-only"})
 
-    def test_the_launcher_workflow_runs_for_every_launcher_path(self):
-        workflow = yaml.safe_load((train.ROOT / ".github/workflows/launcher.yml").read_text(encoding="utf-8"))
-        triggers = workflow.get("on", workflow.get(True))
-        self.assertEqual(set(triggers["push"]["paths"]),
-                         {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
-                         "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
-
-    def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
-        workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
-        step = workflow.split("      - id: decide\n", 1)[1].split("\n  build:", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        script = script.replace("${{ steps.mode.outputs.dry_run }}", "true")
-        for status in (23, 0):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / "tools").mkdir()
-                # Execute the workflow's real pipeline with a controlled decision subprocess.
-                (root / "tools/release_train.py").write_text(
-                    "import json, os, sys\n"
-                    f"sys.exit({status})\n" if status else
-                    "import json, os\n"
-                    "print(json.dumps({'reason': 'ready', 'tag': 'launcher@0.2.0'}))\n"
-                    "with open(os.environ['GITHUB_OUTPUT'], 'a') as out:\n"
-                    "    out.write('tag=launcher@0.2.0\\n')\n")
-                output = root / "output"
-                output.touch()
-                result = subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
-                                        text=True, env={**os.environ, "GITHUB_OUTPUT": str(output),
-                                        "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
-                                        "HEAD_SHA": "head", "FORCE": ""})
-                if status:
-                    self.assertEqual(result.returncode, status, result.stderr)
-                    self.assertEqual(output.read_text(), "")
-                    self.assertFalse((root / "summary").exists())
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(),
-                                     "tag=launcher@0.2.0\nversion=0.2.0\nrelease=true\nhead=head\n")
+    def test_the_launcher_pipeline_runs_for_every_launcher_path(self):
+        from tests import gitlab_ci
+        self.assertEqual(set(gitlab_ci.config()[".launcher-paths"]),
+                         {path + "**/*" for path in train.LAUNCHER_PATHS}
+                         | {".gitlab/ci/launcher.yml", "tools/ci/gitlab/launcher*.sh"},
+                         "launcher.yml's .launcher-paths must be tools/release_train.py's LAUNCHER_PATHS")
 
     def test_player_facing_paths(self):
         exporters = {"mods/horizon/src/test/java/dev/horizonlab/parity/VanillaMobDataExporter.java"}
@@ -330,7 +293,7 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertTrue(train.first_on_line(before, "v", line))
         after = before + ["v0.2.0", "v0.2.1", "launcher@0.2.0", "v0.3.0-rc.1"]
         self.assertEqual(train.next_game_tag(after, today, line), "v0.2.2")
-        # A feature doesn't move the line; only .github/release-line.txt does.
+        # A feature doesn't move the line; only .gitlab/release-line.txt does.
         self.assertEqual(train.next_launcher_tag(after, minor=True, line=line), "launcher@0.2.1")
         self.assertFalse(train.first_on_line(after, "v", line))
         self.assertTrue(train.first_on_line(after, "v", (0, 3)), "a pre-release isn't the line's first release")
@@ -406,39 +369,29 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertFalse(train.decision("game", [], NOW, new_line="0.3", blockers=[7])[0])
         self.assertTrue(train.decision("game", [pr(1)], NOW, blockers=[])[0])
 
-    @mock.patch.object(train, "REPO", "someone/horizon")
     def test_game_releases_ship_only_what_parity_main_passed(self):
-        def runs(parity, checks):
-            def gh_json(*arguments):
-                table = parity if "parity-main" in arguments else checks
-                if "--commit" in arguments:
-                    sha = arguments[arguments.index("--commit") + 1]
-                    return [{"status": s, "conclusion": c} for h, s, c in table if h == sha]
-                if "--status" in arguments:
-                    wanted = arguments[arguments.index("--status") + 1]
-                    table = [(h, s, c) for h, s, c in table if c == wanted]
-                return [{"headSha": h, "status": s, "conclusion": c} for h, s, c in table]
-            return mock.patch.object(train, "gh_json", gh_json)
-        checks = [("c", "in_progress", ""), ("b", "completed", "success"), ("a", "completed", "success")]
-        with runs([("c", "queued", ""), ("b", "completed", "cancelled"), ("a", "completed", "success")], checks):
+        def main(parity, checks, newest=None):
+            """parity: the commits parity-main passed on, newest first; checks: those whose checks passed; newest:
+            main's newest finished checks, (commit, passed)."""
+            stack = contextlib.ExitStack()
+            stack.enter_context(mock.patch.object(train.gitlab_api, "green_commits", lambda job, limit: iter(parity)))
+            stack.enter_context(mock.patch.object(train.gitlab_api, "checks_passed", lambda sha: sha in checks))
+            stack.enter_context(mock.patch.object(train.gitlab_api, "newest_finished_checks",
+                                                  lambda limit: newest))
+            return stack
+        with main(["a"], {"a", "b"}, ("b", True)):
             self.assertEqual(train.green_main_head(), "b", "checks alone: the newest green checks")
-            self.assertEqual(train.green_main_head(parity=True), "a", "a superseded parity-main run counts for nothing")
-            self.assertTrue(train.passed_on("parity-main", "a"))
-            self.assertFalse(train.passed_on("parity-main", "b"))
-        with runs([("b", "completed", "failure"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(parity=True), "a",
-                             "a later failed batch holds only its own merges, not the commit before it")
-        with runs([("c", "completed", "success")], checks):
-            self.assertIsNone(train.green_main_head(parity=True), "its checks must pass too")
-        with runs([("c", "completed", "success"), ("a", "completed", "success")], checks):
+            self.assertEqual(train.green_main_head(parity=True), "a", "only a commit parity-main passed")
+        with main(["c", "a"], {"a", "b"}):
             self.assertEqual(train.green_main_head(parity=True), "a", "the newest green commit whose checks passed")
-        with runs([("c", "completed", "failure"), ("b", "completed", "cancelled")], checks):
+        with main(["c"], {"a", "b"}):
+            self.assertIsNone(train.green_main_head(parity=True), "its checks must pass too")
+        with main([], {"a"}):
             self.assertIsNone(train.green_main_head(parity=True), "nothing parity-main passed")
-        with runs([("c", "completed", "success")], [("c", "completed", "success")]):
-            self.assertEqual(train.green_main_head(), "c")
-        with runs([], [("c", "completed", "failure"), ("b", "completed", "success")]):
+        with main([], set(), ("c", False)):
             self.assertIsNone(train.green_main_head(), "checks alone: main's newest finished checks must pass")
-
+        with main([], set(), None):
+            self.assertIsNone(train.green_main_head(), "no finished checks yet")
 
     def test_a_release_is_published_only_after_its_smoke_test_and_with_no_blocker(self):
         drew = {"error": None, "frames": 12710, "chunks": 81, "meshed_sections": 550, "player": [160.5, 71.0, 156.5]}
@@ -465,8 +418,8 @@ class ReleaseTrainTests(unittest.TestCase):
                pr(8, "Website footer", paths=[])]
         title, body = train.notes("game", "v2026.10.15.1", prs, ["- Sound cuts out after an hour."])
         self.assertEqual(title, "Horizon 2026.10.15.1: Controllers, nether portals")
-        self.assertIn("### New\n- Controllers: gilrs input layer and gameplay (#6)", body)
-        self.assertIn("### Fixed\n- Nether portals: vanilla timing and linking (#5, fixes #94)", body)
+        self.assertIn("### New\n- Controllers: gilrs input layer and gameplay (!6)", body)
+        self.assertIn("### Fixed\n- Nether portals: vanilla timing and linking (!5, fixes #94)", body)
         self.assertIn("### Known issues\n- Sound cuts out after an hour.", body)
         self.assertNotIn("#7", body)
         self.assertNotIn("#8", body)
@@ -495,7 +448,7 @@ class ReleaseTrainTests(unittest.TestCase):
     def test_launcher_notes(self):
         title, body = train.notes("launcher", "launcher-v0.2.0", [pr(3, "Launcher: say the self-update succeeded")], [])
         self.assertEqual(title, "Horizon launcher 0.2.0")
-        self.assertIn("### Fixed\n- Launcher: say the self-update succeeded (#3)", body)
+        self.assertIn("### Fixed\n- Launcher: say the self-update succeeded (!3)", body)
         self.assertNotIn("Known issues", body)
         self.assertNotIn(train.PLAYERS, body)
         self.assertNotIn(train.PLAYERS_FOOTER, body)
@@ -546,7 +499,7 @@ class ReleaseTrainTests(unittest.TestCase):
 
 
 class NightlyTrainTests(unittest.TestCase):
-    """Since 2026-10-28 the train decides when a Nightly goes out (release.yml starts nightly-build.yml)."""
+    """Since 2026-10-28 the train decides when a Nightly goes out (the release pipeline starts the nightly-build one)."""
 
     PRS = [{"number": 1, "labels": [], "paths": ["crates/x.rs"]}]
 
@@ -554,7 +507,7 @@ class NightlyTrainTests(unittest.TestCase):
         self.assertEqual(train.nightly_decision(True, "5 pull requests", self.PRS, None, 3)[:2], (True, "5 pull requests"))
         release, reason, _ = train.nightly_decision(True, "5", self.PRS, 4242, 3)
         self.assertFalse(release)
-        self.assertIn("run 4242", reason)
+        self.assertIn("pipeline 4242", reason)
         release, reason, urgent = train.nightly_decision(True, "5", self.PRS, None, 12)
         self.assertFalse(release)
         self.assertFalse(urgent)
@@ -567,45 +520,19 @@ class NightlyTrainTests(unittest.TestCase):
         self.assertTrue(train.nightly_decision(True, "forced", self.PRS, None, 30, force=True)[0])
         self.assertFalse(train.nightly_decision(True, "forced", self.PRS, 7, 0, force=True)[0])
 
-    def listing(self, runs):
-        """`gh run list` over `runs` (newest first), as GitHub answers it; records each call."""
-        calls = []
-
-        def gh_json(*arguments):
-            calls.append(arguments)
-            limit = int(arguments[arguments.index("--limit") + 1])
-            return [{"databaseId": n, "status": status} for n, status in runs][:limit]
-        return calls, mock.patch.object(train, "gh_json", gh_json)
-
-    def test_one_listing_finds_an_active_build_behind_finished_runs(self):
-        # Newest first: 150 finished dry runs, then the real cut waiting for its rerun.
-        runs = [(n, "completed") for n in range(1000, 850, -1)] + [(42, "waiting"), (41, "completed")]
-        calls, patch = self.listing(runs)
-        with patch:
+    def test_a_waiting_or_running_nightly_job_holds_the_train(self):
+        job = {"name": "nightly-macos", "status": "pending", "pipeline": {"id": 42}}
+        with mock.patch.object(train.gitlab_api, "active_jobs", return_value=[job]) as active:
             self.assertEqual(train.nightly_building(NOW), 42)
-        # One snapshot: a run moving from waiting to in_progress can't fall between two queries.
-        self.assertEqual(len(calls), 1)
-        arguments = calls[0]
-        self.assertNotIn("--status", arguments)
-        self.assertEqual(arguments[arguments.index("--created") + 1], ">=2026-09-10")
-        self.assertEqual(arguments[arguments.index("--limit") + 1], str(train.NIGHTLY_LISTING))
-        calls, patch = self.listing([(n, "completed") for n in range(10)])
-        with patch:
+        active.assert_called_once_with("nightly-")
+        with mock.patch.object(train.gitlab_api, "active_jobs", return_value=[]):
             self.assertIsNone(train.nightly_building(NOW))
+        self.assertFalse(train.nightly_decision(True, "5", self.PRS, 42, 0)[0])
 
-    def test_a_cut_off_listing_holds_the_train(self):
-        calls, patch = self.listing([(n, "completed") for n in range(train.NIGHTLY_LISTING + 5)])
-        with patch:
-            building = train.nightly_building(NOW)
-        self.assertTrue(building)
-        self.assertFalse(train.nightly_decision(True, "5", self.PRS, building, 0)[0])
-
-    def test_a_blank_listing_is_an_error_not_an_idle_train(self):
-        with mock.patch.object(train, "run", return_value=""):
+    def test_a_failed_listing_is_an_error_not_an_idle_train(self):
+        with mock.patch.object(train.gitlab_api, "active_jobs", side_effect=train.gitlab_api.Error("HTTP 502")):
             with self.assertRaises(SystemExit):
                 train.nightly_building(NOW)
-        with mock.patch.object(train, "run", return_value="[]\n"):
-            self.assertIsNone(train.nightly_building(NOW))
 
     def test_the_cap_is_the_nightly_sets(self):
         from tools.ci import nightly_set

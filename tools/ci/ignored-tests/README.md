@@ -8,7 +8,7 @@ A test may be listed in one file only: a second listing fails naming both files.
 Horizon keeps its own CI workflows; the fork-only daily, wasm-mods and launcher-windows-check workflows are not
 adopted here. This catalogue describes the standalone runners' selections, not automatic CI coverage. Run the
 full matrix explicitly with prepared data where available; `by-hand` rows require an explicit local invocation
-and their stated inputs. A workflow owner is valid only when that workflow exists in `.github/workflows/`.
+and their stated inputs. A CI file owner is valid only when that file exists in `.gitlab/ci/`.
 
 One row per line, `#` starts a comment line:
 

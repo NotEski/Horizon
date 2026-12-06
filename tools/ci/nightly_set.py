@@ -1,29 +1,20 @@
 #!/usr/bin/env python3
-"""Trusted reviewers pick the pull requests a Nightly holds (docs/release-flow.md "Nightly channel").
+"""The merge requests a Nightly holds beside main (docs/release-flow.md "Nightly channel"), for tools/ci/nightly.py.
 
-    nightly_set.py command     one `/nightly …` comment (nightly-command.yml): checks who asked, updates the set,
-                               starts the build and answers in the thread
+The set (set.json on the nightly-state branch) keeps each merge request at the head it had when it was picked; a
+Nightly builds main plus them at those heads, merged in order, and the scheduled one drops the merged and closed ones
+(nightly.py pick). builds.jsonl there records every build's set. A dry run can name its own set instead
+(NIGHTLY_PRS, `2640@<head> 2642@<head>`). On horizon-rust/horizon a Nightly is main's commit alone (its SDK is built
+for that commit), so the set only serves forks. The `/nightly` comment that edited the set went with GitHub's bots;
+the branch is edited by hand now.
 
-A comment by a council member (.github/council.txt) or by an account in .github/trusted-reviewers.txt, on any issue or
-pull request. Accounts are matched by their numeric GitHub ID, never by login: a login is a name anyone can claim once
-its owner renames or deletes the account, an ID is never reused (docs/release-flow.md "Trusted reviewers"):
-
-    /nightly 2640 2642     the set becomes these pull requests, merged onto main in this order; builds now
-    /nightly add 2650      adds one, or takes its newest head again; builds now
-    /nightly remove 2640   drops one; builds now. A council member's remove also keeps reviewers from adding it back
-    /nightly clear         empties the set: the Nightly is main alone again; builds now
-    /nightly status        what the set holds
-    /nightly dry-run 2640  builds main + these and signs with a throwaway key; publishes nothing, the set stays
-
-The set (set.json on the nightly-state branch) keeps each pull request at the head it had when someone asked for
-it; the scheduled nightly builds them at those heads and drops the merged and closed ones (nightly.py pick).
-builds.jsonl there records every build's set, for the stats. Nothing here runs a pull request's code: its commits
-are fetched and merged with `git merge-tree --write-tree`, which writes git objects and never a working tree, so no
-file of theirs reaches the disk and no hook, filter or script of theirs runs.
+Nothing here runs a merge request's code: its commits are fetched and merged with `git merge-tree --write-tree`,
+which writes git objects and never a working tree, so no file of theirs reaches the disk and no hook, filter or script
+of theirs runs. Pushes (the build branch, the state branch) use GITLAB_TOKEN, a project token of the gitlab-write
+environment.
 """
 from __future__ import annotations
 
-import copy
 import datetime as dt
 import json
 import os
@@ -32,170 +23,27 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-OWNER = "ludovic111"  # for messages only: who is Ludovic is decided by OWNER_ID
-# ludovic111's numeric GitHub ID (`gh api users/ludovic111 --jq .id`). None fails closed: nobody is the owner until
-# tools/ci/resolve_reviewer_ids.py has filled it in.
-OWNER_ID: int | None = 136255825
-REVIEWERS = ".github/trusted-reviewers.txt"
-# The council (GOVERNANCE.md, section 11 step 2): every member has the owner's powers here (`/nightly clear` and
-# `remove` that stick, commands while the reviewers are paused, no triage limit). Same `<id> <login>` lines as the
-# reviewers' file, read from main's copy beside this script; a missing file or a line in another form grants nothing.
-COUNCIL = ".github/council.txt"
-CODEOWNERS = ".github/CODEOWNERS"
+CODEOWNERS = ".gitlab/CODEOWNERS"
 # What CODEOWNERS guards today, refused even if the file moved: what builds, signs and checks releases.
-ALWAYS_GUARDED = ["/.github/", "/tools/ci/", "/crates/horizon-release-sign/", "/crates/horizon-server/src/update.rs",
+ALWAYS_GUARDED = ["/.github/", "/.gitlab/", "/.gitlab-ci.yml", "/tools/ci/", "/crates/horizon-release-sign/", "/crates/horizon-server/src/update.rs",
                   "/launcher/src/backend.rs", "/launcher/links.json", "/launcher/src/backend/release_selection.rs",
                   "/launcher/src/update_handoff.rs", "/launcher/src/native_mods/sdk_cache.rs",
                   "/crates/cargo-horizon-mod/src/sdk_fetch.rs", "/xtask/", "/.cargo/"]
-# `pulls/N/files` stops here however many files the pull request changes.
-LISTING_CAP = 3000
 STATE_BRANCH = "nightly-state"
 BUILD_PREFIX = "nightly/build-"
-MAX_PRS = 30
 MAX_BUILDS_PER_DAY = 12
-BOT = ("github-actions[bot]", "41898283+github-actions[bot]@users.noreply.github.com")
+BOT = ("Horizon CI", "ci@playhorizon.dev")
 # Git never runs anything of the merged commits; these make sure nothing of the runner's either.
 SAFE_GIT = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "merge.renormalize=false"]
-NUMBER = re.compile(r"^#?(\d{1,6}),?$")
-LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
-USER_ID = re.compile(r"^[1-9][0-9]{0,11}$")
-VERBS = ("add", "remove", "clear", "status", "dry-run")
-USAGE = ("Use `/nightly 2640 2642`, `/nightly add 2650`, `/nightly remove 2640`, `/nightly clear`, "
-         "`/nightly status` or `/nightly dry-run 2640`.")
-
-
-class Refused(Exception):
-    """A command that changes nothing; its text is the answer."""
-
-
-@dataclass
-class Command:
-    verb: str  # set, add, remove, clear, status, dry-run
-    prs: list[int] = field(default_factory=list)
-
-    def text(self) -> str:
-        words = ["/nightly"] + ([] if self.verb == "set" else [self.verb]) + [str(n) for n in self.prs]
-        return " ".join(words)
 
 
 def safe(word: str) -> str:
     """A word of a comment, fit to quote back: no markdown, no mentions."""
     return re.sub(r"[^\w#:.-]", "", word)[:40] or "?"
-
-
-def parse(body: str) -> Command | None:
-    """The command on a comment's first line; None when it isn't one. Raises Refused when it is one, but wrong."""
-    line = next((line.strip() for line in body.splitlines() if line.strip()), "")
-    words = line.split()
-    if not words or words[0].lower() != "/nightly":
-        return None
-    rest = words[1:]
-    verb = "status" if not rest else "set"
-    if rest and rest[0].lower() in VERBS:
-        verb = rest.pop(0).lower()
-    prs: list[int] = []
-    for word in rest:
-        m = NUMBER.match(word)
-        if not m:
-            raise Refused(f"`{safe(word)}` isn't a pull request number. {USAGE}")
-        if (n := int(m.group(1))) not in prs:
-            prs.append(n)
-    if verb in ("clear", "status") and prs:
-        raise Refused(f"`/nightly {verb}` takes no numbers. {USAGE}")
-    if verb not in ("clear", "status") and not prs:
-        raise Refused(f"`/nightly {'' if verb == 'set' else verb + ' '}` needs pull request numbers. {USAGE}")
-    if len(prs) > MAX_PRS:
-        raise Refused(f"A Nightly holds at most {MAX_PRS} pull requests; that's {len(prs)}.")
-    return Command(verb, prs)
-
-
-@dataclass(frozen=True)
-class Actor:
-    """Who wrote a comment: the login (for messages and logs) and the numeric ID (for every decision)."""
-    login: str
-    id: int
-
-
-def actor_from_env(env=os.environ) -> Actor:
-    """The comment's author from the workflow's AUTHOR and AUTHOR_ID. Without a numeric ID nobody is anyone."""
-    login, raw = env.get("AUTHOR", ""), env.get("AUTHOR_ID", "")
-    if not USER_ID.match(raw.strip()):
-        raise Refused("The workflow didn't say who wrote this comment (AUTHOR_ID), so nothing was done.")
-    return Actor(login, int(raw))
-
-
-@dataclass
-class Reviewers:
-    members: dict[int, str]  # numeric ID -> login as listed (for messages)
-    paused: bool
-    skipped: list[str] = field(default_factory=list)  # lines not understood, ignored (fail closed)
-
-    def listed(self, user_id: int) -> bool:
-        return user_id in self.members
-
-    @property
-    def logins(self) -> set[str]:
-        """The listed logins, lowercase: for messages and tests only, never to decide who may act."""
-        return {login.lower() for login in self.members.values()}
-
-
-def read_reviewers(text: str) -> Reviewers:
-    """The list file, shared by /nightly, the triage commands and /claim: `<id> <login>` per line, `#` comments,
-    and a `paused` line that stops every reviewer. Any other line (a bare login from the old format included) is
-    ignored and reported on stderr: it grants nothing rather than being half-read."""
-    members: dict[int, str] = {}
-    paused, skipped = False, []
-    for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        words = line.split()
-        if words == ["paused"] or (len(words) == 1 and words[0].lower() == "paused"):
-            paused = True
-        elif len(words) == 2 and USER_ID.match(words[0]) and LOGIN.match(words[1]):
-            members[int(words[0])] = words[1]
-        else:
-            skipped.append(f"line {n}: {line[:60]!r}")
-    if skipped:
-        print(f"{REVIEWERS}: ignored (not `<id> <login>` or `paused`): " + "; ".join(skipped), file=sys.stderr)
-    return Reviewers(members, paused, skipped)
-
-
-def read_council(text: str) -> frozenset[int]:
-    """The council file's numeric IDs (`<id> <login>` per line, `#` comments); anything else grants nothing."""
-    ids = set()
-    for raw in text.splitlines():
-        words = raw.split("#", 1)[0].split()
-        if len(words) == 2 and USER_ID.match(words[0]) and LOGIN.match(words[1]):
-            ids.add(int(words[0]))
-    return frozenset(ids)
-
-
-_COUNCIL_PATH = Path(__file__).resolve().parents[2] / COUNCIL
-COUNCIL_IDS: frozenset[int] = read_council(_COUNCIL_PATH.read_text()) if _COUNCIL_PATH.exists() else frozenset()
-
-
-def is_owner_id(user_id: int | None) -> bool:
-    """The founder (OWNER_ID) or a council member: the same powers, by numeric ID."""
-    return user_id is not None and ((OWNER_ID is not None and user_id == OWNER_ID) or user_id in COUNCIL_IDS)
-
-
-def is_owner(actor: Actor) -> bool:
-    return is_owner_id(actor.id)
-
-
-def authorize(actor: Actor, reviewers: Reviewers) -> None:
-    """The council always; a listed reviewer unless the list is paused; nobody else."""
-    if is_owner(actor):
-        return
-    if not reviewers.listed(actor.id):
-        raise Refused(f"Only the council and the trusted reviewers listed in `{REVIEWERS}` can pick the Nightly.")
-    if reviewers.paused:
-        raise Refused(f"`/nightly` is paused: the council stopped it in `{REVIEWERS}`.")
 
 
 def guarded_patterns(codeowners: str) -> list[str]:
@@ -266,7 +114,7 @@ class PullRequest:
     author: str
     base: str
     files: list[str]
-    complete: bool = True  # False when GitHub's file listing is cut short, so a guarded file may be missing
+    complete: bool = True  # False when GitLab's file listing is cut short, so a guarded file may be missing
 
 
 def check(pr: PullRequest | None, number: int, patterns: list[str]) -> str | None:
@@ -274,104 +122,26 @@ def check(pr: PullRequest | None, number: int, patterns: list[str]) -> str | Non
     needed an approving review at its head from 2026-10-28): a trusted reviewer or Ludovic picks any open pull
     request to main, unreviewed or not, as long as it leaves the files CODEOWNERS guards alone."""
     if pr is None:
-        return f"#{number} isn't a pull request here"
+        return f"!{number} isn't a merge request here"
     if pr.state != "open":
-        return f"#{number} is {pr.state}"
+        return f"!{number} is {pr.state}"
     if pr.base != "main":
-        return f"#{number} targets `{safe(pr.base)}`, not main"
+        return f"!{number} targets `{safe(pr.base)}`, not main"
     if not pr.complete:
-        return f"#{number}: GitHub listed only part of its changed files, so the guarded paths can't be checked"
+        return f"!{number}: GitLab listed only part of its changed files, so the guarded paths can't be checked"
     bad = [f for f in pr.files if guarded(f, patterns)]
     if bad:
         more = f" and {len(bad) - 1} more" if len(bad) > 1 else ""
-        return f"#{number} changes `{bad[0]}`{more}, which only the council merges (CODEOWNERS)"
+        return f"!{number} changes `{bad[0]}`{more}, which only the council merges (CODEOWNERS)"
     return None
 
 
-def entry(pr: PullRequest, asked_by: str, now: str) -> dict:
-    return {"number": pr.number, "head": pr.head, "title": pr.title, "author": pr.author, "asked_by": asked_by,
-            "asked_at": now}
-
-
-@dataclass
-class Result:
-    state: dict
-    answer: str
-    build: bool
-    dry_run: list[dict] | None = None  # the set a dry run builds; the saved set stays
+# --- git -------------------------------------------------------------------------------------------------------
 
 
 def plain(text: str) -> str:
-    """A title fit for a comment or the notes: no mention, no markdown that spans lines."""
+    """A title fit for the notes: no mention, no markdown that spans lines."""
     return text.replace("@", "@\u200b").replace("\n", " ").strip()[:200]
-
-
-def describe(prs: list[dict], heading: str = "The set") -> str:
-    if not prs:
-        return "The set is empty: the Nightly is main alone."
-    lines = [f"{heading} ({len(prs)}), merged onto main in this order:"]
-    lines += [f"- #{e['number']} {plain(e['title'])} (by {e['author']}, at {e['head'][:7]}, asked by "
-              f"{e['asked_by']})" for e in prs]
-    return "\n".join(lines)
-
-
-def apply(state: dict, cmd: Command, actor: Actor, now: str, lookup: Callable[[int], PullRequest | None],
-          patterns: list[str]) -> Result:
-    """What `cmd` by `actor` makes of `state` (set.json). Pure but for `lookup`; raises Refused."""
-    login = actor.login
-    st = copy.deepcopy(state)
-    prs: list[dict] = st.setdefault("prs", [])
-    blocked: list[int] = st.setdefault("blocked", [])
-    owner = is_owner(actor)
-    if cmd.verb == "status":
-        extra = f"\nOnly the council can add these back: {', '.join(f'#{n}' for n in blocked)}." if blocked else ""
-        return Result(state, describe(prs) + extra, False)
-    if cmd.verb == "clear":
-        st["prs"] = []
-    elif cmd.verb == "remove":
-        absent = [n for n in cmd.prs if n not in [e["number"] for e in prs]]
-        if absent and len(absent) == len(cmd.prs) and not owner:
-            raise Refused(f"{', '.join(f'#{n}' for n in absent)} isn't in the set. " + describe(prs))
-        st["prs"] = [e for e in prs if e["number"] not in cmd.prs]
-        if owner:
-            st["blocked"] = blocked + [n for n in cmd.prs if n not in blocked]
-    else:  # set, add, dry-run
-        if not owner and (held := [n for n in cmd.prs if n in blocked]):
-            raise Refused(f"The council took {', '.join(f'#{n}' for n in held)} out of the Nightly; only a council "
-                          "member can put it back.")
-        problems, asked = [], []
-        for n in cmd.prs:
-            pr = lookup(n)
-            if why := check(pr, n, patterns):
-                problems.append(why)
-            else:
-                asked.append(entry(pr, login, now))
-        if problems:
-            raise Refused("Nothing changed: " + "; ".join(problems) + ".")
-        if cmd.verb == "add":
-            fresh = {e["number"]: e for e in asked}
-            new = [fresh.pop(e["number"], e) for e in prs] + list(fresh.values())  # keeps its place, newest head
-        else:
-            new = asked
-        if len(new) > MAX_PRS:
-            raise Refused(f"A Nightly holds at most {MAX_PRS} pull requests; that would be {len(new)}.")
-        if cmd.verb == "dry-run":
-            return Result(state, describe(new, "Dry run, the saved set stays as it is. It builds"), True,
-                          dry_run=new)
-        if owner:
-            st["blocked"] = [n for n in blocked if n not in cmd.prs]
-        st["prs"] = new
-    return Result(st, describe(st["prs"]), True)
-
-
-def log_command(state: dict, cmd: Command, login: str, now: str, issue: str, url: str) -> dict:
-    st = copy.deepcopy(state)
-    st["log"] = (st.get("log", []) + [{"at": now, "by": login, "command": cmd.text(), "issue": issue,
-                                       "url": url}])[-50:]
-    return st
-
-
-# --- git -------------------------------------------------------------------------------------------------------
 
 
 def git(*args: str, cwd: str | None = None, env: dict | None = None, check: bool = True,
@@ -444,10 +214,10 @@ class Conflict(Exception):
     def text(self) -> str:
         where = ", ".join(f"`{f}`" for f in self.files[:8]) + (" and more" if len(self.files) > 8 else "")
         if self.other is None:
-            return (f"#{self.number} conflicts with main in {where}: it needs main merged into it first.")
+            return (f"!{self.number} conflicts with main in {where}: it needs main merged into it first.")
         if self.other == 0:
-            return (f"#{self.number} conflicts with the pull requests before it, taken together, in {where}.")
-        return (f"#{self.other} and #{self.number} conflict in {where}. Make an integration pull request that "
+            return (f"!{self.number} conflicts with the pull requests before it, taken together, in {where}.")
+        return (f"!{self.other} and !{self.number} conflict in {where}. Make an integration merge request that "
                 "combines them (in your fork) and pick that one instead.")
 
 
@@ -498,19 +268,6 @@ def fetch_heads(heads: list[tuple[int, str]], cwd: str | None = None) -> list[in
         if git("cat-file", "-e", f"{h}^{{commit}}", cwd=cwd, check=False).returncode != 0:
             gone.append(n)
     return gone
-
-
-def auth(token: str) -> list[str]:
-    """A `git -c` for pushing with the job's token, never written to a file or a log."""
-    import base64
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
-    return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
-
-
-def push(sha: str, ref: str, token: str, cwd: str | None = None, force: bool = False) -> bool:
-    spec = f"{'+' if force else ''}{sha}:refs/heads/{ref}"
-    return git(*auth(token), "push", "--quiet", "--no-verify", "origin", spec, cwd=cwd, check=False).returncode == 0
 
 
 def builds_today(today: str, cwd: str | None = None) -> list[str]:
@@ -574,115 +331,35 @@ def update_state(change: Callable[[dict, str], tuple[dict, str, str] | None], to
     raise RuntimeError(f"could not update {STATE_BRANCH} after {tries} tries")
 
 
-# --- GitHub ----------------------------------------------------------------------------------------------------
+# --- GitLab ----------------------------------------------------------------------------------------------------
 
 
-def gh(*args: str, check: bool = True) -> str:
-    r = subprocess.run(["gh", *args], capture_output=True, text=True)
-    if check and r.returncode != 0:
-        raise RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''}: {r.stderr.strip()[:300]}")
-    return r.stdout.strip() if r.returncode == 0 else ""
+def push(sha: str, ref: str, token: str, cwd: str | None = None, force: bool = False) -> bool:
+    """Pushes `sha` as the branch `ref` of this project with `token`, sent as a header: never in a URL, a file or a log."""
+    import base64
+    basic = base64.b64encode(f"oauth2:{token}".encode()).decode()
+    server = os.environ.get("CI_SERVER_URL", "https://gitlab.com")
+    url = f"{server}/{os.environ.get('CI_PROJECT_PATH', 'horizon-rust/horizon')}.git"
+    spec = f"{'+' if force else ''}{sha}:refs/heads/{ref}"
+    return git("-c", f"http.{server}/.extraheader=AUTHORIZATION: basic {basic}", "push", "--quiet", "--no-verify", url,
+               spec, cwd=cwd, env={"GIT_TERMINAL_PROMPT": "0"}, check=False).returncode == 0
 
 
-def lookup(repo: str) -> Callable[[int], PullRequest | None]:
+def lookup() -> Callable[[int], PullRequest | None]:
+    """A merge request of this project by number, with the paths it changes (tools/ci/gitlab_api.py)."""
+    if __package__:
+        from . import gitlab_api
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import gitlab_api
+
     def get(n: int) -> PullRequest | None:
-        raw = gh("api", f"repos/{repo}/pulls/{n}", check=False)
-        if not raw:
+        mr = gitlab_api.merge_request(n)
+        if mr is None:
             return None
-        p = json.loads(raw)
-        pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/pulls/{n}/files"))
-        items = [item for page in pages for item in page]
-        files = [path for item in items for path in (item["filename"], item.get("previous_filename"))
-                 if path is not None]
-        # The listing is capped; a missing count counts as unknown, never as complete.
-        changed = p.get("changed_files")
-        complete = isinstance(changed, int) and changed <= len(items) < LISTING_CAP
-        state = "merged" if p.get("merged_at") else p["state"]
-        return PullRequest(n, state, p["head"]["sha"], p["title"], p["user"]["login"], p["base"]["ref"], files,
-                           complete)
+        files, complete = gitlab_api.merge_request_files(n)
+        state = {"opened": "open", "locked": "open"}.get(mr["state"], mr["state"])
+        return PullRequest(n, state, mr["sha"], mr["title"], (mr.get("author") or {}).get("username", ""),
+                           mr["target_branch"], files, complete)
     return get
 
-
-def answer(repo: str, issue: str, text: str) -> None:
-    gh("api", f"repos/{repo}/issues/{issue}/comments", "-f", f"body=🤖 Nightly: {text}")
-
-
-def title_request(title: str) -> str:
-    """The request id in a `nightly build` run's name, or ''. It sits right after the mode (nightly-build.yml's
-    run-name), before the free-form base, so a base that mentions another request's id is never taken for it."""
-    match = re.match(r"nightly build \((?:dry run|real)\) \(request ([^)\s]+)\)", title)
-    return match.group(1) if match else ""
-
-
-def dispatch(repo: str, issue: str, request: str, dry_run: list[dict] | None) -> str:
-    """Starts `nightly build` for this request; returns its run's URL once GitHub lists it."""
-    args = ["workflow", "run", "nightly-build.yml", "--repo", repo, "--ref", "main", "-f", f"issue={issue}",
-            "-f", f"request={request}", "-f", "force=true"]
-    if dry_run is not None:
-        args += ["-f", "dry_run=true", "-f", "prs=" + " ".join(f"{e['number']}@{e['head']}" for e in dry_run)]
-    gh(*args)
-    for _ in range(15):
-        time.sleep(4)
-        runs = json.loads(gh("run", "list", "--repo", repo, "--workflow", "nightly-build.yml", "--event",
-                             "workflow_dispatch", "--limit", "20", "--json", "displayTitle,url", check=False) or "[]")
-        for r in runs:
-            if title_request(r["displayTitle"]) == request:
-                return r["url"]
-    return f"https://github.com/{repo}/actions/workflows/nightly-build.yml"
-
-
-def command() -> None:
-    """nightly-command.yml: the comment arrives in env vars, never in a shell line."""
-    repo, issue = os.environ["GITHUB_REPOSITORY"], os.environ["ISSUE"]
-    body, url = os.environ.get("BODY", ""), os.environ.get("COMMENT_URL", "")
-    token = os.environ["GH_TOKEN"]
-    try:
-        cmd = parse(body)
-    except Refused as e:
-        answer(repo, issue, str(e))
-        return
-    if cmd is None:
-        return
-    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    try:
-        actor = actor_from_env()
-        login = actor.login
-        reviewers = read_reviewers(Path(REVIEWERS).read_text() if Path(REVIEWERS).exists() else "")
-        authorize(actor, reviewers)
-        patterns = guarded_patterns(Path(CODEOWNERS).read_text() if Path(CODEOWNERS).exists() else "")
-        if cmd.verb != "status":
-            today = now[:10]
-            done = builds_today(today)
-            if len(done) >= MAX_BUILDS_PER_DAY:
-                raise Refused(f"{len(done)} Nightly builds today already, the most a day takes: the next scheduled "
-                              "one (20:17 UTC) builds the set.")
-        results: list[Result] = []
-
-        def change(state: dict, builds: str):
-            result = apply(state, cmd, actor, now, lookup(repo), patterns)
-            results.append(result)
-            if result.state is state:  # status, dry run: nothing to save
-                return None
-            return log_command(result.state, cmd, login, now, issue, url), builds, f"{cmd.text()} by {login}"
-
-        update_state(change, token)
-        result = results[-1]
-    except Refused as e:
-        answer(repo, issue, str(e))
-        return
-    text = result.answer
-    if result.build:
-        run = dispatch(repo, issue, f"{issue}-{int(time.time())}", result.dry_run)
-        text += f"\n\nBuilding: {run}. I'll answer here when it's {'done' if result.dry_run else 'published'}."
-    answer(repo, issue, text)
-
-
-def main() -> None:
-    if sys.argv[1:] == ["command"]:
-        command()
-    else:
-        sys.exit(__doc__)
-
-
-if __name__ == "__main__":
-    main()

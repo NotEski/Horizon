@@ -2392,20 +2392,23 @@ CLASS_AFFIXES = re.compile(r"^(Thrown|Abstract|Base|Client|Server)|(Entity|Item|
 
 
 def issue_text(ref):
-    """An issue's title and text: a GitHub issue number, `-` for stdin, or the report itself."""
+    """An issue's title and text: a GitLab issue number, `-` for stdin, or the report itself."""
     if ref == "-":
         return clean_report(sys.stdin.read())
     if not ref.isdigit():
         return clean_report(ref)
+    issue = f"projects/{ISSUE_REPO.replace('/', '%2F')}/issues/{ref}"
     try:
-        raw = subprocess.run(["gh", "issue", "view", ref, "--repo", ISSUE_REPO, "--json", "title,body,comments"],
-                             capture_output=True, text=True, check=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError) as e:
-        sys.exit(f"Couldn't read issue {ref} with gh ({e}); pass the report's text instead.")
-    data = json.loads(raw)
+        def get(path):
+            return json.loads(subprocess.run(["glab", "api", path], capture_output=True, text=True, check=True,
+                                             timeout=30).stdout)
+        data = get(issue)
+        notes = [n for n in get(f"{issue}/notes?sort=asc&per_page=20") if not n.get("system")]
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        sys.exit(f"Couldn't read issue {ref} with glab ({e}); pass the report's text instead.")
     # The title counts twice: it names the bug, the body describes everything around it.
-    return clean_report("\n".join([data["title"], data["title"], data.get("body") or ""]
-                                   + [c["body"] for c in data.get("comments", [])[:10]]))
+    return clean_report("\n".join([data["title"], data["title"], data.get("description") or ""]
+                                   + [n["body"] for n in notes[:10]]))
 
 
 REPORT_BOILERPLATE = re.compile(

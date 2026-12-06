@@ -1,5 +1,3 @@
-import errno
-import json
 import os
 import subprocess
 import tempfile
@@ -7,216 +5,48 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tools.ci import gitlab_api
 from tools.ci import nightly_set as ns
 
 ROOT = Path(__file__).resolve().parents[1]
-NOW = "2026-10-28T12:00:00+00:00"
-PATTERNS = ns.guarded_patterns((ROOT / ".github/CODEOWNERS").read_text())
-# Fixture accounts: the decision is by numeric ID, so each test login has one. Ludovic's real ID may not be filled in
-# yet (tools/ci/resolve_reviewer_ids.py), so tests use their own unless it is.
-LUDOVIC_ID = ns.OWNER_ID or 1
-ns.OWNER_ID = LUDOVIC_ID
-IDS = {"ludovic111": LUDOVIC_ID, "kacpherek": 101, "rdbtcvs": 102, "levzzz5154": 104}
-
-
-def actor(login):
-    return ns.Actor(login, IDS.get(login.lower(), 9999))
-
-
-def listing(*lines):
-    """A reviewers file: `kacpherek` becomes `101 kacpherek`; other lines stay as written."""
-    return ns.read_reviewers("".join((f"{IDS[l.lower()]} {l}" if l.lower() in IDS else l) + "\n" for l in lines))
+PATTERNS = ns.guarded_patterns((ROOT / ".gitlab/CODEOWNERS").read_text())
 
 
 def pr(n, head="h", state="open", files=("crates/horizon-world/src/lib.rs",), base="main"):
     return ns.PullRequest(n, state, f"{head}{n}", f"Fix {n}", f"dev{n}", base, list(files))
 
 
-def lookup(*prs):
-    known = {p.number: p for p in prs}
-    return lambda n: known.get(n)
+class CheckTests(unittest.TestCase):
+    """Ludovic, 2026-10-30, at the Team's request: a Nightly takes any open merge request to main, reviewed or not,
+    as long as it leaves what CODEOWNERS guards alone."""
 
+    def test_an_open_merge_request_to_main_is_accepted(self):
+        self.assertIsNone(ns.check(pr(1), 1, PATTERNS))
 
-def run(state, text, login="kacpherek", *prs):
-    return ns.apply(state, ns.parse(text), actor(login), NOW, lookup(*prs), PATTERNS)
-
-
-class CommandTests(unittest.TestCase):
-    """command(), as nightly-command.yml runs it: the comment in the environment, the answer posted back."""
-
-    def run_command(self, body, author=ns.OWNER):
-        answers = []
-        env = {"GITHUB_REPOSITORY": "horizon-rust/horizon", "ISSUE": "1", "AUTHOR": author,
-               "AUTHOR_ID": str(IDS.get(author.lower(), 9999)), "BODY": body, "COMMENT_URL": "", "GH_TOKEN": "token"}
-        with mock.patch.dict(os.environ, env), \
-                mock.patch.object(ns, "load_state", return_value=({"prs": [], "blocked": []}, "", None)), \
-                mock.patch.object(ns, "lookup", return_value=lookup()), \
-                mock.patch.object(ns, "answer", lambda repo, issue, text: answers.append(text)):
-            ns.command()
-        return answers
-
-    def test_status_reaches_an_answer(self):
-        # Until 2026-11-05 command() passed apply() a seventh argument it no longer takes, so every /nightly,
-        # status included, ended in TypeError and nobody got an answer.
-        answers = self.run_command("/nightly status")
-        self.assertEqual(len(answers), 1)
-        self.assertEqual(answers, ["The set is empty: the Nightly is main alone."])
-
-
-class NoReviewNeededTests(unittest.TestCase):
-    """Ludovic, 2026-10-30, at the Team's request: a Nightly takes any open pull request to main, reviewed or not."""
-
-    def test_an_unreviewed_pull_request_is_accepted(self):
-        for text in ("/nightly add 1", "/nightly 1", "/nightly dry-run 1"):
-            result = run({}, text, "kacpherek", pr(1))
-            self.assertTrue(result.build, text)
-        self.assertEqual(run({}, "/nightly add 1", "kacpherek", pr(1)).state["prs"][0]["head"], "h1")
-
-    def test_a_guarded_file_is_still_refused(self):
-        for text in ("/nightly add 1", "/nightly dry-run 1"):
-            with self.assertRaisesRegex(ns.Refused, "only the council merges"):
-                run({}, text, "kacpherek", pr(1, files=["crates/horizon-world/src/lib.rs", ".github/CODEOWNERS"]))
+    def test_a_guarded_file_is_refused(self):
+        why = ns.check(pr(1, files=["crates/horizon-world/src/lib.rs", ".gitlab/CODEOWNERS"]), 1, PATTERNS)
+        self.assertIn("only the council merges", why)
 
     def test_the_other_guards_stay(self):
-        with self.assertRaisesRegex(ns.Refused, "not main"):
-            run({}, "/nightly add 1", "kacpherek", pr(1, base="release"))
-        with self.assertRaisesRegex(ns.Refused, "is closed"):
-            run({}, "/nightly add 1", "kacpherek", pr(1, state="closed"))
-        with self.assertRaises(ns.Refused):  # who may ask is checked before the set changes (command())
-            ns.authorize(actor("someone"), listing("kacpherek"))
-        with self.assertRaises(ns.Refused):
-            ns.authorize(actor("kacpherek"), listing("kacpherek", "paused"))
+        self.assertIn("not main", ns.check(pr(1, base="release"), 1, PATTERNS))
+        self.assertIn("is closed", ns.check(pr(1, state="closed"), 1, PATTERNS))
+        self.assertIn("isn't a merge request", ns.check(None, 1, PATTERNS))
 
-
-class ParseTests(unittest.TestCase):
-    def test_commands(self):
-        self.assertEqual(ns.parse("/nightly 2640 #2642, 2640"), ns.Command("set", [2640, 2642]))
-        self.assertEqual(ns.parse("/nightly add 2650"), ns.Command("add", [2650]))
-        self.assertEqual(ns.parse("/Nightly REMOVE 2640"), ns.Command("remove", [2640]))
-        self.assertEqual(ns.parse("/nightly clear"), ns.Command("clear", []))
-        self.assertEqual(ns.parse("/nightly status"), ns.Command("status", []))
-        self.assertEqual(ns.parse("/nightly"), ns.Command("status", []))
-        self.assertEqual(ns.parse("/nightly dry-run 1 2"), ns.Command("dry-run", [1, 2]))
-        self.assertEqual(ns.parse("\n  /nightly 7\nthanks!"), ns.Command("set", [7]))
-
-    def test_other_comments_are_not_commands(self):
-        for body in ("", "LGTM", "please /nightly 2640", "/nightlyx 1", "> /nightly 1"):
-            self.assertIsNone(ns.parse(body), body)
-
-    def test_wrong_commands_are_answered(self):
-        for body in ("/nightly please", "/nightly add", "/nightly clear 5", "/nightly 1 `rm -rf`",
-                     "/nightly " + " ".join(str(n) for n in range(1, 32))):
-            with self.assertRaises(ns.Refused, msg=body):
-                ns.parse(body)
-
-    def test_answers_never_quote_markdown_or_mentions(self):
-        with self.assertRaises(ns.Refused) as e:
-            ns.parse("/nightly @ludovic111`x`")
-        self.assertNotIn("@", str(e.exception).split("isn't")[0])
-        self.assertNotIn("`x`", str(e.exception))
-
-
-class AllowTests(unittest.TestCase):
-    LIST = "# trusted\n101 kacpherek   # added by Ludovic\n102 rdbtCVS\n\nnot a login!\n"
-
-    def test_listed_reviewers_and_ludovic(self):
-        reviewers = ns.read_reviewers(self.LIST)
-        ns.authorize(actor("kacpherek"), reviewers)
-        ns.authorize(actor("RDBTcvs"), reviewers)
-        ns.authorize(actor("ludovic111"), reviewers)
-        for login in ("levzzz5154", "someone", "not"):
-            with self.assertRaises(ns.Refused):
-                ns.authorize(actor(login), reviewers)
-
-    def test_the_id_decides_not_the_login(self):
-        reviewers = ns.read_reviewers(self.LIST)
-        # Someone who claimed a listed login after a rename: same name, another account.
-        with self.assertRaises(ns.Refused):
-            ns.authorize(ns.Actor("kacpherek", 555), reviewers)
-        with self.assertRaises(ns.Refused):
-            ns.authorize(ns.Actor("ludovic111", 556), reviewers)
-        # The listed account under a new name keeps its access.
-        ns.authorize(ns.Actor("kacper-renamed", 101), reviewers)
-        ns.authorize(ns.Actor("new-name", LUDOVIC_ID), reviewers)
-
-    def test_old_format_lines_grant_nothing(self):
-        reviewers = ns.read_reviewers("kacpherek\n101\n101 kacpherek extra\n0 zero\n")
-        self.assertEqual(reviewers.members, {})
-        self.assertEqual(len(reviewers.skipped), 4)
-        with self.assertRaises(ns.Refused):
-            ns.authorize(actor("kacpherek"), reviewers)
-
-    def test_no_owner_id_and_no_council_means_no_owner(self):
-        saved = ns.OWNER_ID, ns.COUNCIL_IDS
-        try:
-            ns.OWNER_ID, ns.COUNCIL_IDS = None, frozenset()
-            self.assertFalse(ns.is_owner(ns.Actor("ludovic111", LUDOVIC_ID)))
-            self.assertFalse(ns.is_owner_id(None))
-        finally:
-            ns.OWNER_ID, ns.COUNCIL_IDS = saved
-
-    def test_every_council_member_holds_the_owner_powers(self):
-        council = ns.read_council("# the council\n54669067 kacpherek  # a note\nnot-an-id someone\nrdbtCVS\n12 a b\n")
-        self.assertEqual(council, frozenset({54669067}), "only `<id> <login>` lines count")
-        saved = ns.COUNCIL_IDS
-        try:
-            ns.COUNCIL_IDS = council
-            member = ns.Actor("kacpherek", 54669067)
-            self.assertTrue(ns.is_owner(member))
-            paused = ns.read_reviewers("paused\n")
-            ns.authorize(member, paused)  # a council member isn't stopped by the reviewers' pause
-            with self.assertRaises(ns.Refused):
-                ns.authorize(ns.Actor("kacpherek-imposter", 54669068), paused)
-        finally:
-            ns.COUNCIL_IDS = saved
-
-    def test_the_council_file_on_main_reads_whole(self):
-        text = (ROOT / ns.COUNCIL).read_text()
-        lines = [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
-        self.assertEqual(len(ns.read_council(text)), len(lines), "every member line is `<id> <login>`")
-        self.assertEqual(ns.COUNCIL_IDS, ns.read_council(text))
-
-    def test_the_commands_workflows_fetch_the_council_file(self):
-        # They check out main sparsely: a file left out of the list reads as missing, and the council loses its powers.
-        for name in ("nightly-command", "triage-command", "claim-command"):
-            text = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text()
-            checkout = text[text.index("sparse-checkout: |"):text.index("sparse-checkout-cone-mode")]
-            self.assertIn(ns.COUNCIL, checkout, name)
-
-    def test_paused_stops_reviewers_not_ludovic(self):
-        reviewers = ns.read_reviewers(self.LIST + "paused  # Ludovic, 2026-10-29\n")
-        self.assertTrue(reviewers.paused)
-        with self.assertRaises(ns.Refused):
-            ns.authorize(actor("kacpherek"), reviewers)
-        ns.authorize(actor("ludovic111"), reviewers)
-
-    def test_the_author_id_comes_from_the_workflow(self):
-        self.assertEqual(ns.actor_from_env({"AUTHOR": "kacpherek", "AUTHOR_ID": "101"}), ns.Actor("kacpherek", 101))
-        for env in ({"AUTHOR": "kacpherek"}, {"AUTHOR": "kacpherek", "AUTHOR_ID": ""},
-                    {"AUTHOR": "kacpherek", "AUTHOR_ID": "kacpherek"}, {"AUTHOR": "x", "AUTHOR_ID": "-1"}):
-            with self.assertRaises(ns.Refused):
-                ns.actor_from_env(env)
-
-    def test_the_repos_list_names_its_reviewers_by_id(self):
-        """Fails until tools/ci/resolve_reviewer_ids.py has filled in the IDs: until then no reviewer has access."""
-        reviewers = ns.read_reviewers((ROOT / ns.REVIEWERS).read_text())
-        self.assertEqual(reviewers.skipped, [])
-        self.assertEqual(reviewers.logins, {"kacpherek", "rdbtcvs", "online5277", "levzzz5154"})
-        self.assertFalse(reviewers.paused)
-        source = (ROOT / "tools/ci/nightly_set.py").read_text()
-        self.assertRegex(source, r"(?m)^OWNER_ID: int \| None = [1-9][0-9]*$")
-
-
-class WorkflowIdTests(unittest.TestCase):
-    def test_every_command_workflow_passes_the_authors_id(self):
-        for name in ("nightly-command.yml", "triage-command.yml", "claim-command.yml", "merge-command.yml"):
-            text = (ROOT / ".github/workflows" / name).read_text()
-            self.assertIn("AUTHOR_ID: ${{ github.event.comment.user.id }}", text, name)
+    def test_lookup_reads_gitlab_and_a_cut_listing_is_refused(self):
+        mr = {"state": "opened", "sha": "a" * 40, "title": "paths", "author": {"username": "dev"},
+              "target_branch": "main"}
+        for complete, refused in ((True, False), (False, True)):
+            with mock.patch.object(gitlab_api, "merge_request", return_value=mr), \
+                    mock.patch.object(gitlab_api, "merge_request_files",
+                                      return_value=(["unowned/a.txt"], complete)):
+                candidate = ns.lookup()(123)
+            self.assertEqual((candidate.state, candidate.head, candidate.author), ("open", "a" * 40, "dev"))
+            self.assertEqual("can't be checked" in (ns.check(candidate, 123, PATTERNS) or ""), refused)
 
 
 class RefusalTests(unittest.TestCase):
     def test_what_codeowners_guards_is_refused(self):
-        for path in (".github/workflows/x.yml", "tools/ci/nightly.py", "crates/horizon-release-sign/src/lib.rs",
+        for path in (".gitlab/ci/x.yml", ".gitlab-ci.yml", "tools/ci/nightly.py", "crates/horizon-release-sign/src/lib.rs",
                      "crates/horizon-server/src/update.rs", "launcher/src/backend.rs", "launcher/links.json",
                      "launcher/src/signed.rs", "tools/release_train.py"):
             self.assertTrue(ns.guarded(path, PATTERNS), path)
@@ -233,7 +63,7 @@ class RefusalTests(unittest.TestCase):
                      "xtask/src/main.rs", ".cargo/config.toml"):
             self.assertTrue(ns.guarded(path, ns.guarded_patterns("")), path)  # even if CODEOWNERS lost it
             # The real CODEOWNERS names the council for it: read here, apart from the fallback list.
-            owned = [line.split() for line in (ROOT / ".github/CODEOWNERS").read_text().splitlines()
+            owned = [line.split() for line in (ROOT / ".gitlab/CODEOWNERS").read_text().splitlines()
                      if line.strip() and not line.lstrip().startswith("#")]
             self.assertTrue(any(owners[1:] == ["@horizon-rust/council"] and (
                 path == owners[0].lstrip("/") or (owners[0].endswith("/") and path.startswith(owners[0].lstrip("/"))))
@@ -295,107 +125,8 @@ class RefusalTests(unittest.TestCase):
                     self.assertFalse(ns.guarded(path, patterns), path)
                 self.assertFalse(ns.guarded('#/notes.txt', patterns))
 
-    def test_lookup_preserves_paginated_and_renamed_paths_for_the_guard(self):
-        pages = [[{"filename": "unowned/readme.txt", "previous_filename": "packages/line\nname.rs"}],
-                 [{"filename": "packages/café.rs"}, {"filename": "unowned/café.rs"}]]
-        paths = ["unowned/readme.txt", "packages/line\nname.rs", "packages/café.rs", "unowned/café.rs"]
 
-        def gh(*args, **kwargs):
-            if args[1] == "repos/owner/repo/pulls/123":
-                return json.dumps({"state": "open", "head": {"sha": "a" * 40}, "title": "paths",
-                                   "user": {"login": "dev"}, "base": {"ref": "main"}, "changed_files": 3})
-            return "\n".join(paths) if "--jq" in args else json.dumps(pages)
-
-        with mock.patch.object(ns, "gh", gh):
-            candidate = ns.lookup("owner/repo")(123)
-        self.assertEqual(candidate.files, paths)
-        patterns = ns.guarded_patterns("/packages/*.rs @council\n")
-        self.assertIn("only the council merges", ns.check(candidate, 123, patterns))
-        self.assertIsNone(ns.check(pr(124, files=["unowned/café.rs"]), 124, patterns))
-
-
-    def test_a_listing_cut_at_the_cap_is_refused(self):
-        # GitHub lists at most 3000 files; a guarded file past that would be unseen, so the pick fails closed.
-        items = [{"filename": f"unowned/f{i}.txt"} for i in range(ns.LISTING_CAP)]
-
-        def gh_for(changed):
-            def gh(*args, **kwargs):
-                if args[1] == "repos/owner/repo/pulls/123":
-                    return json.dumps({"state": "open", "head": {"sha": "a" * 40}, "title": "big",
-                                       "user": {"login": "dev"}, "base": {"ref": "main"},
-                                       "changed_files": changed})
-                return json.dumps([items])
-            return gh
-
-        for changed in (ns.LISTING_CAP + 40, ns.LISTING_CAP):
-            with mock.patch.object(ns, "gh", gh_for(changed)):
-                candidate = ns.lookup("owner/repo")(123)
-            self.assertIn("can't be checked", ns.check(candidate, 123, PATTERNS), changed)
-        items[:] = items[:5]
-        # Below the cap too: five listed of six changed is an incomplete listing, whatever the cap.
-        with mock.patch.object(ns, "gh", gh_for(6)):
-            self.assertIn("can't be checked", ns.check(ns.lookup("owner/repo")(123), 123, PATTERNS))
-        with mock.patch.object(ns, "gh", gh_for(5)):
-            self.assertIsNone(ns.check(ns.lookup("owner/repo")(123), 123, PATTERNS))
-
-    def test_a_set_with_a_refused_pull_request_changes_nothing(self):
-        state = {"prs": []}
-        bad = [pr(2, files=["tools/ci/nightly.py"]), pr(3, state="closed"), pr(4, state="merged"), pr(5, base="x")]
-        for p in bad:
-            with self.assertRaises(ns.Refused):
-                run(state, f"/nightly 1 {p.number}", "kacpherek", pr(1), p)
-        with self.assertRaises(ns.Refused):
-            run(state, "/nightly 1 9", "kacpherek", pr(1))  # 9 doesn't exist
-
-    def test_at_most_thirty(self):
-        state = {"prs": [ns.entry(pr(n), "a", NOW) for n in range(1, 31)]}
-        with self.assertRaises(ns.Refused):
-            run(state, "/nightly add 31", "kacpherek", pr(31))
-
-
-class SetTests(unittest.TestCase):
-    def test_set_add_remove_clear(self):
-        r = run({}, "/nightly 1 2", "kacpherek", pr(1), pr(2))
-        self.assertTrue(r.build)
-        self.assertEqual([e["number"] for e in r.state["prs"]], [1, 2])
-        self.assertEqual(r.state["prs"][0]["asked_by"], "kacpherek")
-        # add takes the newest head again and keeps its place
-        r = run(r.state, "/nightly add 1 3", "rdbtCVS", pr(1, head="new"), pr(3))
-        self.assertEqual([(e["number"], e["head"]) for e in r.state["prs"]], [(1, "new1"), (2, "h2"), (3, "h3")])
-        r = run(r.state, "/nightly remove 2", "rdbtCVS")
-        self.assertEqual([e["number"] for e in r.state["prs"]], [1, 3])
-        r = run(r.state, "/nightly clear", "kacpherek")
-        self.assertEqual(r.state["prs"], [])
-        self.assertTrue(r.build)
-
-    def test_status_and_dry_run_change_nothing(self):
-        state = run({}, "/nightly 1", "kacpherek", pr(1)).state
-        status = run(state, "/nightly status", "levzzz5154")
-        self.assertIs(status.state, state)
-        self.assertFalse(status.build)
-        self.assertIn("#1 Fix 1", status.answer)
-        dry = run(state, "/nightly dry-run 2 3", "kacpherek", pr(2), pr(3))
-        self.assertIs(dry.state, state)
-        self.assertEqual([e["number"] for e in dry.dry_run], [2, 3])
-
-    def test_ludovics_remove_wins(self):
-        state = run({}, "/nightly 1 2", "kacpherek", pr(1), pr(2)).state
-        state = run(state, "/nightly remove 2", "ludovic111").state
-        self.assertEqual(state["blocked"], [2])
-        for text in ("/nightly add 2", "/nightly 1 2", "/nightly dry-run 2"):
-            with self.assertRaises(ns.Refused):
-                run(state, text, "kacpherek", pr(1), pr(2))
-        state = run(state, "/nightly add 2", "ludovic111", pr(2)).state
-        self.assertEqual(state["blocked"], [])
-        self.assertEqual([e["number"] for e in run(state, "/nightly add 2", "kacpherek", pr(2)).state["prs"]], [1, 2])
-
-    def test_titles_never_mention_anyone(self):
-        p = pr(1)
-        p.title = "Fix @everyone\nsecond line"
-        answer = run({}, "/nightly 1", "kacpherek", p).answer
-        self.assertNotIn("@everyone", answer)
-        self.assertNotIn("second line\n", answer)
-
+class BuildTests(unittest.TestCase):
     def test_builds_are_numbered_per_day(self):
         self.assertEqual(ns.next_build("2026-10-28", []), "nightly/build-2026-10-28-1")
         self.assertEqual(ns.next_build("2026-10-28", ["nightly/build-2026-10-28-1", "nightly/build-2026-10-28-4"]),
@@ -408,7 +139,7 @@ def sh(repo, *args, env=None):
 
 
 class AssemblyTests(unittest.TestCase):
-    """A fixture repository: main and three pull requests, two of them touching the same line."""
+    """A fixture repository: main and three merge requests, two of them touching the same line."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -456,7 +187,7 @@ class AssemblyTests(unittest.TestCase):
         with self.assertRaises(ns.Conflict) as e:
             ns.assemble(self.main, [(1, self.p1), (2, self.p2), (3, self.p3)], cwd=self.repo)
         self.assertEqual((e.exception.number, e.exception.other, e.exception.files), (3, 1, ["a.txt"]))
-        self.assertIn("#1 and #3 conflict in `a.txt`", e.exception.text())
+        self.assertIn("!1 and !3 conflict in `a.txt`", e.exception.text())
 
     def test_a_conflict_with_main_says_so(self):
         sh(self.repo, "checkout", "-q", "main")
@@ -500,6 +231,10 @@ class StateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.origin, self.repo = Path(self.tmp.name, "origin.git"), Path(self.tmp.name, "work")
+        # Pushes go to CI_SERVER_URL/CI_PROJECT_PATH.git: here, the bare repository.
+        env = mock.patch.dict(os.environ, {"CI_SERVER_URL": f"file://{self.tmp.name}", "CI_PROJECT_PATH": "origin"})
+        env.start()
+        self.addCleanup(env.stop)
         subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         sh(self.repo, "remote", "add", "origin", str(self.origin))

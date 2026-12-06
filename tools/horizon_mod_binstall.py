@@ -1,7 +1,7 @@
 """Where `cargo binstall` finds `cargo-horizon-mod`'s prebuilt archives (#2120).
 
 `[package.metadata.binstall]` in `crates/cargo-horizon-mod/Cargo.toml` names one release asset per Rust
-target, and `.github/workflows/cargo-horizon-mod.yml` builds [`PLATFORMS`] and attaches them to the tag
+target, and `.gitlab/ci/crates.yml` builds [`PLATFORMS`] (one job each) and attaches them to the tag
 [`tag`]. Both sides read this file, so renaming an archive here cannot leave `cargo binstall` asking for a
 file no release holds.
 """
@@ -14,30 +14,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "crates/cargo-horizon-mod/Cargo.toml"
 
-# One entry per archive the release holds: the Rust target, the runner that builds it, and whether that
-# runner can start the binary (a cross build cannot).
+# One entry per archive the release holds: the Rust target, the runner template its job in .gitlab/ci/crates.yml
+# (cargo-horizon-mod-<target>) extends, and whether that runner can start the binary (a cross build cannot).
 PLATFORMS = [
-    {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-22.04", "run": True},
-    {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-22.04", "run": False},
-    {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "run": True},
-    {"target": "x86_64-apple-darwin", "os": "macos-latest", "run": True},
-    {"target": "aarch64-apple-darwin", "os": "macos-latest", "run": True},
+    {"target": "x86_64-unknown-linux-gnu", "runner": ".release-linux", "run": True},
+    {"target": "aarch64-unknown-linux-gnu", "runner": ".release-linux", "run": False},
+    {"target": "x86_64-pc-windows-msvc", "runner": ".windows-release", "run": True},
+    {"target": "x86_64-apple-darwin", "runner": ".mac-macos", "run": True},
+    {"target": "aarch64-apple-darwin", "runner": ".mac-macos", "run": True},
 ]
-
-# The row a pull request builds: nobody downloads a pull request's archives, so it builds the one Linux archive
-# whose binary is started, on one runner of GitHub's shared pool instead of five. wasm-std-hosts.yml builds the tool
-# on Windows for the same paths, and the tool has no macOS-only code; a tag or a manual run builds every row.
-PULL_REQUEST_TARGET = "x86_64-unknown-linux-gnu"
-
-
-def platforms(event):
-    """The rows `.github/workflows/cargo-horizon-mod.yml` builds for a run started by `event`."""
-    if event != "pull_request":
-        return PLATFORMS
-    rows = [platform for platform in PLATFORMS if platform["target"] == PULL_REQUEST_TARGET]
-    if len(rows) != 1 or not rows[0]["run"]:
-        raise ValueError(f"{PULL_REQUEST_TARGET} is not one row whose binary is started")
-    return rows
 
 # Match any identifier-ish brace placeholder, not just lowercase letters and hyphens, so an unknown
 # name (e.g. `{target_os}`) reaches `fill()` and raises KeyError instead of surviving into the URL.

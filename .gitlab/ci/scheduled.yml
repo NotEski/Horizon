@@ -1,0 +1,44 @@
+# Jobs of pipeline schedules (docs/ci-runners.md lists every schedule to create) that are no release.
+
+# Hourly (a schedule with HORIZON_PIPELINE=mojang-republish and DRY_RUN=false): does Mojang's version manifest list a
+# pinned-version JSON research-lock.json doesn't know? Then one issue "Mojang republished <version>: <sha8>" with the
+# hashes and a lock snippet (tools/ci/mojang_republish.py). It opens issues, so it holds the gitlab-write token: the
+# Mac mini. By hand: glab ci run -b main --variables-env HORIZON_PIPELINE:mojang-republish  (a dry run)
+mojang-republish:
+  extends: .mac-release
+  stage: build
+  needs: []
+  timeout: 10m
+  resource_group: mojang-republish
+  rules:
+    - if: $HORIZON_PIPELINE == "mojang-republish" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+  environment:
+    name: gitlab-write
+    action: access
+  script:
+    - if [ "$DRY_RUN" = false ]; then python3 tools/ci/mojang_republish.py; else python3 tools/ci/mojang_republish.py --dry-run; fi
+
+# The Crowdin sync (tools/ci/gitlab/crowdin.sh): the English text up after a push to main that changes it, the
+# translations down nightly (a schedule with HORIZON_PIPELINE=crowdin) as one merge request, or by hand with
+# CROWDIN_MODE. Inert until the project variable CROWDIN_ENABLED is true. The crowdin environment's token and the Crowdin
+# CLI (Homebrew's crowdin) are the Mac mini's.
+crowdin:
+  extends: .mac-release
+  stage: after
+  needs: []
+  timeout: 45m
+  resource_group: crowdin
+  rules:
+    - if: $CROWDIN_ENABLED != "true"
+      when: never
+    - if: $CI_COMMIT_REF_NAME != $CI_DEFAULT_BRANCH
+      when: never
+    - if: $HORIZON_PIPELINE == "crowdin"
+    - if: $CI_PIPELINE_SOURCE == "push"
+      changes: [crates/horizon-client/assets/horizon/lang/en_us.json, crowdin.yml, .gitlab/crowdin-approved.yml,
+                tools/crowdin_import.py, tools/ci/gitlab/crowdin.sh]
+  environment:
+    name: crowdin
+    action: access
+  script:
+    - bash tools/ci/gitlab/crowdin.sh

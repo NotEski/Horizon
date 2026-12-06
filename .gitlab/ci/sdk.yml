@@ -1,0 +1,189 @@
+# The exact-build mod SDK, sdk-<commit> on GitHub Releases (docs/native-mods.md), built by tools/ci/gitlab/sdk.sh:
+# - in the Nightly's pipeline (HORIZON_PIPELINE=nightly-build), for the commit nightly-pick chose (its dotenv names
+#   SDK_COMMIT, SDK_PUBLISH and SDK_NEEDED), before the Nightly's own signing;
+# - in a prebuilt-game pipeline, the manual recovery route, for PREBUILT_COMMIT (default: the pipeline's commit). A
+#   full dry run unless DRY_RUN=false on main; NIGHTLY_OFF_MAIN=true takes a commit a dry-run/* branch holds (dry run).
+#     glab ci run -b main --variables-env HORIZON_PIPELINE:prebuilt-game,PREBUILT_COMMIT:<sha>
+# Only sdk-sign holds the release key (the `release` environment), and it runs the pipeline's own commit, never the
+# SDK's: it hashes bytes and runs nothing that was built. sdk-publish holds the GitHub token (`publish`). Both run on
+# the Mac mini and only in a publishing pipeline (DRY_RUN=false on the default branch); a dry run signs with a throwaway
+# key in a fresh container. Nothing on this route reads or saves a shared compiler cache (HORIZON_NO_SCCACHE, fresh cargo
+# homes on the Mac, fresh containers on Linux).
+
+.sdk-rules:
+  rules:
+    - if: $HORIZON_PIPELINE =~ /^(nightly-build|prebuilt-game)$/
+
+.sdk-publishing:
+  rules:
+    - if: $HORIZON_PIPELINE =~ /^(nightly-build|prebuilt-game)$/ && $DRY_RUN == "false" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+
+.sdk-dry:
+  rules:
+    - if: $HORIZON_PIPELINE =~ /^(nightly-build|prebuilt-game)$/ && $DRY_RUN == "false" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+      when: never
+    - if: $HORIZON_PIPELINE =~ /^(nightly-build|prebuilt-game)$/
+
+# The script runs from a copy: a leg checks out the SDK's commit, which replaces the checkout's own tools/ci/.
+.sdk-script:
+  variables:
+    HORIZON_NO_SCCACHE: "1"
+  script:
+    - cp tools/ci/gitlab/sdk.sh tools/ci/cargo_isolation.py "$RUNNER_TEMP/"
+    - bash "$RUNNER_TEMP/sdk.sh" $SDK_STEP
+
+sdk-source:
+  extends: [.mac-release, .sdk-script]
+  stage: scope
+  needs: []
+  timeout: 15m
+  resource_group: prebuilt-game
+  rules:
+    - if: $HORIZON_PIPELINE == "prebuilt-game"
+  variables:
+    SDK_STEP: source
+  artifacts:
+    reports:
+      dotenv: sdk.env
+
+.sdk-leg:
+  extends: [.sdk-rules, .sdk-script]
+  stage: build
+  # Whichever of the two names the commit: the Nightly's pick or the prebuilt game's source.
+  needs:
+    - job: nightly-pick
+      optional: true
+    - job: sdk-source
+      optional: true
+  timeout: 2h
+  artifacts:
+    expire_in: 7 days
+    paths: [sdk-legs/, sdk-timings/]
+
+sdk-leg-linux:
+  extends: [.release-linux, .sdk-leg]
+  variables:
+    SDK_STEP: leg linux
+
+sdk-leg-linux-server:
+  extends: [.release-linux, .sdk-leg]
+  variables:
+    SDK_STEP: leg linux-server
+
+sdk-leg-macos:
+  extends: [.mac-nightly, .sdk-leg]
+  variables:
+    SDK_STEP: leg macos
+
+sdk-leg-windows:
+  extends: [.windows-release, .sdk-leg]
+  variables:
+    SDK_STEP: leg windows
+  script:
+    - Copy-Item tools/ci/gitlab/sdk.sh, tools/ci/cargo_isolation.py $env:RUNNER_TEMP
+    - bash "$($env:RUNNER_TEMP -replace '\\','/')/sdk.sh" leg windows; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# The legs gathered, the complete generated API source, the surface compared with the previous SDK's, sdk.json.
+sdk-index:
+  extends: [.release-linux, .sdk-rules, .sdk-script]
+  stage: build
+  needs:
+    - job: nightly-pick
+      optional: true
+    - job: sdk-source
+      optional: true
+    - sdk-leg-linux
+    - sdk-leg-linux-server
+    - sdk-leg-macos
+    - sdk-leg-windows
+  timeout: 1h
+  variables:
+    SDK_STEP: index
+    RUST_TARGETS: wasm32-unknown-unknown
+  artifacts:
+    expire_in: 7 days
+    paths: [sdk-dist/]
+
+sdk-sign:
+  extends: [.mac-release, .sdk-publishing, .sdk-script]
+  stage: sign
+  needs:
+    - job: nightly-pick
+      optional: true
+    - job: sdk-source
+      optional: true
+    - sdk-index
+  timeout: 15m
+  environment:
+    name: release
+    action: access
+  variables:
+    SDK_STEP: sign
+    OPENSSL: /opt/homebrew/opt/openssl@3/bin/openssl
+  artifacts:
+    expire_in: 7 days
+    paths: [sdk-dist/SHA256SUMS, sdk-dist/SHA256SUMS.sig]
+
+sdk-sign-dry:
+  extends: [.release-linux, .sdk-dry, .sdk-script]
+  stage: sign
+  needs:
+    - job: nightly-pick
+      optional: true
+    - job: sdk-source
+      optional: true
+    - sdk-index
+  timeout: 15m
+  variables:
+    SDK_STEP: sign
+    APT_PACKAGES: openssl
+  artifacts:
+    expire_in: 7 days
+    paths: [sdk-dist/SHA256SUMS, sdk-dist/SHA256SUMS.sig, sdk-dist/ephemeral.pub]
+
+sdk-verify:
+  extends: [.release-linux, .sdk-rules, .sdk-script]
+  stage: sign
+  needs:
+    - job: nightly-pick
+      optional: true
+    - job: sdk-source
+      optional: true
+    - sdk-index
+    - job: sdk-sign
+      optional: true
+    - job: sdk-sign-dry
+      optional: true
+  timeout: 30m
+  variables:
+    SDK_STEP: verify
+
+sdk-publish:
+  extends: [.mac-release, .sdk-publishing, .sdk-script]
+  stage: publish
+  needs:
+    - job: nightly-pick
+      optional: true
+    - job: sdk-source
+      optional: true
+    - sdk-index
+    - sdk-sign
+    - sdk-verify
+  timeout: 15m
+  resource_group: sdk-publish
+  environment:
+    name: publish
+    action: access
+  variables:
+    SDK_STEP: publish
+
+# A prebuilt-game pipeline for a commit whose SDK is already out: authenticate it instead of overwriting it.
+sdk-existing:
+  extends: [.release-linux, .sdk-script]
+  stage: publish
+  needs: [sdk-source]
+  timeout: 15m
+  rules:
+    - if: $HORIZON_PIPELINE == "prebuilt-game"
+  variables:
+    SDK_STEP: existing

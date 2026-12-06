@@ -101,7 +101,7 @@ latest release (and, with `--snapshots`, the latest snapshot) with the pin and w
   (`~/code/horizon-parity/port-main`), at nice 10 with low-priority I/O (the plist's `Nice` and
   `LowPriorityIO`; `~/fleet/load prio low` would lower the calling agent session instead). The whole port runs where the vanilla
   data, Java and the harnesses are. See "Turning on the daily agent" below.
-- **GitHub Actions:** a scheduled job could run `detect` alone and open a "Minecraft X is out" issue; the Mac mini
+- **A CI schedule:** a scheduled job could run `detect` alone and open a "Minecraft X is out" issue; the Mac mini
   would still have to do the rest, so it adds a hop for nothing. Kept as the fallback if the Mac mini is down for
   long.
 

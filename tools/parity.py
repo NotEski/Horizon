@@ -1156,7 +1156,7 @@ def describe_target_sizes(sizes):
 class PrebuildTimings:
     """The prebuild's timing reports: cargo-NN.html for run NN and prebuild-calls.txt, nothing else, at most
     PREBUILD_TIMINGS_CAP in all. They are collected in a working folder and renamed to
-    STATE_DIR/prebuild-timings-<PARITY_RUN_ID>, the folder parity-main.yml uploads, only once finish() has checked
+    STATE_DIR/prebuild-timings-<PARITY_RUN_ID>, the folder parity-main's job keeps as an artifact, only once finish() has checked
     them. Cargo's report holds unit names, features, the profile, host, rustc version and timings, not the command
     line, paths or environment (cargo 1.100).
 
@@ -1320,11 +1320,6 @@ class PrebuildTimings:
             if self.size() > PREBUILD_TIMINGS_CAP:
                 raise ValueError(f"over {PREBUILD_TIMINGS_CAP >> 20} MB")
             os.rename(self.folder, self.published)
-            # The upload step's signal: it uploads its own fixed path only when this run published it. A fixed value:
-            # cargo and the harnesses inherit GITHUB_OUTPUT, so the step trusts nothing else in the output.
-            if os.environ.get("GITHUB_OUTPUT"):
-                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                    output.write("prebuild_timings=ready\n")
         except Exception as error:
             self.fail("could not finish, no timings published", error)
             self.discard()
@@ -2259,17 +2254,13 @@ def split_known_failing(results, known):
 
 
 def report_known_failing(again, passed, known):
-    """Say which known failing harnesses failed again, and which passed here, here and in the CI job's summary."""
+    """Say which known failing harnesses failed again, and which passed here, in the job's log."""
     lines = [f"KNOWN FAILING {name}: failed again, not counted ({known[known_entry(name, known)]})" for name in again]
     # A run of some shards only can pass an entry whose other shards still fail: parity-main's full run decides.
     lines += [f"KNOWN FAILING {name} passed here: once parity-main passes it too, take it off "
               f"tools/parity_hosts.json's known_failing ({known[name]})" for name in passed]
     for line in lines:
         print(line, flush=True)
-    if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write("### Known failing harnesses (tools/parity_hosts.json)\n" +
-                          "".join(f"- {line}\n" for line in lines))
 
 
 def solo_harnesses(config):
@@ -2295,7 +2286,7 @@ def named_only(config):
 
 def report_retries(results, flaky):
     """Say loudly which harnesses needed their one retry (a known flaky one, or one that failed with reused oracle
-    results), here and in the CI job's summary: a pass on the retry counts, so this is where flakes stay visible."""
+    results), in the job's log: a pass on the retry counts, so this is where flakes stay visible."""
     def why(name, record):
         if record["retried"] == "known flaky":
             return (f"known flaky: {flaky.get(base_name(name), '?')}; first run's log: "
@@ -2306,9 +2297,6 @@ def report_retries(results, flaky):
              f"retry ({why(name, record)})" for name, record in sorted(results.items()) if record.get("retried")]
     for line in lines:
         print(line, flush=True)
-    if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write("### Harnesses that failed once, then ran again\n" + "".join(f"- {line}\n" for line in lines))
 
 
 def fresh_decisions():
@@ -2326,7 +2314,7 @@ def fresh_decisions():
 
 
 def report_decisions(path):
-    """Sum up what tools/parity_shim.py did with this run's Java calls, here and in the CI job's summary: calls per
+    """Sum up what tools/parity_shim.py did with this run's Java calls, in the job's log: calls per
     reason, Java seconds run and replayed, and the harnesses that ran the most Java seconds they might have replayed.
     Only reasons, counts, seconds and harness names: nothing from the calls themselves. Harnesses run on other machines,
     and fresh retries (no shim), are not counted. The notes are diagnostics: a line the shim could not write whole is
@@ -2369,14 +2357,6 @@ def report_decisions(path):
     print("\nOracle reuse (tools/parity_shim.py):")
     for line in lines:
         print(f"  {line}", flush=True)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        try:
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                summary.write("### Oracle reuse (tools/parity_shim.py)\n\n| Reason | Calls |\n|---|---:|\n" +
-                              "".join(f"| {reason} | {count} |\n" for reason, count in reasons.most_common()) + "\n" +
-                              "".join(f"- {line}\n" for line in lines[1:]))
-        except OSError:
-            pass
 
 
 def finished_run(failed):

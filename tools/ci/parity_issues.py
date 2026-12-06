@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns the nightly audit's results into GitHub issues (.github/workflows/nightly.yml).
+"""Turns the nightly audit's results into GitLab issues (.gitlab/ci/parity.yml, nightly-audit).
 
     python3 tools/ci/parity_issues.py --since 2026-10-15T03:00:00 [--dry-run]
 
@@ -21,7 +21,8 @@ the same 57 harnesses), so the audit closes all of them instead of leaving one t
 ran to the end (--complete) and has a previous audit to compare with closes them: a first audit opens nothing, and a
 cancelled or timed-out one did not run the harnesses that still fail.
 
-The first audit only records the results. Needs the gh CLI; --dry-run prints what it would do.
+The first audit only records the results. Needs GITLAB_TOKEN (the gitlab-write environment's, which may write issues);
+--dry-run prints what it would do.
 """
 
 import argparse
@@ -30,6 +31,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+
+if __package__:  # imported as tools.ci.parity_issues (the tests)
+    from . import gitlab_api
+else:
+    import gitlab_api
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / ".local" / "parity-runner" / "state.json"
@@ -89,11 +95,10 @@ def should_close_mass(previous, complete):
 
 def close_mass_issues(listed, commit, run, call=None, dry_run=False):
     """Close all open mass-failure issues: with no mass failure this audit, they are all stale (#17343/#17794)."""
-    call = call or gh
+    call = call or close
     closed = mass_issues(listed)
     for number in closed:
-        call("issue", "close", str(number), "--comment",
-             f"No mass failure in the audit of `{commit[:12]}` ({run}).", dry_run=dry_run)
+        call(number, f"No mass failure in the audit of `{commit[:12]}` ({run}).", dry_run=dry_run)
     return closed
 
 
@@ -117,11 +122,31 @@ def log_tail(harness, lines=60):
     return "\n".join(text.splitlines()[-lines:])
 
 
-def gh(*arguments, dry_run=False):
+def listed_issues():
+    """The open issues labelled LABEL, as [{"number", "title"}]."""
+    return [{"number": issue["iid"], "title": issue["title"]} for issue in gitlab_api.open_issues(LABEL)]
+
+
+def create(title, body, dry_run=False):
     if dry_run:
-        print("would run: gh " + " ".join(arguments[:4]) + " ...")
-        return ""
-    return subprocess.run(["gh", *arguments], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+        print(f"would open: {title}")
+        return
+    gitlab_api.post("issues", {"title": title, "labels": LABEL, "description": body})
+
+
+def comment(number, body, dry_run=False):
+    if dry_run:
+        print(f"would comment on #{number}")
+        return
+    gitlab_api.comment("issues", number, body)
+
+
+def close(number, body, dry_run=False):
+    if dry_run:
+        print(f"would close #{number}")
+        return
+    gitlab_api.comment("issues", number, body)
+    gitlab_api.put(f"issues/{number}", {"state_event": "close"})
 
 
 def main():
@@ -133,12 +158,10 @@ def main():
     args = parser.parse_args()
     now = results(json.loads(STATE.read_text()), args.since)
     previous = json.loads(AUDIT.read_text()) if AUDIT.exists() else None
-    listed = json.loads(gh("issue", "list", "--label", LABEL, "--state", "open", "--limit", "1000",
-                           "--json", "number,title") or "[]")
+    listed = listed_issues()
     open_issues = {issue["title"][len(TITLE):]: issue["number"] for issue in listed if issue["title"].startswith(TITLE)}
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    run = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}" \
-          f"/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+    run = os.environ.get("CI_JOB_URL", "a local run")
     failing = sorted(harness for harness, status in now.items() if status == "fail")
     print(f"{len(now)} harnesses ran: {len(now) - len(failing)} passed, {len(failing)} failed"
           + (f" ({', '.join(failing)})" if failing else ""))
@@ -158,14 +181,14 @@ def main():
         umbrella = mass_issue(listed)
         if umbrella:
             print(f"comment: #{umbrella}, {len(mass)} harnesses that newly fail at once")
-            gh("issue", "comment", str(umbrella), "--body", f"The audit of `{commit[:12]}` ({run}) finds "
+            comment(umbrella, f"The audit of `{commit[:12]}` ({run}) finds "
                f"{len(mass)} harnesses failing that passed in the last recorded audit, or are new: the same mass "
                f"failure or another one.\n\n{listing}",
                dry_run=args.dry_run)
         else:
             print(f"open: one issue for {len(mass)} harnesses that newly fail at once")
-            gh("issue", "create", "--label", LABEL, "--title", f"{MASS_TITLE}{len(mass)} harnesses newly fail",
-               "--body", f"{len(mass)} harnesses passed in the previous nightly audit, or are new, and fail in the "
+            create(f"{MASS_TITLE}{len(mass)} harnesses newly fail",
+                   f"{len(mass)} harnesses passed in the previous nightly audit, or are new, and fail in the "
                f"audit of `{commit[:12]}` ({run}): usually a commit that does not build or a broken runner, so they "
                f"get this one issue instead of one each.\n\n{listing}", dry_run=args.dry_run)
     elif should_close_mass(previous, args.complete):
@@ -179,15 +202,15 @@ def main():
                    f"```\n{log_tail(harness)}\n```\n</details>\n")
         print(f"{kind}: {harness}")
         if kind == "open":
-            gh("issue", "create", "--label", LABEL, "--title", TITLE + harness, "--body",
-               (f"`{harness}` passed in the previous nightly audit and fails now.\n\n" if harness in (previous or {})
+            create(TITLE + harness,
+                   (f"`{harness}` passed in the previous nightly audit and fails now.\n\n" if harness in (previous or {})
                 else f"`{harness}` fails, and no earlier nightly audit has a result for it.\n\n") + details,
                dry_run=args.dry_run)
         elif kind == "comment":
-            gh("issue", "comment", str(open_issues[harness]), "--body", "Still failing.\n\n" + details, dry_run=args.dry_run)
+            comment(open_issues[harness], "Still failing.\n\n" + details, dry_run=args.dry_run)
         else:
-            gh("issue", "close", str(open_issues[harness]), "--comment",
-               f"Passes again in the nightly audit of `{commit[:12]}` ({run}).", dry_run=args.dry_run)
+            close(open_issues[harness],
+                  f"Passes again in the nightly audit of `{commit[:12]}` ({run}).", dry_run=args.dry_run)
     if not args.dry_run:
         merged = dict(previous or {})
         merged.update({harness: status for harness, status in now.items() if harness not in mass})

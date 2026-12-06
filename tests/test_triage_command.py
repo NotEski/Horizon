@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from tools.ci import nightly_set as ns
+from tools.ci import github_accounts as ns
 from tools.ci import triage_command as tc
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,7 +13,7 @@ URL = "https://github.com/horizon-rust/horizon/issues/5#issuecomment-1"
 # yet (tools/ci/resolve_reviewer_ids.py), so tests use their own unless it is.
 LUDOVIC_ID = ns.OWNER_ID or 1
 ns.OWNER_ID = LUDOVIC_ID
-tc.ns.OWNER_ID = LUDOVIC_ID  # the script's own import of nightly_set
+tc.ns.OWNER_ID = LUDOVIC_ID  # the script's own import of github_accounts
 IDS = {"ludovic111": LUDOVIC_ID, "kacpherek": 101, "rdbtcvs": 102, "levzzz5154": 104}
 
 

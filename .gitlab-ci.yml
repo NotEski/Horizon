@@ -1,0 +1,188 @@
+# Horizon's CI on GitLab, every job on our own runners (docs/ci-runners.md: which machine takes what, and why).
+#
+# Which pipeline runs:
+# - a merge request (merge_request_event, merged results): verify's parts, the parity a change to a harness asks for,
+#   and the checks of the crates it touches (mod registry, telemetry server, perf wasm, cargo-horizon-mod, wasm std);
+# - a push to main: verify's parts, parity-main, the launcher's release decision, crowdin's upload;
+# - a `cargo-horizon-mod-v*` tag: cargo-horizon-mod's archives, attached to the release;
+# - a push to `launcher`, `launcher-*` (a launcher dry run) or `pack-bench/*` (the pack load bench);
+# - HORIZON_PIPELINE, set by a schedule, by "Run pipeline" (web) or the API, or by the release train's trigger, picks
+#   one of the others: release, nightly-build, prebuilt-game, launcher, parity-main, nightly-audit, mojang-republish,
+#   crowdin, parity-fuzz, pack-bench. A web or API pipeline without it is a try run: verify's parts on that branch, plus the
+#   TRY_* jobs asked for (docs/ci-runners.md#try-runs).
+#
+# Trust (tests/test_ci_runners.py pins it): every secret is a protected, masked variable scoped to a GitLab
+# environment, so only a job that names that environment receives it, and only on a protected ref. Every such job
+# runs on the Mac mini, whose runner is protected. Forks' merge requests run in the fork's own project; ours run one
+# only when a maintainer starts its pipeline here, and that pipeline never sees a protected variable.
+workflow:
+  name: '$HORIZON_PIPELINE_NAME'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        HORIZON_PIPELINE_NAME: 'checks: !$CI_MERGE_REQUEST_IID $CI_MERGE_REQUEST_TITLE'
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        HORIZON_PIPELINE_NAME: 'main: $CI_COMMIT_TITLE'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+      # Every main commit is checked to the end: the release train reads each one's verdict.
+      auto_cancel:
+        on_new_commit: none
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+      variables:
+        HORIZON_PIPELINE_NAME: '$CI_COMMIT_TAG'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^(launcher|launcher-.+)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        HORIZON_PIPELINE: launcher
+        HORIZON_PIPELINE_NAME: 'launcher (dry run): $CI_COMMIT_BRANCH'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^pack-bench\//
+      variables:
+        HORIZON_PIPELINE: pack-bench
+        HORIZON_PIPELINE_NAME: 'pack load bench: $CI_COMMIT_BRANCH'
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api|schedule|trigger|pipeline)$/ && $HORIZON_PIPELINE && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        HORIZON_PIPELINE_NAME: '$HORIZON_PIPELINE ($CI_PIPELINE_SOURCE, DRY_RUN=$DRY_RUN) on $CI_COMMIT_REF_NAME'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+    # On an unprotected branch, only the pipelines that build and decide nothing: the fuzzer and the pack bench.
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api|schedule|trigger|pipeline)$/ && $HORIZON_PIPELINE =~ /^(parity-fuzz|pack-bench)$/
+      variables:
+        HORIZON_PIPELINE_NAME: '$HORIZON_PIPELINE ($CI_PIPELINE_SOURCE) on $CI_COMMIT_REF_NAME'
+    - if: $HORIZON_PIPELINE
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        HORIZON_PIPELINE_NAME: 'try run: $CI_COMMIT_REF_NAME'
+        HORIZON_CHECKS_TAG: horizon-checks-main
+        HORIZON_WINDOWS_TAG: horizon-windows-main
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/
+      variables:
+        HORIZON_PIPELINE_NAME: 'try run: $CI_COMMIT_REF_NAME'
+  auto_cancel:
+    # A new push to a merge request's branch cancels its pipeline's interruptible jobs (main's rule above: none).
+    on_new_commit: interruptible
+
+stages:
+  - scope
+  - verify
+  - build
+  - sign
+  - publish
+  - after
+
+variables:
+  # Test runs never reach the telemetry server: no live-count ping, no uploads (docs/telemetry.md).
+  HORIZON_TELEMETRY_URL: "off"
+  HORIZON_NO_AUDIO: "1"
+  # Which runners take the checks (verify's parts, the crate checks, the Windows checks): the merge requests' pool by
+  # default; the workflow above names the protected one for every protected ref, so no job of main or a release shares
+  # a runner, a cache or a checkout with a merge request's (docs/ci-runners.md). Only maintainers may set pipeline
+  # variables (docs/gitlab-setup.md, step 3).
+  HORIZON_CHECKS_TAG: horizon-checks
+  HORIZON_WINDOWS_TAG: horizon-windows
+  # Every checkout has the whole history: the checks compare with main, the release tools read the log.
+  GIT_DEPTH: "0"
+  # Where players' launchers download releases and Nightlies from: GitHub Releases, for now (docs/ci-runners.md).
+  # Reads need no token; publishing jobs use the publish environment's GITHUB_RELEASE_TOKEN.
+  GH_REPO: horizon-rust/horizon
+  # The form "Run pipeline" shows (web), and what schedules and the API set.
+  HORIZON_PIPELINE:
+    value: ""
+    description: >-
+      Empty: a try run (verify's parts on this branch). release, nightly-build, prebuilt-game, launcher,
+      parity-main, nightly-audit, mojang-republish, crowdin, parity-fuzz, pack-bench: that pipeline (docs/ci-runners.md).
+    options: ["", release, nightly-build, prebuilt-game, launcher, parity-main, nightly-audit, mojang-republish,
+              crowdin, parity-fuzz, pack-bench]
+  DRY_RUN:
+    value: "true"
+    description: release, nightly-build, prebuilt-game, launcher, nightly-audit, mojang-republish
+      (publish and write nothing). Only `false` on main publishes.
+    options: ["true", "false"]
+  FORCE:
+    value: "false"
+    description: release, launcher, nightly-build. Release even without player-facing changes, before merges settle,
+      while paused or past the day's cap; nightly-build builds even when unchanged.
+    options: ["false", "true"]
+  TRY_WINDOWS:
+    value: "false"
+    description: A try run also builds the game for Windows x64 (a download kept 3 days) and tests the launcher there.
+    options: ["false", "true"]
+  TRY_ARM64:
+    value: "false"
+    description: A try run also runs the Windows ARM64 game and launcher job (about 90 minutes).
+    options: ["false", "true"]
+  TRY_JFR:
+    value: "false"
+    description: A try run also runs the JFR analysis on the Linux game runner.
+    options: ["false", "true"]
+  NIGHTLY_BASE:
+    value: ""
+    description: nightly-build. The commit of main to build on (default main's newest with green checks and parity-main).
+  NIGHTLY_OFF_MAIN:
+    value: "false"
+    description: nightly-build, prebuilt-game. The base is off main (a dry run only, a commit a dry-run/* branch holds).
+    options: ["false", "true"]
+  NIGHTLY_URGENT:
+    value: "false"
+    description: nightly-build. Past the day's cap of 12 builds.
+    options: ["false", "true"]
+  PREBUILT_COMMIT:
+    value: ""
+    description: prebuilt-game. Full main SHA (empty means this pipeline's commit).
+  CROWDIN_MODE:
+    value: both
+    description: "crowdin. upload: English text up only. download: translations down and a merge request. both: the two."
+    options: [both, upload, download]
+  CROWDIN_UPLOAD_TRANSLATIONS:
+    value: "false"
+    description: crowdin, first run only. Send the translations already in the repository up to Crowdin.
+    options: ["false", "true"]
+  CROWDIN_ALLOW_WITHDRAWALS:
+    value: "false"
+    description: crowdin. Let the import take back more review marks in a language than one run may.
+    options: ["false", "true"]
+  FUZZ_FAMILY:
+    value: commands
+    description: parity-fuzz. The fuzzer's family.
+    options: [commands, items, blockdata, persist, spawn, shulker, retype]
+  FUZZ_SEED:
+    value: "1"
+    description: parity-fuzz. The first seed.
+  FUZZ_COUNT:
+    value: "200"
+    description: parity-fuzz. Seeds per slice.
+  FUZZ_SLICES:
+    value: "4"
+    description: parity-fuzz. Slices side by side on the game runner.
+  FUZZ_SEEDS:
+    value: ""
+    description: parity-fuzz. Or these seeds, comma-separated (at most 64), one slice each.
+  FUZZ_ORDINARY:
+    value: "true"
+    description: parity-fuzz. Only what a command or a played world gives (--ordinary).
+    options: ["true", "false"]
+  FUZZ_SHRINK_ROUNDS:
+    value: "0"
+    description: parity-fuzz. Shrink rounds per group, 0 to 6 (0 for a wide search).
+  PACK_BENCH_BASE:
+    value: main
+    description: pack-bench. The ref or commit to compare against.
+  PACK_BENCH_SCALE:
+    value: "1"
+    description: pack-bench. How many times the default pack sizes.
+
+include:
+  - local: .gitlab/ci/templates.yml
+  - local: .gitlab/ci/checks.yml
+  - local: .gitlab/ci/parity.yml
+  - local: .gitlab/ci/release.yml
+  - local: .gitlab/ci/launcher.yml
+  - local: .gitlab/ci/nightly.yml
+  - local: .gitlab/ci/sdk.yml
+  - local: .gitlab/ci/crates.yml
+  - local: .gitlab/ci/scheduled.yml

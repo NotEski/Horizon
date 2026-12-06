@@ -44,10 +44,10 @@ decided from it. Its reader caps it at INFO_MAX bytes and passes it through an a
 
 If a lock file is replaced while held, two compiles can overlap, as before this change.
 
-Active only where RUNNER_ENVIRONMENT is self-hosted on macOS (the runner sets it for every job), or where
+Active only in a GitLab job on macOS (the Mac mini's runner; GITLAB_CI is set for every job), or where
 HORIZON_COMPILE_LOCK_DIR names a folder (tests). The role `off` leaves a job out.
 
-Usage as a wrapper (game-build.yml and tools/ci/vanilla-data.sh, through tools/ci/compile-lock.sh): this process
+Usage as a wrapper (the Mac's build jobs and tools/ci/vanilla-data.sh, through tools/ci/compile-lock.sh): this process
 holds the turn and runs the command as a child in its own process group, which never inherits the lock's
 descriptors. Signalled (a cancelled job: SIGINT, then SIGTERM), it ends that whole group before it lets the turn go:
   python3 tools/compile_lock.py build -- cargo build --release ...
@@ -92,7 +92,8 @@ def clean(text, limit=120):
 
 
 def active(environ, platform):
-    return platform == "darwin" and environ.get("RUNNER_ENVIRONMENT") == "self-hosted"
+    return platform == "darwin" and (environ.get("GITLAB_CI") == "true"
+                                      or environ.get("RUNNER_ENVIRONMENT") == "self-hosted")  # dormant GitHub CI
 
 
 def open_folder(path):
@@ -168,8 +169,8 @@ class Turn:
         self.clock, self.sleep = clock, sleep
         self.say_line = say or (lambda line: print(line, flush=True))
         # In the allow-list's characters only, as every reader shows it.
-        self.me = clean(f"{environ.get('GITHUB_WORKFLOW') or '?'} / {environ.get('GITHUB_JOB') or '?'} - role {role} "
-                        f"run {environ.get('GITHUB_RUN_ID') or '?'} runner {environ.get('RUNNER_NAME') or '?'} pid "
+        self.me = clean(f"{environ.get('CI_JOB_NAME') or '?'} - role {role} "
+                        f"job {environ.get('CI_JOB_ID') or '?'} runner {environ.get('CI_RUNNER_DESCRIPTION') or '?'} pid "
                         f"{os.getpid()}", 200)
         self.fcntl = self.folder = self.turn = self.priority = self.waiting = None
         self.held = self.arrived = self.ahead = self.waiting_held = False

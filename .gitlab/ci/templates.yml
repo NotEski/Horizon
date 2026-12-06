@@ -1,0 +1,156 @@
+# The runners and the shared setup every job extends (docs/ci-runners.md). A job names one runner template, so its
+# tags say which machine takes it; tests/test_ci_runners.py checks the tags against the trust rules.
+
+# Every job: a scratch folder of its own (RUNNER_TEMP, which the tools in tools/ci/ write to) beside the checkout,
+# removed afterwards; while it exists, runner-gc.sh leaves that checkout alone. RUNNER_WORKSPACE is the folder above
+# the checkout, where vanilla-data.sh keeps the runner's own prepared data when the runner names no
+# HORIZON_PREPARED_CACHE.
+.base:
+  interruptible: true
+  before_script:
+    - export RUNNER_WORKSPACE="$(dirname "$CI_PROJECT_DIR")"
+    - mkdir -p "$RUNNER_WORKSPACE/.horizon-tmp"
+    - export RUNNER_TEMP="$(mktemp -d "$RUNNER_WORKSPACE/.horizon-tmp/$CI_JOB_ID.XXXXXX")"
+  after_script:
+    - rm -rf "$(dirname "$CI_PROJECT_DIR")/.horizon-tmp/$CI_JOB_ID".* || true
+
+# The CI VPS (14 vCPU, 62 GB, no GPU): Docker, the checks image the setup script builds there
+# (tools/ci/docker/Dockerfile, target checks). /cache is the runner's mounted volume: one cargo home for every job,
+# and a Cargo build folder per job name and runner slot (tools/ci/build_folder.sh), so a part rebuilds only what
+# changed. Two runners, never sharing a cache or a checkout: vps-checks for merge requests and unprotected try runs,
+# vps-main (protected) for main and the other protected refs; HORIZON_CHECKS_TAG (.gitlab-ci.yml) picks.
+.checks:
+  extends: .base
+  tags: [$HORIZON_CHECKS_TAG]
+  image: horizon-ci/checks:1
+  variables:
+    CARGO_HOME: /cache/cargo
+    CARGO_INCREMENTAL: "0"
+  before_script:
+    - !reference [.base, before_script]
+    - eval "$(bash tools/ci/build_folder.sh "/cache/target/$CI_JOB_NAME_SLUG-${CI_CONCURRENT_ID:-0}")"
+  # How hard the job used the VPS, for sizing it (#18843): bounded, and it never fails the job.
+  after_script:
+    - 'timeout -k 5 10 bash tools/ci/load_probe.sh || echo "load probe: no answer"'
+    - !reference [.base, after_script]
+
+# The light pool (the CI VPS and playhorizon): scripts that need Python and git, no Rust, no secret.
+.light:
+  extends: .base
+  tags: [horizon-light]
+  image: python:3.13
+
+# Linux in a fresh ubuntu:22.04 container (players' binaries link against its older glibc), the toolchain installed in
+# the job, no mounted cache, cargo home or build folder from another job.
+.ubuntu:
+  extends: .base
+  image: ubuntu:22.04
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    RUSTUP_HOME: $CI_PROJECT_DIR/.rustup-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/target
+    DEBIAN_FRONTEND: noninteractive
+  before_script:
+    - !reference [.base, before_script]
+    - bash tools/ci/gitlab/ubuntu-release-deps.sh
+    - export PATH="$CARGO_HOME/bin:$PATH"
+
+# A check that needs the release container's glibc, on the checks runners.
+.checks-ubuntu:
+  extends: .ubuntu
+  tags: [$HORIZON_CHECKS_TAG]
+
+# A Linux build players download: the VPS's second runner, registered protected (protected branches and tags only)
+# with no shared volume, so no merge request's job ever ran where it runs. Each job clones afresh: nothing left in the
+# build folder, .git included, reaches a release.
+.release-linux:
+  extends: .ubuntu
+  tags: [horizon-release-linux]
+  interruptible: false
+  variables:
+    GIT_STRATEGY: clone
+
+# playhorizon (the partner's server, 8 vCPU): the vanilla harnesses, in the game image (JDK, Python 3.13, Mesa's
+# software Vulkan, Xvfb) with the runner's own imported Minecraft mounted read-only. Never a secret and never a release
+# decision: the partner can reach this machine. .local/ (parity state, probe builds, oracle results) stays between runs.
+.game:
+  extends: .base
+  tags: [horizon-game]
+  image: horizon-ci/game:1
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e .local/ -e target/
+    HORIZON_SHARED_SOURCE: /horizon/shared-source
+    HORIZON_PREPARED_CACHE: /cache/prepared
+    HORIZON_PERSISTENT_CACHE: "true"
+    CARGO_HOME: /cache/cargo
+  before_script:
+    - !reference [.base, before_script]
+    - eval "$(bash tools/ci/runner-env.sh)"
+    - eval "$(bash tools/ci/gitlab/screen.sh)"
+
+# The Mac mini: a shell runner, registered protected, so it takes jobs of protected branches and tags only. Each tag
+# is a role (tools/ci/gitlab-runner-macmini.sh): macOS builds, releases and every job holding a secret, parity-main,
+# the Nightly's builds. A Mac job always starts from a clean checkout (GitLab's default git clean), so nothing an earlier
+# job left reaches a release.
+.mac:
+  extends: .base
+  interruptible: false
+  before_script:
+    - !reference [.base, before_script]
+    - eval "$(bash tools/ci/runner-env.sh)"
+
+.mac-macos:
+  extends: .mac
+  tags: [horizon-macos]
+
+.mac-release:
+  extends: .mac
+  tags: [horizon-release]
+
+.mac-parity-main:
+  extends: .mac
+  tags: [horizon-parity-main]
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e .local/ -e target/
+
+.mac-nightly:
+  extends: .mac
+  tags: [horizon-nightly]
+
+# The Windows box: a shell runner (PowerShell), Git for Windows' bash for the job scripts, three local accounts.
+# horizon-windows takes merge requests' jobs and unprotected try runs; horizon-windows-main (protected, its own
+# account) the same jobs of main and the protected refs (HORIZON_WINDOWS_TAG picks); horizon-windows-release
+# (protected, a third account) the Nightly's and the launcher's release builds. Code from a merge request never runs as
+# an account whose work main or a release uses.
+.windows-shell:
+  interruptible: true
+  before_script:
+    # Each account has its own rustup (its profile's .cargo\bin): a service doesn't get its account's own PATH.
+    - $env:Path = "$env:USERPROFILE\.cargo\bin;C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;$env:Path"
+    - $env:RUNNER_TEMP = (New-Item -ItemType Directory -Force -Path "$env:CI_BUILDS_DIR\.horizon-tmp\$env:CI_JOB_ID").FullName
+  after_script:
+    - Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:CI_BUILDS_DIR\.horizon-tmp\$env:CI_JOB_ID"
+
+.windows:
+  extends: .windows-shell
+  tags: [$HORIZON_WINDOWS_TAG]
+
+.windows-release:
+  extends: .windows-shell
+  tags: [horizon-windows-release]
+  interruptible: false
+
+# When a job runs.
+.rules-checks:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == ""
+
+.rules-mr:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+.rules-main:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
