@@ -243,14 +243,21 @@ fn is_horizons(url: &str) -> bool {
         .is_some_and(|path| path.starts_with(&format!("/repos/{}/", backend::REPO)))
 }
 
-/// Horizon's download mirror's answer for `url`, when it serves that read.
+/// Horizon's download mirror's answer for `url`, when it serves that read: the built-in releases
+/// from its `releases.json`, and the game builds the signed mirror catalog lists
+/// ([`crate::mirror_catalog`]).
 fn releases(url: &str) -> Option<Answer> {
-    crate::release_mirror::api_answer(
+    let answer = crate::release_mirror::api_answer(
         url,
         &crate::release_mirror::base()?,
         crate::release_mirror::RELEASES,
         mirror_index,
-    )
+    )?;
+    Some(crate::mirror_catalog::with_builds(
+        url,
+        answer,
+        crate::mirror_catalog::current().as_deref(),
+    ))
 }
 
 /// Horizon's download mirror's `releases.json`, read with its own agent: a redirect is refused.
@@ -290,7 +297,7 @@ fn hidden() -> Option<bool> {
     if crate::release_mirror::base().is_none() {
         return Some(false);
     }
-    crate::release_mirror::repo_hidden_known()
+    crate::release_mirror::gate_known()
 }
 
 /// The mirror's URL for an API URL it serves (Horizon's own repository), or None.
