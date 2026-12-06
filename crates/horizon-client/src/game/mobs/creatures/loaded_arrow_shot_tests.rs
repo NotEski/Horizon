@@ -226,6 +226,26 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
         assert_eq!(game.orbs[i].fall_distance, 0.0);
     });
 }
+/// `BubbleColumnBlock.entityInside` -> `Entity.onInsideBubbleColumn` resets the fall after
+/// the move counted it: an orb dropping from dry air into a column below a glass pane
+/// (not its surface) forgets its fall that tick.
+#[test]
+#[ignore = "daily"]
+fn an_orb_dropping_into_a_bubble_column_forgets_its_fall() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 6 199 10 soul_sand"));
+        assert!(game.run_command("setblock 6 200 10 bubble_column[drag=false]"));
+        assert!(game.run_command("setblock 6 201 10 glass_pane"));
+        game.orbs.clear();
+        assert!(game.run_command(
+            "summon experience_orb 6.15 201.05 10.15 {Value:1,fall_distance:2d,Motion:[0d,-0.07d,0d]}"
+        ));
+        game.tick_world(true).unwrap();
+        let orb = &game.orbs[0];
+        assert!(orb.position.y < 201.0, "into the column: {:?}", orb.position);
+        assert_eq!(orb.fall_distance, 0.0, "the column reset the fall");
+    });
+}
 /// `Entity.checkFallDamage`: an orb landing after a fall runs the block's
 /// `fallOn` before HIT_GROUND: honey slides (its sound), farmland draws one
 /// level float (before its LivingEntity check); stone does neither.

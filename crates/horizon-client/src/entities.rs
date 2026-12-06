@@ -5056,6 +5056,45 @@ mod orb_lava_tests {
         });
     }
 
+    /// `Entity.applyEffectsFromBlocks` walks the tick's move: an orb that starts in a bubble
+    /// column and leaves it sideways in one tick still takes the column's last lift.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_leaving_a_bubble_column_sideways_takes_its_last_lift() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(20, 3, 20, registry.default_state("minecraft:soul_sand").unwrap())
+                .unwrap();
+            for y in 4..8 {
+                world.set(20, y, 20, column).unwrap();
+            }
+            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+            orb.velocity = Vec3::new(1.0, 0.0, 0.0);
+            orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(orb.position.x - 0.25 > 21.0, "clear of the column: {:?}", orb.position);
+            assert!(orb.velocity.y > 0.05, "the last lift: {}", orb.velocity.y);
+        });
+    }
+
     /// `Entity.baseTick`: a server orb with `remainingFireTicks > 0` is hurt for
     /// 1 on every tick where the counter is a multiple of 20, and the counter
     /// drops by 1 each tick. `Fire: 100` meets that at 100, 80, 60, 40 and 20,
