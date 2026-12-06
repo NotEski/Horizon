@@ -37,6 +37,9 @@ pub const HORIZON_GITHUB_REPO: &str = "horizon-rust/horizon";
 /// Horizon's license and issue tracker, offered by the official build's Mods screen.
 pub const LICENSE: &str = "https://gitlab.com/horizon-rust/horizon/-/blob/main/LICENSE";
 pub const ISSUES: &str = "https://gitlab.com/horizon-rust/horizon/-/issues";
+/// The launcher's README, linked from its settings.
+pub const LAUNCHER_README: &str =
+    "https://gitlab.com/horizon-rust/horizon/-/blob/main/launcher/README.md";
 
 /// Modpack file hosts, including GitHub's release redirects and the loader's Maven repository.
 /// The launcher and porting CLI pass this policy to the platform's checked downloader.
@@ -86,6 +89,9 @@ pub const LAUNCHER_ABOUT: &str = "https://playhorizon.dev";
 
 /// Cargo's canonical source identity for the crates.io registry.
 pub const CARGO_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// The horizon-mixins repository, which `cargo install --git` builds the mixins tool from.
+pub const HORIZON_MIXINS_GIT: &str = "https://gitlab.com/horizon-rust/horizon-mixins";
 
 /// The pinned horizon-mixins archive the launcher downloads for `[[native.mixin]]` builds.
 pub const HORIZON_MIXINS_SOURCE: &str =
