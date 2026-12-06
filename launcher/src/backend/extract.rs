@@ -14,7 +14,7 @@
 //! of links that each look inside but lead out together is refused too.
 use std::cell::Cell;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -54,6 +54,17 @@ const LINK_LIMIT: u64 = 4096;
 const PAX_KEYS: [&str; 10] = [
     "path", "linkpath", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment",
 ];
+
+/// A zip end record's signature. The record's 22 bytes hold the entries at 10 (2 bytes), the
+/// central directory's size at 12 (4) and the comment's length at 20 (2).
+const END_RECORD: [u8; 4] = *b"PK\x05\x06";
+
+/// A ZIP64 end locator's, in the 20 bytes before an end record: where the ZIP64 end record is,
+/// at 8 (8 bytes).
+const LOCATOR: [u8; 4] = *b"PK\x06\x07";
+
+/// A ZIP64 end record's: the entries at 32 and the central directory's size at 40 (8 bytes each).
+const ZIP64_END: [u8; 4] = *b"PK\x06\x06";
 
 /// Unpacks `archive` (a `.tar.gz` when `url` ends so, else a zip) into `to` within [`LIMITS`].
 pub(crate) fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
@@ -277,7 +288,20 @@ impl Out<'_> {
         Ok(())
     }
 
-    fn zip(&mut self, file: fs::File) -> Result<(), String> {
+    fn zip(&mut self, mut file: fs::File) -> Result<(), String> {
+        // The zip crate reserves memory for the entries its end record declares (as many as the
+        // file's size allows) and reads every central header before the count below.
+        let (entries, directory, len) = declared(&mut file).map_err(|e| e.to_string())?;
+        if entries > self.entries {
+            return Err(self.too_many());
+        }
+        if directory > len {
+            return Err(format!(
+                "{} is a damaged zip archive, so it was not installed.",
+                self.name
+            ));
+        }
+        file.rewind().map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         if archive.len() as u64 > self.entries {
             return Err(self.too_many());
@@ -488,6 +512,78 @@ impl Out<'_> {
             path.display()
         )
     }
+}
+
+/// The most entries and the largest central directory any end record of zip `file` declares, and
+/// the file's length. Every record the zip crate may take counts: each end record whose comment
+/// fits in the file, in the last 64 KiB and a little (the longest comment, the record and the
+/// crate's own margin), and each ZIP64 end record its locator may lead to, which the crate looks
+/// for from where the locator points up to the locator. A 32-bit field at its largest value with
+/// a locator before the record says the ZIP64 record holds it. The file is read once: the tail,
+/// then the range from the lowest place a locator points to up to the last locator.
+fn declared(file: &mut fs::File) -> io::Result<(u64, u64, u64)> {
+    let le = |bytes: &[u8]| bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
+    let len = file.seek(SeekFrom::End(0))?;
+    // With the 20 bytes of a locator before the first record looked at.
+    let start = len.saturating_sub((1 << 16) + 64 + 20);
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(start))?;
+    file.read_to_end(&mut tail)?;
+    let (mut most, mut zip64) = ((0, 0), (u64::MAX, 0));
+    for i in 0..tail.len().saturating_sub(21) {
+        let (end, at) = (&tail[i..i + 22], start + i as u64);
+        if end[..4] != END_RECORD || at + 22 + le(&end[20..22]) > len {
+            continue;
+        }
+        let locator = i.checked_sub(20).map(|l| &tail[l..i]);
+        let locator = locator.filter(|l| l[..4] == LOCATOR);
+        let (entries, size) = (le(&end[10..12]), le(&end[12..16]));
+        if !(locator.is_some() && entries == 0xFFFF) {
+            most.0 = most.0.max(entries);
+        }
+        if !(locator.is_some() && size == 0xFFFF_FFFF) {
+            most.1 = most.1.max(size);
+        }
+        if let Some(locator) = locator {
+            zip64 = (zip64.0.min(le(&locator[8..16])), at - 20);
+        }
+    }
+    each(file, zip64.0, zip64.1, ZIP64_END, 48, |record| {
+        most = (
+            most.0.max(le(&record[32..40])),
+            most.1.max(le(&record[40..48])),
+        );
+    })?;
+    Ok((most.0, most.1, len))
+}
+
+/// Calls `found` with the `len` bytes at each `sig` that starts in `file` within `from..to`,
+/// reading 64 KiB at a time. One that runs past the file's end is skipped.
+fn each(
+    file: &mut fs::File,
+    from: u64,
+    to: u64,
+    sig: [u8; 4],
+    len: usize,
+    mut found: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let mut chunk = Vec::new();
+    let mut at = from;
+    while at < to {
+        chunk.clear();
+        file.seek(SeekFrom::Start(at))?;
+        // `len - 1` bytes past `to`, so a record starting before it is whole.
+        let want = (to - at).saturating_add(len as u64 - 1).min(1 << 16);
+        (&mut *file).take(want).read_to_end(&mut chunk)?;
+        if chunk.len() < len {
+            break;
+        }
+        for record in chunk.windows(len).filter(|r| r[..4] == sig) {
+            found(record);
+        }
+        at += (chunk.len() - len + 1) as u64;
+    }
+    Ok(())
 }
 
 /// Where `path` (relative to `jail`) leads on disk, every link on the way followed by hand, never

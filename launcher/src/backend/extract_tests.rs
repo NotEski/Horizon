@@ -453,6 +453,78 @@ fn an_archive_past_its_limits_is_refused() {
     const { assert!(LIMITS.bytes >= (16 * 216) << 20 && LIMITS.entries >= 16 * 2775) };
 }
 
+/// A zip end record declaring `entries` and a central directory of `size` bytes at `offset`.
+fn end_record(entries: u16, size: u32, offset: u32) -> Vec<u8> {
+    let mut end = END_RECORD.to_vec();
+    end.extend([0; 4]);
+    end.extend(entries.to_le_bytes());
+    end.extend(entries.to_le_bytes());
+    end.extend(size.to_le_bytes());
+    end.extend(offset.to_le_bytes());
+    end.extend([0, 0]);
+    end
+}
+
+/// Room for `entries` central headers (46 bytes each), the first one's signature at the start so
+/// the zip crate takes the record, and an end record declaring them in `size` bytes there.
+fn zip32(entries: u16, size: u32) -> Vec<u8> {
+    let mut file = b"PK".to_vec();
+    file.resize(46 * usize::from(entries), 0);
+    file.extend(end_record(entries, size, 0));
+    file
+}
+
+/// Room for `entries` central headers (46 bytes each, as the zip crate requires), a ZIP64 end
+/// record declaring them, its locator pointing at the record (or at the file's start, so the crate
+/// looks for it from there), and an end record leaving the counts to it.
+fn zip64(entries: u64, pointed: bool) -> Vec<u8> {
+    let room = 46 * entries;
+    let mut file = vec![0; room as usize];
+    file.extend(ZIP64_END);
+    file.extend(44u64.to_le_bytes());
+    file.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    file.extend(entries.to_le_bytes());
+    file.extend(entries.to_le_bytes());
+    file.extend([0; 16]);
+    file.extend(LOCATOR);
+    file.extend([0; 4]);
+    file.extend(if pointed { room } else { 0 }.to_le_bytes());
+    file.extend(1u32.to_le_bytes());
+    file.extend(end_record(0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF));
+    file
+}
+
+#[test]
+fn a_zip_declaring_more_than_its_limits_is_refused_before_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    // limits() allows 100 entries. The last end record fails in the zip crate, which then takes
+    // the one before it.
+    let earlier = [zip64(101, true), end_record(1, 0, 0)].concat();
+    let cases = [
+        ("end", zip32(101, 46 * 101), Some("more entries")),
+        ("zip64", zip64(101, true), Some("more entries")),
+        ("zip64-moved", zip64(101, false), Some("more entries")),
+        ("zip64-earlier", earlier, Some("more entries")),
+        ("directory", zip32(1, 1 << 20), Some("damaged")),
+        ("zip64-within", zip64(100, false), None),
+    ];
+    let wrong: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(name, bytes, refusal)| {
+            let archive = dir.path().join(format!("{name}.zip"));
+            fs::write(&archive, bytes).unwrap();
+            let error = unpacked(dir.path(), &archive, &limits()).1.unwrap_err();
+            let right = match refusal {
+                Some(why) => error.contains(why),
+                // The zip crate's own refusal: no headers follow.
+                None => !error.contains("more entries") && !error.contains("damaged"),
+            };
+            (!right).then(|| format!("{name}: {error}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn an_entry_of_another_kind_is_refused() {
     let dir = tempfile::tempdir().unwrap();
