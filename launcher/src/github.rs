@@ -125,19 +125,21 @@ pub(crate) fn json_with_mode(
         github,
         mirror,
         |_| None,
-        || false,
+        || Some(false),
     )
 }
 
 /// A read with its cache folder, the time (Unix seconds) and its sources given: GitHub, Kira's
 /// `mirror`, and Horizon's download mirror. `hidden` says whether the download mirror may answer
-/// now: it is on and GitHub hides the repository. Then, when GitHub answers a read of Horizon's
-/// repository with 404 or its rate limit, `releases` answers instead of `mirror`
-/// (`release_mirror::api_answer`; None: it has nothing for that read), and a copy it gave earlier
-/// may be used, with only the releases the launcher lists (`release_mirror::still_listed`); at any
-/// other time such a copy is never the answer. A 404 from GitHub while it shows
-/// the repository is the answer. `network_only`: a copy on disk is never the answer, only its ETag
-/// is sent.
+/// now: Some(true) when it is on and GitHub hides the repository, None when GitHub couldn't be
+/// asked. While hidden, when GitHub answers a read of Horizon's repository with 404 or its rate
+/// limit, `releases` answers instead of `mirror` (`release_mirror::api_answer`; None: it has
+/// nothing for that read), and a copy it gave earlier may be used, with only the releases the
+/// launcher lists (`release_mirror::still_listed`). While GitHub couldn't be asked, such a copy is
+/// only the last resort, once GitHub and `mirror` both failed (a player offline keeps the list);
+/// while GitHub shows the repository, or the mirror is off, it is never the answer. A 404 from
+/// GitHub while it shows the repository is the answer. `network_only`: a copy on disk is never the
+/// answer, only its ETag is sent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn json_with_sources(
     url: &str,
@@ -147,20 +149,26 @@ pub(crate) fn json_with_sources(
     github: impl Fn(&str, Option<&str>) -> Answer,
     mirror: impl Fn(&str) -> Answer,
     releases: impl Fn(&str) -> Option<Answer>,
-    hidden: impl Fn() -> bool,
+    hidden: impl Fn() -> Option<bool>,
 ) -> Result<Option<serde_json::Value>, String> {
     let file = cache.join(cache_name(url));
-    // A copy the download mirror gave counts only while that mirror may answer, and only with the
-    // releases this launcher lists (it may have been saved by a build with another list).
+    // A copy the download mirror gave counts only while that mirror may answer (or GitHub couldn't
+    // be asked), and only with the releases this launcher lists (it may have been saved by a build
+    // with another list).
     let kept = read_kept(&file, url)
-        .filter(|k| !k.mirror || hidden())
+        .filter(|k| !k.mirror || hidden() != Some(false))
         .and_then(|mut k| {
             if k.mirror {
                 k.body = crate::release_mirror::still_listed(k.body)?;
             }
             Some(k)
         });
-    if let Some(k) = kept.as_ref().filter(|_| !network_only) {
+    // Only while GitHub hides the repository is a copy the download mirror gave the answer
+    // without asking GitHub first.
+    let fresh = kept
+        .as_ref()
+        .filter(|k| !network_only && (!k.mirror || hidden() == Some(true)));
+    if let Some(k) = fresh {
         // A copy saved "later" than now (the clock was set back) is not trusted as fresh.
         if now >= k.saved && now - k.saved < FRESH_SECS {
             return Ok(Some(k.body.clone()));
@@ -191,7 +199,7 @@ pub(crate) fn json_with_sources(
         Answer::RateLimited => RATE_LIMITED.to_owned(),
         Answer::Failed(e) => e,
     };
-    let served = (reached && is_horizons(url) && hidden())
+    let served = (reached && is_horizons(url) && hidden() == Some(true))
         .then(|| releases(url))
         .flatten();
     if not_found && served.is_none() {
@@ -213,7 +221,9 @@ pub(crate) fn json_with_sources(
         Some(Answer::NotModified) => Some("an unexpected 304".to_owned()),
         None => None,
     };
-    if let Some(k) = kept.filter(|_| !network_only) {
+    // Asked again: GitHub may have been found showing the repository (or the mirror turned off)
+    // while the requests above were out, and then a copy the download mirror gave is gone.
+    if let Some(k) = kept.filter(|k| !network_only && (!k.mirror || hidden() != Some(false))) {
         return Ok(Some(k.body));
     }
     Err(match from_mirror {
@@ -249,16 +259,38 @@ pub(crate) fn mirror_index(url: &str) -> Answer {
         Ok(r) if (300..400).contains(&r.status()) => {
             Answer::Failed(crate::release_mirror::redirected(url))
         }
-        Ok(r) => match r.into_json() {
-            Ok(body) => Answer::Fresh(body, None),
-            Err(e) => Answer::Failed(e.to_string()),
-        },
+        Ok(r) => index_body(r.into_reader(), url),
         Err(answer) => answer,
     }
 }
 
-fn hidden() -> bool {
-    crate::release_mirror::base().is_some() && crate::release_mirror::repo_hidden()
+/// The mirror's `releases.json` from `body`, refused past
+/// [`crate::release_mirror::MAX_INDEX`] before any of it is parsed.
+pub(crate) fn index_body(body: impl std::io::Read, url: &str) -> Answer {
+    use std::io::Read;
+    let limit = crate::release_mirror::MAX_INDEX;
+    let mut bytes = Vec::new();
+    if let Err(e) = body.take(limit + 1).read_to_end(&mut bytes) {
+        return Answer::Failed(e.to_string());
+    }
+    if bytes.len() as u64 > limit {
+        return Answer::Failed(format!(
+            "{url} on Horizon's download mirror is longer than {limit} bytes, so its release list \
+             wasn't read."
+        ));
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(body) => Answer::Fresh(body, None),
+        Err(e) => Answer::Failed(format!("{url}: {e}")),
+    }
+}
+
+/// Whether the download mirror may answer: None while GitHub couldn't be asked.
+fn hidden() -> Option<bool> {
+    if crate::release_mirror::base().is_none() {
+        return Some(false);
+    }
+    crate::release_mirror::repo_hidden_known()
 }
 
 /// The mirror's URL for an API URL it serves (Horizon's own repository), or None.
@@ -370,7 +402,8 @@ struct Kept {
     saved: u64,
     body: serde_json::Value,
     /// Horizon's download mirror gave it (`json_with_sources`): used only while that mirror may
-    /// answer. Copies saved before this field are GitHub's or Kira's.
+    /// answer, or, while GitHub couldn't be asked, as the last resort. Copies saved before this
+    /// field are GitHub's or Kira's.
     #[serde(default)]
     mirror: bool,
 }
@@ -383,9 +416,26 @@ pub(crate) fn kept(url: &str) -> Option<serde_json::Value> {
         .map(|k| k.body)
 }
 
+/// The most a kept answer may be on disk: an answer past it is dropped, not read whole or parsed.
+const MAX_KEPT: u64 = 2 * crate::release_mirror::MAX_INDEX;
+
 fn read_kept(file: &Path, url: &str) -> Option<Kept> {
-    let kept: Kept = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
-    (kept.url == url).then_some(kept)
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(file)
+        .ok()?
+        .take(MAX_KEPT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_KEPT {
+        return None;
+    }
+    let kept: Kept = serde_json::from_slice(&bytes).ok()?;
+    // A copy the download mirror gave came within `MAX_INDEX` (an older build kept any size): one
+    // past it, beside its few bytes of url and ETag, is dropped.
+    let mirror_too_long =
+        kept.mirror && bytes.len() as u64 > crate::release_mirror::MAX_INDEX + 4096;
+    (kept.url == url && !mirror_too_long).then_some(kept)
 }
 
 /// Saves an answer for the next reads; a failure only costs that saving.

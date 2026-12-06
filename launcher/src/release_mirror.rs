@@ -160,40 +160,82 @@ pub fn base() -> Option<String> {
 }
 
 /// Whether GitHub hides Horizon's repository now: its page answers 404. "Hidden" is believed for
-/// [`HIDDEN_FOR`], "shown" for [`SHOWN_FOR`]. No connection, or any other failure, is "not hidden"
-/// and is asked again next time.
+/// [`HIDDEN_FOR`], "shown" for [`SHOWN_FOR`]. No connection, or any other failure, is "not hidden",
+/// and that it couldn't tell is believed for [`UNKNOWN_FOR`], so a GitHub that can't be reached
+/// costs one probe in that time, not one each call.
 pub fn repo_hidden() -> bool {
-    static KNOWN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-    remembered(&mut known, Instant::now(), || {
-        let url = format!("{}/{REPO}", horizon_addresses::GITHUB);
-        // The web page, not the API: it doesn't spend the API's 60 anonymous calls an hour.
-        match crate::backend::agent(&url).head(&url).call() {
-            Ok(_) => Some(false),
-            Err(ureq::Error::Status(404, _)) => Some(true),
-            Err(_) => None,
-        }
-    })
+    repo_hidden_known().unwrap_or(false)
 }
 
-/// [`repo_hidden`]'s answer at `now`: what `known` holds while it is believed, else what `probe`
-/// finds (None: it couldn't tell, "not hidden", not kept).
-pub(crate) fn remembered(
-    known: &mut Option<(Instant, bool)>,
-    now: Instant,
-    probe: impl FnOnce() -> Option<bool>,
-) -> bool {
-    if let Some((at, hidden)) = *known {
-        let believed = if hidden { HIDDEN_FOR } else { SHOWN_FOR };
-        if now.saturating_duration_since(at) < believed {
-            return hidden;
+/// [`repo_hidden`] with "couldn't tell" kept apart: Some(hidden) when GitHub answered (now, or
+/// within what is remembered), None when it couldn't be asked.
+pub fn repo_hidden_known() -> Option<bool> {
+    HIDDEN.ask(Instant::now(), probe_hidden)
+}
+
+/// How long "GitHub couldn't be asked" is believed: as briefly as "hidden".
+const UNKNOWN_FOR: Duration = HIDDEN_FOR;
+
+/// What is believed of GitHub's answer ([`repo_hidden`]), and when it was asked.
+pub(crate) struct Visibility {
+    /// Held only to look or to store, never across a probe: a caller that finds an answer
+    /// believed never waits on the network. None inside: GitHub couldn't be asked.
+    known: Mutex<Option<(Instant, Option<bool>)>>,
+    /// Held across a probe, so one thread asks GitHub while the others wait for its answer.
+    probing: Mutex<()>,
+}
+
+static HIDDEN: Visibility = Visibility::new();
+
+impl Visibility {
+    pub(crate) const fn new() -> Self {
+        Self {
+            known: Mutex::new(None),
+            probing: Mutex::new(()),
         }
     }
-    let Some(hidden) = probe() else {
-        return false;
-    };
-    *known = Some((now, hidden));
-    hidden
+
+    /// What is believed at `now`, never asking: None when nothing is, Some(None) when GitHub
+    /// couldn't be asked.
+    fn remembered(&self, now: Instant) -> Option<Option<bool>> {
+        let known = *self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let (at, hidden) = known?;
+        let believed = match hidden {
+            Some(true) => HIDDEN_FOR,
+            Some(false) => SHOWN_FOR,
+            None => UNKNOWN_FOR,
+        };
+        (now.saturating_duration_since(at) < believed).then_some(hidden)
+    }
+
+    /// What is believed at `now`, else what `probe` finds (None: it couldn't tell). `now` is when
+    /// the caller asked; the time spent waiting for another probe and probing is added to it, so an
+    /// answer is believed from when its probe returned and keeps its full time.
+    pub(crate) fn ask(&self, now: Instant, probe: impl FnOnce() -> Option<bool>) -> Option<bool> {
+        let entered = Instant::now();
+        if let Some(hidden) = self.remembered(now) {
+            return hidden;
+        }
+        let _probing = self.probing.lock().unwrap_or_else(PoisonError::into_inner);
+        // Asked by another thread while this one waited.
+        if let Some(hidden) = self.remembered(now + entered.elapsed()) {
+            return hidden;
+        }
+        let hidden = probe();
+        let at = now + entered.elapsed();
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some((at, hidden));
+        hidden
+    }
+}
+
+fn probe_hidden() -> Option<bool> {
+    let url = format!("{}/{REPO}", horizon_addresses::GITHUB);
+    // The web page, not the API: it doesn't spend the API's 60 anonymous calls an hour.
+    match crate::backend::agent(&url).head(&url).call() {
+        Ok(_) => Some(false),
+        Err(ureq::Error::Status(404, _)) => Some(true),
+        Err(_) => None,
+    }
 }
 
 /// The mirror's address for `url` when it is a file of a release on `listed`
@@ -270,20 +312,31 @@ impl Body for Fetched {
                 })
             }
             // An archive or a slice: hashed as it is read, and its end is an error unless the
-            // SHA-256 holds. Every reader here reads to the end, or refuses a file longer than it
-            // expects.
+            // SHA-256 holds; past [`MAX_FILE`] it is refused before its end. Every reader here
+            // reads to the end, or refuses a file longer than it expects.
             Pin::Sha256(expected) => Ok(Self {
                 length: self.length,
-                reader: Box::new(BoundReader {
-                    inner: self.reader,
-                    hash: Some(horizon_release_sign::Sha256::default()),
-                    expected,
-                    url: url.to_owned(),
-                    held: false,
-                }),
+                reader: bound(self.reader, &expected, MAX_FILE, url),
             }),
         }
     }
+}
+
+/// `reader` bound to `size` bytes and `sha256`: a read past the size is an error, and so is the end
+/// unless the SHA-256 holds.
+pub(crate) fn bound(
+    reader: Box<dyn Read + Send>,
+    sha256: &str,
+    size: u64,
+    url: &str,
+) -> Box<dyn Read + Send> {
+    Box::new(BoundReader {
+        inner: Box::new(AtMost::new(reader, size, url)),
+        hash: Some(horizon_release_sign::Sha256::default()),
+        expected: sha256.to_owned(),
+        url: url.to_owned(),
+        held: false,
+    })
 }
 
 /// [`Fetched`]'s reader bound to a SHA-256: the end of the file is an error unless it holds.
@@ -316,6 +369,60 @@ impl Read for BoundReader {
             false => Err(std::io::Error::other(refused(&self.url))),
         }
     }
+}
+
+/// The most the mirror may send for one file: its largest today is the SDK engine archive (185 MB),
+/// a launcher archive is under 85 MB. A file is hashed only once it has all arrived, so without a
+/// bound a mirror could fill the disk with a body that never ends.
+pub(crate) const MAX_FILE: u64 = 512 * 1024 * 1024;
+
+/// The most the mirror's `releases.json` may be (170 KB on 2026-12-06): it is read whole and parsed
+/// before the built-in list filters it, so without a bound a mirror could exhaust memory.
+pub(crate) const MAX_INDEX: u64 = 8 * 1024 * 1024;
+
+/// `inner`, refused as soon as it goes past `limit` bytes: a read that would return more is an
+/// error, and nothing past the limit is handed on.
+pub(crate) struct AtMost<R> {
+    inner: R,
+    left: u64,
+    limit: u64,
+    url: String,
+}
+
+impl<R: Read> AtMost<R> {
+    pub(crate) fn new(inner: R, limit: u64, url: &str) -> Self {
+        Self {
+            inner,
+            left: limit,
+            limit,
+            url: url.to_owned(),
+        }
+    }
+}
+
+impl<R: Read> Read for AtMost<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // At the limit, one more byte means the file is longer than it may be.
+        let room = usize::try_from(self.left)
+            .unwrap_or(usize::MAX)
+            .clamp(1, buf.len());
+        let n = self.inner.read(&mut buf[..room])?;
+        if n as u64 > self.left {
+            return Err(std::io::Error::other(too_long(&self.url, self.limit)));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+pub(crate) fn too_long(url: &str, limit: u64) -> String {
+    format!(
+        "{url} on Horizon's download mirror is longer than {limit} bytes, so nothing from it was \
+         installed."
+    )
 }
 
 fn refused(url: &str) -> String {

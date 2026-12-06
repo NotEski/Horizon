@@ -117,7 +117,7 @@ fn list_while_hidden(cache: &Path) -> serde_json::Value {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         mirror_answer,
-        || true,
+        || Some(true),
     )
     .unwrap()
     .expect("the mirror's list")
@@ -282,7 +282,7 @@ fn a_release_github_deleted_stays_gone() {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         |_| panic!("the download mirror must not be asked"),
-        || false,
+        || Some(false),
     )
     .unwrap();
     assert_eq!(got, None);
@@ -303,7 +303,7 @@ fn a_release_github_deleted_stays_gone() {
 
 #[test]
 fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() {
-    use crate::release_mirror::remembered;
+    use crate::release_mirror::Visibility;
     use std::time::{Duration, Instant};
     let cache = tempfile::tempdir().unwrap();
     // While GitHub hides the repository the mirror answers, and its answer is saved.
@@ -315,16 +315,16 @@ fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() 
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         mirror_answer,
-        || true,
+        || Some(true),
     )
     .unwrap();
     assert_eq!(got.unwrap()["name"], TITLE);
     // "Hidden" was found 31 s ago: it is asked again, and GitHub shows the repository now.
     let start = Instant::now();
-    let mut known = Some((start, true));
+    let gate = Visibility::new();
+    assert_eq!(gate.ask(start, || Some(true)), Some(true));
     let now = start + Duration::from_secs(31);
-    let shown = !remembered(&mut known, now, || Some(false));
-    assert!(shown);
+    assert_eq!(gate.ask(now, || Some(false)), Some(false));
     // GitHub answers 404 for the deleted tag. The copy the mirror gave is still "fresh" by its
     // age, and is not the answer.
     let got = json_with_sources(
@@ -335,32 +335,214 @@ fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() 
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         |_| panic!("the download mirror must not be asked"),
-        || false,
+        || Some(false),
     )
     .unwrap();
     assert_eq!(got, None);
-    // Nor when GitHub can't be reached at all, or the mirror is turned off (`hidden` false too).
-    let error = json_with_sources(
+    // Nor when GitHub is unreachable while known to show the repository, or the mirror is
+    // turned off (`hidden` false too).
+    let offline = |hidden: Option<bool>| {
+        json_with_sources(
+            NIGHTLY_TAG,
+            cache.path(),
+            2,
+            false,
+            |_, _| Answer::Failed("No connection".into()),
+            |_| Answer::Failed("No connection".into()),
+            |_| panic!("the download mirror must not be asked"),
+            move || hidden,
+        )
+    };
+    let error = offline(Some(false));
+    assert!(error.is_err(), "{error:?}");
+    // When GitHub couldn't be asked whether it hides the repository, and GitHub and Kira's mirror
+    // both fail, the copy is the last resort: a player offline keeps the list.
+    assert_eq!(offline(None).unwrap().unwrap()["name"], TITLE);
+    // It is never the answer before GitHub is asked.
+    let asked = std::cell::Cell::new(false);
+    let got = json_with_sources(
         NIGHTLY_TAG,
         cache.path(),
         2,
         false,
-        |_, _| Answer::Failed("No connection".into()),
+        |_, _| {
+            asked.set(true);
+            Answer::NotFound
+        },
+        never("Kira's mirror"),
+        |_| panic!("the download mirror must not be asked"),
+        || None,
+    )
+    .unwrap();
+    assert!(asked.get());
+    assert_eq!(got, None);
+    // "Hidden" is believed for 30 s at most; "shown" for as long as a saved answer.
+    let gate = Visibility::new();
+    gate.ask(start, || Some(true));
+    let soon = start + Duration::from_secs(29);
+    assert_eq!(gate.ask(soon, || panic!("asked")), Some(true));
+    let gate = Visibility::new();
+    gate.ask(start, || Some(false));
+    let later = start + Duration::from_secs(crate::github::FRESH_SECS - 1);
+    assert_eq!(gate.ask(later, || panic!("asked")), Some(false));
+}
+
+/// The saved list the mirror gave is the last resort only while GitHub still can't be asked: found
+/// showing the repository while GitHub and Kira's mirror were being asked, it is gone.
+#[test]
+fn a_saved_mirror_list_is_dropped_when_github_shows_the_repository_meanwhile() {
+    let cache = tempfile::tempdir().unwrap();
+    list_while_hidden(cache.path());
+    let shown = std::cell::Cell::new(false);
+    let got = json_with_sources(
+        LIST,
+        cache.path(),
+        1 + crate::github::FRESH_SECS,
+        false,
+        |_, _| {
+            // Another thread finds GitHub showing the repository while this request is out.
+            shown.set(true);
+            Answer::Failed("No connection".into())
+        },
         |_| Answer::Failed("No connection".into()),
         |_| panic!("the download mirror must not be asked"),
-        || false,
+        || if shown.get() { Some(false) } else { None },
     );
-    assert!(error.is_err(), "{error:?}");
-    // "Hidden" is believed for 30 s at most; "shown" for as long as a saved answer.
-    let mut known = Some((start, true));
-    assert!(remembered(
-        &mut known,
-        start + Duration::from_secs(29),
-        || panic!("asked")
-    ));
-    let mut known = Some((start, false));
-    let later = start + Duration::from_secs(crate::github::FRESH_SECS - 1);
-    assert!(!remembered(&mut known, later, || panic!("asked")));
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// The mirror's `releases.json` is refused past `MAX_INDEX` before it is parsed, and a kept answer
+/// too long for what could have been saved is dropped, not parsed.
+#[test]
+fn an_oversized_release_list_is_refused_and_never_kept() {
+    use crate::github::index_body;
+    use crate::release_mirror::MAX_INDEX;
+    let url = "https://mirror.test/releases.json";
+    let endless = index_body(std::io::repeat(b' '), url);
+    assert!(
+        matches!(&endless, Answer::Failed(e) if e.ends_with(&format!("longer than {MAX_INDEX} bytes, so its release list wasn't read."))),
+        "{endless:?}"
+    );
+    let fits = index_body(index().to_string().as_bytes(), url);
+    assert!(
+        matches!(fits, Answer::Fresh(ref b, None) if *b == index()),
+        "{fits:?}"
+    );
+    // A mirror copy past `MAX_INDEX`, as an older build could save it: not the answer later.
+    let cache = tempfile::tempdir().unwrap();
+    let mut big = listed_index();
+    let padding = "a".repeat(MAX_INDEX as usize + 8192);
+    big.as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"tag_name": "padding", "body": padding}));
+    let first = json_with_sources(
+        LIST,
+        cache.path(),
+        1,
+        false,
+        |_, _| Answer::NotFound,
+        never("Kira's mirror"),
+        |_| Some(Answer::Fresh(big.clone(), None)),
+        || Some(true),
+    );
+    assert!(first.is_ok(), "{first:?}");
+    let down = |_: &str| Some(Answer::Failed("No connection: mirror.test".into()));
+    let later = json_with_sources(
+        LIST,
+        cache.path(),
+        1 + crate::github::FRESH_SECS,
+        false,
+        |_, _| Answer::NotFound,
+        never("Kira's mirror"),
+        down,
+        || Some(true),
+    );
+    assert!(later.is_err(), "{later:?}");
+    // Any kept answer past twice that is dropped unread, GitHub's too.
+    let cache = tempfile::tempdir().unwrap();
+    let huge = serde_json::json!("a".repeat(2 * MAX_INDEX as usize + 1));
+    let failed = |_: &str| Answer::Failed("No connection".into());
+    json_with_sources(
+        LIST,
+        cache.path(),
+        1,
+        false,
+        |_, _| Answer::Fresh(huge.clone(), None),
+        never("Kira's mirror"),
+        |_| panic!("the download mirror must not be asked"),
+        || Some(false),
+    )
+    .unwrap();
+    let later = json_with_sources(
+        LIST,
+        cache.path(),
+        1 + crate::github::FRESH_SECS,
+        false,
+        |_, _| Answer::Failed("No connection".into()),
+        failed,
+        |_| panic!("the download mirror must not be asked"),
+        || Some(false),
+    );
+    assert!(later.is_err(), "{later:?}");
+}
+
+/// A GitHub that can't be reached is probed once in 30 s, not on every read: "couldn't tell" is
+/// believed that long, from when the probe gave up.
+#[test]
+fn a_github_that_cant_be_asked_is_probed_once_a_window() {
+    use crate::release_mirror::Visibility;
+    use std::time::{Duration, Instant};
+    let gate = Visibility::new();
+    let start = Instant::now();
+    let probes = std::cell::Cell::new(0);
+    let unreachable = || {
+        probes.set(probes.get() + 1);
+        None
+    };
+    assert_eq!(gate.ask(start, unreachable), None);
+    assert_eq!(gate.ask(start + Duration::from_secs(29), unreachable), None);
+    assert_eq!(probes.get(), 1);
+    assert_eq!(gate.ask(start + Duration::from_secs(31), unreachable), None);
+    assert_eq!(probes.get(), 2);
+    // Once GitHub answers, its answer is believed.
+    let later = start + Duration::from_secs(62);
+    assert_eq!(gate.ask(later, || Some(true)), Some(true));
+    assert_eq!(gate.ask(later, || panic!("asked")), Some(true));
+    // A probe that took long to fail counts from when it ended.
+    let gate = Visibility::new();
+    gate.ask(start, || {
+        std::thread::sleep(Duration::from_millis(50));
+        None
+    });
+    let edge = start + Duration::from_secs(30) + Duration::from_millis(20);
+    assert_eq!(gate.ask(edge, || panic!("asked")), None);
+}
+
+/// Callers that ask while a probe is in flight wait for its answer and share it: one probe.
+#[test]
+fn readers_asking_together_share_one_probe() {
+    use crate::release_mirror::Visibility;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let gate = Visibility::new();
+    let probes = AtomicUsize::new(0);
+    let start = Instant::now();
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let asks: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.ask(start, || {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        None
+                    })
+                })
+            })
+            .collect();
+        asks.into_iter().map(|a| a.join().unwrap()).collect()
+    });
+    assert_eq!(answers, vec![None; 8]);
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -375,7 +557,7 @@ fn hidden_github_with_the_mirror_down_is_an_error_not_an_empty_list() {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         down,
-        || true,
+        || Some(true),
     )
     .unwrap_err();
     assert!(error.contains("mirror.test"), "{error}");
@@ -389,7 +571,7 @@ fn hidden_github_with_the_mirror_down_is_an_error_not_an_empty_list() {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         down,
-        || true,
+        || Some(true),
     )
     .unwrap();
     assert_eq!(kept, Some(listed_index()));
@@ -407,7 +589,7 @@ fn only_a_reachable_github_is_asked_whether_it_hides_the_repository() {
         |_, _| Answer::RateLimited,
         never("Kira's mirror"),
         mirror_answer,
-        || true,
+        || Some(true),
     )
     .unwrap();
     assert_eq!(got, Some(listed_index()));
@@ -764,7 +946,7 @@ fn a_release_off_the_list_is_invisible_to_every_reader() {
                 Answer::Fresh(index_with_unlisted(), None)
             })
         },
-        || true,
+        || Some(true),
     )
     .unwrap()
     .unwrap();
@@ -914,6 +1096,39 @@ fn what_the_caller_reads_from_the_mirror_is_what_was_checked() {
     assert!(!to.exists());
 }
 
+/// A mirror body that never ends is refused once it passes its bound (`MAX_FILE` for an archive or
+/// a slice, `Fetched::bound`), before the disk fills: the SHA-256 is checked only at the end, which such a body never
+/// reaches.
+#[test]
+fn a_mirror_file_past_the_cap_is_refused() {
+    use crate::release_mirror::{bound, AtMost};
+    let url = "https://mirror.test/nightly/x";
+    let sha256 = horizon_release_sign::sha256_hex(ARCHIVE);
+    let limit = ARCHIVE.len() as u64;
+    let mut endless = bound(Box::new(std::io::repeat(7)), &sha256, limit, url);
+    let error = std::io::copy(&mut endless, &mut std::io::sink()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("longer than {limit} bytes")),
+        "{error}"
+    );
+    // One byte too many, even with the listed bytes in front.
+    let longer = [ARCHIVE, b"x"].concat();
+    let mut reader = bound(Box::new(std::io::Cursor::new(longer)), &sha256, limit, url);
+    assert!(std::io::copy(&mut reader, &mut std::io::sink()).is_err());
+    // Exactly the listed bytes: read whole.
+    let mut reader = bound(Box::new(ARCHIVE), &sha256, limit, url);
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).unwrap();
+    assert_eq!(read, ARCHIVE);
+    // At the limit, one more byte is refused, and nothing past it handed on.
+    let mut capped = AtMost::new(std::io::repeat(7), 100_000, url);
+    let mut sink = Vec::new();
+    assert!(capped.read_to_end(&mut sink).is_err());
+    assert_eq!(sink.len(), 100_000);
+}
+
 /// The Nightly's files when GitHub serves checksums of another build of `nightly`, validly signed
 /// for that build, and 404s its archive; and the mirror holds that other build's archive.
 #[test]
@@ -1043,7 +1258,7 @@ fn a_saved_mirror_answer_offers_only_the_listed_releases() {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         |_| Some(Answer::Fresh(index_with_unlisted(), None)),
-        || true,
+        || Some(true),
     )
     .unwrap()
     .unwrap();
@@ -1058,7 +1273,7 @@ fn a_saved_mirror_answer_offers_only_the_listed_releases() {
             |_, _| Answer::NotFound,
             never("Kira's mirror"),
             |_| Some(Answer::Failed("mirror down".into())),
-            || true,
+            || Some(true),
         )
         .unwrap();
         assert_eq!(kept, Some(listed_index()), "{now}");
@@ -1075,7 +1290,7 @@ fn a_saved_mirror_answer_offers_only_the_listed_releases() {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         |_| Some(Answer::Fresh(v0_2_98.clone(), None)),
-        || true,
+        || Some(true),
     )
     .unwrap()
     .unwrap();
@@ -1087,7 +1302,7 @@ fn a_saved_mirror_answer_offers_only_the_listed_releases() {
         |_, _| Answer::NotFound,
         never("Kira's mirror"),
         |_| None,
-        || true,
+        || Some(true),
     )
     .unwrap();
     assert_eq!(kept, None);
