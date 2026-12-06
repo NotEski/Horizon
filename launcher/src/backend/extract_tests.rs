@@ -474,23 +474,57 @@ fn zip32(entries: u16, size: u32) -> Vec<u8> {
     file
 }
 
-/// Room for `entries` central headers (46 bytes each, as the zip crate requires), a ZIP64 end
-/// record declaring them, its locator pointing at the record (or at the file's start, so the crate
-/// looks for it from there), and an end record leaving the counts to it.
-fn zip64(entries: u64, pointed: bool) -> Vec<u8> {
-    let room = 46 * entries;
-    let mut file = vec![0; room as usize];
-    file.extend(ZIP64_END);
-    file.extend(44u64.to_le_bytes());
-    file.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    file.extend(entries.to_le_bytes());
-    file.extend(entries.to_le_bytes());
-    file.extend([0; 16]);
-    file.extend(LOCATOR);
-    file.extend([0; 4]);
-    file.extend(if pointed { room } else { 0 }.to_le_bytes());
-    file.extend(1u32.to_le_bytes());
-    file.extend(end_record(0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF));
+/// A ZIP64 end record at `at` declaring `entries` in a central directory of `[size, offset]`,
+/// with `sector` bytes of extensible data; its locator, pointing at the record (or at the file's
+/// start, so the zip crate looks for it from there); and an end record leaving the counts to it.
+fn zip64_end(at: u64, entries: u64, directory: [u64; 2], sector: u64, pointed: bool) -> Vec<u8> {
+    let mut end = ZIP64_END.to_vec();
+    end.extend((44 + sector).to_le_bytes());
+    end.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    end.extend(entries.to_le_bytes());
+    end.extend(entries.to_le_bytes());
+    end.extend(directory.map(u64::to_le_bytes).concat());
+    end.resize(end.len() + sector as usize, 0);
+    end.extend(LOCATOR);
+    end.extend([0; 4]);
+    end.extend(if pointed { at } else { 0 }.to_le_bytes());
+    end.extend(1u32.to_le_bytes());
+    end.extend(end_record(0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF));
+    end
+}
+
+/// Room for `entries` central headers (46 bytes each, as the zip crate requires), then
+/// [`zip64_end`] declaring them.
+fn zip64(entries: u64, pointed: bool, sector: u64) -> Vec<u8> {
+    let mut file = vec![0; 46 * entries as usize];
+    file.extend(zip64_end(
+        file.len() as u64,
+        entries,
+        [0, 0],
+        sector,
+        pointed,
+    ));
+    file
+}
+
+/// A real zip of `files` empty files `f0`, `f1`... whose end record leaves its counts to a ZIP64
+/// end record, as a writer's does past 65,535 entries.
+fn real_zip64(files: u64) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for i in 0..files {
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file(format!("f{i}"), options).unwrap();
+    }
+    let mut file = writer.finish().unwrap().into_inner();
+    let end = file.split_off(file.len() - 22);
+    let field = |at: usize| u64::from(u32::from_le_bytes(end[at..at + 4].try_into().unwrap()));
+    file.extend(zip64_end(
+        file.len() as u64,
+        files,
+        [field(12), field(16)],
+        0,
+        true,
+    ));
     file
 }
 
@@ -499,27 +533,29 @@ fn a_zip_declaring_more_than_its_limits_is_refused_before_it_is_read() {
     let dir = tempfile::tempdir().unwrap();
     // limits() allows 100 entries. The last end record fails in the zip crate, which then takes
     // the one before it.
-    let earlier = [zip64(101, true), end_record(1, 0, 0)].concat();
+    let earlier = [zip64(101, true, 0), end_record(1, 0, 0)].concat();
     let cases = [
         ("end", zip32(101, 46 * 101), Some("more entries")),
-        ("zip64", zip64(101, true), Some("more entries")),
-        ("zip64-moved", zip64(101, false), Some("more entries")),
+        ("zip64", zip64(101, true, 0), Some("more entries")),
+        ("zip64-moved", zip64(101, false, 0), Some("more entries")),
         ("zip64-earlier", earlier, Some("more entries")),
         ("directory", zip32(1, 1 << 20), Some("damaged")),
-        ("zip64-within", zip64(100, false), None),
+        ("zip64-sector", zip64(1, true, 8 << 10), Some("damaged")),
+        // Unpacks whole.
+        ("zip64-within", real_zip64(100), None),
     ];
     let wrong: Vec<_> = cases
         .into_iter()
         .filter_map(|(name, bytes, refusal)| {
             let archive = dir.path().join(format!("{name}.zip"));
             fs::write(&archive, bytes).unwrap();
-            let error = unpacked(dir.path(), &archive, &limits()).1.unwrap_err();
-            let right = match refusal {
-                Some(why) => error.contains(why),
-                // The zip crate's own refusal: no headers follow.
-                None => !error.contains("more entries") && !error.contains("damaged"),
+            let (to, result) = unpacked(dir.path(), &archive, &limits());
+            let right = match (refusal, &result) {
+                (Some(why), Err(error)) => error.contains(why),
+                (None, Ok(())) => (0..100).all(|i| to.join(format!("f{i}")).is_file()),
+                _ => false,
             };
-            (!right).then(|| format!("{name}: {error}"))
+            (!right).then(|| format!("{name}: {result:?}"))
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");

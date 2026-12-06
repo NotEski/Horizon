@@ -63,8 +63,13 @@ const END_RECORD: [u8; 4] = *b"PK\x05\x06";
 /// at 8 (8 bytes).
 const LOCATOR: [u8; 4] = *b"PK\x06\x07";
 
-/// A ZIP64 end record's: the entries at 32 and the central directory's size at 40 (8 bytes each).
+/// A ZIP64 end record's: the record's size after that field at 4, the entries at 32 and the central
+/// directory's size at 40 (8 bytes each).
 const ZIP64_END: [u8; 4] = *b"PK\x06\x06";
+
+/// The largest ZIP64 end record size taken. The zip crate reads the record's extensible data (what
+/// follows its 44 fixed bytes) into memory before the archive opens; writers put none there.
+const ZIP64_RECORD_LIMIT: u64 = 4 << 10;
 
 /// Unpacks `archive` (a `.tar.gz` when `url` ends so, else a zip) into `to` within [`LIMITS`].
 pub(crate) fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
@@ -291,11 +296,11 @@ impl Out<'_> {
     fn zip(&mut self, mut file: fs::File) -> Result<(), String> {
         // The zip crate reserves memory for the entries its end record declares (as many as the
         // file's size allows) and reads every central header before the count below.
-        let (entries, directory, len) = declared(&mut file).map_err(|e| e.to_string())?;
+        let (entries, directory, record, len) = declared(&mut file).map_err(|e| e.to_string())?;
         if entries > self.entries {
             return Err(self.too_many());
         }
-        if directory > len {
+        if directory > len || record > ZIP64_RECORD_LIMIT {
             return Err(format!(
                 "{} is a damaged zip archive, so it was not installed.",
                 self.name
@@ -514,14 +519,15 @@ impl Out<'_> {
     }
 }
 
-/// The most entries and the largest central directory any end record of zip `file` declares, and
-/// the file's length. Every record the zip crate may take counts: each end record whose comment
-/// fits in the file, in the last 64 KiB and a little (the longest comment, the record and the
-/// crate's own margin), and each ZIP64 end record its locator may lead to, which the crate looks
-/// for from where the locator points up to the locator. A 32-bit field at its largest value with
-/// a locator before the record says the ZIP64 record holds it. The file is read once: the tail,
-/// then the range from the lowest place a locator points to up to the last locator.
-fn declared(file: &mut fs::File) -> io::Result<(u64, u64, u64)> {
+/// The most entries, the largest central directory and the largest ZIP64 end record size any end
+/// record of zip `file` declares, and the file's length. Every record the zip crate may take
+/// counts: each end record whose comment fits in the file, in the last 64 KiB and a little (the
+/// longest comment, the record and the crate's own margin), and each ZIP64 end record its locator
+/// may lead to, which the crate looks for from where the locator points up to the locator. A 32-bit
+/// field at its largest value with a locator before the record says the ZIP64 record holds it. One
+/// linear pass reads the tail, then the range from the lowest place a locator points to up to the
+/// last locator.
+fn declared(file: &mut fs::File) -> io::Result<(u64, u64, u64, u64)> {
     let le = |bytes: &[u8]| bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
     let len = file.seek(SeekFrom::End(0))?;
     // With the 20 bytes of a locator before the first record looked at.
@@ -529,7 +535,7 @@ fn declared(file: &mut fs::File) -> io::Result<(u64, u64, u64)> {
     let mut tail = Vec::new();
     file.seek(SeekFrom::Start(start))?;
     file.read_to_end(&mut tail)?;
-    let (mut most, mut zip64) = ((0, 0), (u64::MAX, 0));
+    let (mut most, mut zip64) = ((0, 0, 0), (u64::MAX, 0));
     for i in 0..tail.len().saturating_sub(21) {
         let (end, at) = (&tail[i..i + 22], start + i as u64);
         if end[..4] != END_RECORD || at + 22 + le(&end[20..22]) > len {
@@ -549,12 +555,11 @@ fn declared(file: &mut fs::File) -> io::Result<(u64, u64, u64)> {
         }
     }
     each(file, zip64.0, zip64.1, ZIP64_END, 48, |record| {
-        most = (
-            most.0.max(le(&record[32..40])),
-            most.1.max(le(&record[40..48])),
-        );
+        most.0 = most.0.max(le(&record[32..40]));
+        most.1 = most.1.max(le(&record[40..48]));
+        most.2 = most.2.max(le(&record[4..12]));
     })?;
-    Ok((most.0, most.1, len))
+    Ok((most.0, most.1, most.2, len))
 }
 
 /// Calls `found` with the `len` bytes at each `sig` that starts in `file` within `from..to`,
