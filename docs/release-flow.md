@@ -529,9 +529,17 @@ turns:
 3. Delete the old key's secret (`gh secret delete <its name> --env release`) and its line in release-keys.txt.
    The next rotation makes its new key under the name just freed.
 
-If the old key may have leaked, skip the wait: remove its public key from release-keys.txt at once and delete
-its secret. Launchers built before the new key cannot check releases signed only with it: they refuse to install
-them with a clear message, and players download the launcher again from the website once.
+If the old key may have leaked, skip the wait: stop publishing, remove its public key from release-keys.txt (and
+the installers' copies) at once and delete its secret. Removing a key from the source doesn't untrust it in
+binaries already installed, so ship new launchers, servers and installers through a channel players can check.
+Launchers built before the new key cannot check releases signed only with it: they refuse to install them with a
+clear message, and players download the launcher again from the website once.
+
+**Two keys since December 2026.** While GitHub hid the organisation, its `release` environment's key (the first
+in release-keys.txt) couldn't sign anything, so a second key was made for GitLab's `release` environment and
+added beside it. Until GitHub's key can sign again, releases carry the GitLab key's signature alone: launchers and
+servers built before the second key refuse them, and moving those over takes one release signed with both keys
+(step 1 above, run where both are held) or a launcher installed again by hand.
 
 ### Starting one by hand
 

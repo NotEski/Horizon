@@ -1,6 +1,8 @@
 # The public keys Horizon's releases are signed with (docs/security.md, "Signed updates"): one base64 Ed25519
 # key per line. The launcher and horizon-server build these in and refuse a download no key here signed.
-# The private keys exist only as the RELEASE_SIGNING_KEY secret(s) of the repository's `release` environment.
+# Each private key is the RELEASE_SIGNING_KEY secret of a `release` environment that only releases from main
+# can use; the GitLab key below also has one backup copy, held by the owner. packaging/server/install.sh and
+# install.ps1 carry copies of this list (tests/test_release_key_copies.py keeps them in step).
 # Changing this file needs Ludovic's review (.github/CODEOWNERS).
 # 2026-10-19: the RELEASE_SIGNING_KEY secret of GitHub's `release` environment.
 MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw=
