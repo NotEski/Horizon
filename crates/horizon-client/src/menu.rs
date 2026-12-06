@@ -488,8 +488,49 @@ pub struct Stonecutter {
     pub input: Option<Arc<str>>,
     /// `ResultContainer.recipeUsed`: the button.
     pub used: Option<usize>,
-    /// Whether the list came from a server's table (`Env::stonecutting`).
+    /// Whether the list came from a server's table (`Env::stonecutting`),
+    /// which a client only has once both the server's recipes and its tags
+    /// arrived.
     pub from_server: bool,
+}
+impl Stonecutter {
+    /// `setupRecipeList`: `input`'s recipes from `env`'s table, none used.
+    pub fn listed(env: &Env, input: Option<&ItemStack>) -> Self {
+        let recipes = match input {
+            Some(stack) => env
+                .stonecutting()
+                .iter()
+                .filter(|r| r.input.test_in(env.loop_context, stack))
+                .map(|r| {
+                    // A remote player's list on this server numbers by what
+                    // the packet sent; the recipe itself (its full input
+                    // test and result) is this game's.
+                    env.stonecutting
+                        .filter(|_| !r.id.is_empty())
+                        .and_then(|_| {
+                            env.station_recipes
+                                .stonecutting
+                                .iter()
+                                .find(|own| own.id == r.id)
+                        })
+                        .unwrap_or(r)
+                        .clone()
+                })
+                .collect(),
+            None => Arc::from([]),
+        };
+        Self {
+            recipes,
+            input: input.map(|s| s.item.clone()),
+            used: None,
+            from_server: env.stonecutting.is_some(),
+        }
+    }
+    /// A list made before the server's table was complete lists again once
+    /// it is, and only then: one made from it keeps its list.
+    pub fn relists(&self, env: &Env) -> bool {
+        env.stonecutting.is_some() && !self.from_server
+    }
 }
 impl PartialEq for Stonecutter {
     fn eq(&self, other: &Self) -> bool {
@@ -1144,33 +1185,9 @@ impl Menu {
         if input == self.state.stone.input {
             return;
         }
-        self.state.stone.input = input;
         self.state.data[0] = -1;
         self.state.containers[RESULT][0] = None;
-        self.state.stone.from_server = env.stonecutting.is_some();
-        self.state.stone.recipes = match &self.state.containers[MAIN][0] {
-            Some(stack) => env
-                .stonecutting()
-                .iter()
-                .filter(|r| r.input.test_in(env.loop_context, stack))
-                .map(|r| {
-                    // A remote player's list on this server numbers by what
-                    // the packet sent; the recipe itself (its full input
-                    // test and result) is this game's.
-                    env.stonecutting
-                        .filter(|_| !r.id.is_empty())
-                        .and_then(|_| {
-                            env.station_recipes
-                                .stonecutting
-                                .iter()
-                                .find(|own| own.id == r.id)
-                        })
-                        .unwrap_or(r)
-                        .clone()
-                })
-                .collect(),
-            None => Arc::from([]),
-        };
+        self.state.stone = Stonecutter::listed(env, self.state.containers[MAIN][0].as_ref());
     }
 
     /// `StonecutterMenu.setupResultSlot`.
@@ -1194,7 +1211,7 @@ impl Menu {
     /// server's table arrived is not kept once it has: the input lists again
     /// from it, with none selected.
     pub fn stone_restore(&mut self, env: &Env, selected: i32, state: Stonecutter) {
-        if env.stonecutting.is_some() && !state.from_server {
+        if state.relists(env) {
             return;
         }
         self.state.data[0] = selected;

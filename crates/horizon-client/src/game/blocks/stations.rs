@@ -375,6 +375,16 @@ impl Station {
     pub(super) fn new_kind(kind: Kind, pos: [i32; 3]) -> Self {
         Self::new(kind, pos)
     }
+    /// `Game::relist_stonecutter` on this station: only the list changes,
+    /// never a slot.
+    fn relist_stonecutter(&mut self, env: &horizon_client::menu::Env) {
+        if self.kind != Kind::Stonecutter || !self.stone.relists(env) {
+            return;
+        }
+        self.stone = horizon_client::menu::Stonecutter::listed(env, self.inputs[0].as_ref());
+        self.selected = None;
+        self.stonecutter_changed();
+    }
     /// `StonecutterScreen.containerChanged`: a changed input puts the list back at the top.
     pub(super) fn stonecutter_changed(&mut self) {
         self.start = 0;
@@ -2094,16 +2104,15 @@ impl Game<'_> {
         }
         lines
     }
-    /// An open stonecutter that listed before the server's table arrived
-    /// lists again from it now, not at the next click (`Menu::stone_restore`).
+    /// An open stonecutter that listed before the server's table was
+    /// complete lists again from it now, from the input it holds, with none
+    /// selected (`Stonecutter::relists`). Its slots stay as the server set them.
     pub(in crate::game) fn relist_stonecutter(&mut self) {
-        if self
-            .station
-            .as_ref()
-            .is_some_and(|s| s.kind == Kind::Stonecutter && !s.stone.from_server)
-        {
-            self.menu_session(|_, _, _| Some(true));
-        }
+        let Some(mut s) = self.station.take() else {
+            return;
+        };
+        s.relist_stonecutter(&self.menu_env());
+        self.station = Some(s);
     }
     /// Menu state for the control socket.
     pub(super) fn station_info(&self) -> serde_json::Value {
@@ -3174,6 +3183,61 @@ mod tests {
         assert_eq!((s.scroll, s.start), (1.0, 16));
         s.stone.recipes = std::iter::repeat_n(cut, 12).collect();
         assert!(!s.stonecutter_scrolls());
+    }
+
+    /// A relist when the server's table is complete (#21322) lists from the
+    /// input the server set, even one above this client's stack limit, and
+    /// leaves that input as it is.
+    #[test]
+    fn a_relist_leaves_the_servers_input_as_it_is() {
+        use horizon_client::{
+            banner::Banners, brewing::Brewing, crafting::Recipes, menu::Env,
+            stations::{StationRecipes, Stonecutting},
+        };
+        let root = std::env::temp_dir().join(format!("horizon-relist-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let none = &horizon_world::loot::PackOverlay::NONE;
+        let items = horizon_client::items::Items::for_tests(Default::default());
+        let load = crate::game::test_server_load();
+        let recipes = Recipes::load(&root, &items, none, &load).unwrap();
+        let brewing = Brewing::load(&root, &items, none);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), StationRecipes::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let table: std::sync::Arc<[Stonecutting]> = [Stonecutting {
+            id: String::new(),
+            input: horizon_client::crafting::Ingredient::of(vec!["minecraft:stone".into()]),
+            result: ItemStack::new("minecraft:stone_bricks", 1),
+        }]
+        .into();
+        let context = load.loop_context(horizon_world::native_load_context::LoopSide::Client, []);
+        let env = Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &context,
+            can_equip: None,
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: Some(&table),
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            known_recipes: None,
+            slot_rules: None,
+        };
+        let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
+        let input = ItemStack::new("minecraft:stone", 99);
+        s.inputs[0] = Some(input.clone());
+        s.relist_stonecutter(&env);
+        assert_eq!(s.inputs[0], Some(input));
+        let listed: Vec<_> = s.stone.recipes.iter().map(|r| r.result.item.to_string()).collect();
+        assert_eq!(listed, ["minecraft:stone_bricks"]);
     }
 }
 

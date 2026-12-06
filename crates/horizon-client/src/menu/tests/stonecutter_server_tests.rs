@@ -430,3 +430,107 @@ fn a_remote_players_list_on_the_host_is_the_clients() {
         }
     });
 }
+
+/// An integrated server's owner clicks in the window that runs it, which
+/// lists this game's recipes by their whole input test: the server takes the
+/// owner's button by that list, so it makes what the window shows. A remote
+/// guest's button follows the packet's list (#21322).
+#[test]
+fn the_integrated_owners_button_makes_what_the_window_shows() {
+    let mut own = StationRecipes::default();
+    own.stonecutting.push(damaged_sword_only());
+    own.stonecutting.push(Stonecutting {
+        id: "test:plain".into(),
+        ..cut("diamond_sword", "stick")
+    });
+    let mut sync = crate::lan::data::SyncData::empty();
+    sync.stonecutting = [
+        Stonecutting {
+            id: "test:damaged".into(),
+            ..cut("diamond_sword", "diamond")
+        },
+        Stonecutting {
+            id: "test:plain".into(),
+            ..cut("diamond_sword", "stick")
+        },
+    ]
+    .into();
+    let (owner, guest) = (7, 8);
+    bare_env(|env| {
+        let window = Env {
+            station_recipes: &own,
+            ..*env
+        };
+        let mut shown = Menu::new(Kind::Stonecutter);
+        shown.set_slot(&window, 0, stack("diamond_sword", 1));
+        assert_eq!(grid(&shown), ["minecraft:stick"]);
+        let on_server = |player| Env {
+            stonecutting: crate::lan::hub::stonecutter_table(Some(owner), player, &sync),
+            ..window
+        };
+        let mut owners = Menu::new(Kind::Stonecutter);
+        owners.set_slot(&on_server(owner), 0, stack("diamond_sword", 1));
+        assert!(owners.button(&on_server(owner), 0));
+        assert_eq!(owners.slot(1), stack("stick", 1).as_ref());
+        let mut guests = Menu::new(Kind::Stonecutter);
+        guests.set_slot(&on_server(guest), 0, stack("diamond_sword", 1));
+        assert_eq!(grid(&guests), ["minecraft:diamond", "minecraft:stick"]);
+    });
+}
+
+/// The server's recipes arrive before its tags while an input waits in the
+/// stonecutter: the table counts only once the tags are there too, and the
+/// open list then lists again, the tag's recipes with it (#21322).
+#[test]
+fn tags_after_the_recipes_list_the_tags_recipes() {
+    let mut properties = ServerRecipeProperties::default();
+    properties.replace(UpdateRecipes {
+        properties: Vec::new(),
+        stonecutter: vec![(
+            HolderSet::Tag("minecraft:logs".into()),
+            SlotDisplay::Item(3),
+        )],
+    });
+    let item = |id: i32| {
+        ITEMS
+            .get(usize::try_from(id).ok()?)
+            .map(|n| (*n).to_owned())
+    };
+    let decode = |_: &horizon_protocol::item::Stack| None;
+    let names = |tag: &dyn Fn(&str) -> Vec<String>| -> Option<Arc<[Stonecutting]>> {
+        let names = PacketNames {
+            item: &item,
+            category: &|_| None,
+            tag,
+        };
+        // Whether the tags arrived is whether the tag lookup knows any.
+        let arrived = !tag("minecraft:logs").is_empty();
+        properties.stonecutting_table(arrived, &names, &decode)
+    };
+    let before_tags = names(&|_| Vec::new());
+    let with_tags = names(&|tag| match tag {
+        "minecraft:logs" => vec!["minecraft:oak_log".to_owned()],
+        _ => Vec::new(),
+    });
+    bare_env(|env| {
+        let before = Env {
+            stonecutting: before_tags.as_ref(),
+            ..*env
+        };
+        let mut stone = Stonecutter::listed(&before, stack("oak_log", 1).as_ref());
+        let after = Env {
+            stonecutting: with_tags.as_ref(),
+            ..*env
+        };
+        if stone.relists(&after) {
+            stone = Stonecutter::listed(&after, stack("oak_log", 1).as_ref());
+        }
+        let listed: Vec<_> = stone
+            .recipes
+            .iter()
+            .map(|r| r.result.item.to_string())
+            .collect();
+        assert_eq!(listed, ["minecraft:oak_fence"]);
+        assert!(!stone.relists(&after), "complete: no relist after");
+    });
+}

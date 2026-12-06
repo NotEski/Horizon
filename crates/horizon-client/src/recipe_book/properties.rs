@@ -29,6 +29,18 @@ impl ServerRecipeProperties {
         ));
         self.stonecutter = packet.stonecutter.into();
     }
+    /// The stonecutter's table from `stonecutter` (`PacketNames::stonecutting`),
+    /// once the server's tags have arrived as well (`tags_arrived`): a tag the
+    /// choices name has its items only then. None before either.
+    pub fn stonecutting_table(
+        &self,
+        tags_arrived: bool,
+        names: &super::PacketNames,
+        stack: &dyn Fn(&horizon_protocol::item::Stack) -> Option<crate::items::ItemStack>,
+    ) -> Option<Arc<[crate::stations::Stonecutting]>> {
+        (self.sets.is_some() && tags_arrived)
+            .then(|| names.stonecutting(&self.stonecutter, stack).into())
+    }
 }
 
 #[cfg(test)]

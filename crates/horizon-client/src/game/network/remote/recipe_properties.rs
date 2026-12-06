@@ -27,18 +27,16 @@ impl Game<'_> {
         self.recipe_ui.server_properties.replace(packet);
         self.refresh_server_stonecutting();
         self.refresh_recipe_property_context();
-        if self.recipe_ui.server_properties.stonecutting.is_some() {
-            self.relist_stonecutter();
-        }
     }
 
     /// The server's stonecutter choices with the connection's names and the
-    /// server's item tags, again whenever either changes. A client of its own
-    /// world keeps its recipes, which its server's list is made from.
+    /// server's item tags, again whenever either changes; an open stonecutter
+    /// listed before the table was complete lists again from it. A client of
+    /// its own world keeps its recipes, which its server's list is made from.
     pub(in crate::game) fn refresh_server_stonecutting(&mut self) {
         let properties = &self.recipe_ui.server_properties;
         let table = match self.remote.as_ref() {
-            Some(r) if self.integrated.is_none() && properties.sets.is_some() => {
+            Some(r) if self.integrated.is_none() => {
                 let items = self.items();
                 let item = |id: i32| {
                     r.builtin
@@ -54,11 +52,12 @@ impl Game<'_> {
                     tag: &tag,
                 };
                 let stack = |sent: &horizon_protocol::item::Stack| self.to_stack(&Some(sent.clone()));
-                Some(names.stonecutting(&properties.stonecutter, &stack).into())
+                properties.stonecutting_table(!r.registries.tags.is_empty(), &names, &stack)
             }
             _ => None,
         };
         self.recipe_ui.server_properties.stonecutting = table;
+        self.relist_stonecutter();
     }
 
 }
