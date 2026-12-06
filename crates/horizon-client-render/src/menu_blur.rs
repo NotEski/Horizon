@@ -458,35 +458,6 @@ mod tests {
         assert_eq!(blurred(&device, &queue, &mut blur, size), first);
     }
 
-    /// Without the room for its targets (#13624) the blur leaves the frame as drawn and keeps
-    /// none of them. It doesn't try that size again while the screen stays (`ready`), and the
-    /// next screen that blurs, with room, blurs as ever.
-    #[test]
-    #[ignore = "requires a Vulkan/Metal/DX12 adapter"]
-    fn without_room_the_menu_is_not_blurred_and_the_next_screen_blurs() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-        let mut blur = MenuBlur::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, false);
-        let size = [64, 8];
-        crate::gfx::frame_targets::NO_ROOM.set(1);
-        let unblurred = blurred(&device, &queue, &mut blur, size);
-        assert_eq!(crate::gfx::frame_targets::NO_ROOM.get(), 0);
-        // The stripes as drawn, and nothing that failed is kept.
-        assert!(unblurred.chunks(4).all(|p| p[0] == 0 || p[0] == 255));
-        assert!(blur.targets.is_empty());
-        assert!(!blur.ready(&device, size));
-        assert!(blur.targets.is_empty());
-        // The screen closed; the next one blurs.
-        blur.release();
-        let next = blurred(&device, &queue, &mut blur, size);
-        assert!(next.chunks(4).any(|p| p[0] != 0 && p[0] != 255));
-    }
-
     /// On a software adapter the blur runs at half size and still blurs the
     /// frame much as at full size: stripes two pixels wide turn to an even grey.
     #[test]

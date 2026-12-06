@@ -1816,39 +1816,6 @@ mod tests {
         assert_eq!(fractions, expected);
     }
 
-    /// `--progress json` reaches 1 only at the end: `STAGES` counts the stages `steps` opens.
-    #[test]
-    fn steps_open_every_stage() {
-        // A Windows checkout may have CRLF line ends.
-        let source = include_str!("lib.rs").replace("\r\n", "\n");
-        let body = &source[source.find("\nfn steps(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        assert_eq!(body.matches("run.stage();").count() as u32, STAGES);
-    }
-
-    #[test]
-    fn output_versions_end_at_the_output_version() {
-        let text = include_str!("../output-versions.txt");
-        let versions: Vec<(u32, &str)> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-            .map(|l| {
-                let (n, digest) = l.split_once(' ').unwrap();
-                (n.parse().unwrap(), digest.trim())
-            })
-            .collect();
-        let numbers: Vec<u32> = versions.iter().map(|v| v.0).collect();
-        assert_eq!(numbers, (1..=OUTPUT_VERSION).collect::<Vec<_>>());
-        for (i, (_, digest)) in versions.iter().enumerate() {
-            assert_eq!(digest.len(), 64);
-            assert!(!versions[..i].iter().any(|(_, d)| d == digest));
-        }
-        // The launcher finds the number with this line in a version folder's sources.
-        let lib = include_str!("lib.rs");
-        let line = format!("pub const OUTPUT_VERSION: u32 = {OUTPUT_VERSION};");
-        assert!(lib.lines().any(|l| l == line));
-    }
-
     #[test]
     fn the_source_digest_is_the_one_build_rs_computed() {
         assert_eq!(

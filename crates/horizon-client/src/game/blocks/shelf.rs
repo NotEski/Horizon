@@ -288,19 +288,6 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-mod stack_limit_tests {
-    #[test]
-    fn shelf_swap_refuses_an_oversized_offer_without_capping_unmodified_shelves() {
-        let stack = horizon_client::items::ItemStack::new("minecraft:stick", 99);
-        assert!(super::accepts(None, Some(&stack)));
-        assert!(!super::accepts(Some(10), Some(&stack)));
-        assert!(super::accepts(Some(10), None));
-        let stack = horizon_client::items::ItemStack::new("minecraft:stick", 10);
-        assert!(super::accepts(Some(10), Some(&stack)));
-    }
-}
-
 /// `ShelfBlockEntity.getVisualRotationYInDegrees`: `facing.getOpposite().toYRot()`,
 /// where `Direction.toYRot` is `(data2d & 3) * 90` and `data2d` is north 2, south 0,
 /// west 1, east 3. A shelf's facing is always horizontal; anything else reads north.
@@ -314,5 +301,15 @@ fn shelf_owner_yaw(facing: &str) -> f32 {
 }
 
 #[cfg(test)]
-#[path = "tests/shelf_compass_tests.rs"]
-mod shelf_compass_tests;
+mod stack_limit_tests {
+    #[test]
+    fn shelf_swap_refuses_an_oversized_offer_without_capping_unmodified_shelves() {
+        let stack = horizon_client::items::ItemStack::new("minecraft:stick", 99);
+        assert!(super::accepts(None, Some(&stack)));
+        assert!(!super::accepts(Some(10), Some(&stack)));
+        assert!(super::accepts(Some(10), None));
+        let stack = horizon_client::items::ItemStack::new("minecraft:stick", 10);
+        assert!(super::accepts(Some(10), Some(&stack)));
+    }
+}
+

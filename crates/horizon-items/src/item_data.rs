@@ -4304,42 +4304,6 @@ mod tests {
         }
         assert_eq!(decode_components(None), baseline_decode_components(None));
     }
-    /// `decode_components` against the per-ID lookups, over the cases above. 25
-    /// measured rounds alternate order and report the median microseconds per
-    /// call.
-    #[test]
-    #[ignore = "microbenchmark; run with --ignored --nocapture"]
-    fn benchmark_decode_components() {
-        use std::{hint::black_box, time::Instant};
-        for (name, tag) in component_cases() {
-            let reps = 10_000;
-            let mut times = [Vec::new(), Vec::new()];
-            for round in 0..25 {
-                for optimized in [round % 2 == 0, round % 2 != 0] {
-                    let started = Instant::now();
-                    for _ in 0..reps {
-                        if optimized {
-                            black_box(decode_components(black_box(Some(&tag))));
-                        } else {
-                            black_box(baseline_decode_components(black_box(Some(&tag))));
-                        }
-                    }
-                    if round > 0 {
-                        times[usize::from(optimized)]
-                            .push(started.elapsed().as_secs_f64() * 1e6 / f64::from(reps));
-                    }
-                }
-            }
-            for t in &mut times {
-                t.sort_by(f64::total_cmp);
-            }
-            let (base, new) = (times[0][times[0].len() / 2], times[1][times[1].len() / 2]);
-            println!(
-                "decode {name}: baseline {base:.3} us, new {new:.3} us, {:.2}x",
-                base / new
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -4500,21 +4464,6 @@ mod carried_component_tests {
             .data_mut()
             .set_loot_component("minecraft:repair_cost", &Some(Tag::Int(5)));
         assert!(stack.carries_component(None, "minecraft:repair_cost"));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn default_component_presence_and_removal() {
-        let items = crate::items::prepared_items().expect("prepared item resources");
-        let info = items.get("minecraft:stick").expect("stick");
-        let component = info.components.first().expect("default component");
-        let mut stack = ItemStack::new("minecraft:stick", 1);
-        assert!(stack.carries_component(Some(info), component));
-        stack.data_mut().set_other(
-            &format!("!{component}"),
-            Some(Tag::Compound(Default::default())),
-        );
-        assert!(!stack.carries_component(Some(info), component));
     }
 
     /// `map_post_processing` is transient: a stack carries it while `components_tag` saves

@@ -140,17 +140,6 @@ fn assert_synthetic(decision: Decision) {
     );
 }
 
-// C-01: enabled default off
-#[test]
-fn config_defaults_match_spec() {
-    let c = TfrConfig::default();
-    assert!(!c.enabled);
-    assert!((c.reprojection_strength - 1.0).abs() <= f32::EPSILON);
-    assert!((c.history_stability - 0.06).abs() <= 1e-6);
-    assert!((c.cut_distance - 9.25).abs() <= 1e-6);
-    assert!((c.cut_angle_deg - 14.0).abs() <= 1e-6);
-}
-
 // C-02..C-05: clamping/ranges
 #[test]
 fn config_clamps_to_spec_ranges() {

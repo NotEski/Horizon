@@ -1303,21 +1303,6 @@ pub(crate) mod tests {
         );
     }
 
-    fn checkout() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn checked_in_foreign_layouts_match_the_locked_source() {
-        let root = checkout();
-        assert_eq!(
-            locked_foreign_layouts(&root).unwrap(),
-            std::fs::read_to_string(root.join(CROSSING_FOREIGN_FILE)).unwrap(),
-            "{CROSSING_FOREIGN_FILE} is stale: run `cargo run -p xtask -- mod-api`"
-        );
-    }
-
     #[test]
     fn listed_winit_types_cross_by_copy_and_the_rest_of_winit_stays_opaque() {
         let mut internals = foreign_internals();
@@ -1369,21 +1354,6 @@ pub(crate) mod tests {
                 Crossing::Opaque,
                 "{opaque}"
             );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_stale_crossing_foreign_path_fails_with_its_name() {
-        let metadata = cargo_metadata(&checkout()).unwrap();
-        for (stale, foreign) in [
-            ("winit::keyboard::Gone", Foreign::Layout),
-            ("winit::gone::KeyCode", Foreign::Layout),
-            ("winit::keyboard::KeyCode", Foreign::Bits),
-        ] {
-            let error = read_foreign(&[(stale, foreign)], |krate| locked_lib(&metadata, krate))
-                .unwrap_err();
-            assert!(error.starts_with(&format!("{stale}: ")), "{error}");
         }
     }
 

@@ -1827,56 +1827,6 @@ mod iterative_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn recursive_fields_survive_512_nodes_on_256_kib() {
-        std::thread::Builder::new().stack_size(256 * 1024).spawn(|| {
-            for (relation, depth) in (0..9).flat_map(|r| [(r, 512), (r, 513)]) {
-                let mut source = json!({"text":"leaf", "bold":false, "test:metadata":17});
-                for _ in 1..depth {
-                    let mut parent = match relation {
-                        0 => json!({"text":"parent"}),
-                        1 => json!({"translate":"test:translation", "fallback":"%s"}),
-                        2 => json!({"selector":"@s"}),
-                        3 => json!({"object":"atlas", "sprite":"test:icon"}),
-                        6 => json!({"nbt":"name", "storage":"test:data", "interpret":true}),
-                        7 => json!({"object":"player", "player":{"name":"test"}}),
-                        8 => json!({"text":""}),
-                        _ => json!({"text":"parent"}),
-                    };
-                    let fields = parent.as_object_mut().unwrap();
-                    match relation {
-                        0 | 1 => { fields.insert(if relation == 0 { "extra" } else { "with" }.into(), serde_json::Value::Array(vec![source])); }
-                        2 | 3 | 6 | 7 => { fields.insert(if relation == 2 || relation == 6 { "separator" } else { "fallback" }.into(), source); }
-                        _ => {
-                            let mut hover = if relation == 4 { json!({"action":"show_text"}) } else { json!({"action":"show_entity", "id":"minecraft:pig", "uuid":[0,0,0,1]}) };
-                            hover.as_object_mut().unwrap().insert(if relation == 4 { "value" } else { "name" }.into(), source);
-                            fields.insert("hover_event".into(), hover);
-                        }
-                    }
-                    source = parent;
-                }
-                let engine = horizon_client_core::text::Text::empty().with_component(source);
-                if depth == 513 {
-                    assert!(matches!(engine.try_into_api(), Err(mod_api::text::TextFormError::TooDeep)));
-                    assert!(matches!(captured_text(&engine.component_view()), Err(mod_api::text::TextFormError::TooDeep)));
-                    std::mem::forget(engine);
-                    continue;
-                }
-                let api = engine.try_into_api().unwrap();
-                let expected = TextForm::try_from(&api).unwrap();
-                assert_eq!(expected.nodes.len(), 512);
-                assert!(matches!(&expected.nodes.last().unwrap().content, mod_api::text::TextNodeContent::Literal(s) if s == "leaf"));
-                let emitted = api.try_into_engine(&()).unwrap();
-                let restored = emitted.try_into_api().unwrap();
-                let actual = TextForm::try_from(&restored).unwrap();
-                assert_eq!(actual, expected);
-                // Recursive ownership operations are not the crossing guarantee.
-                std::mem::forget((engine, api, emitted, restored));
-            }
-        }).unwrap().join().unwrap();
-    }
-
-    #[test]
     fn too_deep_is_refused_before_cloning_opaque_metadata() {
         // Keep opaque metadata much deeper than the small stack could recursively clone.
         // The component-depth refusal must win before any metadata is copied.

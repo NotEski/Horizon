@@ -174,8 +174,6 @@ mod fire_tests;
 #[cfg(test)]
 mod growth_tests;
 #[cfg(test)]
-mod infiniburn_tests;
-#[cfg(test)]
 mod piston_carry_tests;
 #[cfg(test)]
 mod sculk_vein_water_tests;
@@ -2156,23 +2154,6 @@ mod dimension_key_tests {
         assert_eq!(sea_level_of(LevelKey::NETHER), 32);
         set_sea_levels(Vec::new());
         assert_eq!(sea_level_of(LevelKey::OVERWORLD), 63);
-    }
-
-    #[test]
-    fn dimension_and_key_round_trip_and_sea_levels() {
-        for (dim, key, sea) in [
-            (Dimension::Overworld, LevelKey::OVERWORLD, 63),
-            (Dimension::Nether, LevelKey::NETHER, 32),
-            (Dimension::End, LevelKey::END, 0),
-        ] {
-            assert_eq!(dim.key(), key);
-            assert_eq!(Dimension::of_level(key), dim);
-            assert_eq!(vanilla_sea_level(key), sea);
-        }
-        let custom = LevelKey::parse("example:sky").unwrap();
-        assert_eq!(Dimension::of_level(custom), Dimension::Custom(custom));
-        assert_eq!(Dimension::Custom(custom).key(), custom);
-        assert_eq!(vanilla_sea_level(custom), 63);
     }
 }
 

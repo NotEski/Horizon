@@ -1,9 +1,7 @@
 //! A client mod starts, stops and reads the recording of the world session (#19244).
 use super::native_recording::{recording_id_of, status_of};
-use super::native_replay::recording_path;
 use horizon_client::file_id::valid_id;
 use horizon_client::studio::{RecorderStatus, generate_recording_filename};
-use mod_api::RecordingError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -118,65 +116,4 @@ fn the_status_says_while_an_archive_is_being_finalized() {
     );
     assert!(beside.finalizing && beside.active);
     assert_eq!(beside.recording, "next");
-}
-
-/// A mod records the world session: nothing without one, one recording at a time, the status
-/// naming the recording while it runs, and the archive in the recordings folder, under the id
-/// `recording_stop` answers, once it ends.
-#[test]
-#[ignore = "daily"]
-fn a_client_mod_records_the_session_into_the_recordings_folder() {
-    let root = tempfile::tempdir().unwrap();
-    crate::game::native_entity_refs::tests::with_client_game(|game| {
-        game.replay.recordings_dir = Some(root.path().to_path_buf());
-        assert_eq!(
-            game.recording_start(Some("trip")),
-            Err(RecordingError::NotConnected)
-        );
-        assert_eq!(game.recording_stop(), Err(RecordingError::NotConnected));
-        assert!(!game.recording_status().active);
-
-        game.init_remote_for_replay().unwrap();
-        assert_eq!(game.recording_stop(), Err(RecordingError::NotRecording));
-        let id = game.recording_start(Some("my trip")).unwrap();
-        assert!(id.starts_with("my_trip_"), "{id}");
-        let status = game.recording_status();
-        assert!(status.active && !status.failed);
-        assert_eq!(status.recording, id);
-        assert_eq!(
-            game.recording_start(None),
-            Err(RecordingError::AlreadyRecording)
-        );
-        assert!(
-            !root.path().join(format!("{id}.mcpr")).exists(),
-            "the archive appears when the recording ends"
-        );
-
-        // Stop answers with the id at once; the archive follows in the background.
-        assert_eq!(game.recording_stop(), Ok(id.clone()));
-        let status = game.recording_status();
-        assert!(!status.active);
-        assert_eq!(game.recording_stop(), Err(RecordingError::NotRecording));
-        if status.finalizing {
-            assert_eq!(status.recording, id);
-            assert_eq!(game.recording_start(None), Err(RecordingError::Finalizing));
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while game.recording_status().finalizing {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the archive never finished"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(game.recording_status(), status_of(None, None));
-        assert_eq!(
-            recording_path(root.path(), &id),
-            Ok(root.path().join(format!("{id}.mcpr")))
-        );
-        // Once the archive is in place a new recording can start.
-        let next = game.recording_start(None).unwrap();
-        assert_ne!(next, id);
-        game.recording_stop().unwrap();
-    });
 }

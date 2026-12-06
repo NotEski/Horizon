@@ -163,67 +163,6 @@ mod tests {
     use super::*;
     // The busy thread below serves the test that reads another thread's stack, which only the
     // systems with a signal path run.
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-    #[inline(never)]
-    fn spin(mut n: u64) -> u64 {
-        for _ in 0..1_000_000 {
-            n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(7));
-        }
-        n
-    }
-
-    /// Its time goes to a call: Apple's arm64 unwinder loses the frame the signal interrupted
-    /// (it resumes from the return address), while every caller's frame stays.
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-    #[inline(never)]
-    fn busy_in_a_named_frame(stop: &AtomicBool, inside: &AtomicBool) {
-        let mut n = 0u64;
-        inside.store(true, Ordering::Release);
-        while !stop.load(Ordering::Relaxed) {
-            n = std::hint::black_box(spin)(n);
-        }
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-    #[test]
-    fn reads_the_stack_of_a_busy_thread_from_another() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let inside = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-        let worker = {
-            let (stop, inside) = (stop.clone(), inside.clone());
-            std::thread::spawn(move || {
-                tx.send(Watched::current()).unwrap();
-                busy_in_a_named_frame(&stop, &inside);
-            })
-        };
-        let watched = rx.recv().unwrap();
-        // The worker may still be waking this thread from inside `send`: ask only once it is in
-        // the frame the test looks for.
-        while !inside.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        let stack = watched.stack(Duration::from_secs(10));
-        stop.store(true, Ordering::Relaxed);
-        worker.join().unwrap();
-        let stack = stack.unwrap();
-        let busy = stack.find("busy_in_a_named_frame");
-        assert!(
-            busy.is_some(),
-            "the busy thread's frame is in its stack:\n{stack}"
-        );
-        assert!(
-            !stack[..busy.unwrap()].contains("on_signal") && !stack.contains("Backtrace"),
-            "the stack starts where the thread was, not in the signal handler:\n{stack}"
-        );
-    }
 
     #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     #[test]

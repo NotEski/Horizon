@@ -156,12 +156,6 @@ impl EndIslands {
         }
         islands
     }
-    #[cfg(test)]
-    pub(super) fn origins(&self, cx: i32, cz: i32) -> Vec<[i32; 3]> {
-        self.generator
-            .generator
-            .end_island_origins(ChunkPos::new(cx, cz))
-    }
 }
 
 /// The lowest layer of the island's cone that reaches a column at squared

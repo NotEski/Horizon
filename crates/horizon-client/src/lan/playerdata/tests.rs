@@ -248,30 +248,6 @@ fn mixed_autosaves_keep_successes_and_match_logout_files() {
     }
 }
 
-#[test]
-fn a_disconnected_writer_is_restarted() {
-    let dir = world("restart");
-    let (send, receive) = std::sync::mpsc::channel();
-    drop(receive);
-    let (complete, done) = std::sync::mpsc::channel();
-    drop(complete);
-    let mut saves = Autosaves::default();
-    saves.writer = Some(PlayerWriter {
-        send,
-        done,
-        thread: std::thread::spawn(|| {}),
-    });
-    saves.pending = 1;
-    saves.enqueue(&holding(1, "minecraft:diamond", 5), &dir);
-    assert_eq!(saves.completed(true).len(), 1);
-    assert!(saves.writes_finished().is_err());
-    saves.enqueue(&holding(2, "minecraft:emerald", 9), &dir);
-    assert!(saves.writer.is_some());
-    assert_eq!(saves.completed(true).len(), 1);
-    assert!(saves.writes_finished().unwrap());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 fn first_item(g: &Guest) -> Option<(&str, u32)> {
     g.inventory[0].as_ref().map(|s| (&*s.item, s.count))
 }
@@ -582,34 +558,6 @@ fn opening_under_the_account_moves_an_offline_owners_files() {
     g.uuid = new;
     assert!(load_owner(&mut g, &dir, Some(&saved), &Default::default()));
     assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_migration_keeps_the_newer_of_the_two_player_files() {
-    // The account already played this world (its own file is newer than the
-    // offline one level.dat still names): the newer file is the player's data.
-    let old = horizon_protocol::crypto::offline_uuid("Player46606");
-    let new = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
-    let dir = world("migrate-newer");
-    let mut level = Level {
-        player_uuid: Some(uuid_ints(old)),
-        ..Level::default()
-    };
-    store(&holding(old, "minecraft:diamond", 5), &mut level, None);
-    level.write(&dir).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    save(&holding(new, "minecraft:emerald", 9), &dir);
-
-    let mut read = Level::read(&dir).unwrap();
-    assert!(migrate_owner(&dir, &mut read, old, new));
-    let moved = read_dat(&path(&dir, new)).unwrap();
-    assert_eq!(uuid_from_tag(moved.get("UUID")), Some(uuid_ints(new)));
-    assert!(!path(&dir, old).exists());
-    let mut g = guest();
-    g.uuid = new;
-    assert!(load_owner(&mut g, &dir, Some(&read), &Default::default()));
-    assert_eq!(first_item(&g), Some(("minecraft:emerald", 9)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

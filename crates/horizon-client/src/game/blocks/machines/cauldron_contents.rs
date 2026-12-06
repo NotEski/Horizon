@@ -219,18 +219,6 @@ pub(in crate::game) fn current_if_built() -> Option<Arc<CauldronContents>> {
         .then(current)
 }
 
-#[cfg(test)]
-pub(in crate::game) fn without_built_table(test: impl FnOnce()) {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BUILT.store(self.0, std::sync::atomic::Ordering::Release);
-        }
-    }
-    let _restore = Restore(BUILT.swap(false, std::sync::atomic::Ordering::AcqRel));
-    test();
-}
-
 /// The table in place.
 pub(in crate::game) fn current() -> Arc<CauldronContents> {
     CONTENTS

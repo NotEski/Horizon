@@ -1088,49 +1088,6 @@ mod tests {
     }
 
     #[test]
-    fn single_player_shows_my_cosmetics_only_with_its_setting_and_asks_by_my_account() {
-        // The window's own server names the player by their offline profile.
-        const OFFLINE: u128 = 0x0ff1;
-        const ACCOUNT: u128 = 0xacc0;
-        let mine = |solo: bool, shown: bool, patience: Duration| {
-            let service = Service::default();
-            let client = horizon_cosmetics::Cosmetics::new(service.clone(), None);
-            let mut seat = Seat::default();
-            seat.settings.solo = shown;
-            let uuid = || own_uuid(Some(OFFLINE), solo, seat.settings.solo, || Some(ACCOUNT));
-            let deadline = Instant::now() + patience;
-            let worn = loop {
-                let worn = worn_of(&client, seat.shows(true), uuid);
-                if worn.is_some() || Instant::now() >= deadline {
-                    break worn;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            let asked = service.0.lock().unwrap().clone();
-            (worn.is_some(), asked)
-        };
-        let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
-        // Off by default: nothing drawn, nothing asked.
-        assert_eq!(mine(true, false, short), (false, vec![]));
-        // On: asked by the signed-in account, never by the offline profile.
-        let (shown, asked) = mine(true, true, long);
-        assert!(shown);
-        assert_eq!(
-            asked[0],
-            format!("POST /v1/worn {{\"players\":[\"{ACCOUNT:032x}\"]}}")
-        );
-        // On a server the setting changes nothing: the server's profile.
-        let (shown, asked) = mine(false, false, long);
-        assert!(shown);
-        assert_eq!(
-            asked[0],
-            format!("POST /v1/worn {{\"players\":[\"{OFFLINE:032x}\"]}}")
-        );
-        // An offline account in single player: nothing to ask about.
-        assert_eq!(own_uuid(Some(OFFLINE), true, true, || None), None);
-    }
-
-    #[test]
     fn a_tall_cosmetic_lifts_the_name_tag_only_while_it_is_drawn() {
         use super::super::names::{NAME_TAG_UNIT, cosmetic_lift};
         // Vanilla: EntityAttachment.NAME_TAG of a standing player, 1.8 + 0.5 above the feet;

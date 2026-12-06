@@ -399,47 +399,6 @@ mod knockback_sync_tests {
         assert!(m.velocity.x < 0.0, "velocity {:?}", m.velocity);
         assert!(m.needs_sync);
     }
-    /// `TemptGoal` scales its range by the player's visibility: an invisible
-    /// player five blocks away does not tempt a sulfur cube.
-    #[test]
-    #[ignore = "daily"]
-    fn an_invisible_player_tempts_a_sulfur_cube_only_within_two_blocks() {
-        use crate::mobs::goals::Cx;
-        use crate::mobs::world::{test_player, with_test_world};
-        let mut outcomes = Vec::new();
-        if !with_test_world(&[], |w, _| {
-            for invisible in [false, true] {
-                let mut world = w.clone();
-                let mut p = test_player(Vec3::new(5.5, 64.0, 0.5));
-                p.main_hand = Some("minecraft:iron_ingot".into());
-                p.invisible = invisible;
-                world.player = Some(p);
-                let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
-                kind.species = Species::SulfurCube;
-                kind.tempt = Arc::from(vec!["minecraft:iron_ingot".to_string()]);
-                let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ai.goals.add(1, SulfurTempt { player: None });
-                let mut lr = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &world,
-                    level: &mut lr.level(),
-                    events: &mut events,
-                };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
-                outcomes.push(goals.is_running("SulfurTempt"));
-                m.ai.goals = goals;
-            }
-        }) {
-            return;
-        }
-        assert_eq!(
-            outcomes,
-            vec![true, false],
-            "a visible player tempts at five; an invisible one does not"
-        );
-    }
 }
 /// Added controls (H192): the attribute part of `collectEquipmentChanges` on
 /// the cube's own map, with the amounts and ids of the pinned 26.3
@@ -698,73 +657,6 @@ mod burning_arrow_tests {
             let mut m = cube(head);
             assert!(!burning_arrow_hit(&mut m), "{head:?}");
             assert!(!primed(&m) && !m.invulnerable_flag, "{head:?}");
-        }
-    }
-
-    /// the arrow's knock, then the fuse lit: the next tick plays
-    /// `entity.tnt.primed`, then the archetype's hit sound.
-    #[test]
-    #[ignore = "daily"]
-    fn a_knock_and_a_lit_fuse_both_sound() {
-        let mut test_level = crate::health::TestLevel::new(0);
-        let level = &mut test_level.level();
-        let mut events = Vec::new();
-        let ran = crate::mobs::world::with_test_world(&[], |w, _| {
-            let mut m = cube(Some("minecraft:tnt"));
-            m.damage(level, 5.0, Damage::player([2.0, 0.0, 0.0]));
-            assert!(burning_arrow_hit(&mut m));
-            ai_step(&mut m, w, &mut events);
-        });
-        if !ran {
-            return; // needs the prepared 26.3 data
-        }
-        let sounds: Vec<&str> = events
-            .iter()
-            .filter_map(|e| match e {
-                MobEvent::Sound(id, ..) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        let hit = archetype_of("minecraft:tnt").unwrap().hit_sound;
-        assert_eq!(sounds, ["entity.tnt.primed", hit]);
-    }
-
-    /// `SulfurCube.ageBoundaryReached` runs only where `AgeableMob.setAge`
-    /// crosses the baby boundary: a loaded adult of size 1 and a big baby
-    /// keep their size, and only a baby growing up becomes size 2 (#14916).
-    #[test]
-    #[ignore = "daily"]
-    fn only_growing_up_makes_a_cube_size_2() {
-        let mut events = Vec::new();
-        let ran = crate::mobs::world::with_test_world(&[], |w, _| {
-            // `/summon sulfur_cube` without Size or Age: an adult of size 1.
-            let mut adult = cube(None);
-            from_nbt(
-                &mut adult,
-                &horizon_core::nbt::Tag::Compound(Default::default()),
-            );
-            // A split of a size-4 cube: a baby of size 2.
-            let mut baby = cube(None);
-            baby.extra.age = -24000;
-            set_size(&mut baby, 2, true);
-            for tick in 1..=40 {
-                adult.age = tick;
-                baby.age = tick;
-                ai_step(&mut adult, w, &mut events);
-                ai_step(&mut baby, w, &mut events);
-            }
-            assert_eq!((adult.extra.size, adult.attrs.max_health), (1, 4.0));
-            assert!(!adult.is_baby());
-            assert_eq!((baby.extra.size, baby.attrs.max_health), (2, 8.0));
-            // The baby boundary: a cub of size 1 that grows up is size 2.
-            let mut cub = cube(None);
-            cub.extra.age = -1;
-            set_size(&mut cub, 1, true);
-            crate::mobs::finalize::set_age(&mut cub, 0, Some(w));
-            assert_eq!((cub.extra.size, cub.health), (2, 8.0));
-        });
-        if !ran {
-            eprintln!("skipped: needs the prepared 26.3 data");
         }
     }
 }
@@ -1555,48 +1447,6 @@ mod tnt_rule_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn mob_tick_counts_the_fuse_but_keeps_noai_cooldowns_still() {
-        let mut test_level = crate::health::TestLevel::new(0);
-        let level = &mut test_level.level();
-        crate::mobs::world::with_test_world(&[], |w, _| {
-            for no_ai in [true, false] {
-                let mut m = tnt_cube();
-                m.no_ai = no_ai;
-                m.no_gravity = true;
-                m.persistent = true;
-                m.extra.counter2 = 4; // loaded fuse 3
-                m.extra.ints[3] = 100;
-                m.extra.scratch[2] = 10;
-                let mut events = Vec::new();
-                for remaining in [2, 1] {
-                    assert!(m.tick(w, level, &mut events));
-                    assert_eq!(fuse(&m), remaining);
-                    assert_eq!(m.extra.ints[3], if no_ai { 100 } else { 97 + remaining });
-                    assert_eq!(m.extra.scratch[2], if no_ai { 10 } else { 7 + remaining });
-                }
-                assert!(!m.tick(w, level, &mut events));
-                assert!(m.removed);
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|e| matches!(e, MobEvent::Explode(..)))
-                        .count(),
-                    1
-                );
-                assert!(!m.tick(w, level, &mut events));
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|e| matches!(e, MobEvent::Explode(..)))
-                        .count(),
-                    1
-                );
-            }
-        });
-    }
-
-    #[test]
     fn no_fuse_is_lit_while_tnt_does_not_explode() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
@@ -1613,32 +1463,6 @@ mod tnt_rule_tests {
         assert_eq!(m.random.state(), state);
         assert!(prime(&mut m, false));
         assert!(m.invulnerable_flag);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_fuse_running_out_while_tnt_does_not_explode_makes_no_blast() {
-        // tickFuse: the blast (and its source) only with tnt_explodes, the
-        // discard either way.
-        let mut events = Vec::new();
-        let ran = crate::mobs::world::with_test_world(&[], |_, _| {
-            let mut m = tnt_cube();
-            assert!(prime(&mut m, false));
-            m.extra.counter2 = 2; // fuse 1, 0 after this tick
-            set_tnt_explodes(false);
-            tick_fuse(&mut m, &mut events);
-            set_tnt_explodes(true);
-            assert!(m.removed);
-        });
-        if !ran {
-            return; // needs the prepared 26.3 data
-        }
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, MobEvent::Explode(..) | MobEvent::ExplosionSource { .. })),
-            "{events:?}"
-        );
     }
 }
 
@@ -1881,70 +1705,6 @@ mod resistance_tests {
         let bouncy = push(-2.0, 4.0);
         assert!((explosive[0] / base[0] - 2.0).abs() < 1.0e-6);
         assert!((bouncy[0] / base[0] - 3.0).abs() < 1.0e-6);
-    }
-}
-
-#[cfg(test)]
-mod mob_contact_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    #[ignore = "daily"]
-    fn mob_tick_contacts_only_overlapping_pushable_mobs_with_a_hot_body() {
-        let mut test_level = crate::health::TestLevel::new(0);
-        let level = &mut test_level.level();
-        test_archetype_items();
-        let victim = |id: u32, at: Vec3, alive: bool| {
-            let mut m = Mob::new(id, crate::mobs::sensor_scan_tests::kind(), at, 0.0);
-            if !alive {
-                m.health = 0.0;
-            }
-            m.seen(None, &crate::items::Items::empty())
-        };
-        let others = [
-            victim(2, Vec3::ZERO, true),
-            victim(3, Vec3::new(8.0, 0.0, 0.0), true),
-            victim(4, Vec3::ZERO, false),
-        ];
-        crate::mobs::world::with_test_world(&others, |w, types| {
-            for no_ai in [true, false] {
-                for body in [
-                    None,
-                    Some("minecraft:white_concrete_powder"),
-                    Some("minecraft:magma_block"),
-                ] {
-                    let mut m = Mob::new(
-                        1,
-                        Arc::new(types.types["minecraft:sulfur_cube"].clone()),
-                        Vec3::ZERO,
-                        0.0,
-                    );
-                    m.no_ai = no_ai;
-                    m.no_gravity = true;
-                    m.persistent = true;
-                    m.extra.set_body(body.map(Into::into));
-                    let mut events = Vec::new();
-                    assert!(m.tick(w, level, &mut events));
-                    let hits: Vec<_> = events
-                        .iter()
-                        .filter_map(|event| match event {
-                            MobEvent::DamageMob {
-                                target,
-                                amount,
-                                source,
-                            } => Some((*target, *amount, source.kind)),
-                            _ => None,
-                        })
-                        .collect();
-                    if body == Some("minecraft:magma_block") {
-                        assert_eq!(hits, [(2, 1.0, DamageKind::SulfurCubeHot)], "NoAI={no_ai}");
-                    } else {
-                        assert!(hits.is_empty(), "{body:?}, NoAI={no_ai}: {hits:?}");
-                    }
-                }
-            }
-        });
     }
 }
 

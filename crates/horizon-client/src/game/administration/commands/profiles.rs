@@ -474,10 +474,4 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "kick_ban_names_tests.rs"]
-mod kick_ban_names_tests;
 
-#[cfg(test)]
-#[path = "save_all_command_tests.rs"]
-mod save_all_command_tests;

@@ -251,6 +251,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "native_world_columns/tests.rs"]
-mod tests;

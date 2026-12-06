@@ -871,6 +871,3 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(test)]
-#[path = "tests/lan_mobs_views.rs"]
-mod view_tests;

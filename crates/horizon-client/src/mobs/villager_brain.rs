@@ -3317,9 +3317,6 @@ fn play_work_sound(m: &mut Mob, cx: &mut Bx) {
         }
     }
 }
-#[cfg(test)]
-#[path = "villager_farming_tests.rs"]
-mod farming_tests;
 
 /// `HarvestFarmland.validFarmlandAroundVillager`: ripe crops and bare
 /// farmland around the villager.
@@ -4581,35 +4578,6 @@ mod poi_classification_tests {
         assert_eq!(Poi::Vanilla(PoiType::Meeting).valid_range(), 6);
     }
 
-    #[test]
-    #[ignore = "requires the vanilla bed POI oracle output"]
-    fn vanilla_bed_poi_states() {
-        let path = std::env::var("HORIZON_BED_POI_ORACLE").expect("oracle output path");
-        let rows = std::fs::read_to_string(path).unwrap();
-        assert_eq!(rows.lines().count(), 272);
-        for row in rows.lines() {
-            let fields: Vec<_> = row.split_whitespace().collect();
-            let [name, part, expected] = fields[..] else {
-                panic!("invalid oracle row")
-            };
-            let expected = expected == "true";
-            let state = BlockState {
-                name: name.into(),
-                properties: [("part".into(), part.into())].into_iter().collect(),
-            };
-            assert_eq!(
-                runtime_bed_poi(name, Some(part)).is_some(),
-                expected,
-                "{row}"
-            );
-            assert_eq!(
-                horizon_world::poi::saved_poi(&state) == Some(PoiType::Home),
-                expected,
-                "{row}"
-            );
-        }
-    }
-
     /// A block a mod added to `minecraft:home` (`extend_poi_types`) is the bed a
     /// villager's search finds, although vanilla gives hay bales no POI.
     #[test]
@@ -4692,11 +4660,40 @@ mod poi_classification_tests {
             assert_eq!(horizon_world::poi::poi_type(&state).is_some(), saved);
         }
     }
+
+    #[test]
+    #[ignore = "requires the vanilla bed POI oracle output"]
+    fn vanilla_bed_poi_states() {
+        let path = std::env::var("HORIZON_BED_POI_ORACLE").expect("oracle output path");
+        let rows = std::fs::read_to_string(path).unwrap();
+        assert_eq!(rows.lines().count(), 272);
+        for row in rows.lines() {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            let [name, part, expected] = fields[..] else {
+                panic!("invalid oracle row")
+            };
+            let expected = expected == "true";
+            let state = BlockState {
+                name: name.into(),
+                properties: [("part".into(), part.into())].into_iter().collect(),
+            };
+            assert_eq!(
+                runtime_bed_poi(name, Some(part)).is_some(),
+                expected,
+                "{row}"
+            );
+            assert_eq!(
+                horizon_world::poi::saved_poi(&state) == Some(PoiType::Home),
+                expected,
+                "{row}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
-#[path = "villager_trades_tests.rs"]
-mod trades_tests;
+mod reputation_witness_tests;
 
 #[cfg(test)]
-mod reputation_witness_tests;
+#[path = "villager_farming_tests.rs"]
+mod farming_tests;

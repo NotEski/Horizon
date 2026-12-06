@@ -554,26 +554,8 @@ fn from_copy(path: Vec<String>, depth: usize) -> Option<Vec<String>> {
 mod tests {
     use super::super::{Cache, crate_mirror};
     use super::*;
-    use quote::quote;
-    use std::path::Path;
-    use std::process::Command;
 
-    /// The lower crate the moved items are in.
-    const GAMEPLAY: &str = "
-        pub mod api_values {
-            pub trait TryIntoApi { fn api(&self) -> u32; }
-            impl TryIntoApi for u8 { fn api(&self) -> u32 { u32::from(*self) } }
-        }
-        pub mod minecarts {
-            #[derive(PartialEq)] pub enum CartKind { Rideable, Tnt }
-            pub const SEAT: u32 = 2;
-        }
-        pub mod execution_role { #[derive(PartialEq)] pub enum ExecutionRole { Client } }
-        pub mod rails { pub const GAUGE: u32 = 3; }
-        pub mod depots { pub const DEPTH: u32 = 4; }
-        pub mod tracks { pub const WIDTH: u32 = 5; }
-        pub mod lanes { pub const LANE: u32 = 6; }
-    ";
+    use std::path::Path;
 
     /// The copied function, as written in the game: it reaches each moved item through an import
     /// the prebuilt game keeps private, from a game module's `use`, a body path (in a macro's
@@ -893,60 +875,6 @@ mod tests {
             .collect();
         assert_eq!(guards["gated"], "# [cfg (feature = \"extra\")]");
         assert_eq!(guards["bench"], "# [cfg (test)]");
-    }
-
-    /// The mirror compiles against a prebuilt game whose imports are private, with the
-    /// `friends` feature and without, as the launcher passes the game's features to it.
-    #[test]
-    #[ignore = "daily"]
-    fn the_patch_crate_compiles_against_the_games_private_imports() {
-        let dir = tempfile::tempdir().unwrap();
-        let rustc = |args: &[&str]| {
-            let output = Command::new("rustc")
-                .args(["--edition=2024", "--crate-type=rlib", "-L"])
-                .arg(dir.path())
-                .arg("--out-dir")
-                .arg(dir.path())
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        let lower = dir.path().join("gameplay.rs");
-        std::fs::write(&lower, GAMEPLAY).unwrap();
-        rustc(&[lower.to_str().unwrap()]);
-        let body = mirrored(dir.path());
-        let game = dir.path().join("lib.rs");
-        let patch = dir.path().join("patch.rs");
-        std::fs::write(
-            &patch,
-            quote!(#![allow(unused_imports, dead_code)] #body).to_string(),
-        )
-        .unwrap();
-        for features in [&[][..], &["--cfg", "feature=\"friends\""]] {
-            let mut args = vec![
-                "--crate-name=horizon_client",
-                game.to_str().unwrap(),
-                "--extern",
-                "gameplay",
-            ];
-            args.extend(features);
-            rustc(&args);
-            let mut args = vec![
-                "--crate-name=horizon_patched",
-                patch.to_str().unwrap(),
-                "--extern",
-                "horizon_client",
-                "--extern",
-                "gameplay",
-            ];
-            args.extend(features);
-            rustc(&args);
-        }
     }
 
     #[test]

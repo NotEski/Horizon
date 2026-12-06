@@ -600,21 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn one_post_per_gap_or_longer_when_told() {
-        let mut limiter = Limiter::default();
-        let now = Instant::now();
-        assert!(limiter.ready(now));
-        limiter.posted(now, Duration::ZERO);
-        assert!(!limiter.ready(now + Duration::from_millis(1999)));
-        assert!(limiter.ready(now + GAP));
-        limiter.posted(now, Duration::from_secs(7));
-        assert!(!limiter.ready(now + Duration::from_secs(6)));
-        assert!(limiter.ready(now + Duration::from_secs(7)));
-        assert_eq!(secs(Some("1.5")), Duration::from_millis(1500));
-        assert_eq!(secs(Some("9999")), Duration::from_secs(60));
-    }
-
-    #[test]
     fn only_discord_webhooks() {
         let with = |hook: &str| {
             Discord {

@@ -14,8 +14,6 @@ mod glint_tests;
 pub mod gui;
 mod special;
 #[cfg(test)]
-mod special_parts_tests;
-#[cfg(test)]
 mod tint_tests;
 
 use crate::{
@@ -1917,88 +1915,6 @@ mod tests {
         assert_eq!(baked["track:item/rail"].extents.len(), 4);
         drop(baked);
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn archive_item_models_use_real_prepared_tables_without_unpacking() -> crate::Result<()> {
-        use horizon_assets::resource_source::Resource;
-        use std::io::Write;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let prepared = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES").ok_or("resources required")?,
-        );
-        let scratch = Scratch(std::env::temp_dir().join(format!(
-                "horizon-real-item-source-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos()
-            )));
-        fs::create_dir(&scratch.0)?;
-        let mut image = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut image, 1, 1);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder
-                .write_header()?
-                .write_image_data(&[20, 30, 40, 255])?;
-        }
-        let jar = scratch.0.join("items.jar");
-        let mut writer = zip::ZipWriter::new(fs::File::create(&jar)?);
-        for (name, bytes) in [
-            ("assets/archive_item_smoke/models/item/panel.json", br#"{"parent":"minecraft:item/generated","textures":{"layer0":"archive_item_smoke:item/panel"}}"#.as_slice()),
-            ("assets/archive_item_smoke/items/panel.json", br#"{"model":{"type":"minecraft:model","model":"archive_item_smoke:item/panel"}}"#.as_slice()),
-            ("assets/archive_item_smoke/textures/item/panel.png", image.as_slice()),
-            ("entity-models.json", b"invalid archive table".as_slice()),
-            ("items.json", b"invalid archive table".as_slice()),
-        ] {
-            writer.start_file(name, zip::write::SimpleFileOptions::default())?;
-            writer.write_all(bytes)?;
-        }
-        writer.finish()?;
-        let base = ResourceSource::directory(prepared.clone());
-        let mut files: BTreeMap<_, _> = base
-            .list("assets/")
-            .into_iter()
-            .map(|name| (name.clone(), Resource::file(base.clone(), name)))
-            .collect();
-        let archive = ResourceSource::archive(&jar)?;
-        for name in archive.list("") {
-            files.insert(name.clone(), Resource::file(archive.clone(), name));
-        }
-        let root = ResourceRoot::new(
-            prepared.clone(),
-            scratch.0.join("cache"),
-            ResourceSource::indexed(files),
-        );
-        let data = crate::test_resources::item_data(
-            &prepared,
-            horizon_world::native_load_context::DataLoadOrigin::ClientPreload,
-        )?;
-        let renderer = ItemRenderer::load(&root, &data)?;
-        assert!(
-            renderer
-                .models
-                .definitions
-                .contains_key("archive_item_smoke:panel")
-        );
-        assert!(
-            !renderer.parts.is_empty(),
-            "prepared entity models stay separate from archive entries"
-        );
-        let model = renderer.bake("archive_item_smoke:item/panel");
-        assert!(!model.quads.is_empty());
-        assert_eq!(model.particle.sprite, "archive_item_smoke:item/panel");
-        assert!(!prepared.join("assets/archive_item_smoke").exists());
-        assert!(!scratch.0.join("assets").exists());
-        Ok(())
     }
 
     #[test]

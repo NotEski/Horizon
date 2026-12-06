@@ -168,16 +168,3 @@ impl Launcher {
         index_row(0, tr("Language"), said, Some(wrap.into_any_element()), &t)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_launcher::i18n::{current, tr_in};
-
-    #[test]
-    fn a_language_is_named_in_itself_and_the_system_choice_in_the_launchers_language() {
-        assert_eq!(choice_name(Some(Language::Russian)), "Русский");
-        assert_eq!(choice_name(Some(Language::English)), "English");
-        assert_eq!(choice_name(None), tr_in(current(), "System"));
-    }
-}

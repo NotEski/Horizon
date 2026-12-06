@@ -360,60 +360,6 @@ mod tests {
         assert_eq!(out, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
-    #[test]
-    #[ignore]
-    fn bench_dense_farm() {
-        let n = 300;
-        let mut seed = 0x1234_5678_9abc_def0_u64;
-        let mut next = |range: f64| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (seed >> 11) as f64 / (1u64 << 53) as f64 * range
-        };
-        // 300 mobs in a 1.5 x 1.5 block pen around (3.5, 64.0, 3.5) crossing cell boundary at 4.0
-        let mut boxes: Vec<Aabb> = (0..n)
-            .map(|_| {
-                let x = 3.5 + next(1.5);
-                let z = 3.5 + next(1.5);
-                boxed(x, 64.0, z, 0.6)
-            })
-            .collect();
-        let mut grid = SeenGrid::new(boxes.iter().copied());
-        let mut out = Vec::new();
-
-        let t = std::time::Instant::now();
-        let rounds = 100;
-        let mut fallback_count = 0;
-        let mut query_dur = std::time::Duration::ZERO;
-        let mut update_dur = std::time::Duration::ZERO;
-        for _ in 0..rounds {
-            for i in 0..n {
-                let area = boxes[i];
-                let t0 = std::time::Instant::now();
-                if !grid.candidates(area, &mut out) {
-                    fallback_count += 1;
-                    out.clear();
-                    out.extend(0..n as u32);
-                }
-                query_dur += t0.elapsed();
-                // small jitter
-                let x = 3.5 + next(1.5);
-                let z = 3.5 + next(1.5);
-                boxes[i] = boxed(x, 64.0, z, 0.6);
-                let t1 = std::time::Instant::now();
-                grid.update(i, boxes[i]);
-                update_dur += t1.elapsed();
-            }
-        }
-        let elapsed = t.elapsed();
-        println!(
-            "{rounds} ticks of {n} mobs in 1.5x1.5 pen: {elapsed:?} (query: {:.3} ms, update: {:.3} ms, per tick: {:.3} ms, fallback: {fallback_count}/{})",
-            query_dur.as_secs_f64() * 1e3 / rounds as f64,
-            update_dur.as_secs_f64() * 1e3 / rounds as f64,
-            elapsed.as_secs_f64() * 1e3 / rounds as f64,
-            rounds * n
-        );
-    }
-
     /// A grid of part of a list's boxes that answers as the whole list's grid decides when to scan
     /// every entry and when to look in columns: the part meets its boxes as the whole would.
     #[test]

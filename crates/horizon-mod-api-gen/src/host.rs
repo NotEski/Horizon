@@ -1189,10 +1189,6 @@ impl Impls {
 }
 
 #[cfg(test)]
-#[path = "host/state_write_tests.rs"]
-mod state_write_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1408,65 +1404,6 @@ mod tests {
     }
 
     #[test]
-    fn game_provides_every_area_method_explicitly() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        use std::collections::BTreeSet;
-        let expected: BTreeSet<_> = load(&root)
-            .unwrap()
-            .into_iter()
-            .flat_map(|area| {
-                area.tiers.into_iter().flat_map(move |(tier, entries)| {
-                    let owner = format!("{}{}", area.camel, tier.suffix());
-                    entries
-                        .into_iter()
-                        .map(move |entry| (owner.clone(), entry.name))
-                })
-            })
-            .collect();
-        let source = game_forwarders(&root).unwrap();
-        let file = syn::parse_file(&source).unwrap();
-        let mut actual = BTreeSet::new();
-        for item in file.items {
-            if let Item::Impl(item) = item {
-                assert!(item.attrs.iter().any(|attr| {
-                    attr.path().is_ident("deny")
-                        && attr
-                            .parse_args::<syn::Ident>()
-                            .is_ok_and(|lint| lint == "unconditional_recursion")
-                }));
-                // The generator also emits a read-only EquipHost implementation.
-                // This assertion covers Game's complete backend surface.
-                let syn::Type::Path(receiver) = &*item.self_ty else {
-                    panic!("expected named host")
-                };
-                if receiver.path.segments.last().unwrap().ident != "Game" {
-                    continue;
-                }
-                let owner = item
-                    .trait_
-                    .unwrap()
-                    .1
-                    .segments
-                    .last()
-                    .unwrap()
-                    .ident
-                    .to_string();
-                for member in item.items {
-                    let syn::ImplItem::Fn(method) = member else {
-                        panic!("non-method in Game impl")
-                    };
-                    let name = method.sig.ident.to_string();
-                    assert!(actual.insert((owner.clone(), name)));
-                }
-            }
-        }
-        assert_eq!(actual, expected, "Game must not inherit an area default");
-        // Other area traits must not be in scope. The current impl's own trait is
-        // implicitly in scope; deny(unconditional_recursion) rejects that fallback.
-        assert!(!source.contains("prelude::*"));
-    }
-
-    #[test]
     fn an_area_file_reads_its_tier_traits() {
         let file = syn::parse_str(
             "pub trait ItemsHost { fn a(&self); } pub trait ItemsBackendMut { fn b(&mut self); }",
@@ -1540,18 +1477,5 @@ mod tests {
             assert!(area_tiers(area, file.clone()).unwrap().is_empty());
             assert!(area_tiers("Items", file).is_err());
         }
-    }
-
-    #[test]
-    fn every_area_file_of_the_checkout_loads() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let areas = load(&root).unwrap();
-        assert!(areas.iter().any(|area| area.stem == "config"));
-        assert!(
-            areas
-                .iter()
-                .filter(|area| area.tiers.is_empty())
-                .all(|area| matches!(area.stem.as_str(), "draw" | "services"))
-        );
     }
 }

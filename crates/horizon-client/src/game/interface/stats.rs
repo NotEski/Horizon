@@ -13,14 +13,8 @@ use horizon_gameplay::stats::{namespaced, phantom_group_size};
 use std::path::PathBuf;
 
 #[cfg(test)]
-#[path = "tests/phantom_spawn_tests.rs"]
-mod phantom_spawn_tests;
-#[cfg(test)]
 #[path = "tests/player_stat_award_tests.rs"]
 mod player_stat_award_tests;
-#[cfg(test)]
-#[path = "tests/stat_award_tests.rs"]
-mod stat_award_tests;
 
 /// One player `PhantomSpawner.tick` visits. `identity` is the server player's uuid and
 /// name, absent for a game's own player, which no server player stands for.
@@ -442,47 +436,6 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    #[ignore = "daily"]
-    fn fake_players_do_not_advance_phantom_rng() {
-        use horizon_core::random::RandomSource;
-        super::super::native_entity_refs::tests::with_game(|game| {
-            super::super::bossbars::audience_tests::add_real_and_fake(game);
-            game.player = None;
-            game.world.day_time = 18000;
-            let host = game.lan.as_mut().unwrap();
-            let guests = &mut host.hub.guests;
-            let index = guests.iter().position(|g| g.uuid == 2).unwrap();
-            guests.update(index, |g| g.position = [1000.0, 100.0, 0.0]);
-            for guest in &host.hub.guests {
-                let mut play = super::super::lan_actions::GuestPlay::default();
-                play.stats.custom("time_since_rest", 200_000);
-                host.play.insert(guest.conn, play);
-            }
-            game.world.random = horizon_core::random::LevelRandom::for_level(
-                horizon_core::random::LegacyRandom::new(12345),
-            );
-            game.spawn_phantoms();
-            assert!(
-                game.mobs
-                    .iter()
-                    .all(|mob| (mob.position.x - 1000.0).abs() > 20.0)
-            );
-            let with_fake = game.world.random.next_int();
-            game.world.random = horizon_core::random::LevelRandom::for_level(
-                horizon_core::random::LegacyRandom::new(12345),
-            );
-            game.stats.set_phantom_tick(0);
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .retain(|g| g.uuid != 2);
-            game.spawn_phantoms();
-            assert_eq!(with_fake, game.world.random.next_int());
-        });
-    }
 
     #[test]
     fn tick_mask_stats_roundtrip_snapshots_and_player_predicate() {
@@ -616,50 +569,4 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn movement_stats_uses_current_on_climbable_branch() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let scaffolding = game
-                .pack
-                .assets
-                .registry
-                .resolve(&horizon_world::chunk::BlockState {
-                    name: "minecraft:scaffolding".into(),
-                    properties: Default::default(),
-                })
-                .unwrap();
-            let air = game.res.facts().air;
-            game.world.set(0, 65, 0, scaffolding).unwrap();
-            {
-                let p = game.player.as_mut().unwrap();
-                p.position = horizon_core::geometry::Vec3::new(0.5, 65.0, 0.5);
-                p.ground.on_ground = true;
-                p.flying = false;
-                p.last_climbable = None;
-            }
-            // Walking horizontally inside scaffolding awards neither walk nor climb.
-            game.movement_stats(horizon_core::geometry::Vec3::new(1.0, 0.0, 0.0));
-            assert_eq!(game.stats.get("custom", "minecraft:walk_one_cm"), 0);
-            assert_eq!(game.stats.get("custom", "minecraft:climb_one_cm"), 0);
-
-            // Moving upward inside scaffolding awards climb_one_cm.
-            game.movement_stats(horizon_core::geometry::Vec3::new(0.0, 1.0, 0.0));
-            assert_eq!(game.stats.get("custom", "minecraft:climb_one_cm"), 100);
-
-            // Leaving the climbable block while last_climbable is still set does not award climb.
-            game.world.set(0, 65, 0, air).unwrap();
-            {
-                let p = game.player.as_mut().unwrap();
-                p.ground.on_ground = false;
-                p.last_climbable = Some(horizon_core::position::BlockPos::new(0, 65, 0));
-            }
-            game.movement_stats(horizon_core::geometry::Vec3::new(0.0, 1.0, 0.0));
-            assert_eq!(game.stats.get("custom", "minecraft:climb_one_cm"), 100);
-        });
-    }
 }

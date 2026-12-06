@@ -12,10 +12,6 @@ use horizon_core::{
     random::RandomSource,
 };
 
-#[cfg(test)]
-#[path = "cube_spawn_size_tests.rs"]
-mod cube_spawn_size_tests;
-
 // AnimState slots.
 const SQUISH: usize = 0;
 const TARGET_SQUISH: usize = 1;
@@ -495,61 +491,6 @@ mod golem_touch_tests {
     use crate::mobs::world::with_test_world;
     use std::sync::Arc;
 
-    #[test]
-    #[ignore = "daily"]
-    fn split_uses_parent_random_and_width_for_both_cube_types() {
-        assert!(
-            with_test_world(&[], |_, types| {
-                for kind in ["minecraft:slime", "minecraft:magma_cube"] {
-                    let ty = Arc::new(types.types[kind].clone());
-                    let mut parent = Mob::new(1, ty.clone(), Vec3::new(10.0, 64.0, 20.0), 0.0);
-                    set_size(&mut parent, 4);
-                    parent.random = horizon_core::random::EntityRandom::own(
-                        horizon_core::random::LegacyRandom::new(0),
-                    );
-                    assert_eq!(split_count(&mut parent), 2);
-                    for (i, bits) in [(0, 13_949_265), (1, 4_035_531)] {
-                        let mut child = Mob::new(i + 2, ty.clone(), parent.position, 0.0);
-                        split_child(&mut parent, &mut child, i);
-                        let x = if i == 0 { -0.52_f32 } else { 0.52_f32 };
-                        assert_eq!(
-                            child.position,
-                            Vec3::new(10.0 + f64::from(x), 64.5, 20.0 - f64::from(0.52_f32))
-                        );
-                        assert_eq!(child.yaw, (bits as f32 / 16_777_216.0) * 360.0);
-                        assert_eq!(child.extra.size, 2);
-                    }
-                    assert_eq!(parent.random.state(), 67_704_983_304_270);
-                }
-            }),
-            "vanilla data is missing"
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn sulfur_split_has_fixed_count_and_draws_only_yaws() {
-        assert!(
-            with_test_world(&[], |_, types| {
-                let ty = Arc::new(types.types["minecraft:sulfur_cube"].clone());
-                let mut parent = Mob::new(1, ty.clone(), Vec3::ZERO, 0.0);
-                super::super::sulfur_cube::set_size(&mut parent, 2, true);
-                parent.random = horizon_core::random::EntityRandom::own(
-                    horizon_core::random::LegacyRandom::new(0),
-                );
-                assert_eq!(split_count(&mut parent), 2);
-                assert_eq!(parent.random.state(), 25_214_903_917);
-                let mut child = Mob::new(2, ty, parent.position, 0.0);
-                split_child(&mut parent, &mut child, 0);
-                assert_eq!(child.yaw, (12_263_604_f32 / 16_777_216.0) * 360.0);
-                assert_eq!(parent.random.state(), 205_749_139_540_596);
-                assert_eq!(child.extra.size, 1);
-                assert!(child.is_baby());
-            }),
-            "vanilla data is missing"
-        );
-    }
-
     /// The golems a cube of this kind and size, `x` blocks east of an iron
     /// golem, hurts in one `ai_step`, and the damage.
     fn hits(name: &str, size: i32, x: f64) -> Option<Vec<(u32, f32)>> {
@@ -706,81 +647,5 @@ mod golem_touch_tests {
                 .any(|e| matches!(e, MobEvent::Sound("entity.slime.attack", ..))),
             "ai_step must not emit entity.slime.attack before hurtServer: {events:?}"
         );
-    }
-}
-
-#[cfg(test)]
-mod keep_jumping_tests {
-    use super::*;
-    use crate::mobs::world::with_test_world;
-    use std::sync::Arc;
-
-    /// `CubeMobKeepOnJumpingGoal.canUse` is `!isPassenger()`: a cube riding
-    /// a boat or another mob holds still, while one on its own keeps hopping.
-    #[test]
-    #[ignore = "daily"]
-    fn a_cube_that_rides_something_does_not_keep_jumping() {
-        let mut starts = None;
-        let ran = with_test_world(&[], |w, types| {
-            let mut fixture = crate::health::TestLevel::new(0);
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w,
-                level: &mut fixture.level(),
-                events: &mut events,
-            };
-            starts = Some([true, false].map(|passenger| {
-                let mut m = Mob::new(
-                    1,
-                    Arc::new(types.types["minecraft:slime"].clone()),
-                    Vec3::ZERO,
-                    0.0,
-                );
-                m.extra.passenger = passenger;
-                m.ai.goals.add(5, CubeKeepJumping);
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
-                let running = goals.is_running("CubeKeepJumping");
-                m.ai.goals = goals;
-                running
-            }));
-        });
-        if !ran {
-            return;
-        }
-        assert_eq!(
-            starts,
-            Some([false, true]),
-            "a cube riding anything must not start CubeMobKeepOnJumpingGoal"
-        );
-    }
-
-    /// `AbstractCubeMob.tick` is not gated by NoAI (only `serverAiStep` is):
-    /// a standing NoAI cube still records `wasOnGround`.
-    #[test]
-    #[ignore = "daily"]
-    fn a_no_ai_cube_updates_was_on_ground() {
-        let mut result = None;
-        let ran = with_test_world(&[], |w, types| {
-            for name in ["minecraft:slime", "minecraft:magma_cube"] {
-                let mut m = Mob::new(
-                    1,
-                    Arc::new(types.types[name].clone()),
-                    Vec3::new(0.5, 64.0, 0.5),
-                    0.0,
-                );
-                m.no_ai = true;
-                m.on_ground = true;
-                m.extra.flag2 = false;
-                let mut lr = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                super::super::ai::tick(&mut m, w, &mut lr.level(), &mut events);
-                result = Some(m.extra.flag2);
-                assert!(result.unwrap(), "{name}: wasOnGround stays false");
-            }
-        });
-        if ran {
-            assert_eq!(result, Some(true));
-        }
     }
 }

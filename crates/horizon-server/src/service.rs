@@ -565,36 +565,6 @@ mod tests {
         );
     }
 
-    /// Creates and deletes a real task as this user, unelevated, as the launcher's toggle does.
-    /// By hand on Windows: `cargo test -p horizon-server -- --ignored windows_task`.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creates a scheduled task on this computer"]
-    fn windows_task_installs_without_elevation() {
-        let name = format!("horizon-server-test-{}", std::process::id());
-        let task = windows_task_xml(
-            &windows_user().unwrap(),
-            Path::new(r"C:\Windows\System32\cmd.exe"),
-            &std::env::temp_dir(),
-        );
-        let file = std::env::temp_dir().join(format!("{name}.xml"));
-        std::fs::write(&file, utf16_with_bom(&task)).unwrap();
-        let created = run(
-            "schtasks",
-            &[
-                "/Create",
-                "/TN",
-                &name,
-                "/XML",
-                &file.display().to_string(),
-                "/F",
-            ],
-        );
-        std::fs::remove_file(&file).unwrap();
-        created.unwrap();
-        run("schtasks", &["/Delete", "/TN", &name, "/F"]).unwrap();
-    }
-
     #[cfg(unix)]
     #[test]
     fn an_installed_release_runs_through_current() {

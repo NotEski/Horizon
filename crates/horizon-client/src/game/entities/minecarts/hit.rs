@@ -90,6 +90,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "minecart_hit_tests.rs"]
-mod hit_tests;

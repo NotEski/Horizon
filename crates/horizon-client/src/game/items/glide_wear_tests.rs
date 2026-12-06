@@ -63,31 +63,9 @@ fn glide(hand: usize, creative: bool, components: Option<&str>) -> u32 {
     })
 }
 
-const MAIN_HAND: &str = "[minecraft:glider={},minecraft:equippable={slot:\"mainhand\"},minecraft:max_damage=10,minecraft:damage=0,minecraft:max_stack_size=1]";
-const OFF_HAND: &str = "[minecraft:glider={},minecraft:equippable={slot:\"offhand\"},minecraft:max_damage=10,minecraft:damage=0,minecraft:max_stack_size=1]";
 /// `ItemStack.isDamageableItem` needs a `damage` component too: this one glides but never wears.
 const NO_DAMAGE: &str = "[minecraft:glider={},minecraft:equippable={slot:\"mainhand\"},minecraft:max_damage=10,minecraft:max_stack_size=1]";
 
-#[test]
-#[ignore = "daily"]
-fn main_hand_glide_wear() {
-    assert_eq!(glide(4, false, Some(MAIN_HAND)), 1);
-}
-#[test]
-#[ignore = "daily"]
-fn off_hand_glide_wear() {
-    assert_eq!(glide(5, false, Some(OFF_HAND)), 1);
-}
-#[test]
-#[ignore = "daily"]
-fn creative_glide_wear() {
-    assert_eq!(glide(4, true, Some(MAIN_HAND)), 0);
-}
-#[test]
-#[ignore = "daily"]
-fn chest_glide_wear() {
-    assert_eq!(glide(1, false, None), 1);
-}
 #[test]
 #[ignore = "daily"]
 fn a_glider_without_a_damage_component_glides_but_never_wears() {

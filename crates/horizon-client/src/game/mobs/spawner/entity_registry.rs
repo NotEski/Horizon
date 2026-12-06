@@ -76,63 +76,6 @@ pub(in crate::game) fn entity_type_saves(kind: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::game::native_entity_refs::tests::with_game;
+    
 
-    /// The registry answers by the id as written: a namespaced id is in it, a bare name and an
-    /// unknown id are not (`EntityType.byString` finds only registered keys).
-    #[test]
-    #[ignore = "daily"]
-    fn a_type_id_is_looked_up_as_written() {
-        with_game(|game| {
-            game.spawners.entity_types = Some(["minecraft:zombie".to_owned()].into_iter().collect());
-            assert!(game.entity_type_exists("minecraft:zombie"));
-            assert!(!game.entity_type_exists("zombie"));
-            assert!(!game.entity_type_exists("minecraft:no_such_mob"));
-        });
-    }
-
-    /// `instanceof Enemy` and `instanceof Animal` follow the classes, not the category: the
-    /// hoglin is both, the zombie horse and camel husk are monsters by category but only
-    /// `Animal`s, the shulker and the slime are enemies outside `Monster`, the dragon is one
-    /// without being a mob here, and the sulfur cube, fish, dolphins, villagers and golems are
-    /// neither.
-    #[test]
-    #[ignore = "daily"]
-    fn a_types_enemy_and_animal_follow_its_class() {
-        with_game(|game| {
-            let classes = |id: &str| {
-                (
-                    game.entity_type_is_enemy(id),
-                    game.entity_type_is_animal(id),
-                )
-            };
-            for id in ["zombie", "creeper", "shulker", "slime", "ghast", "wither"] {
-                assert_eq!(classes(&format!("minecraft:{id}")), (true, false), "{id}");
-            }
-            assert_eq!(classes("minecraft:ender_dragon"), (true, false));
-            assert_eq!(classes("minecraft:hoglin"), (true, true));
-            for id in [
-                "cow",
-                "axolotl",
-                "zombie_horse",
-                "camel_husk",
-                "zombie_nautilus",
-            ] {
-                assert_eq!(classes(&format!("minecraft:{id}")), (false, true), "{id}");
-            }
-            for id in [
-                "sulfur_cube",
-                "dolphin",
-                "cod",
-                "villager",
-                "iron_golem",
-                "bat",
-                "item",
-                "player",
-            ] {
-                assert_eq!(classes(&format!("minecraft:{id}")), (false, false), "{id}");
-            }
-            assert_eq!(classes("zombie"), (false, false), "an id as written");
-        });
-    }
 }

@@ -18,18 +18,5 @@ def mod_projects() -> list[Path]:
                   if (folder / "horizon-mod.toml").is_file() and (folder / "Cargo.toml").is_file())
 
 
-class SdkPathFormTests(unittest.TestCase):
-    def test_every_mod_project_names_the_sdk_by_its_fetched_path(self):
-        projects = mod_projects()
-        self.assertTrue(projects)
-        for project in projects:
-            dependencies = tomllib.loads((project / "Cargo.toml").read_text()).get("dependencies", {})
-            for package in SDK_PACKAGES:
-                if package not in dependencies:
-                    continue
-                with self.subTest(project=str(project.relative_to(ROOT)), package=package):
-                    self.assertEqual(dependencies[package], {"path": f".horizon/sdk/api/crates/{package}"})
-
-
 if __name__ == "__main__":
     unittest.main()

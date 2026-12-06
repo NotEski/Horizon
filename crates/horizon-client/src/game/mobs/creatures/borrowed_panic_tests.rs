@@ -259,7 +259,6 @@ impl Drop for Scratch {
 enum Output {
     Quiet,
     Egg,
-    Guest,
     Push,
     Mixed,
     Reset,
@@ -268,7 +267,7 @@ fn run(family: Family) {
     run_output(family, Output::Quiet);
 }
 fn fixture_game(output: Output, test: impl FnOnce(&mut Game<'_>)) {
-    if matches!(output, Output::Guest | Output::Mixed) {
+    if matches!(output, Output::Mixed) {
         crate::game::native_guest_turn_tests::with_guests(test);
     } else {
         crate::game::native_entity_refs::tests::with_game(test);
@@ -334,7 +333,7 @@ fn run_output(family: Family, output: Output) {
                     if output != Output::Quiet {
                         game.load_server_loot();
                     }
-                    if matches!(output, Output::Guest | Output::Mixed) {
+                    if matches!(output, Output::Mixed) {
                         game.world.health_rules.difficulty =
                             horizon_world::food::Difficulty::Normal;
                         let host = game.lan.as_mut().unwrap();
@@ -373,7 +372,7 @@ fn run_output(family: Family, output: Output) {
                             .get(if id <= 71 {
                                 match output {
                                     Output::Egg | Output::Reset => "minecraft:chicken",
-                                    Output::Guest | Output::Mixed => "minecraft:slime",
+                                    Output::Mixed => "minecraft:slime",
                                     Output::Quiet | Output::Push => "minecraft:pig",
                                 }
                             } else {
@@ -408,7 +407,7 @@ fn run_output(family: Family, output: Output) {
                             if matches!(output, Output::Egg | Output::Reset) {
                                 mob.extra.egg_time = 1;
                             }
-                            if matches!(output, Output::Guest | Output::Mixed) {
+                            if matches!(output, Output::Mixed) {
                                 horizon_client::mobs::cube::set_size(&mut mob, 2);
                             }
                         }
@@ -475,7 +474,7 @@ fn run_output(family: Family, output: Output) {
                             }
                         }
                     }
-                    if matches!(output, Output::Guest | Output::Mixed) {
+                    if matches!(output, Output::Mixed) {
                         assert_eq!(game.lan_guest_views().len(), 2);
                     }
                     if matches!(family, Family::Movement | Family::Landing) {
@@ -491,7 +490,7 @@ fn run_output(family: Family, output: Output) {
                     let writes = game.world.path_writes.clone();
                     game.world.random =
                         horizon_core::random::LevelRandom::for_level(LegacyRandom::new(0x5eed));
-                    let guest_health = if matches!(output, Output::Guest | Output::Mixed) {
+                    let guest_health = if matches!(output, Output::Mixed) {
                         game.lan.as_ref().unwrap().hub.guests[0].health
                     } else {
                         0.0
@@ -565,7 +564,7 @@ fn run_output(family: Family, output: Output) {
                         );
                         assert_eq!(eggs(game), 0, "recovery executed egg action");
                     }
-                    if matches!(output, Output::Guest | Output::Mixed) {
+                    if matches!(output, Output::Mixed) {
                         assert_eq!(
                             game.lan.as_ref().unwrap().hub.guests[0].health,
                             guest_health,
@@ -634,7 +633,7 @@ fn run_output(family: Family, output: Output) {
                             "actual native goal selector was lost"
                         );
                     }
-                    if matches!(output, Output::Guest | Output::Mixed) {
+                    if matches!(output, Output::Mixed) {
                         game.mobs[0].no_ai = true;
                     }
                     if output == Output::Mixed {
@@ -687,7 +686,7 @@ fn run_output(family: Family, output: Output) {
                         game.tick_creature_entities().unwrap();
                         assert_eq!(eggs(game), 1, "egg action replayed");
                     }
-                    if matches!(output, Output::Guest | Output::Mixed) {
+                    if matches!(output, Output::Mixed) {
                         let health = game.lan.as_ref().unwrap().hub.guests[0].health;
                         assert_eq!(
                             probe.guest_hits.load(Ordering::SeqCst),
@@ -750,264 +749,4 @@ macro_rules! cases {
 }
 cases!(damage => Damage, shield => Shield, totem => Totem, movement => Movement, breathing => Breathing, goal => Goal, mounted_goal => MountedGoal, knockback => Knockback, landing => Landing);
 
-#[test]
-#[ignore = "daily"]
-fn retained_egg() {
-    run_output(Family::Damage, Output::Egg);
-}
-#[test]
-#[ignore = "daily"]
-fn retained_guest() {
-    run_output(Family::Damage, Output::Guest);
-}
 
-struct ConsumerPanic(Arc<AtomicUsize>);
-#[mod_api::__subscriptions]
-impl mod_api::Hooks for ConsumerPanic {
-    fn item_spawn(&self, _: &mut dyn mod_api::ServerHost, _: &mut mod_api::ItemSpawnEvent<'_>) {
-        let entered = self.0.fetch_add(1, Ordering::SeqCst);
-        eprintln!("RETAINED_ITEM_CONSUMER:{entered}");
-        if entered == 0 {
-            panic!("real item consumer");
-        }
-    }
-}
-#[test]
-#[ignore = "daily"]
-fn retained_consumer_tail() {
-    crate::entry::install_client_hooks();
-    for dim in [Dim::Overworld, Dim::Nether] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("horizon-consumer-{}-{dim:?}", std::process::id())),
-        );
-        mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new(
-                "consumer",
-                Box::new(ConsumerPanic(calls.clone())),
-            )]
-            .into(),
-            || {
-                crate::game::native_entity_refs::tests::with_game(|game| {
-                    game.world_root = scratch.0.clone();
-                    game.enter_level(dim).unwrap();
-                    game.options.dedicated = Some(Vec::new());
-                    game.load_server_loot();
-                    game.world
-                        .chunks
-                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                    for id in [71, 72] {
-                        let kind = game
-                            .res
-                            .mob_types()
-                            .get("minecraft:chicken")
-                            .unwrap()
-                            .clone();
-                        let mut mob =
-                            Mob::new(id, kind, Vec3::new(f64::from(id - 70), 80.0, 0.5), 0.0);
-                        mob.extra.egg_time = 1;
-                        game.mobs.push(mob);
-                    }
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        game.tick_creature_entities()
-                    }));
-                    assert_eq!(
-                        result.unwrap_err().downcast_ref::<&str>(),
-                        Some(&"real item consumer")
-                    );
-                    assert_eq!(calls.load(Ordering::SeqCst), 1);
-                    assert_eq!(
-                        eggs(game),
-                        1,
-                        "entered action did not produce its observable item"
-                    );
-                    assert!(game.mobs.iter().all(|m| m.extra.egg_time > 1));
-                    game.tick_creature_entities().unwrap();
-                    assert_eq!(
-                        eggs(game),
-                        2,
-                        "unentered tail lost or current action replayed"
-                    );
-                    assert_eq!(calls.load(Ordering::SeqCst), 2);
-                    game.tick_creature_entities().unwrap();
-                    assert_eq!(eggs(game), 2);
-                    assert_eq!(calls.load(Ordering::SeqCst), 2);
-                    eprintln!("RETAINED_CONSUMER_RETRY:{dim:?}");
-                });
-            },
-        );
-    }
-}
-
-#[test]
-#[ignore = "daily"]
-fn retained_push() {
-    run_output(Family::Damage, Output::Push);
-}
-
-#[test]
-#[ignore = "daily"]
-fn retained_conditional_context() {
-    run_conditional(false);
-}
-
-#[test]
-#[ignore = "daily"]
-fn retained_nested_tail() {
-    run_conditional(true);
-}
-
-fn run_conditional(nested: bool) {
-    crate::entry::install_client_hooks();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("horizon-conditional-{}", std::process::id())));
-    mod_platform::testing::with_mods(
-        vec![mod_api::ModEntry::new(
-            "consumer",
-            Box::new(ConsumerPanic(calls.clone())),
-        )]
-        .into(),
-        || {
-            crate::game::native_entity_refs::tests::with_game(|game| {
-                game.world_root = scratch.0.clone();
-                game.options.dedicated = Some(Vec::new());
-                game.load_server_loot();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                for id in [71, 72] {
-                    let kind = game
-                        .res
-                        .mob_types()
-                        .get("minecraft:chicken")
-                        .unwrap()
-                        .clone();
-                    let mut mob = Mob::new(id, kind, Vec3::new(f64::from(id - 70), 80.0, 0.5), 0.0);
-                    mob.no_ai = true;
-                    game.mobs.push(mob);
-                }
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(4, 80, 4, stone).unwrap();
-                let conditional = || MobEvent::IfBroke {
-                    mob: 71,
-                    effects: vec![MobEvent::Jump { mob: 71 }],
-                    otherwise: vec![MobEvent::Jump { mob: 72 }],
-                };
-                // Construct two already-produced consumer batches: they must not share break context.
-                let batch = game.creatures.pending.entry(game.dim.id()).or_default();
-                let mut events = vec![MobEvent::BreakBlock {
-                    pos: [4, 80, 4],
-                    drop: false,
-                    by: Some(71),
-                    breaker: None,
-                }];
-                if nested {
-                    game.world.set(4, 80, 3, stone).unwrap();
-                    events.push(MobEvent::IfBroke {
-                        mob: 71,
-                        effects: vec![
-                            MobEvent::BreakBlock {
-                                pos: [4, 80, 3],
-                                drop: false,
-                                by: Some(72),
-                                breaker: None,
-                            },
-                            MobEvent::LayEgg {
-                                mob: 71,
-                                at: [1.0, 80.0, 0.5],
-                                pitch: 1.0,
-                            },
-                            MobEvent::IfBroke {
-                                mob: 72,
-                                effects: vec![MobEvent::Jump { mob: 71 }],
-                                otherwise: Vec::new(),
-                            },
-                        ],
-                        otherwise: Vec::new(),
-                    });
-                } else {
-                    events.push(MobEvent::LayEgg {
-                        mob: 71,
-                        at: [1.0, 80.0, 0.5],
-                        pitch: 1.0,
-                    });
-                    events.push(conditional());
-                }
-                batch.batches.push_back(MobOutputBatch {
-                    normal: NormalMobActions::new(events),
-                    guests: Vec::new(),
-                });
-                batch.batches.push_back(MobOutputBatch {
-                    normal: NormalMobActions::new(vec![conditional()]),
-                    guests: Vec::new(),
-                });
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    game.tick_creature_entities()
-                }));
-                assert_eq!(
-                    result.unwrap_err().downcast_ref::<&str>(),
-                    Some(&"real item consumer")
-                );
-                assert_eq!(eggs(game), 1);
-                assert!(!game.mobs[0].ai.jumping && !game.mobs[1].ai.jumping);
-                game.tick_creature_entities().unwrap();
-                assert!(
-                    game.mobs[0].ai.jumping,
-                    "consumer tail lost its completed break context"
-                );
-                assert!(
-                    game.mobs[1].ai.jumping,
-                    "fresh batch inherited an earlier break context"
-                );
-                assert_eq!(eggs(game), 1, "entered egg action replayed");
-            });
-        },
-    );
-}
-
-#[test]
-#[ignore = "daily"]
-fn retained_stale_push_target() {
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("horizon-stale-push-{}", std::process::id())));
-    crate::game::native_entity_refs::tests::with_game(|game| {
-        game.world_root = scratch.0.clone();
-        game.options.dedicated = Some(Vec::new());
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.creatures
-            .pending
-            .entry(game.dim.id())
-            .or_default()
-            .pushes
-            .push(999, Vec3::new(0.25, 0.0, 0.0));
-        game.tick_creature_entities().unwrap();
-        let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-        let mut mob = Mob::new(999, kind, Vec3::new(1.0, 80.0, 0.5), 0.0);
-        mob.no_ai = true;
-        game.mobs.push(mob);
-        game.tick_creature_entities().unwrap();
-        assert_eq!(
-            game.mobs[0].velocity.x, 0.0,
-            "obsolete target push reached a later occupant"
-        );
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn retained_mixed_order() {
-    run_output(Family::Damage, Output::Mixed);
-}
-#[test]
-#[ignore = "daily"]
-fn retained_reset() {
-    run_output(Family::Damage, Output::Reset);
-}

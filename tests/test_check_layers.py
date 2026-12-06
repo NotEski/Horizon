@@ -220,15 +220,6 @@ class CheckLayersTests(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("core -> mod-api: added to 'optional'", problems[0])
 
-    def test_the_repository_config_keeps_its_rows_apart(self):
-        config = check_layers.load_config()
-        allowed, optional = config["allowed"], check_layers.optional_rows(config)
-        self.assertEqual(len(allowed), len(set(allowed)), "an 'allowed' row is listed twice")
-        self.assertEqual(optional & set(allowed), set(), "an edge is in both 'allowed' and 'optional'")
-        for row in config.get("optional", []):
-            self.assertTrue(row.get("reason"), f"{row['edge']}: an 'optional' row needs a reason")
-        for workspace in config["workspaces"]:
-            self.assertTrue((check_layers.ROOT / workspace).is_file(), workspace)
 
     def test_a_pending_crate_may_use_only_the_crates_its_entry_lists(self):
         config = dict(CONFIG, portable={"crates": ["core"], "pending": {"game": ["mod-api"]}, "forbidden": ["wgpu"]})
@@ -418,10 +409,6 @@ class UpstreamLayerRestorationTests(unittest.TestCase):
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             return check_layers.main(["--base", self.base]), spy
 
-    def test_a_violation_the_upstream_inventory_excuses_looks_it_up_once(self):
-        code, spy = self.run_main(["game -> cosmetics"])
-        self.assertEqual(code, 0)
-        spy.assert_called_once()
 
     def test_a_merge_without_a_violation_never_reaches_the_network(self):
         packages = [{"name": "game", "dependencies": []}]

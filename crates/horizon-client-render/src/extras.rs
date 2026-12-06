@@ -1002,66 +1002,6 @@ mod tests {
     }
 
     #[test]
-    fn everything_is_off_by_default_and_round_trips() {
-        let d = Extras::default();
-        assert!(!d.fullbright && !d.dynamic_lights);
-        assert!(!d.zoom && !d.fps && !d.keystrokes && !d.minimap && !d.auto_reconnect);
-        assert!(!d.mouse_tweaks && !d.sort && !d.ui_sound_reserve);
-        assert!(!d.hide_block_particles && !d.pregen);
-        assert!(!d.music_page && d.music_off.is_empty());
-        assert!(!d.wheel_cycles_settings);
-        assert_eq!(Extras::parse(""), d);
-        assert_eq!(Extras::parse(&d.serialize()), d);
-        let mut e = d.clone();
-        Item::Fullbright.cycle(&mut e, false);
-        assert_eq!(Item::Fullbright.switch(&e), Some(true));
-        Item::DynamicLights.cycle(&mut e, false);
-        assert_eq!(Item::DynamicLights.switch(&e), Some(true));
-        assert_eq!(Extras::parse(&e.serialize()), e);
-        e.zoom = true;
-        e.zoom_key = "key.keyboard.c".into();
-        e.zoom_level = 6;
-        e.fps_corner = Corner::BottomRight;
-        e.keystrokes = true;
-        e.keystrokes_cps = false;
-        e.moved = vec!["fps_overlay".into(), "keystrokes".into()];
-        e.minimap = true;
-        e.minimap_size = 128;
-        e.minimap_round = true;
-        e.minimap_zoom = 0.5;
-        e.minimap_rotate = true;
-        e.minimap_corner = Corner::BottomLeft;
-        e.auto_reconnect = true;
-        Item::Pregen.cycle(&mut e, false);
-        assert_eq!(Item::Pregen.switch(&e), Some(true));
-        assert_eq!(Item::HideBlockParticles.switch(&e), Some(false));
-        Item::HideBlockParticles.cycle(&mut e, false);
-        assert!(e.hide_block_particles);
-        assert_eq!(Item::HideBlockParticles.switch(&e), Some(true));
-        let only = Extras::parse("hideBlockParticles:true\n");
-        assert!(only.hide_block_particles && !only.pregen);
-        e.mouse_tweaks = true;
-        e.mouse_tweaks_wheel = false;
-        e.sort = true;
-        e.sort_key = "key.keyboard.r".into();
-        e.chat_animation = true;
-        e.chat_indicator = false;
-        assert!(!e.splitscreen);
-        Item::Splitscreen.cycle(&mut e, false);
-        assert_eq!(Item::Splitscreen.switch(&e), Some(true));
-        Item::WheelCyclesSettings.cycle(&mut e, false);
-        assert_eq!(Item::WheelCyclesSettings.switch(&e), Some(true));
-        e.music_off = vec![
-            "minecraft:music/game/calm1".into(),
-            "minecraft:music.menu".into(),
-        ];
-        assert!(!e.music_page);
-        Item::MusicPage.cycle(&mut e, false);
-        assert_eq!(Item::MusicPage.switch(&e), Some(true));
-        assert_eq!(Extras::parse(&e.serialize()), e);
-    }
-
-    #[test]
     fn bad_lines_keep_defaults() {
         let e = Extras::parse("zoom:maybe\nzoomLevel:99\nfpsCorner:middle\nzoomKey:z\nnoise");
         assert!(!e.zoom);

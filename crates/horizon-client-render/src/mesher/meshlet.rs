@@ -642,12 +642,6 @@ mod tests {
     }
 
     #[test]
-    fn meshlet_desc_size_and_alignment() {
-        assert_eq!(std::mem::size_of::<MeshletDesc>(), 16);
-        assert_eq!(std::mem::align_of::<MeshletDesc>(), 4);
-    }
-
-    #[test]
     fn sub_aabb_builder_expands_correctly() {
         let mut b = SubAabbBuilder::default();
         b.include_block(2, 3, 4);

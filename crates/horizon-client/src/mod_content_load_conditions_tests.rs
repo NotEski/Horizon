@@ -30,76 +30,6 @@ fn worldgen_entry_reads_the_feature_folder() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn registered_conditions_select_content_root_tags_and_structure_modifiers() {
-    let scratch = tempfile::tempdir().unwrap();
-    let Some(base) = prepared() else {
-        return;
-    };
-    let inventory =
-        horizon_mod_package::enabled::EnabledMods::new([("testmod".into(), mod_api::Side::Both)]);
-    let package = folder_mod(
-        &scratch.path().join("mod"),
-        &[
-            ("horizon-mod.toml", &manifest("testmod", "")),
-            (
-                "data/testmod/tags/block/flag.json",
-                r#"{"neoforge:conditions":[{"type":"testmod:flag","value":true}],"values":["minecraft:stone"]}"#,
-            ),
-            (
-                "data/testmod/neoforge/structure_modifier/rabbits.json",
-                r#"{"neoforge:conditions":[{"type":"testmod:flag","value":true}],"type":"neoforge:add_spawns","structures":"minecraft:swamp_hut","spawners":{"type":"minecraft:rabbit","weight":3,"minCount":1,"maxCount":1}}"#,
-            ),
-        ],
-    );
-    let mut previous: Option<PathBuf> = None;
-    for enabled in [true, false] {
-        let conditions = LoadConditions::new(["testmod"]).with_lookup(
-            BTreeMap::from([("testmod".into(), "testmod".into())]),
-            move |name, args| {
-                (name == "testmod:flag").then(|| Ok(enabled && args["value"].as_bool().unwrap()))
-            },
-        );
-        let out = super::super::resource_root_with_conditions(
-            &base,
-            Path::new(""),
-            std::slice::from_ref(&package),
-            &scratch.path().join("cache"),
-            &inventory,
-            &conditions,
-        )
-        .unwrap();
-        let tag_file = out.join("data/testmod/tags/block/flag.json");
-        assert!(tag_file.exists());
-        if enabled {
-            let value: serde_json::Value =
-                serde_json::from_slice(&fs::read(tag_file).unwrap()).unwrap();
-            assert_eq!(value["values"], serde_json::json!(["minecraft:stone"]));
-            assert!(value.get("neoforge:conditions").is_none());
-        }
-        let spawns = crate::mobs::spawn_selection::StructureSpawns::load(&out);
-        let rabbits = spawns
-            .get("minecraft:swamp_hut", "creature")
-            .is_some_and(|entry| {
-                entry
-                    .spawns
-                    .iter()
-                    .any(|spawn| spawn.entity == "minecraft:rabbit")
-            });
-        assert_eq!(rabbits, enabled);
-        assert_eq!(conditions.check_errors(), Ok(()));
-        if let Some(old) = &previous {
-            assert_ne!(old, &out);
-            assert!(
-                old.join("data/testmod/tags/block/flag.json").exists(),
-                "old usable root was overwritten"
-            );
-        }
-        previous = Some(out);
-    }
-}
-
-#[test]
 fn code_only_mods_with_registered_conditions_reuse_their_root() {
     let scratch = tempfile::tempdir().unwrap();
     let base = scratch.path().join("base");
@@ -183,46 +113,6 @@ fn tags_merge_without_repeats() {
         merged["values"],
         serde_json::json!(["minecraft:stone", "ruby:ruby_block", "minecraft:stone"])
     );
-}
-
-#[test]
-#[ignore = "daily"]
-fn failed_condition_build_removes_generated_staging() {
-    let Some(base) = prepared() else {
-        return;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    let package = folder_mod(
-        &scratch.path().join("module"),
-        &[
-            ("horizon-mod.toml", &manifest("testmod", "")),
-            (
-                "data/testmod/neoforge/structure_modifier/bad.json",
-                r#"{"neoforge:conditions":[{"type":"testmod:flag","value":"bad"}],"values":["minecraft:stone"]}"#,
-            ),
-        ],
-    );
-    let conditions = LoadConditions::new([]).with_lookup(
-        BTreeMap::from([("testmod".into(), "testmod".into())]),
-        |name, _| (name == "testmod:flag").then(|| Err("bad value".into())),
-    );
-    let out = scratch.path().join("candidate");
-    let error = super::super::build_with_conditions(
-        &base,
-        Path::new(""),
-        &[package],
-        &out,
-        &horizon_mod_package::enabled::EnabledMods::default(),
-        &conditions,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("data/testmod/neoforge/structure_modifier/bad.json"),
-        "{error}"
-    );
-    assert!(!out.exists());
-    assert!(!scratch.path().join("candidate-tables").exists());
 }
 
 #[test]

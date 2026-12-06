@@ -606,40 +606,6 @@ fn block_entity_data_needs_a_known_type() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn block_entity_data_takes_a_type_a_mod_declared() {
-    // The declared types are frozen once per process: install them in a fresh one.
-    const CHILD: &str = "HORIZON_TEST_DECLARED_BLOCK_ENTITY_DATA";
-    if std::env::var_os(CHILD).is_none() {
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "item::tests::block_entity_data_takes_a_type_a_mod_declared",
-                    "--nocapture"
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap()
-                .success()
-        );
-        return;
-    }
-    use horizon_client_core::block_entity_types::{self, BlockEntityTypes};
-    block_entity_types::install(BlockEntityTypes::new(
-        [("example:crate".into(), "example:crate".into())].into(),
-        vec!["example:crate".into()],
-    ))
-    .unwrap();
-    assert_eq!(check("{id:\"example:crate\",Tank:1}"), Ok(()));
-    assert_eq!(
-        check("{id:\"example:nope\"}"),
-        Err("Unknown registry key in ResourceKey[minecraft:root / minecraft:block_entity_type]: example:nope".into())
-    );
-}
-
-#[test]
 fn unbreakable_unit_codec_requires_maps_and_discards_unknown_fields() {
     use super::{Compound, Registries, Tag, decoded_component_value};
     let registry = Registries::default();

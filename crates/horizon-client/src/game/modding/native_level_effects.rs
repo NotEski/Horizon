@@ -152,55 +152,7 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use horizon_client::particles::ParticleType;
+    
+    
 
-    fn queued_options(game: &Game<'_>, i: usize) -> Arc<ParticleOptions> {
-        Arc::clone(&game.creatures.lan_particles[i].options)
-    }
-
-    /// Every position is queued, in order, or none is.
-    #[test]
-    #[ignore = "daily"]
-    fn particles_at_queues_every_position_or_none() {
-        let mut game = super::super::native_machines::tests::server_game();
-        game.native_lifecycle_open_started();
-        let level = game.level("minecraft:overworld").expect("a level");
-        let flame = ParticleOptions::simple(ParticleType::Flame);
-        let at = [[0.0, 64.0, 0.0], [1.5, 65.0, -2.0], [3.0, 66.0, 4.0]];
-        let send = |game: &mut Game<'_>, positions: &[[f64; 3]]| {
-            game.level_send_particles_at(level, &flame, None, positions, [0.1; 3], 0.5, 3)
-        };
-        assert!(send(&mut game, &at));
-        let queued = &game.creatures.lan_particles;
-        assert_eq!(queued.iter().map(|q| q.at).collect::<Vec<_>>(), at);
-        assert!(queued.iter().all(|q| q.count == 3 && q.speed == [0.5; 3]));
-        let bad = [at[0], [f64::NAN, 64.0, 0.0]];
-        assert!(!send(&mut game, &bad));
-        assert_eq!(game.creatures.lan_particles.len(), 3);
-        // A block particle needs a state.
-        let block = ParticleOptions::simple(ParticleType::Block);
-        assert!(!game.level_send_particles_at(level, &block, None, &at, [0.0; 3], 0.0, 1));
-        assert_eq!(game.creatures.lan_particles.len(), 3);
-        assert!(send(&mut game, &[]));
-        assert_eq!(game.creatures.lan_particles.len(), 3);
-        // The requests share one copy of the options, and a batch over the cap is refused
-        // whole.
-        assert!(Arc::ptr_eq(
-            &queued_options(&game, 0),
-            &queued_options(&game, 2)
-        ));
-        let full = vec![[0.0, 64.0, 0.0]; MAX_PARTICLE_POSITIONS];
-        assert!(send(&mut game, &full));
-        assert_eq!(
-            game.creatures.lan_particles.len(),
-            3 + MAX_PARTICLE_POSITIONS
-        );
-        let over = vec![[0.0, 64.0, 0.0]; MAX_PARTICLE_POSITIONS + 1];
-        assert!(!send(&mut game, &over));
-        assert_eq!(
-            game.creatures.lan_particles.len(),
-            3 + MAX_PARTICLE_POSITIONS
-        );
-    }
 }

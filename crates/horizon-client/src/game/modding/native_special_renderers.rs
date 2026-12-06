@@ -293,9 +293,6 @@ fn checked(parts: &[SpecialModelPart]) -> Result<Vec<SpecialPart>, String> {
         .collect()
 }
 
-#[cfg(test)]
-#[path = "native_special_renderers/frame_tests.rs"]
-pub(in crate::game) mod frame_tests;
 
 #[cfg(test)]
 mod tests {

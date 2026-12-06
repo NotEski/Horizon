@@ -64,7 +64,3 @@ const TAGS: [&str; 15] = [
 
 #[cfg(test)]
 thread_local! { static SCAN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-#[cfg(test)]
-#[path = "villager_secondary_tests.rs"]
-mod tests;

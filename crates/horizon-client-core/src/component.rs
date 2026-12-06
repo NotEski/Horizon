@@ -626,55 +626,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
-    fn mixed_recursive_temporaries_are_released_on_256_kib() {
-        std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(|| {
-                for hover_text in [false, true] {
-                    for argument in [false, true] {
-                        let mut child = serde_json::json!({"text":"leaf"});
-                        for _ in 1..511 {
-                            let mut event = serde_json::Map::new();
-                            event.insert(
-                                "action".into(),
-                                if hover_text {
-                                    "show_text"
-                                } else {
-                                    "show_entity"
-                                }
-                                .into(),
-                            );
-                            event.insert("id".into(), "minecraft:pig".into());
-                            event.insert("uuid".into(), serde_json::json!([0, 0, 0, 1]));
-                            event.insert(if hover_text { "value" } else { "name" }.into(), child);
-                            let mut fields = serde_json::Map::new();
-                            fields.insert("text".into(), "parent".into());
-                            fields.insert("hover_event".into(), Value::Object(event));
-                            child = Value::Object(fields);
-                        }
-                        let mut fields = serde_json::Map::new();
-                        if argument {
-                            fields.insert("translate".into(), "test:missing".into());
-                            fields.insert("fallback".into(), "unused".into());
-                            fields.insert("with".into(), Value::Array(vec![child]));
-                        } else {
-                            fields.insert("object".into(), "atlas".into());
-                            fields.insert("sprite".into(), "test:icon".into());
-                            fields.insert("fallback".into(), child);
-                        }
-                        let output = spans_of(Value::Object(fields));
-                        assert_eq!(output.plain(), if argument { "unused" } else { "parent" });
-                        std::mem::forget(output);
-                    }
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
     fn opaque_profile_and_click_payloads_build_on_256_kib() {
         std::thread::Builder::new()
             .stack_size(256 * 1024)

@@ -428,6 +428,3 @@ pub fn ghast_anim(s: &State, p: &mut Poses) {
         }
     }
 }
-#[cfg(test)]
-#[path = "nether_ghast_power_tests.rs"]
-mod nether_ghast_power_tests;

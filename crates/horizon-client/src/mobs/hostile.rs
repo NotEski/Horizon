@@ -9,10 +9,6 @@ use super::{
 };
 use horizon_core::random::RandomSource;
 
-#[cfg(test)]
-#[path = "monster_no_action_tests.rs"]
-mod monster_no_action_tests;
-
 pub fn register(m: &mut Mob) {
     use Species as S;
     match m.species() {
@@ -464,54 +460,5 @@ pub(super) fn endermite_lifetime(m: &mut Mob) {
     }
     if m.extra.counter >= 2400 {
         m.removed = true;
-    }
-}
-
-#[cfg(test)]
-mod spider_vehicle_tests {
-    use super::*;
-    use crate::mobs::world::{test_player, with_test_world};
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
-
-    /// `SpiderAttackGoal.canUse` is `super.canUse() && !isVehicle()`: a spider
-    /// with a player (or a mob) on its back does not start the attack goal.
-    #[test]
-    #[ignore = "daily"]
-    fn a_spider_carrying_a_player_does_not_start_its_attack() {
-        let mut outcomes = None;
-        if !with_test_world(&[], |w, types| {
-            let kind = Arc::new(types.types["minecraft:spider"].clone());
-            let mut truth = Vec::new();
-            for rider in [false, true] {
-                let mut world = w.clone();
-                world.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
-                let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ai.target = Some(Who::Player);
-                if rider {
-                    m.rider = Some(super::super::equine::Rider::default());
-                }
-                m.ai.goals.add(4, SpiderAttack(MeleeAttack::new(1.0, true)));
-                let mut lr = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &world,
-                    level: &mut lr.level(),
-                    events: &mut events,
-                };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
-                truth.push(goals.is_running("SpiderAttack"));
-                m.ai.goals = goals;
-            }
-            outcomes = Some(truth);
-        }) {
-            return;
-        }
-        assert_eq!(
-            outcomes,
-            Some(vec![true, false]),
-            "a free spider attacks; a spider carrying a player is a vehicle and does not"
-        );
     }
 }

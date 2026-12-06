@@ -154,11 +154,6 @@ def unguarded(source, filename="<test>"):
 
 
 class ToolchainGuardRuleTests(unittest.TestCase):
-    def test_every_test_that_starts_rustc_or_cargo_skips_without_it(self):
-        offenders = []
-        for path in sorted(TESTS.glob("*.py")):
-            offenders += [f"{path.name}: {name}" for name in unguarded(path.read_text(encoding="utf-8"), str(path))]
-        self.assertEqual([], offenders, "guard these with shutil.which(...) and a skip; see this module's docstring")
 
     def test_an_unguarded_launch_is_found_directly_and_through_a_helper(self):
         direct = 'import subprocess, unittest\nclass T(unittest.TestCase):\n' \

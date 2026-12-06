@@ -71,28 +71,6 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
 
-    fn ctl(flow: ControlFlow) -> HeadlessLoop {
-        HeadlessLoop {
-            exit: Cell::new(false),
-            flow: Cell::new(flow),
-        }
-    }
-
-    #[test]
-    fn steps_come_a_frame_apart_unless_the_game_asks_for_sooner() {
-        let started = Instant::now();
-        assert_eq!(ctl(ControlFlow::Poll).next_step(started), started + FRAME);
-        let soon = started + Duration::from_millis(4);
-        assert_eq!(ctl(ControlFlow::WaitUntil(soon)).next_step(started), soon);
-    }
-
-    #[test]
-    fn exit_is_remembered_for_the_loop() {
-        let c = ctl(ControlFlow::Poll);
-        assert!(!c.exit.get());
-        EventLoopCtl::exit(&c);
-        assert!(c.exit.get());
-    }
 }

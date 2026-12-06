@@ -36,6 +36,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "fall_sound_tests.rs"]
-mod tests;

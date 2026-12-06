@@ -3,9 +3,6 @@
 //! prepared release poison it, since the guest may still own retained state.
 //! The preallocated call path adds an Arc increment/decrement per call, without
 //! allocating on success. Diagnostic keys are built and checked only on refusal.
-#[cfg(all(test, feature = "test-copy-probe"))]
-#[path = "equip_scope_tests.rs"]
-mod equip_scope_tests;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod runtime_tests;

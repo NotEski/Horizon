@@ -1130,41 +1130,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_fill_noise() {
-        use std::time::Instant;
-        let registry = test_registry();
-
-        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
-        let sampler = ConstantSampler(1.0);
-        let mut context = SamplerContext::sparse();
-
-        let iters = 50;
-        let start = Instant::now();
-        for _ in 0..iters {
-            let mut chunk =
-                TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
-            let mut aquifer = DisabledAquifer::new(TestPicker, BlockStateId(0));
-            fill_noise(
-                &mut chunk,
-                volume,
-                &sampler,
-                &mut context,
-                &mut aquifer,
-                BlockStateId(2),
-            )
-            .unwrap();
-        }
-        let elapsed = start.elapsed();
-        println!(
-            "benchmark_fill_noise ({} chunks, 384 height): {:?} total, {:.2} ms/chunk",
-            iters,
-            elapsed,
-            elapsed.as_secs_f64() * 1000.0 / iters as f64
-        );
-    }
-
-    #[test]
     fn release_scratch_inside_fill_noise_callback_does_not_panic() {
         struct ReleasingAquifer {
             released: usize,

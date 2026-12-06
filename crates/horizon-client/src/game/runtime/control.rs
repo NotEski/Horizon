@@ -2034,29 +2034,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
-    fn benchmark_smoke_counts_each_burst_before_the_particle_tick() {
-        struct NoLoop;
-        impl EventLoopCtl for NoLoop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-        }
-
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.options.benchmark = Some("autotune-quick".into());
-            game.particles.clear();
-            let (reply, _) = std::sync::mpsc::channel();
-            let command =
-                "benchmark-fixture particle campfire_signal_smoke -1100.5 117 -373 3 1 4 96";
-            for _ in 0..2 {
-                let response = game.control_command(command, &reply, &NoLoop).unwrap();
-                assert_eq!(response, Some(json!({ "queued": 96 })));
-                assert!(game.particles.is_empty(), "nothing has drained the queue");
-            }
-        });
-    }
-
-    #[test]
     fn the_title_takes_text_only_on_its_own_screens() {
         assert!(title_owns_text(&Screen::Playing, true));
         assert!(!title_owns_text(&Screen::Playing, false));

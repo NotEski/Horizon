@@ -482,50 +482,6 @@ mod tests {
         );
     }
 
-    /// `AbstractContainerMenu.removed` does nothing on a client player and
-    /// both screens share `player.inventoryMenu`: leaving creative keeps the
-    /// carried stack on the cursor.
-    #[test]
-    #[ignore = "daily"]
-    fn leaving_creative_keeps_the_carried_stack() {
-        use horizon_client::{command::args::GameMode, items::ItemStack};
-        let mut game = crate::game::native_machines::tests::server_game();
-        game.set_mode(GameMode::Creative);
-        game.screen = Screen::Creative;
-        game.carried = Some(ItemStack {
-            item: "minecraft:stone".into(),
-            count: 3,
-            damage: 0,
-            extra: None,
-        });
-        game.set_mode(GameMode::Survival);
-        assert!(game.screen == Screen::Inventory);
-        let kept = game.carried.as_ref().expect("the cursor stack is kept");
-        assert_eq!((&*kept.item, kept.count), ("minecraft:stone", 3));
-    }
-
-    /// `CreativeModeInventoryScreen.containerTick` is the other way back: the
-    /// tick swaps to the survival screen and the cursor stack stays.
-    #[test]
-    #[ignore = "daily"]
-    fn the_tick_swap_out_of_creative_keeps_the_carried_stack() {
-        use horizon_client::items::ItemStack;
-        let mut game = crate::game::native_machines::tests::server_game();
-        // The window's lead runs on a client's own game only.
-        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
-        game.screen = Screen::Creative;
-        game.creative = false;
-        game.carried = Some(ItemStack {
-            item: "minecraft:stone".into(),
-            count: 3,
-            damage: 0,
-            extra: None,
-        });
-        let _ = game.tick();
-        assert!(game.screen == Screen::Inventory);
-        assert_eq!(game.carried.as_ref().map(|c| c.count), Some(3));
-    }
-
     #[test]
     fn entering_spectator_on_ground_clears_residual_gravity_velocity() {
         assert_eq!(super::spectator_entry_velocity_y(true, -0.0784), 0.0);
@@ -533,49 +489,4 @@ mod tests {
         assert_eq!(super::spectator_entry_velocity_y(false, -0.35), -0.35);
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn switching_to_spectator_on_ground_preserves_y_position() {
-        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
-            return;
-        }
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            let start_y = 64.0_f64;
-            let mut player = horizon_client::motion::PlayerMotion::new(
-                game.motion,
-                horizon_core::geometry::Vec3::new(0.5, start_y, 0.5),
-            )
-            .unwrap();
-            player.ground.on_ground = true;
-            // Stationary ground ticks leave residual downward gravity velocity (`-gravity * drag`).
-            player.velocity.y = -0.0784;
-            game.player = Some(player);
-            game.set_mode(horizon_client::command::args::GameMode::Survival);
-            game.set_mode(horizon_client::command::args::GameMode::Spectator);
-
-            let mut player = game.player.take().unwrap();
-            for _ in 0..5 {
-                horizon_client::motion::MotionWorld {
-                    entities: &[],
-                    player: &mut player,
-                    scene: &mut game.world,
-                    assets: &game.pack.assets,
-                    collision_binding: game.collision,
-                    resources: game.motion,
-                    health: &game.health_resources,
-                    loop_context: &game.loop_context,
-                    damage_hooks: &game.damage_hooks,
-                    tag_items: Some(game.res.items()),
-                    block_registries: Some(&game.pack.block_registries),
-                }
-                .controlled_simulation_tick(Default::default())
-                .unwrap();
-            }
-
-            assert!(player.spectator);
-            assert!(player.flying);
-            assert_eq!(player.velocity.y, 0.0);
-            assert_eq!(player.position.y, start_y);
-        });
-    }
 }

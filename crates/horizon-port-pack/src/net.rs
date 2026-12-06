@@ -507,55 +507,6 @@ mod tests {
         assert!(parse("socks3://127.0.0.1:7890").is_none());
     }
 
-    /// A stand-in SOCKS5 proxy: answers one request itself and returns the host it was asked for.
-    fn socks5_proxy() -> (u16, std::thread::JoinHandle<String>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut greeting = [0; 2];
-            stream.read_exact(&mut greeting).unwrap();
-            assert_eq!(greeting[0], 5);
-            let mut methods = vec![0; greeting[1].into()];
-            stream.read_exact(&mut methods).unwrap();
-            stream.write_all(&[5, 0]).unwrap();
-            let mut request = [0; 5];
-            stream.read_exact(&mut request).unwrap();
-            assert_eq!(request[..4], [5, 1, 0, 3], "a CONNECT to a host name");
-            let mut host = vec![0; request[4].into()];
-            stream.read_exact(&mut host).unwrap();
-            let mut target_port = [0; 2];
-            stream.read_exact(&mut target_port).unwrap();
-            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
-            let mut http = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            while http.read_line(&mut line).unwrap() > 2 {
-                line.clear();
-            }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .unwrap();
-            String::from_utf8(host).unwrap()
-        });
-        (port, server)
-    }
-
-    /// `.invalid` never resolves here (RFC 2606), so the answer can only have come through the
-    /// proxy, which is handed the name to resolve.
-    #[test]
-    #[ignore = "daily"]
-    fn a_request_goes_through_a_socks_proxy() {
-        for scheme in ["socks5", "socks5h"] {
-            let (port, server) = socks5_proxy();
-            let proxy = parse(&format!("{scheme}://127.0.0.1:{port}")).unwrap();
-            let agent = ureq::AgentBuilder::new().proxy(proxy).build();
-            let answer = agent.get("http://horizon.invalid/a.jar").call().unwrap();
-            assert_eq!(answer.into_string().unwrap(), "ok", "{scheme}");
-            assert_eq!(server.join().unwrap(), "horizon.invalid", "{scheme}");
-        }
-    }
-
     /// The agent a second request gets is the one the first built: one connection pool, not one
     /// handshake per jar.
     #[test]

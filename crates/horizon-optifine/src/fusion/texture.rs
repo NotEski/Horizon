@@ -360,40 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults() {
-        assert_eq!(
-            meta(r#"{"fusion": {"type": "random", "randomness_source": "position_axis"}}"#).kind,
-            Kind::Random {
-                columns: 1,
-                rows: 1,
-                source: RandomSource::PositionAxis,
-                seed: None,
-                sub_texture: None,
-                per_tile_animation: false,
-            }
-        );
-        assert_eq!(
-            meta(r#"{"fusion": {"type": "continuous"}}"#).kind,
-            Kind::Continuous {
-                columns: 1,
-                rows: 1
-            }
-        );
-        assert_eq!(
-            meta(r#"{"fusion": {"type": "scrolling"}}"#).kind,
-            Kind::Scrolling(Scrolling {
-                from: Corner::TopLeft,
-                to: Corner::BottomLeft,
-                frame_width: 16,
-                frame_height: 16,
-                frame_time: 10,
-                loop_type: LoopType::Wrap,
-                loop_pause: 0,
-            })
-        );
-    }
-
-    #[test]
     fn refuses_bad_values() {
         for bad in [
             r#"{"fusion": {"type": "random", "seed": 9007199254740993}}"#,

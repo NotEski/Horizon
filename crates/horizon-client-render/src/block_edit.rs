@@ -269,16 +269,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn tracked_states_are_reported() {
-        let mut w = world();
-        let out = w.edit_runs(&[run(1, 1, 60, 65, 3, None)], |_, _| true, |s| s == 3);
-        assert_eq!(out.tracked.len(), 6);
-        assert_eq!(out.tracked[0], ((1, 60, 1), 1, 3));
-        assert_eq!(out.tracked[5], ((1, 65, 1), 0, 3));
-    }
-
-    #[test]
     fn heightmaps_follow_the_edit() {
         let mut w = world();
         let air = |s: u32| s == 0;

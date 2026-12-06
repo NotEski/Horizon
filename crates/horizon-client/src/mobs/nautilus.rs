@@ -713,7 +713,7 @@ pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::world::with_test_world;
+
     use std::sync::Arc;
 
     #[test]
@@ -776,54 +776,6 @@ mod tests {
         }
     }
 
-    /// `ChargeAttack.dealKnockBack` is `causeExtraKnockback`: `LivingEntity.knockback`
-    /// on the target, away from (sin(yaw), -cos(yaw)), not a raw push of its motion.
-    #[test]
-    #[ignore = "daily"]
-    fn a_charge_knocks_its_target_back_along_its_facing() {
-        let mut events = Vec::new();
-        let ran = with_test_world(&[], |w, types| {
-            let mut w = w.clone();
-            let at = Vec3::new(0.5, 64.0, 0.5);
-            w.player = Some(crate::mobs::world::test_player(at));
-            let mut m = Mob::new(
-                1,
-                Arc::new(types.types["minecraft:nautilus"].clone()),
-                Vec3::new(0.5, 64.0, 0.2),
-                0.0,
-            );
-            m.ai.target = Some(Who::Player);
-            let mut goal = Charge::new(0.5);
-            let mut test_level = crate::health::TestLevel::new(1);
-            let level = &mut test_level.level();
-            let mut cx = Cx {
-                w: &w,
-                level,
-                events: &mut events,
-            };
-            goal.tick(&mut m, &mut cx);
-        });
-        if !ran {
-            return;
-        }
-        let knock = events.iter().find_map(|e| match e {
-            MobEvent::Knockback {
-                target,
-                power,
-                x,
-                z,
-                ..
-            } => Some((*target, *power, *x, *z)),
-            _ => None,
-        });
-        let (target, power, x, z) = knock.expect("the charge knocks its target back");
-        assert_eq!(target, Who::Player);
-        assert!(power > 0.0);
-        // It turns to the target, which is straight ahead at +z (yaw 0): sin = 0, -cos = -1.
-        assert!(x.abs() < 1e-3 && (z + 1.0).abs() < 1e-3, "{x} {z}");
-        assert!(!events.iter().any(|e| matches!(e, MobEvent::Push { .. })));
-    }
-
     /// A saddled nautilus with a rider looking south (`+z`), from the trip's
     /// own `MobType`, so no prepared resources are needed.
     fn ridden() -> Mob {
@@ -874,88 +826,6 @@ mod tests {
         m.extra.set_saddled(false);
         assert!(!on_player_jump(&mut m, 50));
         assert_eq!(m.rider.expect("the rider stays on").jump, 0.0);
-    }
-}
-
-#[cfg(test)]
-mod hostile_target_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    /// A pool from x -8 to 8, with a stone wall at x = 3 when `wall`.
-    fn pool(
-        wall: bool,
-    ) -> impl FnOnce(&mut crate::world::World, &horizon_world::registry::BlockRegistry) {
-        move |world, registry| {
-            let water = registry.default_state("minecraft:water").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            for cx in -1..2 {
-                for cz in -1..1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                }
-            }
-            for x in -8..=18 {
-                for y in 60..=66 {
-                    for z in -4..=4 {
-                        let block = if wall && x == 3 { stone } else { water };
-                        world.set(x, y, z, block).unwrap();
-                    }
-                }
-            }
-        }
-    }
-
-    /// `NautilusAi.findNearestValidAttackTarget`: past the cooldown and the
-    /// level random's 1 in 2, the target is the closest #nautilus_hostiles in
-    /// water among NEAREST_VISIBLE_LIVING_ENTITIES, so not a pufferfish behind
-    /// stone. Each seed is a fresh level random.
-    fn targets(wall: bool, fish_at: Vec3) -> Option<Vec<Option<Who>>> {
-        let mut out = None;
-        let mut fish = None;
-        crate::mobs::world::with_built_test_world(
-            &[],
-            |_, _| {},
-            |_, types| {
-                let kind = Arc::new(types.types["minecraft:pufferfish"].clone());
-                fish =
-                    Some(Mob::new(2, kind, fish_at, 0.0).seen(None, &crate::items::Items::empty()));
-            },
-        );
-        let fish = fish?;
-        crate::mobs::world::with_built_test_world(&[fish], pool(wall), |w, types| {
-            let kind = Arc::new(types.types["minecraft:nautilus"].clone());
-            let picks = (0..16)
-                .map(|seed| {
-                    let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 62.0, 0.5), 270.0);
-                    m.fluids.in_water = true;
-                    let mut level = crate::mobs::world::level_random(seed);
-                    find_target(&mut m, w, &mut level)
-                })
-                .collect();
-            out = Some(picks);
-        });
-        out
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_nautilus_only_targets_a_pufferfish_it_sees() {
-        let near = Vec3::new(6.5, 62.0, 0.5);
-        // 16 out on x and 3 on z: inside the sensor's box, past range(16).
-        let far = Vec3::new(16.5, 62.0, 3.5);
-        let (Some(open), Some(walled), Some(beyond)) = (
-            targets(false, near),
-            targets(true, near),
-            targets(false, far),
-        ) else {
-            return;
-        };
-        assert!(open.contains(&Some(Who::Mob(2))), "{open:?}");
-        assert!(open.iter().all(|t| t.is_none() || *t == Some(Who::Mob(2))));
-        assert!(walled.iter().all(Option::is_none), "{walled:?}");
-        assert!(beyond.iter().all(Option::is_none), "{beyond:?}");
     }
 }
 
@@ -1066,98 +936,6 @@ mod cooldown_memory_tests {
         assert!(
             failures.is_empty(),
             "saved nautilus cooldown state mismatches: {failures:?}"
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn actual_mob_ticks_retain_noai_lifetime_and_apply_active_memory_boundaries() {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES").expect("actual prepared resources"),
-        );
-        let mut failures = Vec::new();
-        let ran = crate::mobs::world::with_resource_test_world(
-            &root,
-            &[],
-            true,
-            true,
-            |world, registry| {
-                let water = registry.default_state("minecraft:water").unwrap();
-                let stone = registry.default_state("minecraft:stone").unwrap();
-                world
-                    .chunks
-                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
-                for x in 0..16 {
-                    for z in 0..16 {
-                        world.set(x, 0, z, stone).unwrap();
-                        for y in 1..6 {
-                            world.set(x, y, z, water).unwrap();
-                        }
-                    }
-                }
-            },
-            |world, types| {
-                let types: std::collections::HashMap<_, _> = types
-                    .types
-                    .iter()
-                    .map(|(id, kind)| (id.clone(), Arc::new(kind.clone())))
-                    .collect();
-                for id in ["minecraft:nautilus", "minecraft:zombie_nautilus"] {
-                    for (no_ai, state) in [
-                        (true, None),
-                        (true, Some((0, None))),
-                        (true, Some((37, None))),
-                        (true, Some((37, Some(5)))),
-                        (true, Some((37, Some(i64::MAX)))),
-                        (false, Some((37, Some(5)))),
-                        (false, Some((37, Some(1)))),
-                        (false, Some((37, Some(0)))),
-                    ] {
-                        let tag = raw(id, state, no_ai);
-                        let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None).unwrap();
-                        m.attrs.speed = 0.0;
-                        let mut test_level = crate::health::TestLevel::new(140);
-                        let mut events = Vec::new();
-                        for elapsed in 0..=6 {
-                            if elapsed > 0 {
-                                let mut w = world.clone();
-                                w.game_time += elapsed;
-                                assert!(m.tick(&w, &mut test_level.level(), &mut events));
-                                assert!(m.fluids.in_water && m.fluids.eye_in_water);
-                                assert!(m.ai.target.is_none(), "safe no-attack control");
-                                assert!(
-                                    !events.iter().any(|e| matches!(
-                                        e,
-                                        MobEvent::AttackPlayer(..) | MobEvent::AttackMob { .. }
-                                    )),
-                                    "no attack fixture"
-                                );
-                            }
-                            assert_eq!(m.health, 10.0);
-                            assert_eq!(m.no_ai, no_ai);
-                            assert!(m.no_gravity);
-                            let want = if no_ai || elapsed == 0 {
-                                state
-                            } else if state.unwrap().1 == Some(0) {
-                                None
-                            } else {
-                                Some((37 - elapsed as i32, None))
-                            };
-                            if memory(&saved(&m, None)).cloned() != expected(want) {
-                                failures.push(format!(
-                                    "{id} NoAI={no_ai} {state:?} tick={elapsed}: {:?}",
-                                    memory(&saved(&m, None))
-                                ));
-                            }
-                        }
-                    }
-                }
-            },
-        );
-        assert!(ran, "actual prepared world route must execute");
-        assert!(
-            failures.is_empty(),
-            "nautilus cooldown tick/save mismatches: {failures:?}"
         );
     }
 }

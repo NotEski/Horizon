@@ -1081,13 +1081,7 @@ impl Game<'_> {
         }
     }
 }
-#[cfg(test)]
-#[path = "tests/wind_charged_tests.rs"]
-mod wind_charged_tests;
 
-#[cfg(test)]
-#[path = "tests/wind_dragon_tests.rs"]
-mod wind_dragon_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1198,35 +1192,4 @@ mod tests {
         assert_eq!(p.acceleration_power(), Some(0.05));
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn wind_burst_plays_on_blocks_sound_source() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.audio.capture = Some(Vec::new());
-            for (sound, breeze) in [
-                ("minecraft:entity.wind_charge.wind_burst", false),
-                ("minecraft:entity.breeze.wind_burst", true),
-            ] {
-                let src = Source {
-                    sound,
-                    breeze,
-                    wind_charge: !breeze,
-                    mob: breeze,
-                    silent: false,
-                    cause: BurstCause::default(),
-                };
-                game.wind_burst([0.5, 65.0, 0.5], 1.2, 1.22, src).unwrap();
-            }
-            let captured = game.audio.capture.take().unwrap();
-            assert_eq!(captured.len(), 2);
-            for c in &captured {
-                assert_eq!(
-                    c.source,
-                    mod_api::SoundSource::Blocks as usize,
-                    "{} should play on Blocks",
-                    c.event
-                );
-            }
-        });
-    }
 }

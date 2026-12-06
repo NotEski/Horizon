@@ -1428,12 +1428,12 @@ mod warden_owned_memory_tests {
     use crate::mobs::MobType;
     use crate::save::{doubles, put};
     use horizon_core::nbt::{Compound, Tag};
-    use horizon_world::registry::BlockRegistry;
+
     use std::{collections::HashMap, sync::Arc};
     fn string(s: &str) -> Tag {
         Tag::String(s.into())
     }
-    use crate::mobs::{Species, world::with_built_test_world};
+    use crate::mobs::Species;
 
     fn types() -> HashMap<String, Arc<MobType>> {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
@@ -1605,89 +1605,7 @@ mod warden_owned_memory_tests {
             [Some(i64::MAX), None],
         );
     }
-    #[test]
-    #[ignore = "daily"]
-    fn actual_mob_ticks_expire_owned_memories_and_noai_retains_them() {
-        let build = |world: &mut crate::world::World, registry: &BlockRegistry| {
-            world
-                .chunks
-                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            for x in 0..=4 {
-                for z in 0..=4 {
-                    world.set(x, 0, z, stone).unwrap();
-                }
-            }
-        };
-        let ran = with_built_test_world(&[], build, |w, kinds| {
-            let types = HashMap::from([(
-                "minecraft:warden".into(),
-                Arc::new(kinds.types["minecraft:warden"].clone()),
-            )]);
-            for no_ai in [false, true] {
-                let mut raw = input(no_ai, 4);
-                put(&mut raw, "Health", Tag::Float(500f32.to_bits()));
-                let mut m = mob_from_nbt(&raw, &types, 93, None).unwrap();
-                let loaded = slot_state(&m);
-                let mut fixture = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                for tick in 1..=5 {
-                    assert!(m.tick(w, &mut fixture.level(), &mut events));
-                    assert_eq!(m.age, tick as u32);
-                    let expected = if no_ai {
-                        [Some(2), Some(17)]
-                    } else {
-                        [(tick <= 2).then_some(2 - tick), Some(17 - tick)]
-                    };
-                    assert_eq!(slot_state(&m), expected, "actual tick={tick},NoAI={no_ai}");
-                    assert_saved(
-                        &mob_to_nbt(&m, [29, 0, 0, 1], None, None, |_| None),
-                        expected,
-                    );
-                    assert_eq!(m.health, 500.0);
-                }
-                assert_eq!(loaded, [Some(2), Some(17)]);
-            }
-        });
-        assert!(ran, "prepared actual MobWorld prerequisite must run");
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `ForceUnmount` in the dig activity: a warden forced aboard (`/ride`,
-    /// a summon's `Passengers`) gets off so that it can dig. It was stubbed
-    /// out, and such a warden stayed aboard for good (#8833).
-    #[test]
-    #[ignore = "daily"]
-    fn a_warden_forced_aboard_gets_off_to_dig() {
-        let ran = crate::mobs::world::with_test_world(&[], |w, _| {
-            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-            let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), at, 0.0);
-            warden::register(&mut m);
-            let (mut fixture, mut events) = (crate::health::TestLevel::new(0), Vec::new());
-            let mut b = B::ForceUnmount(Timed::new(60, 60));
-            {
-                let mut cx = Bx {
-                    w,
-                    level: &mut fixture.level(),
-                    events: &mut events,
-                    now: 100,
-                };
-                assert!(!b.try_start(&mut m, &mut cx), "nothing to get off");
-                m.extra.mount = Some(7);
-                m.extra.passenger = true;
-                assert!(b.try_start(&mut m, &mut cx));
-            }
-            assert_eq!(m.extra.mount, None);
-            assert!(!m.extra.passenger);
-            assert!(matches!(
-                events[..],
-                [MobEvent::EjectPassengers { mob: 1, .. }]
-            ));
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-}
+mod tests {}

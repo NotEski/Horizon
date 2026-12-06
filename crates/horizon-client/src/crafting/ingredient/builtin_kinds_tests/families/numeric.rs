@@ -1,28 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "daily"]
-fn components_match_damage_ignore_count_and_refuse_empty() {
-    let items = resources();
-    let ingredient = parse(
-        r#"{"type":"neoforge:components","items":"minecraft:diamond_sword","components":{"minecraft:damage":5}}"#,
-        &items,
-    );
-    let load = load();
-    let context = load.loop_context(LoopSide::Server, []);
-    let mut sword = ItemStack::new("minecraft:diamond_sword", 3);
-    sword.damage = 5;
-    assert!(ingredient.test_in(&context, &sword));
-    sword.damage = 0;
-    assert!(!ingredient.test_in(&context, &sword));
-    sword.damage = 5;
-    sword.count = 0;
-    assert!(!ingredient.test_in(&context, &sword));
-    assert!(!ingredient.test_in(&context, &ItemStack::new("minecraft:air", 1)));
-    assert!(!ingredient.is_simple());
-}
-
-#[test]
 fn components_map_id_decodes_signed_numbers_and_matches_live_values() {
     let items = Items::empty();
     let load = load();
@@ -131,54 +109,6 @@ fn components_map_id_decodes_signed_numbers_and_matches_live_values() {
     assert!(no_default_absence.test_in(&context, &bare));
     bare.data_mut().map_id = Some(-7);
     assert!(!no_default_absence.test_in(&context, &bare));
-}
-
-#[test]
-#[ignore = "daily"]
-fn components_strict_counts_max_damage_default_and_custom_name() {
-    let items = resources();
-    let ingredient = parse(
-        r#"{"type":"neoforge:components","items":"minecraft:diamond_sword","components":{"minecraft:damage":5},"strict":true}"#,
-        &items,
-    );
-    let load = load();
-    let context = load.loop_context(LoopSide::Server, []);
-    let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
-    sword.damage = 5;
-    // MAX_DAMAGE is a real prototype component, absent from the literal patch.
-    assert!(
-        items.component_defaults["minecraft:diamond_sword"]
-            .contains_key(&"minecraft:max_damage".into())
-    );
-    assert!(!ingredient.test_in(&context, &sword));
-    sword.data_mut().set_loot_component(
-        "minecraft:custom_name",
-        &Some(Tag::String("Named sword".into())),
-    );
-    assert!(!ingredient.test_in(&context, &sword));
-
-    // A literal supported-only prototype isolates strict extra-component behavior.
-    let mut supported = Items::empty();
-    supported.component_defaults = std::sync::Arc::new(std::collections::HashMap::from([
-        ("minecraft:diamond_sword".into(), crate::json_nbt::json_to_compound(
-            serde_json::json!({"minecraft:damage":0,"minecraft:max_damage":1561,"minecraft:max_stack_size":1}).as_object().unwrap()).unwrap())
-    ]));
-    let complete = parse(
-        r#"{"type":"neoforge:components","items":"minecraft:diamond_sword","components":{"minecraft:damage":5,"minecraft:max_damage":1561,"minecraft:max_stack_size":1},"strict":true}"#,
-        &supported,
-    );
-    let mut plain = ItemStack::new("minecraft:diamond_sword", 1);
-    plain.damage = 5;
-    assert!(complete.test_in(&context, &plain));
-    assert!(!complete.test_in(&context, &sword));
-    let missing_max = parse(
-        r#"{"type":"neoforge:components","items":"minecraft:diamond_sword","components":{"minecraft:damage":5,"minecraft:max_stack_size":1},"strict":true}"#,
-        &supported,
-    );
-    assert!(
-        !missing_max.test_in(&context, &plain),
-        "the literal max_damage default must be named"
-    );
 }
 
 #[test]

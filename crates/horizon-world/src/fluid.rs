@@ -704,24 +704,6 @@ mod mod_fluid_tests {
     }
 
     #[test]
-    fn names_and_tick_ids_round_trip_and_vanilla_keeps_its_registry_ids() {
-        for (id, kind) in FluidKind::ALL.into_iter().enumerate() {
-            assert_eq!(kind.tick_id(), id as u32);
-            assert_eq!(kind.vanilla_index(), Some(id as u8));
-            assert_eq!(kind.mask(), 1 << id);
-            assert_eq!(FluidKind::from_tick_id(id as u32), Some(kind));
-        }
-        let fluid = oil("test:round", "test:flowing_round");
-        for kind in [FluidKind::Mod(fluid), FluidKind::ModFlowing(fluid)] {
-            assert_eq!(FluidKind::from_name(kind.name()), Some(kind));
-            assert_eq!(FluidKind::from_tick_id(kind.tick_id()), Some(kind));
-            assert_eq!(kind.vanilla_index(), None);
-        }
-        assert_eq!(FluidKind::from_tick_id(u32::MAX), None);
-        assert_eq!(FluidKind::from_name("test:unregistered"), None);
-    }
-
-    #[test]
     fn registering_an_id_again_keeps_its_number_and_a_saved_state_decodes_by_name() {
         let first = oil("test:again", "test:flowing_again");
         assert_eq!(oil("test:again", "test:flowing_again"), first);

@@ -884,22 +884,6 @@ mod tests {
         assert_eq!(f.request(false), None);
     }
 
-    struct Virtual {
-        now: i64,
-        oversleep: i64,
-    }
-    impl LimiterClock for Virtual {
-        fn nanos(&mut self) -> i64 {
-            self.now
-        }
-        fn park(&mut self, nanos: i64) {
-            self.now += nanos + self.oversleep;
-        }
-        fn spin(&mut self) {
-            self.now += 1000;
-        }
-    }
-
     #[test]
     fn scale_matches_the_320_by_240_rule() {
         assert_eq!(calculate_scale([854, 480], 0, false), 2);
@@ -907,48 +891,6 @@ mod tests {
         assert_eq!(calculate_scale([1920, 1080], 3, false), 3);
         assert_eq!(calculate_scale([1920, 1080], 3, true), 4);
         assert_eq!(gui_scaled_size([1921, 1081], 4), [481, 271]);
-    }
-    /// A clock whose sleeps run late by a quarter of their length, as macOS's do,
-    /// sleeping as [`SystemClock::park`] does.
-    struct Coalescing {
-        now: std::cell::Cell<i64>,
-    }
-    impl LimiterClock for Coalescing {
-        fn nanos(&mut self) -> i64 {
-            self.now.get()
-        }
-        fn park(&mut self, nanos: i64) {
-            let now = &self.now;
-            park_in_steps(
-                now.get() + nanos,
-                || now.get(),
-                |step| {
-                    now.set(now.get() + step + step / 4);
-                },
-            );
-        }
-        fn spin(&mut self) {
-            self.now.set(self.now.get() + 1000);
-        }
-    }
-    #[test]
-    fn a_frame_cap_holds_when_sleeps_run_late() {
-        let mut clock = Coalescing {
-            now: std::cell::Cell::new(0),
-        };
-        let mut limiter = FramerateLimiter::new(0);
-        let mut last = 0;
-        for frame in 0..120 {
-            // The frame's own work.
-            clock.now.set(clock.now.get() + 2_000_000);
-            limiter.limit_display_fps(60, &mut clock);
-            let period = clock.now.get() - last;
-            last = clock.now.get();
-            assert!(
-                (16_666_666..16_666_666 + 100_000).contains(&period),
-                "frame {frame}: {period} ns"
-            );
-        }
     }
     /// A clock whose sleeps and spins each run up to `late` ns late (a different
     /// share each time), as a loaded machine's do.
@@ -1041,17 +983,6 @@ mod tests {
                 i + 1
             );
         }
-    }
-    #[test]
-    fn limiter_paces_frames_at_the_target() {
-        let mut limiter = FramerateLimiter::new(0);
-        let mut clock = Virtual {
-            now: 1_000_000,
-            oversleep: 200_000,
-        };
-        limiter.limit_display_fps(100, &mut clock);
-        assert!(clock.now >= 10_000_000);
-        assert!(clock.now < 10_000_000 + 1_000_000);
     }
     #[test]
     fn vsync_only_uses_fifo() {

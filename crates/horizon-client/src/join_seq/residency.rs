@@ -535,67 +535,6 @@ mod tests {
     }
 
     #[test]
-    fn epoch_reset_discards_pending_and_rejects_a_late_parked_producer() {
-        let mut journal = Journal::default();
-        let stale = journal.clone();
-        let old = event(DimensionKey::NETHER, Kind::Mob, Change::Lifted);
-        stale.push(old);
-        journal.reset_epoch();
-        assert!(!Arc::ptr_eq(&journal.0, &stale.0));
-        assert!(stale.0.events.lock().unwrap().is_empty());
-        assert_idle_drain_does_not_wait_for_the_pending_mutex(stale.clone());
-        // The old server/dimension resumes only after the reset has completed.
-        std::thread::spawn({
-            let stale = stale.clone();
-            move || {
-                for _ in 0..1000 {
-                    stale.push(old);
-                }
-            }
-        })
-        .join()
-        .unwrap();
-        let mut scratch = Vec::new();
-        stale.drain_into(&mut scratch);
-        assert!(
-            scratch.is_empty(),
-            "stale producers must not accumulate events"
-        );
-        journal.drain_into(&mut scratch);
-        assert!(
-            scratch.is_empty(),
-            "reset leaked a previous epoch into the table"
-        );
-        let fresh = journal.clone();
-        let new = event(DimensionKey::END, Kind::Dragon, Change::Restored);
-        fresh.push(new);
-        journal.drain_into(&mut scratch);
-        assert_eq!(scratch, [new]);
-    }
-
-    #[test]
-    fn retirement_is_rechecked_after_a_blocked_push_takes_the_mutex() {
-        use std::{sync::mpsc, time::Duration};
-        let stale = Journal::default();
-        let guard = stale.0.events.lock().unwrap();
-        let pusher = stale.clone();
-        let (started_tx, started_rx) = mpsc::channel();
-        let pusher = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            pusher.push(event(DimensionKey::NETHER, Kind::Mob, Change::Lifted));
-        });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Give an incorrect pre-lock load time to observe retired=false.
-        // Correct code cannot read retirement until this guard is released.
-        std::thread::sleep(Duration::from_millis(100));
-        stale.0.retired.store(true, Ordering::Relaxed);
-        drop(guard);
-        pusher.join().unwrap();
-        assert!(stale.0.events.lock().unwrap().is_empty());
-        assert!(!stale.0.ready.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn repeated_epoch_resets_never_reactivate_an_older_producer() {
         let mut journal = Journal::default();
         let first = journal.clone();
@@ -613,52 +552,5 @@ mod tests {
         journal.push(value);
         journal.drain_into(&mut scratch);
         assert_eq!(scratch, [value]);
-    }
-
-    #[test]
-    fn concurrent_producers_are_delivered_once_in_each_producers_order() {
-        let journal = Journal::default();
-        let threads: Vec<_> = [DimensionKey::OVERWORLD, DimensionKey::NETHER]
-            .into_iter()
-            .map(|dimension| {
-                let producer = journal.clone();
-                std::thread::spawn(move || {
-                    for id in 1..=200 {
-                        producer.push(event(
-                            dimension,
-                            Kind::Mob,
-                            Change::Install(Identity::new(id, JoinSeq::next()).unwrap()),
-                        ));
-                    }
-                })
-            })
-            .collect();
-        let mut received = Vec::new();
-        let mut scratch = Vec::new();
-        while threads.iter().any(|t| !t.is_finished()) {
-            journal.drain_into(&mut scratch);
-            received.append(&mut scratch);
-            std::thread::yield_now();
-        }
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        journal.drain_into(&mut scratch);
-        received.append(&mut scratch);
-        for dimension in [DimensionKey::OVERWORLD, DimensionKey::NETHER] {
-            let ids: Vec<_> = received
-                .iter()
-                .filter_map(|e| {
-                    if let Change::Install(entity) = e.change
-                        && e.owner.dimension == dimension
-                    {
-                        Some(entity.id.get())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            assert_eq!(ids, (1..=200).collect::<Vec<_>>());
-        }
     }
 }

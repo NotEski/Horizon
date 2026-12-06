@@ -374,16 +374,6 @@ macro_rules! write_answers {
 }
 write_answers!(bool, u32, ());
 
-/// Tests use the production snapshot conversion, never a second fixture codec.
-#[cfg(test)]
-pub(in crate::game) fn test_snapshot<T: TryIntoApi + ?Sized>(value: &T) -> T::Api
-where
-    T::Error: std::fmt::Debug,
-{
-    value
-        .try_into_api()
-        .expect("fixture snapshot has resolved item keys and a nonempty count")
-}
 
 #[cfg(test)]
 #[path = "api_values/content_declarations.rs"]
@@ -2083,10 +2073,6 @@ pub(in crate::game) fn game_rule_registry() -> horizon_client_core::gamerules::R
     .expect("validated at registration")
 }
 
-#[cfg(test)]
-pub(in crate::game) mod damage {
-    pub(in crate::game) use horizon_gameplay::api_values::damage::CONVERSIONS;
-}
 #[path = "api_values/loot_values.rs"]
 pub(crate) mod loot_values;
 #[cfg(test)]

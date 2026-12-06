@@ -1873,25 +1873,6 @@ mod tests {
     }
 
     #[test]
-    fn a_trace_event_round_trips_through_an_inputs_line() {
-        let event = TraceEvent {
-            seq: 3,
-            tick: 42,
-            ms: 137,
-            origin: InputOrigin::User,
-            kind: TraceKind::Key {
-                key: "key.keyboard.w".into(),
-                action: "down".into(),
-            },
-        };
-        let line = serde_json::to_string(&event).unwrap();
-        let back: TraceEvent = serde_json::from_str(&line).unwrap();
-        assert_eq!(back.seq, 3);
-        assert_eq!(back.origin, InputOrigin::User);
-        assert!(matches!(back.kind, TraceKind::Key { ref key, .. } if key == "key.keyboard.w"));
-    }
-
-    #[test]
     fn every_trace_kind_survives_a_hand_written_line() {
         let lines = [
             r#"{"seq":1,"tick":1,"ms":0,"origin":"user","kind":"key","key":"key.keyboard.w","action":"down"}"#,

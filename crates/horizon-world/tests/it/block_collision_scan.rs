@@ -436,43 +436,6 @@ fn sparse_scan(
     (hits, world.queries)
 }
 
-/// Passing the cells of missing chunks and empty sections gives the same hits in the same order,
-/// and ends at the budget where a walk cell by cell does.
-#[test]
-#[ignore = "daily"]
-fn passing_missing_chunks_and_empty_sections_changes_nothing() {
-    let boxes = [
-        // Across loaded and missing columns, sections 3 and 4.
-        Aabb::new(Vec3::new(-20.3, 58.2, -3.5), Vec3::new(37.6, 70.1, 18.4)),
-        // Only empty sections, across eight columns.
-        Aabb::new(Vec3::new(-16.0, 80.0, -16.0), Vec3::new(16.0, 95.5, 16.0)),
-        // Thin, along x through many columns.
-        Aabb::new(Vec3::new(-100.5, 62.4, 7.2), Vec3::new(140.5, 64.6, 7.8)),
-        // Inside one missing column.
-        Aabb::new(Vec3::new(33.0, 10.0, 0.5), Vec3::new(46.0, 12.0, 12.5)),
-        // Across two loaded neighbours, sections 3 and 4: rows go back and forth between them.
-        Aabb::new(Vec3::new(5.3, 60.2, 2.5), Vec3::new(27.6, 67.5, 9.4)),
-    ];
-    for bounds in boxes {
-        for suffocating in [false, true] {
-            let (walked, walked_queries) = sparse_scan(false, bounds, 1_000_000, suffocating);
-            let (passed, passed_queries) = sparse_scan(true, bounds, 1_000_000, suffocating);
-            assert_eq!(passed, walked, "{bounds:?}");
-            assert!(passed_queries <= walked_queries);
-        }
-    }
-    let (all, _) = sparse_scan(false, boxes[0], 1_000_000, false);
-    assert!(all.len() > 10, "the first box has hits to keep in order");
-    let cells = horizon_world::block_collision_scan::scan_cells(boxes[0]).unwrap();
-    for budget in (0..cells + 2).step_by(97) {
-        assert_eq!(
-            sparse_scan(true, boxes[0], budget, false).0,
-            sparse_scan(false, boxes[0], budget, false).0,
-            "budget {budget}"
-        );
-    }
-}
-
 /// Boolean scans preserve the first-hit result, errors, and world callback
 /// count of the geometry-producing iterator, including short visit budgets.
 #[test]

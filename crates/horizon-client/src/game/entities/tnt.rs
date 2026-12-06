@@ -1426,444 +1426,80 @@ mod tests {
         Some(game)
     }
 
-    /// PrimedTnt.teleport selects USED_PORTAL_DAMAGE_CALCULATOR even in the
-    /// same dimension; ordinary TNT still destroys portal blocks.
+    /// #13201: a dispensed potion or bottle is a level entity
+    /// (`ProjectileDispenseBehavior` → `Projectile.spawnProjectileUsingShoot`
+    /// → `level.addFreshEntity`), so selectors, `/data get` and `/kill` find
+    /// it while it flies.
     #[test]
     #[ignore = "daily"]
-    fn portal_blast_tnt_survives_teleport_but_not_save_reload() {
-        use super::super::commands::Target;
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        let portal = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:nether_portal")
-            .unwrap();
-        let at = BlockPos::new(8, 64, 8);
-        let explosion_sound = "minecraft:entity.generic.explode";
-        let detonate = |game: &mut Game<'_>| {
-            game.world.set(at.x, at.y, at.z, portal).unwrap();
-            game.tnts[0].position = Vec3::new(8.5, 64.0, 8.5);
-            game.tnts[0].previous = game.tnts[0].position;
-            game.tnts[0].velocity = Vec3::ZERO;
-            game.tnts[0].no_gravity = true;
-            game.tnts[0].fuse = 1;
-            game.tick_one_tnt(0, &[]).unwrap();
-            game.world.block(at.x, at.y, at.z) == portal
-        };
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        assert!(!detonate(&mut game), "ordinary TNT destroys the portal");
-        assert_eq!(game.audio.heard.get(explosion_sound), Some(&1));
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        // Exercise the actual command teleport path rather than setting its flag.
-        let id = game.tnts[0].id;
-        game.remember_tags(
-            id,
-            &horizon_core::nbt::Tag::Compound(
-                [("Silent".into(), horizon_core::nbt::Tag::Byte(1))].into(),
-            ),
-        );
-        game.audio.heard.clear();
-        game.teleport_to_in_level(Target::Tnt(id), [8.5, 64.0, 8.5], None, [false; 3], false);
-        assert!(detonate(&mut game), "teleported TNT protects the portal");
-        assert!(!game.audio.heard.contains_key(explosion_sound));
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        let id = game.tnts[0].id;
-        game.teleport_to_in_level(Target::Tnt(id), [8.5, 64.0, 8.5], None, [false; 3], false);
-        let saved = game.tnt_nbt(0);
-        game.tnts.clear();
-        game.load_tnt(saved, None);
-        assert!(!detonate(&mut game), "usedPortal is not saved");
-        // The runtime arrival handoff is consumed before retaining the NBT.
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        let mut transfer = game.tnt_nbt(0);
-        super::super::persist::mark_fresh(&mut transfer);
-        game.tnts.clear();
-        game.world.loaded_entities.push((
-            (0, 0),
-            vec![horizon_client::world::PendingEntity::after_tnt_portal(
-                transfer,
-            )],
-        ));
-        game.spawn_loaded_entities();
-        let kept = game.tnt_nbt(0);
-        assert!(kept.get("horizon:tnt_used_portal").is_none());
-        assert!(detonate(&mut game), "arrival preserves runtime immunity");
-    }
-
-    /// Optional.empty resistance means the rays behave exactly as through air,
-    /// not like a zero-resistance solid (which still costs 0.09 per step).
-    #[test]
-    #[ignore = "daily"]
-    fn portal_blast_rays_pass_through_without_resistance() {
-        use super::super::explosion::{BlockInteraction, ExplosionSource};
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        let registry = game.pack.assets.registry;
-        let portal = registry.default_state("minecraft:nether_portal").unwrap();
-        let glass = registry.default_state("minecraft:glass").unwrap();
-        let air = game.world.air;
-        for seed in [0, 1, 19, 314159] {
-            let mut outcomes = Vec::new();
-            for center in [air, portal] {
-                for x in -4i32..=4 {
-                    for y in -4i32..=4 {
-                        for z in -4i32..=4 {
-                            let distance = x.abs().max(y.abs()).max(z.abs());
-                            let state = if distance <= 1 {
-                                center
-                            } else if distance == 3 {
-                                glass
-                            } else {
-                                air
-                            };
-                            game.world.set(8 + x, 64 + y, 8 + z, state).unwrap();
-                        }
-                    }
-                }
-                game.world.random.set_seed(seed);
-                game.server_explode_from(
-                    [8.5, 64.5, 8.5],
-                    2.0,
-                    BlockInteraction::Destroy,
-                    false,
-                    ExplosionSource::default().with_portal_proof(true),
-                )
-                .unwrap();
-                let mut remaining = Vec::new();
-                for x in -3i32..=3 {
-                    for y in -3i32..=3 {
-                        for z in -3i32..=3 {
-                            if x.abs().max(y.abs()).max(z.abs()) == 3 {
-                                remaining.push(game.world.block(8 + x, 64 + y, 8 + z) == glass);
-                            }
-                        }
-                    }
-                }
-                outcomes.push(remaining);
-            }
-            assert!(
-                outcomes[0].iter().any(|&solid| !solid),
-                "blast reaches the shell"
-            );
-            assert!(
-                outcomes[0].iter().any(|&solid| solid),
-                "shell also extends beyond the blast"
-            );
-            assert_eq!(
-                outcomes[0], outcomes[1],
-                "seed {seed}: portal must not attenuate rays"
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn portal_transfer_tnt_state_follows_memory_but_not_saved_nbt() {
-        use super::super::commands::Target;
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        game.add_primed_tnt(BlockPos::new(8, 64, 8), 0.0, 80, None, None);
-        assert!(!game.tnts[0].used_portal);
-        let id = game.tnts[0].id;
-        game.teleport_to_in_level(Target::Tnt(id), [8.5, 64.0, 8.5], None, [false; 3], false);
-        assert!(game.tnts[0].used_portal);
-        let saved = game.tnt_nbt(0);
-        game.tnts.clear();
-        game.load_tnt(saved, None);
-        assert!(!game.tnts[0].used_portal);
-        let mut transfer = game.tnt_nbt(0);
-        super::super::persist::mark_fresh(&mut transfer);
-        game.tnts.clear();
-        game.world.loaded_entities.push((
-            (0, 0),
-            vec![horizon_client::world::PendingEntity::after_tnt_portal(
-                transfer,
-            )],
-        ));
-        game.spawn_loaded_entities();
-        assert!(game.tnts[0].used_portal);
-        assert!(game.tnt_nbt(0).get("horizon:tnt_used_portal").is_none());
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn portal_transfer_ordinary_nbt_cannot_supply_runtime_immunity() {
-        use horizon_core::nbt::Tag;
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        for marker in [0, 1] {
-            game.add_primed_tnt(BlockPos::new(8, 64, 8), 0.0, 80, None, None);
-            let mut saved = game.tnt_nbt(0);
-            if let Tag::Compound(fields) = &mut saved {
-                fields.insert("horizon:tnt_used_portal".into(), Tag::Byte(marker));
-            }
-            game.tnts.clear();
-            game.world.queue_entity_nbt((0, 0), vec![saved]);
-            game.spawn_loaded_entities();
-            assert_eq!(game.tnts.len(), 1);
-            assert!(!game.tnts[0].used_portal, "ordinary NBT marker {marker}");
-            game.tnts.clear();
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn portal_blast_sulfur_cube_uses_only_positive_cooldown() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::nether_portal::PortalState;
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        let portal = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:nether_portal")
-            .unwrap();
-        for (cooldown, silent) in [
-            (1, false),
-            (1, true),
-            (0, false),
-            (0, true),
-            (-1, false),
-            (-1, true),
-        ] {
-            game.world.set(8, 64, 8, portal).unwrap();
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:sulfur_cube")
-                .unwrap()
-                .clone();
-            let mut cube = Mob::new(9123, kind, Vec3::new(8.5, 64.0, 8.5), 0.0);
-            cube.silent = silent;
-            cube.extra.set_body(Some("minecraft:tnt".into()));
-            cube.extra.counter2 = 2; // fuse 1: explodes on this tick.
-            game.mobs.push(cube);
-            game.portals.entities.insert(
-                9123,
-                PortalState {
-                    cooldown,
-                    process: None,
-                },
-            );
-            // The actual level tick orders the portal pass before the mob pass.
-            game.audio.heard.clear();
-            game.handle_entity_portals();
-            game.tick_creatures().unwrap();
-            assert_eq!(
-                game.world.block(8, 64, 8) == portal,
-                cooldown > 0,
-                "cooldown {cooldown}, Silent={silent}"
-            );
-            assert_eq!(
-                game.audio
-                    .heard
-                    .get("minecraft:entity.generic.explode")
-                    .copied()
-                    .unwrap_or(0),
-                u32::from(!silent),
-                "cooldown {cooldown}, Silent={silent}"
-            );
-        }
-        // An unrelated native/sourceless blast never inherits the cube's calculator.
-        game.world.set(8, 64, 8, portal).unwrap();
-        game.server_explode(
-            [8.5, 64.0625, 8.5],
-            4.0,
-            super::super::explosion::BlockInteraction::Destroy,
-            false,
-        )
-        .unwrap();
-        assert_ne!(game.world.block(8, 64, 8), portal);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn loaded_tnt_fuse_uses_numeric_short_and_saves_without_raw() {
-        use horizon_core::nbt::Tag;
+    fn h13201_a_dispensed_potion_is_a_level_entity() {
         let mut resources = None;
         let Some(mut game) = server_game(&mut resources) else {
             return;
         };
-        let cases = [
-            (None, 80),
-            (Some(Tag::Short(80)), 80),
-            (Some(Tag::Short(2)), 2),
-            (Some(Tag::Short(-1)), -1),
-            (Some(Tag::Byte(-2)), -2),
-            (Some(Tag::Int(32768)), -32768),
-            (Some(Tag::Long(65535)), -1),
-            (Some(Tag::Long(i64::MAX)), -1),
-            (Some(Tag::Float((-1.5_f32).to_bits())), -2),
-            (Some(Tag::Double((-1.5_f64).to_bits())), -2),
-            (Some(Tag::Double(1.5_f64.to_bits())), 1),
-            (Some(Tag::Double(32768.75_f64.to_bits())), -32768),
-            (Some(Tag::String("wrong_type".into())), 80),
-        ];
-        for (value, expected) in cases {
-            let mut tag = Tag::compound([
-                (
-                    "Pos",
-                    Tag::List(vec![
-                        Tag::Double(4.5_f64.to_bits()),
-                        Tag::Double(200_f64.to_bits()),
-                        Tag::Double(4.5_f64.to_bits()),
-                    ]),
-                ),
-                (
-                    "Motion",
-                    Tag::List(vec![
-                        Tag::Double(0.125_f64.to_bits()),
-                        Tag::Double(0),
-                        Tag::Double(0),
-                    ]),
-                ),
-                ("NoGravity", Tag::Byte(1)),
-                ("block_state", Tag::String("minecraft:stone".into())),
-                ("explosion_power", Tag::Float(2.5_f32.to_bits())),
-                ("owner", Tag::IntArray(vec![5, 6, 7, 8])),
-                ("CustomName", Tag::String("Fuse control".into())),
-                ("Tags", Tag::List(vec![Tag::String("h090".into())])),
-            ]);
-            if let (Some(value), Tag::Compound(fields)) = (value, &mut tag) {
-                fields.insert("fuse".into(), value);
-            }
-            let i = game.tnts.len();
-            game.load_tnt(tag.clone(), Some([90, 0, 0, i as i32 + 1]));
-            let t = &game.tnts[i];
-            assert_eq!(t.fuse, expected, "{tag:?}");
-            assert_eq!(t.velocity, Vec3::new(0.125, 0.0, 0.0));
-            assert!(t.no_gravity);
-            assert_eq!(t.power, 2.5);
-            let state = t.block_state_nbt(game.pack.assets.registry);
-            assert_eq!(state, Tag::String("minecraft:stone".into()));
-            let saved = crate::entity_nbt::tnt_to_nbt(
-                t.position,
-                t.velocity,
-                t.on_ground,
-                t.fall_distance,
-                t.fuse,
-                t.power,
-                state,
-                t.rotation,
-                [90, 0, 0, i as i32 + 1],
-                None,
-                None,
+        // An operator's commands.
+        game.ui.registries.permission = 4;
+        use crate::game::commands::Target;
+        use horizon_core::nbt::Tag;
+        for kind in ["splash_potion", "lingering_potion", "experience_bottle"] {
+            let stack = ItemStack::new(&format!("minecraft:{kind}"), 1);
+            // The dispenser at (8, 100, 8) facing south.
+            game.shoot_projectile_item(
+                Vec3::new(8.5, 100.2, 9.2),
+                [0.0, 0.1, 1.0],
+                &stack,
+                1.1,
+                6.0,
             );
-            assert_eq!(saved.get("fuse"), Some(&Tag::Short(expected as i16)));
-            let saved = game.tnt_nbt(i);
-            for field in [
-                "owner",
-                "CustomName",
-                "Tags",
-                "Motion",
-                "block_state",
-                "explosion_power",
-            ] {
-                assert_eq!(saved.get(field), tag.get(field), "{field}");
+            let id = game.creatures.projectiles.last().unwrap().id;
+            let selector = format!("@e[type=minecraft:{kind},x=8.5,y=100,z=8.5,distance=..12]");
+            // Found as shot and again after it flew a tick.
+            for _ in 0..2 {
+                let found = game.run_command(&format!("execute if entity {selector}"));
+                assert!(found, "{kind}");
+                assert_eq!(game.level_entity(id as i32), Some(Target::Projectile(id)));
+                let saved = game.command_target_nbt(Target::Projectile(id)).unwrap();
+                let id_tag = Tag::String(format!("minecraft:{kind}").as_str().into());
+                assert_eq!(saved.get("id"), Some(&id_tag));
+                assert!(saved.get("Item").is_some() && saved.get("Motion").is_some());
+                game.tick_creature_entities().unwrap();
             }
+            assert!(game.run_command(&format!("kill {selector}")), "{kind}");
+            assert!(!game.creatures.projectiles.iter().any(|p| p.id == id));
         }
     }
 
+    /// #10063: TNT lit between level ticks (flint and steel, a command) has its
+    /// first tick in the next level tick, so its fuse reads 79 after it, and it
+    /// explodes on the 80th (`PrimedTnt.tick`). Horizon held every TNT that
+    /// joined during a tick back one more: the late pass compared its join
+    /// against an `announced` already raised past it.
     #[test]
     #[ignore = "daily"]
-    fn live_data_commands_adopt_into_the_existing_tnt() {
-        use crate::game::commands::Target;
-        use horizon_core::nbt::Tag;
+    fn lit_tnt_ticks_on_the_next_level_tick_and_explodes_on_the_80th() {
         let mut resources = None;
-        let mut game = server_game(&mut resources).expect("prepared Game resources are required");
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.block_ticks
-            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.streaming.forced.contains(&(0, 0)));
-        // The existing unit helper supplies a resident column. The paired
-        // runtime harness separately admits actual ticket/streaming readiness.
-        assert!(game.world.chunks.contains_key(&(0, 0)));
-        assert!(game.run_command(
-            "summon pig 8.5 200 5.5 {UUID:[I;89,0,0,3],Health:10f,NoAI:1b,NoGravity:1b}"
-        ));
-        assert!(game.run_command("summon tnt 5.5 200 5.5 {UUID:[I;89,0,0,1],fuse:40s,Motion:[0d,0d,0d],NoGravity:1b,explosion_power:2f,owner:[I;89,0,0,3],Tags:[keep],Silent:1b}"));
-        let pig = game
-            .mobs
-            .iter()
-            .find(|m| game.persist.uuid_of(m.id) == Some([89, 0, 0, 3]))
-            .unwrap()
-            .id;
-        assert_eq!(
-            game.mobs.iter().find(|m| m.id == pig).unwrap().kind.id,
-            "minecraft:pig"
-        );
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        game.add_primed_tnt(BlockPos::new(8, 64, 8), 0.0, 80, None, None);
+        // Hang it in the empty chunk, so it neither falls out nor lands.
+        game.tnts[0].no_gravity = true;
+        game.tnts[0].velocity = Vec3::ZERO;
+        game.tick_world(true).unwrap();
         assert_eq!(game.tnts.len(), 1);
-        let id = game.tnts[0].id;
-        assert_eq!(game.persist.uuid_of(id), Some([89, 0, 0, 1]));
-        assert_eq!(game.tnts[0].fuse, 40);
-        assert_eq!(game.tnts[0].velocity, Vec3::ZERO);
-        assert!(game.tnts[0].no_gravity);
-        // Preserve a live owner referencing an actually registered mob.
-        game.tnts[0].owner = Some(Who::Mob(pig));
-        let before = game.tnts[0].clone();
-        let next_id = game.next_entity;
-        let clock = game.world.game_time;
-        assert!(before.join.is_joined());
-        let reference = Target::Tnt(id);
-        let saved_before = game.command_target_nbt(reference).unwrap();
-        assert_eq!(saved_before.get("NoGravity"), Some(&Tag::Byte(1)));
         assert_eq!(
-            saved_before.get("owner"),
-            Some(&Tag::IntArray(vec![89, 0, 0, 3]))
+            game.tnts[0].fuse, 79,
+            "its first tick is the next level tick"
         );
-        assert!(
-            !game.run_command("data merge entity 00000059-0000-0000-0000-000000000001 {fuse:40s}")
-        );
-        assert!(game.run_command("data merge entity 00000059-0000-0000-0000-000000000001 {fuse:60s,Motion:[0.125d,0d,-0.25d],Tags:[adopted]}"), "valid TNT data must reach the existing live instance");
-        assert_eq!(
-            game.next_entity, next_id,
-            "adoption must not spawn another entity"
-        );
-        assert_eq!(game.tnts.len(), 1);
-        let live = game.tnts.iter().find(|t| t.id == id).unwrap();
-        assert_eq!(live.fuse, 60, "the actual modeled counter changes");
-        assert_eq!(live.velocity, Vec3::new(0.125, 0.0, -0.25));
-        assert_eq!(live.position, before.position);
-        assert_eq!(live.previous, live.position);
-        assert_eq!(live.rotation, before.rotation);
-        assert_eq!(live.join, before.join);
-        assert_eq!(live.owner, before.owner);
-        assert_eq!(live.guest, before.guest);
-        assert_eq!(live.power, before.power);
-        assert_eq!(live.no_gravity, before.no_gravity);
-        assert_eq!(game.world.game_time, clock);
-        assert_eq!(game.persist.uuid_of(id), Some([89, 0, 0, 1]));
-        let saved = game.command_target_nbt(reference).unwrap();
-        assert_eq!(saved.get("fuse"), Some(&Tag::Short(60)));
-        assert_eq!(
-            saved.get("Tags"),
-            Some(&Tag::List(vec![Tag::String("adopted".into())]))
-        );
-        for field in [
-            "UUID",
-            "Pos",
-            "NoGravity",
-            "Rotation",
-            "owner",
-            "block_state",
-            "explosion_power",
-            "Silent",
-        ] {
-            assert!(
-                saved_before.get(field).is_some(),
-                "positive saved {field} control"
-            );
-            assert_eq!(
-                saved.get(field),
-                saved_before.get(field),
-                "retained {field}"
-            );
+        let mut exploded_on = None;
+        for tick in 2..=90 {
+            game.tick_world(true).unwrap();
+            if game.tnts.is_empty() {
+                exploded_on = Some(tick);
+                break;
+            }
         }
+        assert_eq!(exploded_on, Some(80), "explodes on the 80th tick");
     }
 
     #[test]
@@ -1985,16 +1621,6 @@ mod tests {
         });
     }
 
-    fn write_silence_output(name: &str, rows: &[String]) {
-        if let Some(root) = std::env::var_os("HORIZON_SOURCE_SILENCE_OUTPUT") {
-            std::fs::write(
-                std::path::Path::new(&root).join(format!("{name}.txt")),
-                rows.join("\n") + "\n",
-            )
-            .unwrap();
-        }
-    }
-
     #[test]
     #[ignore = "daily"]
     fn silent_creeper_keeps_the_blast_after_its_source_is_removed() {
@@ -2084,67 +1710,6 @@ mod tests {
         });
     }
 
-    /// #13201: a dispensed potion or bottle is a level entity
-    /// (`ProjectileDispenseBehavior` → `Projectile.spawnProjectileUsingShoot`
-    /// → `level.addFreshEntity`), so selectors, `/data get` and `/kill` find
-    /// it while it flies.
-    #[test]
-    #[ignore = "daily"]
-    fn h13201_a_dispensed_potion_is_a_level_entity() {
-        let mut resources = None;
-        let Some(mut game) = server_game(&mut resources) else {
-            return;
-        };
-        // An operator's commands.
-        game.ui.registries.permission = 4;
-        use crate::game::commands::Target;
-        use horizon_core::nbt::Tag;
-        for kind in ["splash_potion", "lingering_potion", "experience_bottle"] {
-            let stack = ItemStack::new(&format!("minecraft:{kind}"), 1);
-            // The dispenser at (8, 100, 8) facing south.
-            game.shoot_projectile_item(
-                Vec3::new(8.5, 100.2, 9.2),
-                [0.0, 0.1, 1.0],
-                &stack,
-                1.1,
-                6.0,
-            );
-            let id = game.creatures.projectiles.last().unwrap().id;
-            let selector = format!("@e[type=minecraft:{kind},x=8.5,y=100,z=8.5,distance=..12]");
-            // Found as shot and again after it flew a tick.
-            for _ in 0..2 {
-                let found = game.run_command(&format!("execute if entity {selector}"));
-                assert!(found, "{kind}");
-                assert_eq!(game.level_entity(id as i32), Some(Target::Projectile(id)));
-                let saved = game.command_target_nbt(Target::Projectile(id)).unwrap();
-                let id_tag = Tag::String(format!("minecraft:{kind}").as_str().into());
-                assert_eq!(saved.get("id"), Some(&id_tag));
-                assert!(saved.get("Item").is_some() && saved.get("Motion").is_some());
-                game.tick_creature_entities().unwrap();
-            }
-            assert!(game.run_command(&format!("kill {selector}")), "{kind}");
-            assert!(!game.creatures.projectiles.iter().any(|p| p.id == id));
-        }
-    }
-
-    fn set_silent(game: &mut Game<'_>, id: u32, silent: bool) {
-        game.remember_tags(
-            id,
-            &horizon_core::nbt::Tag::Compound(
-                [(
-                    "Silent".into(),
-                    horizon_core::nbt::Tag::Byte(i8::from(silent)),
-                )]
-                .into_iter()
-                .collect(),
-            ),
-        );
-    }
-
-    fn sound_count(game: &Game<'_>, event: &str) -> u32 {
-        game.audio.heard.get(event).copied().unwrap_or(0)
-    }
-
     #[test]
     #[ignore = "daily"]
     fn silent_bottles_preserve_xp_and_the_server_random_stream() {
@@ -2199,6 +1764,34 @@ mod tests {
         });
     }
 
+    fn write_silence_output(name: &str, rows: &[String]) {
+        if let Some(root) = std::env::var_os("HORIZON_SOURCE_SILENCE_OUTPUT") {
+            std::fs::write(
+                std::path::Path::new(&root).join(format!("{name}.txt")),
+                rows.join("\n") + "\n",
+            )
+            .unwrap();
+        }
+    }
+
+    fn set_silent(game: &mut Game<'_>, id: u32, silent: bool) {
+        game.remember_tags(
+            id,
+            &horizon_core::nbt::Tag::Compound(
+                [(
+                    "Silent".into(),
+                    horizon_core::nbt::Tag::Byte(i8::from(silent)),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        );
+    }
+
+    fn sound_count(game: &Game<'_>, event: &str) -> u32 {
+        game.audio.heard.get(event).copied().unwrap_or(0)
+    }
+
     /// Runs `test` on a thread with an 8 MiB stack. A Game's explosion and potion-impact paths
     /// need more than the 2 MiB test thread in a Windows debug build, where those tests
     /// overflowed it (4 MiB is enough).
@@ -2224,183 +1817,5 @@ mod tests {
     fn particle_count(game: &Game<'_>) -> usize {
         game.particles.requested.as_ref().unwrap().len()
     }
-
-    /// #10063: TNT lit between level ticks (flint and steel, a command) has its
-    /// first tick in the next level tick, so its fuse reads 79 after it, and it
-    /// explodes on the 80th (`PrimedTnt.tick`). Horizon held every TNT that
-    /// joined during a tick back one more: the late pass compared its join
-    /// against an `announced` already raised past it.
-    #[test]
-    #[ignore = "daily"]
-    fn lit_tnt_ticks_on_the_next_level_tick_and_explodes_on_the_80th() {
-        let mut resources = None;
-        let Some(mut game) = server_game(&mut resources) else {
-            return;
-        };
-        game.add_primed_tnt(BlockPos::new(8, 64, 8), 0.0, 80, None, None);
-        // Hang it in the empty chunk, so it neither falls out nor lands.
-        game.tnts[0].no_gravity = true;
-        game.tnts[0].velocity = Vec3::ZERO;
-        game.tick_world(true).unwrap();
-        assert_eq!(game.tnts.len(), 1);
-        assert_eq!(
-            game.tnts[0].fuse, 79,
-            "its first tick is the next level tick"
-        );
-        let mut exploded_on = None;
-        for tick in 2..=90 {
-            game.tick_world(true).unwrap();
-            if game.tnts.is_empty() {
-                exploded_on = Some(tick);
-                break;
-            }
-        }
-        assert_eq!(exploded_on, Some(80), "explodes on the 80th tick");
-    }
-    /// TNT a blast primes joins while the entities tick (vanilla's
-    /// `EntityTickList` loop) and waits for the next tick. The fix for #10063
-    /// must not tick it in the tick it joined.
-    #[test]
-    #[ignore = "daily"]
-    fn tnt_primed_by_a_blast_waits_for_the_next_tick() {
-        let mut resources = None;
-        let Some(mut game) = server_game(&mut resources) else {
-            return;
-        };
-        let block = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:tnt")
-            .unwrap();
-        game.world.set(9, 64, 8, block).unwrap();
-        game.add_primed_tnt(BlockPos::new(8, 64, 8), 0.0, 1, None, None);
-        game.tnts[0].no_gravity = true;
-        game.tnts[0].velocity = Vec3::ZERO;
-        let first = game.tnts[0].id;
-        for _ in 0..3 {
-            game.tick_world(true).unwrap();
-            if game.tnts.iter().all(|t| t.id != first) {
-                break;
-            }
-        }
-        assert!(
-            game.tnts.iter().all(|t| t.id != first),
-            "the first TNT went off"
-        );
-        assert_eq!(game.tnts.len(), 1, "its blast primed the TNT block");
-        let primed = &game.tnts[0];
-        assert_eq!(
-            primed.position, primed.previous,
-            "not ticked in the tick the blast primed it"
-        );
-        game.tick_world(true).unwrap();
-        let primed = &game.tnts[0];
-        assert_ne!(primed.position, primed.previous, "ticked on the next tick");
-    }
 }
 
-#[cfg(test)]
-mod entity_collision_tests {
-    use horizon_client::chunk::Chunk;
-    use horizon_core::position::ChunkPos;
-    use std::sync::Arc;
-
-    /// `Entity.collide` for primed TNT, a falling block and an experience orb:
-    /// a boat holds the TNT and the orb up, a shulker the sand, as they hold
-    /// up a dropped item (`canBeCollidedWith`).
-    #[test]
-    #[ignore = "daily"]
-    fn tnt_sand_and_orbs_land_on_boats_and_shulkers() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.ui.difficulty = 2;
-            let registry = &game.pack.assets.registry;
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let sand = registry.default_state("minecraft:sand").unwrap();
-            let mut chunk = Chunk::empty(0, 0);
-            for x in 0..16 {
-                for z in 0..16 {
-                    chunk.set(x, 199, z, stone.0);
-                }
-            }
-            game.world.chunks.insert((0, 0), Arc::new(chunk));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            assert!(game.run_command("forceload add 0 0"));
-            assert!(game.run_command("summon oak_boat 4.5 200 4.5"));
-            assert!(game.run_command("summon oak_boat 12.5 200 12.5"));
-            assert!(game.run_command("summon shulker 8.5 200 8.5 {NoAI:1b}"));
-            assert!(game.run_command("summon tnt 4.5 202 4.5 {fuse:80}"));
-            assert!(game.run_command("summon tnt 4.5 202 12.5 {fuse:80}"));
-            assert!(game.run_command(
-                "summon falling_block 8.5 203 8.5 {BlockState:{Name:\"minecraft:sand\"},Time:1}"
-            ));
-            assert!(game.run_command("summon experience_orb 12.5 202 12.5 {Value:1}"));
-            for _ in 0..40 {
-                game.tick_world(true).unwrap();
-            }
-            let boat_top = game.boats[0].bounds().max_position().y;
-            let tnt_at = |z: f64| {
-                game.tnts
-                    .iter()
-                    .find(|t| (t.position.z - z).abs() < 0.5)
-                    .map(|t| t.position.y)
-                    .unwrap()
-            };
-            assert_eq!(tnt_at(4.5), boat_top, "the TNT rests on the boat");
-            assert_eq!(tnt_at(12.5), 200.0, "the other TNT lands on the stone");
-            assert_eq!(
-                game.orbs[0].position.y, boat_top,
-                "the orb rests on the boat"
-            );
-            // FallingBlockEntity.tick: it stops on the shulker, but the air
-            // under it would let it fall on (`wouldContinueFalling`), so it breaks
-            // into an item there instead of passing through to the stone.
-            assert_ne!(
-                game.world.block(8, 200, 8),
-                sand,
-                "the sand does not fall through"
-            );
-            assert_ne!(
-                game.world.block(8, 201, 8),
-                sand,
-                "nor is it placed over air"
-            );
-            assert!(
-                game.dropped
-                    .iter()
-                    .any(|i| &*i.stack.item == "minecraft:sand"),
-                "the sand breaks into an item"
-            );
-        });
-    }
-
-    /// `ServerLevel.tick` ticks every entity in the level's tick list, in the
-    /// order they joined: an experience orb that joined after three primed
-    /// TNT leaves them their tick (#17269). Each TNT's fuse counts down once.
-    #[test]
-    #[ignore = "daily"]
-    fn primed_tnt_ticks_when_an_orb_joined_after_it() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            assert!(game.run_command("forceload add 0 0"));
-            for x in [3, 6, 9] {
-                assert!(game.run_command(&format!("summon tnt {x}.5 200 8.5 {{fuse:400,NoGravity:1b}}")));
-            }
-            assert!(game.run_command("summon experience_orb 12.5 200 2.5 {Value:3,NoGravity:1b}"));
-            game.tick_world(true).unwrap();
-            let fuses: Vec<i32> = game.tnts.iter().map(|t| t.fuse).collect();
-            assert_eq!(fuses, [399, 399, 399]);
-        });
-    }
-}

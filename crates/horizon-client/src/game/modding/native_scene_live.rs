@@ -612,28 +612,4 @@ fn entity_quads(verts: &[Vertex], quads: &mut Vec<SceneQuad>) {
 
 #[cfg(test)]
 impl Game<'_> {
-    /// The live particles of the mod's scene `id`: positions, previous positions and ages.
-    pub(super) fn scene_particles(&self, owner: &str, id: u32) -> Vec<([f64; 3], [f64; 3], i32)> {
-        let scenes = self.live_scenes.borrow();
-        scenes
-            .live
-            .iter()
-            .find(|l| l.owner == owner && l.id == id)
-            .map(|l| {
-                l.engine
-                    .live()
-                    .map(|p| (p.position, p.previous, p.age))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-    /// The tick the mod's scene `id` last ran, when it is kept.
-    pub(super) fn scene_tick(&self, owner: &str, id: u32) -> Option<u64> {
-        let scenes = self.live_scenes.borrow();
-        scenes
-            .live
-            .iter()
-            .find(|l| l.owner == owner && l.id == id)
-            .map(|l| l.tick)
-    }
 }

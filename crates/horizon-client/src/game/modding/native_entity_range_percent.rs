@@ -13,16 +13,6 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_guest_turn_tests::with_guests;
+    
 
-    /// The range reads the hub's value: 100 by default, and what the server set after that.
-    #[test]
-    #[ignore = "daily"]
-    fn entity_range_percent_reads_the_hubs_range() {
-        with_guests(|game| {
-            assert_eq!(game.entity_range_percent(), 100);
-            game.lan.as_mut().unwrap().hub.entity_range_percent = 50;
-            assert_eq!(game.entity_range_percent(), 50);
-        });
-    }
 }

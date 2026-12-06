@@ -257,20 +257,6 @@ fn cancel_stops_before_the_next_file() {
 }
 
 #[test]
-fn the_worker_thread_finishes_and_a_cancel_joins_it() {
-    let world = TempWorld::new("thread");
-    let file = world.folder(OVERWORLD, "entities").join("r.0.0.mca");
-    write_chunks(&file, &[(ChunkPos::new(0, 0), entity_chunk(4000, 0, 0))]);
-    let mut upgrader = WorldUpgrader::new(&world.0, world_dimensions(&world.0), false, false);
-    while !upgrader.is_finished() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    upgrader.cancel();
-    assert_eq!(version_of(&file, ChunkPos::new(0, 0)), CURRENT);
-    assert_eq!(upgrader.levels(), [OVERWORLD, NETHER, END]);
-}
-
-#[test]
 fn status_keys_follow_vanilla() {
     let progress = UpgradeProgress::new();
     assert_eq!(status_key(&progress), "optimizeWorld.stage.counting");

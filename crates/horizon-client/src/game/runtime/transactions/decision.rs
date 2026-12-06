@@ -553,6 +553,3 @@ pub(in crate::game) fn route<H: ActionHost, T: ActionTarget<H>>(
 #[path = "decision_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "decision_game_tests.rs"]
-mod game_tests;

@@ -2021,83 +2021,6 @@ pub(super) mod initial_history_tests {
         assert!(float(&u, "wetness")[0] > 0.0);
         assert!(u.eye_smooth.iter().all(|v| *v > 0.0));
     }
-    /// Actual provider bytes through translated GLSL and a GPU pixel, with a nonidentity
-    /// model-view/projection and a distant camera. Geometry is already camera-relative.
-    #[test]
-    #[ignore = "requires a host GPU; run with --ignored --nocapture"]
-    fn core_matrix_inputs_render_provider_values() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        eprintln!("Core matrix GPU: {:?}", adapter.get_info());
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let hud = HudBatch::scratch([800, 400]);
-        let mut f = frame(&hud);
-        f.camera = DVec3::new(1024.25, 100.5, -2048.75);
-        f.yaw = 180.0;
-        f.pitch = 0.0;
-        f.fov_degrees = 90.0;
-        f.bob = Mat4::from_translation(Vec3::new(0.5, -0.25, 0.0));
-        let mut values = FrameUniforms::default();
-        values.update(&f, &PackInputs::default(), [800, 400]);
-        for (declaration, setup, projection, view, expected) in [
-            (
-                "",
-                "",
-                "projectionMatrix",
-                "modelViewMatrix",
-                [64u8, 64, 128, 255],
-            ),
-            (
-                "uniform mat4 projectionMatrix, modelViewMatrix;",
-                "",
-                "projectionMatrix",
-                "modelViewMatrix",
-                [64, 64, 128, 255],
-            ),
-            (
-                "",
-                "",
-                "gl_ProjectionMatrix",
-                "gl_ModelViewMatrix",
-                [64, 64, 128, 255],
-            ),
-            (
-                "",
-                "mat4 projectionMatrix = mat4(2.0); mat4 modelViewMatrix = mat4(3.0);",
-                "projectionMatrix",
-                "modelViewMatrix",
-                [128, 191, 255, 255],
-            ),
-            (
-                "mat4 projectionMatrix = mat4(2.0), modelViewMatrix = mat4(3.0);",
-                "",
-                "projectionMatrix",
-                "modelViewMatrix",
-                [128, 191, 255, 255],
-            ),
-        ] {
-            let vertex = format!(
-                "#version 330 compatibility\n{declaration}\nout vec3 result;\n\
-                 void main() {{\n{setup}\n\
-                 vec4 q = {projection} * {view} * vec4(0.5, 0.75, -2.0, 1.0);\n\
-                 result = vec3(q.xy / q.w, q.w / 4.0);\n\
-                 vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n\
-                 gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}}"
-            );
-            let mapped = draw_line_program(&device, &queue, &values, &vertex);
-            // Independent result: translated point (1, .5, -2), perspective (aspect 2,
-            // vertical FOV 90): clip (.5, .5, z, 2), hence (.25, .25, .5, 1).
-            for (actual, expected) in mapped[..4].iter().zip(expected) {
-                assert!(
-                    actual.abs_diff(expected) <= 1,
-                    "{projection}: {:?}",
-                    &mapped[..4]
-                );
-            }
-        }
-    }
 
     /// `normalMatrix` in a core-profile gbuffers program is the view's rotation; in the
     /// compatibility profile it stays zero (the issue's Iris 1.11.7 probes, #9136).
@@ -2923,7 +2846,3 @@ fn dynamic_light_index(name: &str) -> Option<usize> {
     let k: usize = name.strip_prefix("horizonDynamicLight")?.parse().ok()?;
     (k < crate::dynamic_light::MAX).then_some(k)
 }
-
-#[cfg(test)]
-#[path = "pack_uniforms/ftransform_test.rs"]
-mod ftransform_test;

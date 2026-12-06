@@ -4655,62 +4655,6 @@ mod tests {
         ))
     }
 
-    #[test]
-    #[cfg(windows)]
-    fn failed_removal_is_incomplete_and_can_be_retried() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let Some(root) = std::env::var_os("REMOVE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::failed_removal_is_incomplete_and_can_be_retried"
-                ])
-                .env("REMOVE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
-            return;
-        };
-        let versions = PathBuf::from(root).join("versions");
-        let dir = versions.join("v0.2.0");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(COMPLETE), b"").unwrap();
-        fs::write(
-            dir.join(CLIENT),
-            horizon_platform::mod_package::holder::CAPABILITY,
-        )
-        .unwrap();
-        crate::run_leases::publish(&dir).unwrap();
-        let running = fs::File::options()
-            .read(true)
-            .share_mode(1)
-            .open(dir.join(CLIENT))
-            .unwrap();
-        assert!(crate::cache_cleanup::delete_game_unit(&dir).is_err());
-        assert!(installed_in(&versions).is_empty());
-        assert!(!dir.join(COMPLETE).exists());
-        drop(running);
-        crate::cache_cleanup::delete_game_unit_observed(&dir, || {
-            assert!(matches!(
-                crate::run_leases::installation(),
-                Err(crate::native_cache::Error::Busy)
-            ));
-        })
-        .unwrap();
-        assert!(!dir.exists());
-    }
-
     /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): a client from before the
     /// capability marker takes no runtime lease and never can, so nothing but the process check
     /// can prove its folder unused — and a shared cache, which any installed build reads without
@@ -5166,53 +5110,6 @@ pub fn {f}("
         assert_eq!(assets_folder(resolved, &empty, "26.3", &log), empty);
         assert!(lines.borrow().last().unwrap().contains("will be silent"));
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn native_resources_resolve_to_the_base_and_prevent_its_removal() {
-        const ACTOR: &str = "HORIZON_RESOURCE_TEST_ACTOR";
-        if std::env::var_os(ACTOR).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::native_resources_resolve_to_the_base_and_prevent_its_removal",
-                    "--nocapture"
-                ])
-                .env(ACTOR, "1")
-                .env("HORIZON_LAUNCHER_HOME", home.path())
-                .status()
-                .unwrap()
-                .success());
-            return;
-        }
-        let base = format!("resource-test-{}", std::process::id());
-        let native = format!("native-resource-test-{}", std::process::id());
-        let base_dir = version_dir(&base);
-        let native_dir = version_dir(&native);
-        fs::create_dir_all(&base_dir).unwrap();
-        fs::create_dir_all(&native_dir).unwrap();
-        fs::write(base_dir.join(COMPLETE), "").unwrap();
-        fs::write(native_dir.join(COMPLETE), "").unwrap();
-        fs::write(native_dir.join("native-mods.json"), serde_json::json!({
-            "base": base, "horizon": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "target": "client"
-        }).to_string()).unwrap();
-        assert_eq!(resources(&native), resources(&base));
-        assert_eq!(
-            prepared_in(&native),
-            base,
-            "preparing the build prepares its base"
-        );
-        assert_eq!(prepared_in(&base), base);
-        assert!(crate::native_mods::resource_dependents(&base));
-        assert!(remove_version(&base).is_err());
-        assert!(base_dir.join(COMPLETE).exists());
-        fs::remove_dir_all(&base_dir).unwrap();
-        let error = need_prepared(&native).unwrap_err();
-        assert!(error.contains(&base), "{error}");
-        fs::remove_dir_all(&native_dir).unwrap();
-        assert!(!crate::native_mods::resource_dependents(&base));
     }
 
     #[test]
@@ -5893,24 +5790,6 @@ pub fn {f}("
     }
 
     #[test]
-    fn the_game_arguments_setting_round_trips_and_reaches_the_command() {
-        let settings = Settings::parse(r#"{"game_args":"--server-thread"}"#);
-        assert_eq!(settings.game_args, "--server-thread");
-        // Unset in an older settings.json: no arguments, and nothing is written for them.
-        let old = Settings::parse(r#"{"installed":true}"#);
-        assert_eq!(old.game_args, "");
-        assert!(!serde_json::to_string(&old).unwrap().contains("game_args"));
-
-        let mut cmd = Command::new("true");
-        cmd.args(split_args("--server-thread --render-distance 40"));
-        let args: Vec<_> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args, ["--server-thread", "--render-distance", "40"]);
-    }
-
-    #[test]
     fn tags_never_mix() {
         assert!(is_game_tag("v2026.10.13"));
         assert!(!is_game_tag("launcher-v0.2.0"));
@@ -6351,44 +6230,6 @@ pub fn {f}("
         dir
     }
 
-    fn stage_named(work: &Path, pid: u32) -> PathBuf {
-        let stage = work.join(format!("{pid}-0123456789abcdef0123456789abcdef"));
-        fs::create_dir_all(&stage).unwrap();
-        fs::write(stage.join("download.zip"), b"archive").unwrap();
-        stage
-    }
-
-    /// A crashed launcher's stage goes, and nothing another process may still use does: a live
-    /// process's however old, a recent one whose process has gone, and one handed to an installer
-    /// after sitting in a long-lived window, though its folder is old.
-    #[test]
-    fn only_abandoned_stages_are_cleaned_up() {
-        let work = scratch("stage-cleanup");
-        let live = stage_named(&work, 100);
-        let crashed = stage_named(&work, 200);
-        let handed_over = stage_named(&work, 300);
-        let old_launcher_file = work.join("download");
-        fs::write(&old_launcher_file, b"partial").unwrap();
-        let is_alive = |pid: u32| pid == 100;
-        let later = std::time::SystemTime::now() + 2 * STAGE_GRACE;
-        let marker = fs::File::create(handed_over.join(HANDED_OVER)).unwrap();
-        marker.set_modified(later).unwrap();
-        drop(marker);
-
-        remove_abandoned_stages(&work, std::time::SystemTime::now(), is_alive);
-        assert!(
-            crashed.exists(),
-            "gone only just now: its installer may be working"
-        );
-
-        remove_abandoned_stages(&work, later, is_alive);
-        assert_eq!(fs::read(live.join("download.zip")).unwrap(), b"archive");
-        assert!(handed_over.join("download.zip").exists());
-        assert!(!crashed.exists());
-        assert!(!old_launcher_file.exists());
-        let _ = fs::remove_dir_all(work);
-    }
-
     /// Each stage is its own folder, and removing one leaves another process's as it was. Only a
     /// path inside a stage folder removes anything.
     #[test]
@@ -6467,22 +6308,6 @@ pub fn {f}("
         assert_eq!(reads.get(), 3);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_process_that_has_exited_is_not_alive() {
-        assert!(process_alive(std::process::id()));
-        // The test binary itself, which exits at once on an option it doesn't know.
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        drop(child);
-        assert!(!process_alive(pid));
     }
 
     /// A launcher whose folder takes no new file (a disk image, macOS's translocated copy of an

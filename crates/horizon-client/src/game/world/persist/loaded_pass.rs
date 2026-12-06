@@ -16,23 +16,6 @@ impl Game<'_> {
         }
     }
 
-    /// Install one fixture record or explicitly owned live transfer through the same
-    /// metadata and join boundary. The transfer token belongs only to this call.
-    #[cfg(test)]
-    pub(in crate::game) fn spawn_loaded_entity(
-        &mut self,
-        key: ChunkKey,
-        tag: Tag,
-        transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
-    ) {
-        self.spawn_loaded_entity_reason(
-            key,
-            tag,
-            transferred,
-            horizon_client::world::EntityLoadReason::Ordinary,
-        );
-    }
-
     pub(in crate::game) fn spawn_loaded_entity_reason(
         &mut self,
         key: ChunkKey,

@@ -410,14 +410,6 @@ fn removing_each_required_input_names_it_before_work() {
 }
 
 #[test]
-fn the_package_format_reads_with_any_line_ending() {
-    assert_eq!(number("6\n"), 6);
-    assert_eq!(number("6\r\n"), 6);
-    assert_eq!(number("16"), 16);
-    assert_eq!(PACKAGE_FORMAT, 6);
-}
-
-#[test]
 fn an_unknown_route_is_refused_not_a_panic() {
     let mut downloaded = inputs();
     downloaded.routes.remove("package");

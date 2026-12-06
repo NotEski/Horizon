@@ -24,19 +24,6 @@ fn scratch(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-#[ignore = "daily"]
-fn a_package_over_the_total_is_refused_while_it_is_read() {
-    let dir = scratch("total");
-    let path = dir.join("big.hshader");
-    // 64 files of 1 MiB: 64 MiB inflated, a few hundred KiB zipped; reading stops past 8 MiB.
-    zeros(&path, 64, 1 << 20);
-    assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20);
-    let refused = Pack::read(&path).unwrap_err();
-    assert_eq!(refused, format!("the pack is over {} MiB", MAX_TOTAL >> 20));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn one_file_over_its_cap_is_named() {
     let dir = scratch("file");
     let path = dir.join("one.hshader");

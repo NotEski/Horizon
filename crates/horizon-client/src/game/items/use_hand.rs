@@ -995,9 +995,6 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/scaffolding_inside_tests.rs"]
-mod scaffolding_inside_tests;
 
 #[cfg(test)]
 #[path = "tests/adventure_use_on_tests.rs"]

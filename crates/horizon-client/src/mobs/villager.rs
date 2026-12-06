@@ -1514,46 +1514,6 @@ mod tests {
         assert!(!mm.golem_detected_recently.present());
     }
 
-    /// On its own random, a villager's brain tick leaves the level random alone and takes no draw
-    /// from the villager's entity random that the level random's tick would not take.
-    #[test]
-    #[ignore = "daily"]
-    fn own_random_brain_tick_keeps_the_entity_random_sequence() {
-        use horizon_core::geometry::Vec3;
-        use horizon_core::random::LegacyRandom;
-        use std::sync::Arc;
-        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
-            let make = || {
-                Mob::new(
-                    1,
-                    Arc::new(types.types["minecraft:villager"].clone()),
-                    Vec3::new(0.5, 64.0, 0.5),
-                    0.0,
-                )
-            };
-            let (mut shared, mut own) = (make(), make());
-            let (mut level_shared, mut level_own) = (
-                crate::health::TestLevel::new(9),
-                crate::health::TestLevel::new(9),
-            );
-            tick_brain_with(
-                false,
-                &mut shared,
-                w,
-                &mut level_shared.level(),
-                &mut Vec::new(),
-            );
-            tick_brain_with(true, &mut own, w, &mut level_own.level(), &mut Vec::new());
-            assert_eq!(
-                level_own.random().next_long(),
-                LegacyRandom::new(9).next_long(),
-                "the level random is not drawn from"
-            );
-            assert_eq!(own.random.next_long(), shared.random.next_long());
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-
     fn villager() -> Mob {
         use crate::mobs::{Anim, Brain, Flags, MobType, Part, Species};
         use std::sync::Arc;

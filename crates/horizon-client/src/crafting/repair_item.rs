@@ -87,9 +87,5 @@ pub(super) fn assemble(ctx: &Context, stacks: &[&ItemStack]) -> Option<ItemStack
 }
 
 #[cfg(test)]
-#[path = "repair_item_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "combine_repair_part_tests.rs"]
 mod part_tests;

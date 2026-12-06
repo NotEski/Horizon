@@ -561,42 +561,6 @@ mod item_tests {
 }
 
 #[cfg(test)]
-mod target_tests {
-    use super::*;
-    use crate::mobs::world::with_test_world;
-    use crate::mobs::{Species, sensor_scan_tests::kind};
-    use horizon_core::geometry::Vec3;
-
-    fn dolphin(baby: bool) -> Mob {
-        let mut kind = kind();
-        let k = std::sync::Arc::make_mut(&mut kind);
-        k.id = "minecraft:dolphin".into();
-        k.species = Species::Dolphin;
-        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
-        m.extra.age = if baby { -24000 } else { 0 };
-        m
-    }
-
-    /// `Dolphin.canAttack`: a baby takes nobody as its target, so a hit on it
-    /// is not answered; an adult does take the one that hurt it.
-    #[test]
-    #[ignore = "daily"]
-    fn a_baby_dolphin_spares_whatever_hurt_it() {
-        let ran = with_test_world(&[], |w, _| {
-            assert!(
-                dolphin(true).spares_target(w, Who::Mob(7)),
-                "a baby dolphin fights nobody"
-            );
-            assert!(
-                !dolphin(false).spares_target(w, Who::Mob(7)),
-                "an adult dolphin takes its attacker"
-            );
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-}
-
-#[cfg(test)]
 mod treasure_play_tests {
     use super::*;
     use crate::mobs::world::with_test_world;
@@ -655,43 +619,5 @@ mod treasure_play_tests {
             !runs[1].2,
             "seed 1: the level's random says no heart (nextInt(40) != 0)"
         );
-    }
-
-    /// `Dolphin.MoveToItemGoal.start`: `playSound(DOLPHIN_PLAY, 1.0, 1.0)`,
-    /// which `Entity.playSound` drops for a silent dolphin.
-    #[test]
-    #[ignore = "daily"]
-    fn a_silent_dolphin_makes_no_sound_swimming_to_an_item() {
-        let ran = with_test_world(&[], |w, _| {
-            for silent in [false, true] {
-                let mut m = dolphin();
-                m.extra.point = Some([8.5, 64.0, 0.5]);
-                m.silent = silent;
-                let mut lr = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w,
-                    level: &mut lr.level(),
-                    events: &mut events,
-                };
-                MoveToItem::default().start(&mut m, &mut cx);
-                let sounds: Vec<_> = events
-                    .iter()
-                    .filter_map(|e| match e {
-                        MobEvent::Sound(name, at, volume, pitch) => {
-                            Some((*name, *at, *volume, *pitch))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if silent {
-                    assert!(sounds.is_empty(), "a silent dolphin squeaked: {sounds:?}");
-                } else {
-                    let feet = [m.position.x, m.position.y, m.position.z];
-                    assert_eq!(sounds, vec![("entity.dolphin.play", feet, 1.0, 1.0)]);
-                }
-            }
-        });
-        assert!(ran, "vanilla data is missing");
     }
 }

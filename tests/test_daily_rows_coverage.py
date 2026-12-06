@@ -189,7 +189,10 @@ class DailyTargetSelection(unittest.TestCase):
             self.assertEqual(ignored_tests.daily_tests("horizon-mod-package", "lib"), ["a::slow", "b::slow"])
         printed = subprocess.run([sys.executable, str(ROOT / "tools/ci/ignored_tests.py"), "--daily-tests",
                                   "horizon-mod-package", "lib"], capture_output=True, text=True, check=True).stdout
-        self.assertIn("holder::tests::private_version_is_refused_before_normal_startup", printed.split())
+        server = subprocess.run([sys.executable, str(ROOT / "tools/ci/ignored_tests.py"), "--daily-tests",
+                                 "horizon-server", "lib"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("rcon::tests::an_output_is_cut_at_4096_utf16_units_and_a_split_pair_becomes_question_marks",
+                      server.split())
         self.assertNotIn("holder::game_entry::tests::write_missing_registration_actor", printed.split())
         # No rows: no output at all, not one empty name.
         empty = subprocess.run([sys.executable, str(ROOT / "tools/ci/ignored_tests.py"), "--daily-tests",

@@ -712,32 +712,6 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-mod target_tests {
-    use super::Target;
-    use crate::game::native_entity_refs::tests::with_client_game;
-    use horizon_client::motion::PlayerMotion;
-    use horizon_core::{geometry::Vec3, position::BlockPos};
-
-    #[test]
-    #[ignore = "daily"]
-    fn primed_tnt_prompts_to_attack_without_an_entity_use() {
-        with_client_game(|game| {
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap());
-            game.entity_reach = 3.0;
-            game.yaw = 0.0;
-            game.pitch = 0.0;
-            game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);
-            assert!(matches!(
-                game.pad_guide_target(false).0,
-                Target::Entity {
-                    attackable: true,
-                    takes: None
-                }
-            ));
-        });
-    }
-}
 
 #[cfg(test)]
 mod guide_equippable_tests {

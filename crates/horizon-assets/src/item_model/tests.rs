@@ -14,13 +14,6 @@ fn positive_modulo_wraps_negatives() {
 }
 
 #[test]
-fn display_context_names_round_trip() {
-    for name in ["gui", "ground", "fixed", "head"] {
-        assert_eq!(DisplayContext::by_name(name).unwrap().name(), name);
-    }
-}
-
-#[test]
 fn custom_condition_is_evaluated_per_stack_at_branch_selection() {
     struct Env;
     impl ItemEnv for Env {

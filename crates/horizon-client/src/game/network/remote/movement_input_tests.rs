@@ -310,14 +310,8 @@ fn movement_input_disabled_listener_keeps_vanilla_keys() {
     );
 }
 
-#[path = "controller_stick_tests.rs"]
-mod controller_stick_tests;
 
-#[path = "local_rotation_tests.rs"]
-mod local_rotation_tests;
 
-#[path = "player_world_edge_tests.rs"]
-mod player_world_edge_tests;
 
 #[path = "player_world_edge_parity_tests.rs"]
 mod player_world_edge_parity_tests;

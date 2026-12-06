@@ -1,8 +1,6 @@
 use super::*;
 use std::cell::RefCell;
-use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 fn fixture() -> String {
     let mut list: Vec<_> = (1..=99)
@@ -282,99 +280,4 @@ fn decoy_asset_names_never_replace_the_exact_platform_asset() {
         crate::signed::asset_url("../../x", "../evil.zip"),
         "https://github.com/horizon-rust/horizon/releases/download/..%2F..%2Fx/..%2Fevil.zip"
     );
-}
-
-#[test]
-#[ignore = "local release-loading benchmark; run explicitly with --ignored --nocapture"]
-fn benchmark_shared_startup_response() {
-    let text = fixture();
-    let requests = AtomicUsize::new(0);
-    let load = |delay: Duration| {
-        requests.fetch_add(1, Ordering::Relaxed);
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        serde_json::from_str(black_box(&text)).map_err(|e| e.to_string())
-    };
-    let old = || baseline(|| load(Duration::ZERO));
-    let new = || shared(|| load(Duration::ZERO));
-    assert_eq!(
-        serde_json::to_value(old()).unwrap(),
-        serde_json::to_value(new()).unwrap()
-    );
-    let concurrent_old = || {
-        std::thread::scope(|scope| {
-            let releases = scope.spawn(|| {
-                parse_releases(&load(Duration::from_millis(5)).unwrap(), ASSET, is_game_tag)
-            });
-            let updates = scope.spawn(|| {
-                let list = load(Duration::from_millis(5)).unwrap();
-                Updates {
-                    horizon: horizon_update(
-                        &parse_releases(&list, ASSET, is_game_tag),
-                        &installed_fixture(),
-                    ),
-                    launcher: launcher_update(&parse_releases(
-                        &list,
-                        LAUNCHER_ASSET,
-                        is_launcher_tag,
-                    )),
-                }
-            });
-            (releases.join().unwrap(), updates.join().unwrap())
-        })
-    };
-    let threaded_new = || {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| shared(|| load(Duration::from_millis(5))))
-                .join()
-                .unwrap()
-        })
-    };
-    assert_eq!(
-        serde_json::to_value(concurrent_old()).unwrap(),
-        serde_json::to_value(threaded_new()).unwrap()
-    );
-    fn measure<T>(run: impl Fn() -> T, requests: &AtomicUsize) -> (u128, usize) {
-        for _ in 0..20 {
-            black_box(run());
-        }
-        requests.store(0, Ordering::Relaxed);
-        let mut times: Vec<_> = (0..201)
-            .map(|_| {
-                let start = Instant::now();
-                black_box(run());
-                start.elapsed().as_nanos()
-            })
-            .collect();
-        times.sort_unstable();
-        (times[100], requests.load(Ordering::Relaxed))
-    }
-    println!(
-        "fixture={} bytes; 100 releases; 20 warmups, 201 samples; median ns",
-        text.len()
-    );
-    for (label, before, after) in [
-        (
-            "serial zero-delay work",
-            measure(old, &requests),
-            measure(new, &requests),
-        ),
-        (
-            "concurrent startup, 5ms/request",
-            measure(concurrent_old, &requests),
-            measure(threaded_new, &requests),
-        ),
-    ] {
-        assert_eq!((before.1, after.1), (402, 201));
-        println!(
-            "{label}: before={} after={} ratio={:.3}x requests={}->{}",
-            before.0,
-            after.0,
-            before.0 as f64 / after.0 as f64,
-            before.1,
-            after.1
-        );
-    }
 }

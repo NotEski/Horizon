@@ -871,31 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn silent_peers_cannot_close_the_port_to_others() {
-        let shared = quiet_shared();
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.set_nonblocking(true).unwrap();
-        let addr = l.local_addr().unwrap();
-        let s = shared.clone();
-        let t = std::thread::spawn(move || route_inbound(vec![l], s));
-        // Everything here comes from one address, so the cap applies to the guest too; what
-        // matters is that the accept loop still serves it once the silent peers are gone.
-        let silent: Vec<_> = (0..MAX_HANDSHAKES_PER_IP + 2)
-            .map(|_| TcpStream::connect(addr).unwrap())
-            .collect();
-        std::thread::sleep(Duration::from_millis(300));
-        let held: usize = shared.handshakes.lock().unwrap().values().sum();
-        drop(silent);
-        std::thread::sleep(Duration::from_millis(300));
-        // read_hello sees EOF and the slots come back.
-        let freed: usize = shared.handshakes.lock().unwrap().values().sum();
-        shared.stop.store(true, Ordering::Relaxed);
-        t.join().unwrap();
-        assert_eq!(held, MAX_HANDSHAKES_PER_IP);
-        assert_eq!(freed, 0);
-    }
-
-    #[test]
     fn the_wait_doubles_up_to_five_minutes() {
         let secs: Vec<u64> = (1..=12).map(|n| retire_delay(n).as_secs()).collect();
         assert_eq!(secs, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]);

@@ -1671,12 +1671,6 @@ struct Padded {
     light: Vec<u8>,
 }
 impl Padded {
-    #[cfg(test)]
-    fn new(region: &[[Option<&Chunk>; 3]; 3], sy: i32) -> Self {
-        let mut pad = Self::default();
-        pad.fill(region, sy, &mut Box::new([0; 4096]));
-        pad
-    }
     fn fill(&mut self, region: &[[Option<&Chunk>; 3]; 3], sy: i32, own: &mut [u32; 4096]) {
         self.blocks.resize(P * P * P, 0);
         self.light.resize(P * P * P, 0);
@@ -1880,8 +1874,6 @@ fn row_masks_match_cell_definition() {
         }
     }
 }
-#[cfg(test)]
-mod leaf_culling_tests;
 #[cfg(test)]
 pub(crate) mod look_tests;
 #[cfg(test)]

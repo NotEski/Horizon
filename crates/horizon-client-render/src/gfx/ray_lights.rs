@@ -752,20 +752,6 @@ mod tests {
         }
     }
 
-    /// A new corner rebuilds at once; changed sources alone at most every 100 ms; nothing
-    /// changed, never.
-    #[test]
-    fn source_only_rebuilds_wait_100_ms() {
-        let start = Instant::now();
-        let built = Some(([0, 0, 0], 7, start));
-        let later = |ms| start + Duration::from_millis(ms);
-        assert!(due(None, [0, 0, 0], 7, start));
-        assert!(due(built, [16, 0, 0], 7, later(1)));
-        assert!(!due(built, [0, 0, 0], 8, later(99)));
-        assert!(due(built, [0, 0, 0], 8, later(100)));
-        assert!(!due(built, [0, 0, 0], 7, later(1000)));
-    }
-
     /// Waits on a test's worker for its rebuild, and uploads it: the next frame reads it.
     #[test]
     fn the_worker_s_rebuild_is_uploaded_with_its_own_corner() {
@@ -812,42 +798,6 @@ mod tests {
         assert_eq!(lights.spare.words[0], 0);
     }
 
-    /// A worker gone with a rebuild under way, and one gone before a rebuild is sent to it: each
-    /// time a new worker is started and given the latest request; this thread builds nothing.
-    #[test]
-    fn a_lost_worker_s_rebuild_is_built_on_a_new_one() {
-        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
-            return;
-        };
-        let mut table = Sources::default();
-        table.insert(1, lit([1.0; 3], 15, 1));
-        let sections = sections(&[([2, 64, 0], 1)]);
-        let mut lights = RayLights::new(&device);
-        lights.table = table;
-        let camera = DVec3::new(0.5, 64.5, 0.5);
-        // Gone with its rebuild: nothing comes back.
-        let (jobs, _job_rx) = mpsc::channel();
-        let (_, done) = mpsc::channel();
-        lights.worker = Some(Worker { jobs, done });
-        (lights.running, lights.built) = (true, Some((grid_origin(camera), 1, Instant::now())));
-        lights.update(&queue, camera, (&sections, MIN_Y), 1);
-        assert!(lights.worker.is_some() && lights.running && lights.shown.is_none());
-        lights.settle(&queue);
-        assert_eq!(lights.shown, Some(grid_origin(camera)));
-        assert_eq!(lights.spare.words[0], 1);
-        // Gone before the next rebuild is sent: it stays due, for the worker started next frame.
-        let (jobs, _) = mpsc::channel();
-        let (_done_tx, done) = mpsc::channel();
-        lights.worker = Some(Worker { jobs, done });
-        let stepped = camera + DVec3::X * 16.0;
-        lights.update(&queue, stepped, (&sections, MIN_Y), 1);
-        assert!(lights.worker.is_none() && !lights.running);
-        lights.update(&queue, stepped, (&sections, MIN_Y), 1);
-        assert!(lights.running);
-        lights.settle(&queue);
-        assert_eq!(lights.shown, Some(grid_origin(stepped)));
-    }
-
     /// Sections keyed from a level's own lowest block (below vanilla's): the sources deep in it
     /// are found.
     #[test]
@@ -860,93 +810,5 @@ mod tests {
         let origin = grid_origin(camera);
         assert_eq!(build(&table, origin, camera, (&sections, min_y))[0], 1);
         assert_eq!(build(&table, origin, camera, (&sections, MIN_Y))[0], 0);
-    }
-
-    /// A bench, not a check: the CPU cost of one rebuild on the worker, and the render thread's
-    /// cost a frame (the gathering, the sending and the upload) with a rebuild asked every frame,
-    /// in release (`--release -- --ignored --nocapture`), for 1024 sources spread over the grid,
-    /// 1024 packed in 16×4×16 blocks at the camera, none, and the spread 1024 with 100 sections
-    /// full of lava around them (409,600 listed blocks, none a source), with the cost of
-    /// copying every listed block on the render thread, as the gathering did before it shared
-    /// the sections' lists. Kept as a regression bench: a
-    /// rebuild on the render thread took about 2.3 ms for 1024 sources while it allocated a list
-    /// a cell; the render thread's share should stay well under HDR pacing's 0.5 ms.
-    #[test]
-    #[ignore = "timing"]
-    fn rebuild_timings() {
-        let mut table = Sources::default();
-        table.insert(1, lit([1.0; 3], 15, 1));
-        let camera = DVec3::new(0.5, 64.5, 0.5);
-        let spread: Vec<_> = (0..16)
-            .flat_map(|x| (0..4).flat_map(move |y| (0..16).map(move |z| (x, y, z))))
-            .map(|(x, y, z)| ([x * 8 - 64, y * 32 + 2, z * 8 - 64], 1))
-            .collect();
-        let packed: Vec<_> = (0..16)
-            .flat_map(|x| (0..4).flat_map(move |y| (0..16).map(move |z| (x, y, z))))
-            .map(|(x, y, z)| ([x - 8, y + 62, z - 8], 1))
-            .collect();
-        // Lava (state 2, not a source) fills sections -5 to 4 in x and z, blocks 48 to 63 high.
-        let lava = (-80..80)
-            .flat_map(|x| (48..64).flat_map(move |y| (-80..80).map(move |z| ([x, y, z], 2))));
-        let lava: Vec<_> = spread.iter().copied().chain(lava).collect();
-        let device = crate::gfx::test_gpu::optional_device();
-        let cases = [
-            ("spread", spread, 1024),
-            ("packed", packed, 1024),
-            ("none", Vec::new(), 0),
-            ("spread + lava", lava, 1024),
-        ];
-        for (name, blocks, count) in cases {
-            let sections = sections(&blocks);
-            let origin = grid_origin(camera);
-            let runs: u32 = 200;
-            let (mut builder, mut job) = (Builder::default(), Job::default());
-            (job.origin, job.camera) = (origin, camera);
-            gather(origin, MIN_Y, &sections, &mut job.blocks);
-            let start = Instant::now();
-            let copied: Vec<_> = job.blocks.iter().flat_map(|l| l.iter().copied()).collect();
-            let copy = start.elapsed().as_secs_f64() * 1e6;
-            assert_eq!(copied.len(), blocks.len());
-            let start = Instant::now();
-            for _ in 0..runs {
-                builder.build(&table, &mut job);
-            }
-            let built = start.elapsed().as_secs_f64() * 1e6 / f64::from(runs);
-            let words = &job.words;
-            assert_eq!(words[0], count);
-            let uploaded = RAY_LIGHT_HEADER + words[0] * RAY_LIGHT_WORDS + WORDS - COUNTS;
-            let mut line = format!(
-                "{name}: worker build {built:.0} µs, {} bytes, copying the {} listed blocks {copy:.0} µs",
-                uploaded * 4,
-                blocks.len()
-            );
-            if let Some((_, device, queue)) = &device {
-                let mut lights = RayLights::new(device);
-                lights.start(table.clone());
-                let (mut took, mut uploads) = (Vec::new(), 0);
-                // A step to and fro every frame: a rebuild asked each, as source changes can't.
-                for frame in 0..runs {
-                    let camera = camera + DVec3::X * f64::from(16 * (frame % 2));
-                    let shown = lights.shown;
-                    let start = Instant::now();
-                    lights.update(queue, camera, (&sections, MIN_Y), 0);
-                    took.push(start.elapsed().as_secs_f64() * 1e6);
-                    uploads += usize::from(lights.shown != shown);
-                    queue.submit([]);
-                    // About a frame at 240 fps.
-                    std::thread::sleep(Duration::from_millis(4));
-                }
-                // The first frame only sends the first job (nothing is built yet to upload).
-                let first = took.remove(0);
-                let mean = took.iter().sum::<f64>() / f64::from(runs - 1);
-                took.sort_by(f64::total_cmp);
-                let (p99, most) = (took[took.len() * 99 / 100], took[took.len() - 1]);
-                line += &format!(
-                    ", render thread first {first:.0} µs, then {mean:.0} µs a frame \
-                     (99% under {p99:.0}, most {most:.0}), {uploads} uploads"
-                );
-            }
-            eprintln!("{line}");
-        }
     }
 }

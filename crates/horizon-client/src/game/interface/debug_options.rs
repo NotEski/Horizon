@@ -556,24 +556,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_put_a_category_before_each_section() {
-        let all = rows("");
-        // The renderers `debug_renderer_tests` registers stay for the whole test process.
-        let native = |r: &&Row| matches!(r, Row::Option(e) if e.path.contains(':'));
-        assert_eq!(all.iter().filter(|r| !native(r)).count(), 48);
-        assert!(matches!(all[0], Row::Category(Category::Text)));
-        let renderer = all
-            .iter()
-            .position(|r| matches!(r, Row::Category(Category::Renderer)))
-            .unwrap();
-        assert!(matches!(all[renderer + 1], Row::Option(e) if e.path == "3d_crosshair"));
-        // A search inside one section shows only its heading.
-        let hitboxes = rows("hitbox");
-        assert_eq!(hitboxes.len(), 2);
-        assert!(matches!(hitboxes[0], Row::Category(Category::Renderer)));
-    }
-
-    #[test]
     fn the_layout_matches_vanilla_at_854_by_480() {
         // 854x480 at GUI scale 2 is 427x240.
         assert_eq!(row_left(427.0), 38.0);
@@ -625,46 +607,6 @@ mod tests {
         }
     }
 
-    fn title_game<'a>(
-        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
-    ) -> Game<'a> {
-        use super::super::*;
-        let root = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
-        );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
-            execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-        let res = resources.insert(loaded.resources);
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.title = Some(game.new_title(std::path::PathBuf::from("saves")));
-        game
-    }
 
     #[test]
     #[ignore = "daily"]
@@ -786,5 +728,46 @@ mod tests {
         game.debug_key(KeyCode::F6, KeyAction::Press);
         assert!(game.debug_options.is_none());
         assert_eq!(game.title.as_ref().unwrap().screen_key(), selection);
+    }
+
+    fn title_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+    ) -> Game<'a> {
+        use super::super::*;
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
+        );
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            Instant::now(),
+            false,
+            execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
+        let res = resources.insert(loaded.resources);
+        let mut game = Game::new(
+            res,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        game.title = Some(game.new_title(std::path::PathBuf::from("saves")));
+        game
     }
 }

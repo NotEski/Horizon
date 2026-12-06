@@ -204,6 +204,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/nautili_tests.rs"]
-mod nautili_tests;

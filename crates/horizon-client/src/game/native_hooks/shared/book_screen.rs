@@ -4,9 +4,6 @@ mod open;
 #[path = "book_screen/placement.rs"]
 mod placement;
 
-#[cfg(test)]
-#[path = "book_screen/lifecycle_tests.rs"]
-mod lifecycle_tests;
 
 impl Game<'_> {
     /// The mod screen showing now, if any.

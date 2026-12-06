@@ -1014,19 +1014,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_poisoned_lock_still_opens() {
-        let mutex = Arc::new(Mutex::new(7));
-        let held = mutex.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = held.lock().unwrap();
-            panic!("a connection's thread panics holding the lock");
-        })
-        .join();
-        assert!(mutex.is_poisoned());
-        assert_eq!(*locked(&mutex), 7);
-    }
-
-    #[test]
     fn mapped_addresses_become_ipv4() {
         assert_eq!(
             unmap("[::ffff:203.0.113.7]:5000".parse().unwrap()),

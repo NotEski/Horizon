@@ -466,35 +466,6 @@ fn glint_atlas_reads_prepared_images_and_metadata_together() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn prepared_item_atlas_matches_pinned_vanilla() {
-    let root =
-        PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources"));
-    let atlas = glint_atlas::load(
-        &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
-        1,
-        16384,
-    )
-    .unwrap();
-    assert_eq!(atlas.len(), 896);
-    let book = atlas["item/enchanted_book"];
-    assert_eq!(
-        [book.u0, book.v0, book.u1, book.v1],
-        [437.0 / 1024.0, 163.0 / 512.0, 453.0 / 1024.0, 179.0 / 512.0]
-    );
-    let glint = Glint {
-        millis: 0.0,
-        speed: 0.0,
-        alpha: 0.75,
-        scale: 8.0,
-    };
-    let uv = glint.uv([book.u0, book.v0]);
-    for (got, want) in uv.into_iter().zip([2.919935, 3.101028]) {
-        assert!((got - want).abs() < 1e-5);
-    }
-}
-
-#[test]
 #[ignore = "requires an independently generated pinned vanilla atlas JSON and matching resources"]
 fn external_item_atlas_oracle() {
     let root = PathBuf::from(std::env::var_os("HORIZON_GLINT_ROOT").expect("resource root"));

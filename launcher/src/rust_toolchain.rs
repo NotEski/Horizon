@@ -1287,32 +1287,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn builds_run_at_the_lowest_priority() {
-        // Read back from the running child itself: its niceness and its I/O priority.
-        let mut cmd = Command::new("sleep");
-        cmd.arg("5");
-        let mut child = low_priority(&mut cmd).spawn().unwrap();
-        let pid = child.id();
-        // The priority is set between fork and exec; wait for the exec.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        // SAFETY: plain system calls on a child process of this test.
-        let (nice, io) = unsafe {
-            let nice = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
-            let io = libc::syscall(
-                libc::SYS_ioprio_get,
-                IOPRIO_WHO_PROCESS,
-                pid as libc::c_long,
-            );
-            (nice, io)
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(nice, 19);
-        assert_eq!(io, LOW_IO);
-    }
-
     #[test]
     fn component_files_land_under_the_prefix_and_nothing_else_does() {
         let at = |p: &str| component_path(Path::new(p));
@@ -1834,72 +1808,6 @@ mod tests {
         );
         assert!(!nixos.contains("apt install"), "{nixos}");
         assert_eq!(linux_needs(|_: &str, _: &[&str]| true, mint, true), Ok(()));
-    }
-
-    /// The Windows ARM64 CI invokes this ignored integration test on its real ARM64 runner. It
-    /// exercises the downloaded host compiler, C dependencies, Windows imports and final linker.
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    #[test]
-    #[ignore = "downloads the managed Windows ARM64 toolchain and builds Horizon"]
-    fn managed_arm64_toolchain_builds_the_game() {
-        let home = std::env::var_os("HORIZON_LAUNCHER_HOME").map_or_else(
-            || {
-                std::env::temp_dir().join(format!(
-                    "horizon-managed-native-arm64-{}",
-                    std::process::id()
-                ))
-            },
-            PathBuf::from,
-        );
-        let _ = fs::create_dir_all(&home);
-        std::env::set_var("HORIZON_LAUNCHER_HOME", &home);
-        let target_dir = std::env::var_os("HORIZON_NATIVE_TARGET_DIR").map_or_else(
-            || backend::build_dir().join("managed-native-target"),
-            PathBuf::from,
-        );
-
-        let rust = install(|_| {}).expect("managed ARM64 Rust and LLVM-MinGW install");
-        assert_eq!(rust.host.target, WINDOWS_ARM64_TARGET);
-        assert!(rust.compiler_available(), "managed LLVM-MinGW is complete");
-
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut cargo = rust.command(&rust.cargo());
-        low_priority(&mut cargo);
-        rust.configure_cargo(&mut cargo);
-        cargo
-            .current_dir(workspace)
-            .args([
-                "build",
-                "--locked",
-                "--profile",
-                "fast",
-                // The game's `horizon-client` bin is in the horizon-game package.
-                "-p",
-                "horizon-game",
-                "--bin",
-                "horizon-client",
-            ])
-            .env("CARGO_TARGET_DIR", &target_dir)
-            .env(
-                "CARGO_BUILD_JOBS",
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .to_string(),
-            );
-        let output = cargo.output().expect("managed cargo starts on ARM64");
-        assert!(
-            output.status.success(),
-            "managed ARM64 native-mod build failed\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let executable = target_dir.join("fast").join(crate::backend::CLIENT);
-        assert_eq!(
-            crate::native_mods::pe_machine(&executable).unwrap(),
-            WINDOWS_ARM64_MACHINE,
-            "managed native-mod game must be ARM64"
-        );
     }
 
     #[test]

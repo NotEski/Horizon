@@ -56,14 +56,6 @@ pub(super) struct InstanceGroupStorage {
     groups: Vec<Option<Group>>,
 }
 impl InstanceGroupStorage {
-    #[cfg(test)]
-    pub(super) fn converted_bytes(&self) -> usize {
-        self.groups
-            .iter()
-            .flatten()
-            .map(|g| g.converted_bytes)
-            .sum()
-    }
     pub(super) fn clear(&mut self) {
         self.groups.clear();
     }

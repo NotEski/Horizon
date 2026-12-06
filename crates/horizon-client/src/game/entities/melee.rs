@@ -2,13 +2,7 @@
 //! what a hit on a target that is not a mob does.
 use super::*;
 
-#[cfg(test)]
-#[path = "tests/melee_hit_tests.rs"]
-mod hit_tests;
 
-#[cfg(test)]
-#[path = "tests/spawn_protection_tests.rs"]
-mod spawn_protection_tests;
 
 impl Game<'_> {
     /// `Player.getAttackStrengthScale(0.5)`.

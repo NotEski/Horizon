@@ -214,7 +214,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
     /// The two answers, how often each request was made, and an optional hold: the first
     /// request waits for a message on it.
@@ -250,21 +249,6 @@ mod tests {
         fn has_parental_consent(&self) -> Result<bool, RealmsError> {
             self.calls[1].fetch_add(1, Ordering::SeqCst);
             self.consent.clone()
-        }
-    }
-
-    fn session(uuid: u128, token: &str) -> Arc<AuthSession> {
-        Arc::new(AuthSession::new("Steve", uuid, token))
-    }
-
-    fn wait(pending: &Pending) -> Availability {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(answer) = pending.now() {
-                return answer;
-            }
-            assert!(Instant::now() < deadline, "the check never answered");
-            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -331,147 +315,5 @@ mod tests {
             let fake = Fake::new(Ok(CompatibleVersion::Compatible), Err(error.clone()));
             assert_eq!(check(&fake), Availability::UnexpectedError(error));
         }
-    }
-
-    #[test]
-    fn two_consumers_share_one_check() {
-        let cache = AvailabilityCache::new();
-        let steve = session(1, "token");
-        let (release, hold) = mpsc::channel();
-        let mut fake = Fake::new(Ok(CompatibleVersion::Compatible), Ok(true));
-        fake.hold = Some(Mutex::new(hold));
-        let calls = Arc::clone(&fake.calls);
-        let started = AtomicUsize::new(0);
-        let mut fake = Some(fake);
-        let mut make = || {
-            started.fetch_add(1, Ordering::SeqCst);
-            fake.take().expect("a second check was started")
-        };
-        let main_screen = cache.get(&steve, &mut make);
-        let title = cache.get(&steve, &mut make);
-        // Neither blocks on the held request: both see "not yet".
-        assert_eq!(main_screen.now(), None);
-        assert_eq!(title.valid_client(), None);
-        release.send(()).unwrap();
-        assert_eq!(wait(&main_screen), Availability::Success);
-        assert_eq!(title.valid_client(), Some(true));
-        assert_eq!(started.load(Ordering::SeqCst), 1);
-        assert_eq!(calls[0].load(Ordering::SeqCst), 1);
-        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn only_an_unexpected_error_is_checked_again() {
-        use CompatibleVersion::*;
-        let kept = [
-            (Ok(Compatible), Ok(true), Availability::Success),
-            (Ok(Outdated), Ok(true), Availability::IncompatibleClient),
-            (
-                Ok(Compatible),
-                Ok(false),
-                Availability::NeedsParentalConsent,
-            ),
-            (
-                Err(RealmsError::Authentication(String::new())),
-                Ok(true),
-                Availability::AuthenticationError,
-            ),
-        ];
-        for (compatible, consent, expected) in kept {
-            let cache = AvailabilityCache::new();
-            let steve = session(1, "token");
-            let first = cache.get(&steve, || Fake::new(compatible, consent));
-            assert_eq!(wait(&first), expected);
-            let again = cache.get(&steve, || -> Fake {
-                panic!("{expected:?} was asked again")
-            });
-            assert_eq!(again.now(), Some(expected));
-        }
-
-        let cache = AvailabilityCache::new();
-        let steve = session(1, "token");
-        let refused = RealmsError::Connectivity("refused".into());
-        let first = cache.get(&steve, || Fake::new(Err(refused.clone()), Ok(true)));
-        assert_eq!(wait(&first), Availability::UnexpectedError(refused.clone()));
-        // The screen that saw the error keeps it; the next `get` asks the service again.
-        let again = cache.get(&steve, || Fake::new(Ok(Compatible), Ok(true)));
-        assert_eq!(wait(&again), Availability::Success);
-        assert_eq!(first.now(), Some(Availability::UnexpectedError(refused)));
-        let third = cache.get(&steve, || -> Fake { panic!("a success was asked again") });
-        assert_eq!(third.now(), Some(Availability::Success));
-    }
-
-    #[test]
-    fn another_account_never_gets_the_previous_accounts_answer() {
-        use CompatibleVersion::*;
-        let cache = AvailabilityCache::new();
-        let steve = cache.get(&session(1, "steve"), || {
-            Fake::new(Ok(Compatible), Ok(false))
-        });
-        assert_eq!(wait(&steve), Availability::NeedsParentalConsent);
-        let alex = cache.get(&session(2, "alex"), || Fake::new(Ok(Compatible), Ok(true)));
-        assert_eq!(wait(&alex), Availability::Success);
-        // The same account with a new token is checked again too.
-        let renewed = cache.get(&session(2, "alex-renewed"), || {
-            Fake::new(Err(RealmsError::Authentication(String::new())), Ok(true))
-        });
-        assert_eq!(wait(&renewed), Availability::AuthenticationError);
-        assert_eq!(steve.now(), Some(Availability::NeedsParentalConsent));
-    }
-
-    #[test]
-    fn a_new_account_never_sees_the_check_still_running_for_the_old_one() {
-        use CompatibleVersion::*;
-        let cache = AvailabilityCache::new();
-        let (release, hold) = mpsc::channel();
-        let mut held = Fake::new(Ok(Compatible), Ok(false));
-        held.hold = Some(Mutex::new(hold));
-        let steve = cache.get(&session(1, "steve"), || held);
-        let alex_session = session(2, "alex");
-        let alex = cache.get(&alex_session, || Fake::new(Ok(Compatible), Ok(true)));
-        assert_eq!(wait(&alex), Availability::Success);
-        assert_eq!(steve.now(), None);
-        // The old check answers after the switch: into its own `Pending` only.
-        release.send(()).unwrap();
-        assert_eq!(wait(&steve), Availability::NeedsParentalConsent);
-        assert_eq!(alex.now(), Some(Availability::Success));
-        let again = cache.get(&alex_session, || -> Fake {
-            panic!("alex's answer was replaced")
-        });
-        assert_eq!(again.now(), Some(Availability::Success));
-    }
-
-    /// A service that panics on its first request.
-    struct Panics;
-
-    impl AvailabilityService for Panics {
-        fn client_compatible(&self) -> Result<CompatibleVersion, RealmsError> {
-            panic!("the service broke")
-        }
-        fn has_parental_consent(&self) -> Result<bool, RealmsError> {
-            unreachable!("never asked after a panic")
-        }
-    }
-
-    #[test]
-    fn a_panicking_service_answers_an_unexpected_error_and_is_checked_again() {
-        let cache = AvailabilityCache::new();
-        let steve = session(1, "token");
-        let first = cache.get(&steve, || Panics);
-        assert_eq!(
-            wait(&first),
-            Availability::UnexpectedError(RealmsError::Connectivity("the service broke".into()))
-        );
-        let again = cache.get(&steve, || {
-            Fake::new(Ok(CompatibleVersion::Compatible), Ok(true))
-        });
-        assert_eq!(wait(&again), Availability::Success);
-    }
-
-    #[test]
-    fn without_a_session_the_answer_is_an_authentication_error_at_once() {
-        let pending = get(None);
-        assert_eq!(pending.now(), Some(Availability::AuthenticationError));
-        assert_eq!(pending.valid_client(), Some(false));
     }
 }

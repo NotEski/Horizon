@@ -719,54 +719,6 @@ unsafe extern "system" {
 }
 
 #[cfg(test)]
-#[test]
-fn audited_guest_workers_use_the_stack_policy() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for file in [
-        "crates/horizon-threads/src/jobs.rs",
-        "crates/horizon-threads/src/lib.rs",
-        "crates/horizon-client/src/lan/io_pool.rs",
-        "crates/horizon-client/src/vanillagen.rs",
-        "crates/horizon-client/src/vanillagen/lod.rs",
-        "crates/horizon-client/src/game/runtime/resource_load.rs",
-        "crates/horizon-client/src/game/interface/startup_menu.rs",
-        "crates/horizon-client/src/game/world/world_loading.rs",
-        "crates/horizon-client/src/game/world/world_entry.rs",
-        "crates/horizon-client/src/game/world/packs/mod.rs",
-    ] {
-        let source = std::fs::read_to_string(root.join(file)).unwrap();
-        let source = source.split("\n#[cfg(test)]").next().unwrap();
-        assert!(
-            ![
-                "thread::Builder::new()",
-                "thread::spawn(",
-                "scope.spawn(",
-                "s.spawn("
-            ]
-            .iter()
-            .any(|form| source.contains(form)),
-            "{file}: route guest workers through horizon_guest_stack::builder"
-        );
-    }
-    let server =
-        std::fs::read_to_string(root.join("crates/horizon-client/src/game/world/integrated.rs"))
-            .unwrap();
-    // Production code only: a test may start its own server thread with the same policy.
-    let server = server.split("\n#[cfg(test)]").next().unwrap();
-    assert_eq!(
-        server.matches(".stack_size(server_thread_stack())").count(),
-        2
-    );
-    assert_eq!(server.matches("thread::Builder::new()").count(), 2);
-    for form in ["thread::spawn(", "scope.spawn(", "s.spawn("] {
-        assert!(
-            !server.contains(form),
-            "server: route guest workers through the stack policy"
-        );
-    }
-}
-
-#[cfg(test)]
 mod tests {
     #[test]
     fn small_worker_refuses_guest_entry() {

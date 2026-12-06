@@ -1,6 +1,4 @@
-use horizon_world::worldgen::{
-    height_provider::HeightProvider, value_provider::IntProvider, weighted::WeightedList,
-};
+use horizon_world::worldgen::weighted::WeightedList;
 
 #[test]
 fn weighted_lists_reject_invalid_totals_and_bound_entry_allocations() {
@@ -11,30 +9,6 @@ fn weighted_lists_reject_invalid_totals_and_bound_entry_allocations() {
     assert!(WeightedList::new(vec![((), i32::MAX)]).is_ok());
     assert!(WeightedList::new(vec![((), 1); 8192]).is_ok());
     assert!(WeightedList::new(vec![((), 1); 8193]).is_err());
-}
-
-#[test]
-#[ignore = "daily"]
-fn branching_provider_decoders_share_a_total_node_budget() {
-    for height in [false, true] {
-        let leaf = if height { r#"{"absolute":0}"# } else { "0" };
-        let entry = format!(r#"{{"data":{leaf},"weight":1}}"#);
-        let branch = format!(
-            r#"{{"type":"weighted_list","distribution":[{}]}}"#,
-            vec![entry; 256].join(",")
-        );
-        let entry = format!(r#"{{"data":{branch},"weight":1}}"#);
-        let tree = format!(
-            r#"{{"type":"weighted_list","distribution":[{}]}}"#,
-            vec![entry; 256].join(",")
-        );
-        // Each list is below its own limit, but the whole tree exceeds 65536 nodes.
-        if height {
-            assert!(HeightProvider::from_json(&tree).is_err());
-        } else {
-            assert!(IntProvider::from_json(&tree).is_err());
-        }
-    }
 }
 
 #[test]

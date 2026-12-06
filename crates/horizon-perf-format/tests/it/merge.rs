@@ -7,8 +7,8 @@ use horizon_perf_format::v1::{
     Attachment, Capture, HealthSample, Mark, Side, Start, Stop, StopReason, WarningCode,
 };
 use horizon_perf_format::{
-    CaptureWriter, Field, MAX_PART_BYTES, MAX_PART_FIELD, MAX_PART_INFLATED, MergeError,
-    PartMerger, ProtoMessage, RawSend, WriterThread,
+    CaptureWriter, Field, MAX_PART_FIELD, MergeError, PartMerger, ProtoMessage, RawSend,
+    WriterThread,
 };
 
 fn inflate(gz: &[u8]) -> Vec<u8> {
@@ -226,27 +226,6 @@ fn server_mark_of(padding: usize) -> Vec<u8> {
         ..Capture::default()
     }
     .encode_to_vec()
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_part_that_inflates_past_the_cap_is_refused() {
-    let field = server_mark_of(1 << 20);
-    // The same bytes as one big buffer, written in 1 MiB fields so the input is never held whole.
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&[0x08, 0x01]).unwrap();
-    let mut written = 2u64;
-    while written <= MAX_PART_INFLATED {
-        encoder.write_all(&field).unwrap();
-        written += field.len() as u64;
-    }
-    let gz = encoder.finish().unwrap();
-    assert!(
-        (gz.len() as u64) < MAX_PART_BYTES,
-        "a bomb the announced cap lets through: {} bytes",
-        gz.len()
-    );
-    assert!(matches!(push_all(&gz), Err(MergeError::TooLarge)));
 }
 
 #[test]

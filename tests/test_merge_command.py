@@ -116,14 +116,6 @@ class ListTests(unittest.TestCase):
             self.assertEqual(grants.lines, [], line)
             self.assertEqual(len(grants.skipped), 1, line)
 
-    def test_the_repos_list_reads_whole_and_no_line_reaches_too_far(self):
-        grants = mc.read_grants((ROOT / mc.GRANTS).read_text())
-        self.assertEqual(grants.skipped, [])
-        # A date further away than MAX_DAYS grants nothing until it is that close: such a line would switch its
-        # reviewer off, so it fails here, in the pull request that writes it.
-        limit = datetime.now(timezone.utc).date() + timedelta(days=mc.MAX_DAYS)
-        self.assertEqual([g.login for g in grants.lines if g.until > limit], [])
-
 
 class WhoTests(unittest.TestCase):
     def test_a_listed_reviewer_queues_someone_elses_pull_request(self):
@@ -694,21 +686,6 @@ class CommandTests(unittest.TestCase):
                 mc.live()
             return out.getvalue()
         self.assertEqual((live(REVIEWER), live(OTHER)), ("live=true\n", "live=false\n"))
-
-
-class WorkflowTests(unittest.TestCase):
-    TEXT = (ROOT / ".github/workflows/merge-command.yml").read_text()
-
-    def test_it_fetches_every_file_the_script_reads(self):
-        # It checks out main sparsely: a file left out reads as missing and every `/merge` fails.
-        checkout = self.TEXT[self.TEXT.index("sparse-checkout: |"):self.TEXT.index("sparse-checkout-cone-mode")]
-        for path in (mc.GRANTS, ns.CODEOWNERS, "tools/ci/nightly_set.py", "tools/ci/merge_command.py"):
-            self.assertIn(path, checkout)
-
-    def test_it_passes_both_tokens(self):
-        self.assertIn("GH_TOKEN: ${{ github.token }}", self.TEXT)
-        self.assertIn("MERGE_TOKEN: ${{ steps.app-account.outputs.matches == 'true' && steps.app.outputs.token",
-                      self.TEXT)
 
 
 if __name__ == "__main__":

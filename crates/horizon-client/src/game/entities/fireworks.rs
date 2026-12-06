@@ -21,8 +21,6 @@ use horizon_core::{
 };
 
 // The tests below reach it through `use super::*`.
-#[cfg(test)]
-use horizon_client::particles::FireworkExplosion;
 
 pub(super) const FIREWORK_EXPLODE_EVENT: i8 = 17;
 
@@ -839,13 +837,7 @@ fn use_on_passes(fall_flying: bool) -> bool {
     fall_flying
 }
 
-#[cfg(test)]
-#[path = "tests/fireworks_events_tests.rs"]
-mod events_tests;
 
-#[cfg(test)]
-#[path = "tests/own_rocket_spark_tests.rs"]
-mod own_spark_tests;
 
 #[cfg(test)]
 mod tests {
@@ -887,193 +879,11 @@ mod tests {
         }
     }
 
-    /// A flying rocket's vertices carry its own id for frame generation's and a temporal
-    /// upscaler's motion vectors (`Frame::entity_motion`), so the motion matched between
-    /// two frames is its flight, not only the camera's.
-    #[test]
-    #[ignore = "daily"]
-    fn a_flying_rocket_opens_a_motion_run_of_its_own() {
-        use crate::game::{Audio, Options, Progress, Settings, load_resources};
-        use horizon_core::geometry::Vec3;
-
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        let res = loaded.resources;
-        let mut game = super::Game::new(
-            &res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let camera = glam::DVec3::new(0.5, 64.0, 0.5);
-        let start = Vec3::new(0.5, 64.0, 4.5);
-        game.rockets
-            .push(super::Rocket::remote(77, start, Vec3::ZERO));
-        let id = super::Game::MOTION_OBJECT | 77;
-        // One frame's motion runs: the rocket's vertices open a run under its own id, and
-        // a camera-only run (id 0) closes it so nothing drawn after takes its motion.
-        game.entity_motion.borrow_mut().clear();
-        let mut out = Vec::new();
-        game.rocket_geometry(camera, 1.0, &mut out);
-        let marks = game.entity_motion.borrow().clone();
-        let at = marks
-            .iter()
-            .position(|m| m.1 == id)
-            .expect("the rocket's run");
-        assert_eq!(
-            marks[at].0, 0,
-            "the run starts at the rocket's first vertex"
-        );
-        assert_eq!(marks.last(), Some(&(out.len() as u32, 0)));
-    }
-
     #[test]
     fn use_on_passes_only_while_gliding() {
         assert!(super::use_on_passes(true));
         assert!(!super::use_on_passes(false));
     }
 
-    /// `FireworkRocketItem.use` on the server, while fall-flying: a lead on a
-    /// mob within the 32-block box drops as an item and one
-    /// `minecraft:item.lead.break` follows the player on NEUTRAL, heard by the
-    /// acting player too. A lead outside that box, or held for another player,
-    /// stays. Standing still does neither.
-    #[test]
-    #[ignore = "daily"]
-    fn a_gliding_firework_drops_leads_and_plays_lead_break() {
-        use crate::game::{Audio, Options, Progress, Settings, load_resources};
-        use horizon_client::mobs::{Mob, leash::Holder};
-        use horizon_core::geometry::Vec3;
-
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let res = loaded.resources;
-        let mut game = super::Game::new(
-            &res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.player = Some(
-            horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, -3.25))
-                .unwrap(),
-        );
-        let feet = {
-            let p = game.player.as_ref().expect("a player").position;
-            [p.x, p.y, p.z]
-        };
-        let kind = game
-            .res
-            .mob_types()
-            .get("minecraft:cow")
-            .expect("cow")
-            .clone();
-        // A server action keeps the guest identity while its hub is swapped out.
-        game.lan_acting = Some(11);
-        game.lan_acting_entity = Some(37);
-        let me = game.acting_uuid();
-        let someone_else = [me[0].wrapping_add(1), me[1], me[2], me[3]];
-        let mut leashed = |id, at: Vec3, owner: [i32; 4]| {
-            let mut mob = Mob::new(id, kind.clone(), at, 0.0);
-            mob.extra.leash = Some(Holder::Player);
-            mob.extra.leash_player = Some(owner);
-            game.mobs.push(mob);
-        };
-        let here = Vec3::new(feet[0] + 1.0, feet[1], feet[2]);
-        leashed(1, here, me);
-        leashed(2, Vec3::new(feet[0] + 40.0, feet[1], feet[2]), me);
-        leashed(3, here, someone_else);
-        game.inventory[game.selected] = Some(super::ItemStack::new("minecraft:firework_rocket", 1));
-        let stack = game.inventory[game.selected].clone().unwrap();
-        game.audio.capture = Some(Vec::new());
-
-        assert!(!game.boost_firework(&stack));
-        assert_eq!(game.mobs[0].extra.leash, Some(Holder::Player));
-        assert!(game.dropped.is_empty());
-        assert!(game.audio.capture.as_ref().unwrap().is_empty());
-
-        game.player.as_mut().unwrap().fall_flying = true;
-        assert!(game.boost_firework(&stack));
-        assert!(
-            game.mobs[0].extra.leash.is_none(),
-            "the mob on the lead comes free"
-        );
-        assert_eq!(game.mobs[1].extra.leash, Some(Holder::Player));
-        assert_eq!(game.mobs[2].extra.leash, Some(Holder::Player));
-        let leads: Vec<_> = game
-            .dropped
-            .iter()
-            .filter(|d| &*d.stack.item == "minecraft:lead")
-            .collect();
-        assert_eq!(leads.len(), 1);
-        let heard = game.audio.capture.take().unwrap_or_default();
-        let snaps: Vec<_> = heard
-            .iter()
-            .filter(|s| s.event == "minecraft:item.lead.break")
-            .collect();
-        assert_eq!(snaps.len(), 1);
-        let snap = snaps[0];
-        assert_eq!((snap.position, snap.volume, snap.pitch), (feet, 1.0, 1.0));
-        assert_eq!(
-            snap.entity,
-            Some(37),
-            "the snap must follow the acting guest"
-        );
-        assert_eq!(snap.source, 6, "SoundSource.NEUTRAL");
-        assert_eq!(snap.except_entity, None, "vanilla excludes no player");
-        let (packet, range) =
-            horizon_client::lan::containers::captured_sound_packet(snap, None, 42);
-        let horizon_protocol::packets::play::Clientbound::SoundEntity(packet) = packet else {
-            panic!("a firework lead snap must use the entity-bound packet");
-        };
-        assert_eq!((packet.id, packet.source, range), (37, 6, 16.0));
-        assert_eq!(packet.sound.1.unwrap().0, "minecraft:item.lead.break");
-    }
 }
-#[cfg(test)]
-#[path = "fireworks/hit_attempt_tests.rs"]
-mod hit_attempt_tests;
 

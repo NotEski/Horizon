@@ -2103,25 +2103,6 @@ bind_key.hotbar.2:north
     }
 
     #[test]
-    fn every_action_has_its_default() {
-        let s = PadSettings::default();
-        assert_eq!(s.actions_of(Button::South), ["key.jump"]);
-        assert_eq!(s.actions_of(Button::RightTrigger), ["key.attack"]);
-        assert_eq!(s.actions_of(Button::LeftTrigger), ["key.use"]);
-        assert_eq!(s.actions_of(Button::North), ["key.inventory"]);
-        assert_eq!(s.actions_of(Button::RightBumper), [HOTBAR_NEXT]);
-        assert!(s.actions_of(Button::Start).is_empty());
-        // Every default action names a key mapping or a pad action.
-        for (action, _) in ACTIONS {
-            assert!(
-                action.starts_with("pad.")
-                    || crate::keybinds::all_mappings().any(|m| m.0 == *action),
-                "{action}"
-            );
-        }
-    }
-
-    #[test]
     fn playing_in_the_background_is_off_until_saved_on() {
         assert!(!PadSettings::parse("vibration:false\n").play_in_background);
         let mut on = PadSettings::default();

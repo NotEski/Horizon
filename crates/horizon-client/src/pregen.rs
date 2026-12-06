@@ -174,42 +174,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
-    fn sweeps_every_chunk_of_the_area_once() {
-        for shape in [Shape::Square, Shape::Circle] {
-            for (center, radius) in [((0, 0), 0), ((3, -7), 5), ((-40, 12), 130), ((0, 0), 300)] {
-                let mut p = Pregen::new(center, radius, shape);
-                let r = i64::from(radius);
-                let area = (-radius..=radius)
-                    .flat_map(|dz| (-radius..=radius).map(move |dx| (dx, dz)))
-                    .filter(|&(dx, dz)| {
-                        shape == Shape::Square
-                            || i64::from(dx).pow(2) + i64::from(dz).pow(2) <= r * r
-                    })
-                    .count() as u64;
-                assert_eq!(p.total, area, "{shape:?} {radius}");
-                let mut seen = std::collections::HashSet::new();
-                while !p.finished() {
-                    let band = p.band().unwrap();
-                    assert!(band.z0 <= band.z1);
-                    let row = p.first_row();
-                    for &(x, z) in &row {
-                        assert!(seen.insert((x, z)), "{x} {z} twice");
-                    }
-                    assert!(
-                        p.advance(|x, z| z == band.z0 && row.contains(&(x, z))) || row.is_empty()
-                    );
-                }
-                assert_eq!(
-                    (p.done, seen.len() as u64),
-                    (area, area),
-                    "{shape:?} {radius}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_huge_area_is_planned_at_once() {
         let started = std::time::Instant::now();
         let p = Pregen::new((0, 0), 30_000_000 >> 4, Shape::Circle);

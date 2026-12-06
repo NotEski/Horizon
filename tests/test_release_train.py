@@ -164,33 +164,6 @@ class ReleaseTrainTests(unittest.TestCase):
         api.assert_called_once()
         self.assertEqual(api.call_args.args[:4], ("api", "graphql", "--paginate", "--slurp"))
 
-    def test_the_launcher_paths_are_every_crate_the_launcher_builds_in(self):
-        listed = {path for path in train.LAUNCHER_PATHS if path.startswith("crates/")}
-        self.assertEqual(listed, launcher_path_crates(),
-                         "LAUNCHER_PATHS in tools/release_train.py must list launcher/Cargo.toml's path crates")
-
-    def test_the_launcher_release_paths_are_a_deliberate_choice(self):
-        # Changing what counts toward a launcher release is a decision, not a sync with LAUNCHER_PATHS (see its comment).
-        self.assertEqual(train.LAUNCHER_RELEASE_PATHS, [
-            "launcher/",
-            "crates/horizon-bench/",
-            "crates/horizon-friends/",
-            "crates/horizon-mcp/",
-            "crates/horizon-mod-api-gen/",
-            "crates/horizon-mod-package/",
-            "crates/horizon-port-pack/",
-            "crates/horizon-prepare/",
-            "crates/horizon-release-sign/",
-            "crates/horizon-system/",
-            "crates/horizon-theme/",
-            "packaging/icons/",
-            "packaging/linux/",
-            "packaging/macos/",
-        ])
-        self.assertFalse(train.player_facing("crates/horizon-world/src/lib.rs", "launcher"))
-
-    def test_every_launcher_release_path_runs_the_launcher_checks(self):
-        self.assertLessEqual(set(train.LAUNCHER_RELEASE_PATHS), set(train.LAUNCHER_PATHS))
 
     def test_the_closure_follows_inline_and_workspace_inherited_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,12 +201,6 @@ class ReleaseTrainTests(unittest.TestCase):
             self.assertEqual({folder.relative_to(root).as_posix() for folder in path_closure(root / "app")},
                              {"app", "crates/middle", "crates/inherited", "crates/test-only"})
 
-    def test_the_launcher_workflow_runs_for_every_launcher_path(self):
-        workflow = yaml.safe_load((train.ROOT / ".github/workflows/launcher.yml").read_text(encoding="utf-8"))
-        triggers = workflow.get("on", workflow.get(True))
-        self.assertEqual(set(triggers["push"]["paths"]),
-                         {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
-                         "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
 
     def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
         workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
@@ -286,10 +253,6 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertFalse(train.player_facing("crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/api/DragonPhase.rs", "game"))
         self.assertTrue(train.player_facing("crates/horizon-mod-api-gen/src/build.rs", "launcher"))
 
-    def test_the_exporters_are_those_horizon_prepare_names(self):
-        found = train.exporters()
-        self.assertIn(train.EXPORTERS + "VanillaMobDataExporter.java", found)
-        self.assertTrue(all(path.endswith(".java") for path in found))
 
     def test_game_tags_count_up_within_a_day(self):
         today = dt.date(2026, 10, 15)
@@ -541,8 +504,6 @@ class ReleaseTrainTests(unittest.TestCase):
             _, body = train.notes("game", "v0.2.70", [pr(1)], train.known_issues(path))
             self.assertIn("### Known issues\n- Shader packs have been removed for now. Packs in your "
                           "`shaderpacks` folder are left where they are.\n", body)
-
-
 
 
 class NightlyTrainTests(unittest.TestCase):

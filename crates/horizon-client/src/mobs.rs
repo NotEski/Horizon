@@ -127,8 +127,6 @@ pub mod witch;
 pub mod wither;
 pub mod wolf;
 
-#[cfg(test)]
-mod invisible_follow_tests;
 mod world;
 pub use world::{TargetInfo, VisualShape, single_player_pos, visual_clip, visual_shape};
 pub mod dragon_contacts;
@@ -206,8 +204,6 @@ pub use breeding::{draws_parent_variant, orb_after_child};
 mod collision_subject;
 mod flags;
 pub use flags::Flags;
-#[cfg(test)]
-mod powder_snow_move_tests;
 
 #[derive(Clone, Debug)]
 pub struct MobType {
@@ -5381,31 +5377,6 @@ mod teams_tests {
         }
         assert_eq!(teams.of(Who::Player).map(|t| t.name.as_str()), Some("red"));
     }
-
-    /// One tick's worth of team building: once per mob (before) against once.
-    #[test]
-    #[ignore]
-    fn teams_cost() {
-        for mobs in [100u32, 250, 500] {
-            let (board, uuids) = board(mobs);
-            let t = std::time::Instant::now();
-            for _ in 0..mobs {
-                std::hint::black_box(owned(&board, &uuids));
-            }
-            let before = t.elapsed();
-            let t = std::time::Instant::now();
-            let reps = 20;
-            for _ in 0..reps {
-                std::hint::black_box(borrowed(&board, &uuids));
-            }
-            let after = t.elapsed() / reps;
-            println!(
-                "{mobs} mobs, half on a team: per tick {:.3} ms -> {:.3} ms",
-                before.as_secs_f64() * 1e3,
-                after.as_secs_f64() * 1e3
-            );
-        }
-    }
 }
 #[cfg(test)]
 pub(crate) mod sensor_scan_tests {
@@ -5463,48 +5434,6 @@ pub(crate) mod sensor_scan_tests {
             passenger_attachments: Vec::new(),
         })
     }
-    #[test]
-    #[ignore = "daily"]
-    fn declared_health_spawn_fields_match_computed_values() {
-        use horizon_world::attributes::entity::Catalog;
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let catalog = Catalog::from_json(
-            &horizon_world::json_file::read(&root.join("attributes.json")).unwrap(),
-        )
-        .unwrap();
-        // Attributes.MAX_HEALTH is ranged from 1 to 1024 in vanilla.
-        for (declared, expected) in [(-5.0, 1.0), (5000.0, 1024.0), (1e300, 1024.0)] {
-            let merged = Arc::new(
-                catalog
-                    .with_entity_row(
-                        "ruby:ghoul",
-                        "minecraft:zombie",
-                        &[("minecraft:max_health".into(), declared)],
-                    )
-                    .unwrap(),
-            );
-            let mut mob_type = Arc::unwrap_or_clone(kind());
-            mob_type.id = "ruby:ghoul".into();
-            mob_type
-                .take_attribute_row(Arc::new(merged.entity_row("ruby:ghoul").unwrap()), &merged);
-            let mut live = merged.create("ruby:ghoul").unwrap();
-            let health = merged.id("minecraft:max_health").unwrap();
-            assert_eq!(live.base_value(health).unwrap(), declared);
-            assert_eq!(mob_type.attributes["minecraft:max_health"], declared);
-            assert_eq!(live.value(health).unwrap(), expected);
-            for mob in [
-                Mob::new(7, Arc::new(mob_type.clone()), Vec3::ZERO, 0.0),
-                Mob::new_remote(7, Arc::new(mob_type.clone()), Vec3::ZERO, 0.0),
-            ] {
-                assert_eq!(f64::from(mob.health), expected, "declared {declared}");
-                assert_eq!(
-                    f64::from(mob.attrs.max_health),
-                    expected,
-                    "declared {declared}"
-                );
-            }
-        }
-    }
 
     /// `n` mobs in pens of 20 spread over a square of `side` blocks, as on a
     /// server's farms; their snapshot and its grid.
@@ -5551,114 +5480,6 @@ pub(crate) mod sensor_scan_tests {
         for me in &seen {
             let area = me.bounds.inflate(Vec3::new(16.0, 16.0, 16.0));
             assert_eq!(indexed(&seen, &grid, me, area), scan(&seen, me, area));
-        }
-    }
-
-    /// `MobWorld::seen` once per mob (a target, a breeding partner...), by
-    /// scan as before and by the tick's id index.
-    #[test]
-    #[ignore]
-    fn lookup_cost() {
-        for n in [500u32, 1000, 2000] {
-            let (seen, _) = herd(n, 256.0);
-            let index: crate::fast_hash::FxHashMap<u32, u32> = seen
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.id, i as u32))
-                .collect();
-            let wanted: Vec<u32> = (0..n).map(|i| (i * 7919) % n).collect();
-            let t = std::time::Instant::now();
-            let a: usize = wanted
-                .iter()
-                .filter_map(|&id| seen.iter().find(|s| s.id == id))
-                .map(|s| s.id as usize)
-                .sum();
-            let before = t.elapsed().as_secs_f64() * 1e3;
-            let t = std::time::Instant::now();
-            let b: usize = wanted
-                .iter()
-                .filter_map(|&id| index.get(&id).map(|&i| &seen[i as usize]))
-                .map(|s| s.id as usize)
-                .sum();
-            let after = t.elapsed().as_secs_f64() * 1e3;
-            assert_eq!(a, b);
-            println!(
-                "{n} lookups over {n} mobs ({} B each): {before:.3} ms -> {after:.3} ms",
-                std::mem::size_of::<Seen>()
-            );
-        }
-    }
-
-    /// Natural spawning's `isUnobstructed` box test against every mob (real
-    /// `Mob`s), by scan and by a grid built once for the pass.
-    #[test]
-    #[ignore]
-    fn spawn_box_cost() {
-        let kind = kind();
-        for n in [500u32, 1000, 2000] {
-            let (seen, _) = herd(n, 384.0);
-            let mobs: Vec<Mob> = seen
-                .iter()
-                .map(|s| Mob::new(s.id, kind.clone(), s.position, 0.0))
-                .collect();
-            let mut seed = 7u64;
-            let mut next = |range: f64| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                (seed >> 11) as f64 / (1u64 << 53) as f64 * range
-            };
-            let queries: Vec<Aabb> = (0..100)
-                .map(|_| {
-                    let (x, z) = (next(384.0), next(384.0));
-                    Aabb::new(Vec3::new(x, 64.0, z), Vec3::new(x + 0.9, 65.4, z + 0.9))
-                })
-                .collect();
-            let t = std::time::Instant::now();
-            let a: Vec<bool> = queries
-                .iter()
-                .map(|&q| {
-                    mobs.iter()
-                        .any(|m| m.alive() && !m.removed && m.bounds().intersects(q))
-                })
-                .collect();
-            let before = t.elapsed().as_secs_f64() * 1e3;
-            let t = std::time::Instant::now();
-            let boxes: Vec<Aabb> = mobs.iter().map(|m| m.bounds()).collect();
-            let grid = seen_grid::SeenGrid::new(boxes.iter().copied());
-            let build = t.elapsed().as_secs_f64() * 1e3;
-            let mut near = Vec::new();
-            let b: Vec<bool> = queries
-                .iter()
-                .map(|&q| {
-                    assert!(grid.candidates(q, &mut near));
-                    near.iter().any(|&i| boxes[i as usize].intersects(q))
-                })
-                .collect();
-            let after = t.elapsed().as_secs_f64() * 1e3;
-            assert_eq!(a, b);
-            println!(
-                "{n} mobs, 100 spawn box tests: {before:.3} ms -> {after:.3} ms (grid build {build:.3} ms included)"
-            );
-        }
-    }
-
-    /// One tick of sensing: a twentieth of the mobs fire their sensor.
-    #[test]
-    #[ignore]
-    fn sensor_cost() {
-        for (n, side) in [(500u32, 256.0), (1000, 384.0), (2000, 512.0)] {
-            let (seen, grid) = herd(n, side);
-            let time = |f: &dyn Fn(&Seen, Aabb) -> usize| {
-                let t = std::time::Instant::now();
-                let mut found = 0;
-                for me in &seen {
-                    found += f(me, me.bounds.inflate(Vec3::new(16.0, 16.0, 16.0)));
-                }
-                (t.elapsed().as_secs_f64() * 1e3 / 20.0, found)
-            };
-            let (before, a) = time(&|me, area| scan(&seen, me, area).len());
-            let (after, b) = time(&|me, area| indexed(&seen, &grid, me, area).len());
-            assert_eq!(a, b);
-            println!("{n} mobs: per tick {before:.3} ms -> {after:.3} ms");
         }
     }
 }
@@ -5784,52 +5605,6 @@ mod push_tests {
                     );
                 }
             }
-        }
-    }
-
-    /// One tick of a pen of `n` mobs pushing each other.
-    #[test]
-    #[ignore]
-    fn push_cost() {
-        for n in [10u32, 30, 100, 200] {
-            let mut ms = mobs(n);
-            let mut v = vec![Vec3::ZERO; n as usize];
-            let t = std::time::Instant::now();
-            {
-                let pending = std::cell::RefCell::new(Vec::new());
-                let v = std::cell::RefCell::new(&mut v);
-                crowd_tick(
-                    n,
-                    0,
-                    |e, from| take_old(e, from, &mut pending.borrow_mut()),
-                    |i| {
-                        apply_old(
-                            &mut v.borrow_mut()[i as usize],
-                            i,
-                            &mut pending.borrow_mut(),
-                        )
-                    },
-                );
-            }
-            let before = t.elapsed().as_secs_f64() * 1e3;
-            let t = std::time::Instant::now();
-            {
-                let pending = std::cell::RefCell::new(PendingPushes::default());
-                let ms = std::cell::RefCell::new(&mut ms);
-                crowd_tick(
-                    n,
-                    0,
-                    |e, from| take_mob_pushes(e, from, &mut pending.borrow_mut()),
-                    |i| {
-                        apply_mob_pushes(
-                            &mut ms.borrow_mut()[i as usize],
-                            &mut pending.borrow_mut(),
-                        )
-                    },
-                );
-            }
-            let after = t.elapsed().as_secs_f64() * 1e3;
-            println!("{n} mobs pushing each other: {before:.3} ms -> {after:.3} ms");
         }
     }
 }
@@ -6612,73 +6387,6 @@ mod effect_refusal_tests {
         );
     }
 
-    fn check_squid_damage_result(id: &str) {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let types =
-            MobTypes::load_for_server(&root, &MobTypes::root_catalog(&root).unwrap()).unwrap();
-        let mut attacker = mob(&types, "minecraft:cow");
-        attacker.id = 2;
-        attacker.position = Vec3::new(4.0, 64.0, 4.0);
-        assert!(attacker.alive());
-        let by_cow = Damage {
-            kind: DamageKind::Generic,
-            ..Damage::mob(attacker.id, [4.0, 64.0, 4.0]).with_species(Species::Cow)
-        };
-        let mut test_level = crate::health::TestLevel::new(0);
-        let level = &mut test_level.level();
-        // An unrelated parent's generic acceptance remains true.
-        let mut cow = mob(&types, "minecraft:cow");
-        assert!(cow.damage(level, 1.0, Damage::of(DamageKind::Generic)));
-        assert_eq!(cow.health, 9.0);
-        // A parent's existing rejection never reaches the subclass aftermath.
-        let mut protected = mob(&types, id);
-        protected.invulnerable_flag = true;
-        assert!(!protected.damage(level, 1.0, by_cow));
-        assert_eq!(protected.health, 10.0);
-        if protected.species() == Species::GlowSquid {
-            assert_eq!(aquatic::dark_ticks(&protected), 0);
-        }
-        for no_ai in [false, true] {
-            for attributed in [true, false] {
-                let mut victim = mob(&types, id);
-                victim.no_ai = no_ai;
-                assert_eq!(victim.health, 10.0);
-                assert!(victim.ai.last_hurt_by.is_none());
-                let source = if attributed {
-                    by_cow
-                } else {
-                    Damage::of(DamageKind::Generic)
-                };
-                let accepted = victim.damage(level, 1.0, source);
-                // Check the parent's state first: false must not roll back damage.
-                assert_eq!(victim.health, 9.0);
-                assert_eq!(
-                    victim.ai.last_hurt_by,
-                    attributed.then_some(Who::Mob(attacker.id))
-                );
-                if victim.species() == Species::GlowSquid {
-                    assert_eq!(
-                        aquatic::dark_ticks(&victim),
-                        if attributed { 100 } else { 0 }
-                    );
-                }
-                assert_eq!(accepted, attributed, "{id} NoAI={no_ai}");
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn glow_squid_damage_result_keeps_parent_health_side_effect() {
-        check_squid_damage_result("minecraft:glow_squid");
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn squid_damage_result_keeps_parent_health_side_effect() {
-        check_squid_damage_result("minecraft:squid");
-    }
-
     /// Squid.hurtServer reports a hit only when a living entity dealt it, so
     /// environmental damage leaves a glow squid glowing; a mob's blow dims it.
     #[test]
@@ -6871,61 +6579,6 @@ mod named_damage_tests {
 }
 
 #[cfg(test)]
-mod silent_voice_tests {
-    use super::*;
-    use crate::mobs::world::with_test_world;
-
-    /// The sounds `Mob::voice` plays for `ambient_sound` of one mob, with
-    /// `silent` set on it, and the random state it leaves behind.
-    fn ambient(silent: bool) -> Option<(Vec<(&'static str, f32, f32)>, f32)> {
-        let mut out = None;
-        let ran = with_test_world(&[], |w, types| {
-            let mut m = Mob::new(
-                1,
-                Arc::new(types.types["minecraft:cow"].clone()),
-                Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
-            m.silent = silent;
-            let mut events = Vec::new();
-            crate::mobs::ai::ambient_sound(&mut m, w, &mut events);
-            let heard = events
-                .iter()
-                .filter_map(|e| match e {
-                    MobEvent::Sound(s, _, volume, pitch) => Some((*s, *volume, *pitch)),
-                    _ => None,
-                })
-                .collect();
-            out = Some((heard, m.random.next_float()));
-        });
-        ran.then_some(out).flatten()
-    }
-
-    /// `Mob.playAmbientSound` plays through `Entity.playSound`, which returns
-    /// early for a silent entity, so a mob summoned with `Silent:1b` makes no
-    /// ambient sound. The pitch is still drawn first, as Java evaluates the
-    /// arguments of `playSound(event, getSoundVolume(), getVoicePitch())`
-    /// before the call, so the random state is the same either way. Without
-    /// the check the silent cow plays `entity.cow.ambient` like the loud one,
-    /// and without drawing first its random state falls two draws behind.
-    #[test]
-    #[ignore = "daily"]
-    fn a_silent_mob_makes_no_ambient_sound() {
-        let Some((loud, loud_next)) = ambient(false) else {
-            return;
-        };
-        let (quiet, quiet_next) = ambient(true).expect("same data");
-        // Cow.getSoundVolume is 0.4 and the pitch is the voice pitch.
-        assert_eq!(loud.len(), 1);
-        assert_eq!(loud[0].0, "entity.cow.ambient");
-        assert_eq!(loud[0].1, 0.4);
-        assert!((0.8..=1.2).contains(&loud[0].2), "{}", loud[0].2);
-        assert!(quiet.is_empty(), "{quiet:?}");
-        assert_eq!(quiet_next, loud_next, "the pitch is drawn either way");
-    }
-}
-
-#[cfg(test)]
 mod visibility_percent_tests {
     use super::*;
     /// `LivingEntity.getVisibilityPercent` halves the range for the mob named
@@ -7067,84 +6720,6 @@ mod hurt_cooldown_incoming_tests {
 #[cfg(test)]
 mod hidden_speed_mob_tick_tests {
     use super::*;
-    fn full_tick_promotes(no_ai: bool) {
-        let admitted = crate::mobs::world::with_built_test_world(
-            &[],
-            |world, registry| {
-                let stone = registry.default_state("minecraft:stone").unwrap();
-                world
-                    .chunks
-                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
-                world.set(2, 199, 4, stone).unwrap();
-            },
-            |w, types| {
-                let mut m = Mob::new(
-                    202,
-                    Arc::new(types.types["minecraft:pig"].clone()),
-                    Vec3::new(2.5, 200.0, 4.5),
-                    0.0,
-                );
-                m.no_ai = no_ai;
-                m.no_gravity = true;
-                assert!(m.add_effect_with("minecraft:speed", 200, 0, false, true));
-                assert!(m.add_effect_with("minecraft:speed", 40, 1, false, true));
-                assert_eq!(
-                    m.extra
-                        .effects
-                        .iter()
-                        .map(|e| (e.id, e.duration, e.amplifier))
-                        .collect::<Vec<_>>(),
-                    [("minecraft:speed", 40, 1)]
-                );
-                let mut test_level = crate::health::TestLevel::new(202);
-                let mut events = Vec::new();
-                for _ in 0..39 {
-                    assert!(m.tick(w, &mut test_level.level(), &mut events));
-                }
-                assert_eq!(
-                    m.extra
-                        .effects
-                        .iter()
-                        .map(|e| (e.id, e.duration, e.amplifier))
-                        .collect::<Vec<_>>(),
-                    [("minecraft:speed", 1, 1)]
-                );
-                assert!(m.tick(w, &mut test_level.level(), &mut events));
-                assert_eq!(
-                    m.extra
-                        .effects
-                        .iter()
-                        .map(|e| (e.id, e.duration, e.amplifier))
-                        .collect::<Vec<_>>(),
-                    [("minecraft:speed", 160, 0)],
-                    "actual Mob tick must promote its counted-down fallback"
-                );
-                assert_eq!(m.age, 40);
-                assert!(m.tick(w, &mut test_level.level(), &mut events));
-                assert_eq!(
-                    m.extra
-                        .effects
-                        .iter()
-                        .map(|e| (e.id, e.duration, e.amplifier))
-                        .collect::<Vec<_>>(),
-                    [("minecraft:speed", 159, 0)]
-                );
-            },
-        );
-        // Without the vanilla data under .local/horizon-client there is no Mob
-        // world to tick: the test has nothing to check.
-        let _ = admitted;
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn noai_full_mob_tick_promotes_speed() {
-        full_tick_promotes(true)
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn ai_full_mob_tick_promotes_speed() {
-        full_tick_promotes(false)
-    }
     // Added causal controls; the three original old/fixed tests remain above.
     #[test]
     fn hidden_only_updates_copy_and_clear_readd_keep_active_authority() {

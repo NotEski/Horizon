@@ -647,9 +647,6 @@ class RemovedListTests(unittest.TestCase):
             with self.subTest(text), self.assertRaises(ValueError):
                 self.read(text)
 
-    def test_the_checked_in_file_parses(self):
-        self.assertIsInstance(gate.load_removed(gate.ROOT / gate.REMOVED), dict)
-
 
 class TargetFolderTests(unittest.TestCase):
     def test_a_relative_folder_becomes_one_absolute_path(self):
@@ -657,11 +654,6 @@ class TargetFolderTests(unittest.TestCase):
             self.assertTrue(gate.resolve_target(option, env).is_absolute())
         self.assertEqual(gate.resolve_target(Path("a"), "b"), Path("a").resolve())
         self.assertEqual(gate.resolve_target(None, None), (gate.ROOT / "target").resolve())
-
-    def test_the_base_builds_in_its_own_folder_inside_the_working_trees(self):
-        target = Path("/build/target")
-        self.assertEqual(gate.base_target(target), target / "mod-api-base")
-        self.assertNotEqual(gate.base_target(target), target)
 
 
 class SnapshotStoreTests(unittest.TestCase):

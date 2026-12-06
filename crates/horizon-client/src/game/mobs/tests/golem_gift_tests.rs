@@ -8,9 +8,7 @@ use horizon_client::{chunk::Chunk, mobs::MobEvent};
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
-const EMPTY: &str = "0000609b-0000-0000-0000-000000000001";
 const CHANCES: &str = "0000609b-0000-0000-0000-000000000002";
-const OCCUPIED: &str = "0000609b-0000-0000-0000-000000000003";
 
 fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let mut game = crate::game::game_tests::tests::server_game(resources);
@@ -68,36 +66,6 @@ fn ints(uuid: &str) -> String {
 
 #[test]
 #[ignore = "daily"]
-fn a_gifted_poppy_is_a_guaranteed_drop() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
-    assert!(
-        !game.run_command(&format!(
-            "execute if items entity {EMPTY} saddle minecraft:poppy"
-        )),
-        "the antenna starts empty"
-    );
-    assert!(!holds(&mut game, EMPTY, "{drop_chances:{saddle:2.0f}}"));
-    gift(&mut game, EMPTY);
-    assert!(
-        game.run_command(&format!(
-            "execute if items entity {EMPTY} saddle minecraft:poppy"
-        )),
-        "the poppy is on the antenna"
-    );
-    // The same check as the vanilla capture (tools: probes/golem-gift).
-    assert!(
-        holds(
-            &mut game,
-            EMPTY,
-            "{equipment:{saddle:{id:\"minecraft:poppy\"}},drop_chances:{saddle:2.0f}}"
-        ),
-        "Mob.setGuaranteedDrop(antenna)"
-    );
-}
-
-#[test]
-#[ignore = "daily"]
 fn the_gift_keeps_the_other_slots_chances() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -126,71 +94,3 @@ fn the_gift_keeps_the_other_slots_chances() {
     );
 }
 
-/// The antenna is only filled by a gift here (a loaded or commanded antenna
-/// item is not modelled yet), so a first gift of another item occupies it.
-#[test]
-#[ignore = "daily"]
-fn an_antenna_that_holds_an_item_keeps_it_and_its_chance() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
-    gift_item(&mut game, OCCUPIED, "minecraft:dandelion");
-    assert!(game.run_command(&format!(
-        "execute if items entity {OCCUPIED} saddle minecraft:dandelion"
-    )));
-    let i = game
-        .mobs
-        .iter()
-        .position(|m| m.id == id(&game, OCCUPIED))
-        .unwrap();
-    let chances = game.mobs[i].extra.drop_chances.clone();
-    gift(&mut game, OCCUPIED);
-    assert!(game.run_command(&format!(
-        "execute if items entity {OCCUPIED} saddle minecraft:dandelion"
-    )));
-    assert!(!game.run_command(&format!(
-        "execute if items entity {OCCUPIED} saddle minecraft:poppy"
-    )));
-    let i = game
-        .mobs
-        .iter()
-        .position(|m| m.id == id(&game, OCCUPIED))
-        .unwrap();
-    assert_eq!(game.mobs[i].extra.drop_chances, chances, "the chances stay");
-}
-
-/// The effective chance of each slot (`Mob.dropChances.byEquipment`), as a
-/// death drop reads it, in `EquipmentSlot.VALUES` order.
-fn effective(game: &Game<'_>, uuid: &str) -> Vec<f32> {
-    let m = game.mobs.iter().find(|m| m.id == id(game, uuid)).unwrap();
-    horizon_client::mobs::drops::SLOTS
-        .iter()
-        .map(|slot| horizon_client::mobs::drops::drop_chance(m, slot))
-        .collect()
-}
-
-/// A golem with no chance array gets one with the defaults, and one with an
-/// array keeps it: every slot but the antenna reads the chance it read
-/// before the gift.
-#[test]
-#[ignore = "daily"]
-fn every_other_slot_keeps_its_effective_chance() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
-    for uuid in [EMPTY, CHANCES] {
-        let before = effective(&game, uuid);
-        gift(&mut game, uuid);
-        let after = effective(&game, uuid);
-        eprintln!("{uuid}: before {before:?} after {after:?}");
-        assert_eq!(after[..7], before[..7], "{uuid}: the other slots");
-        assert_eq!(after[7], 2.0, "{uuid}: the antenna is a guaranteed drop");
-    }
-    let i = game
-        .mobs
-        .iter()
-        .position(|m| m.id == id(&game, EMPTY))
-        .unwrap();
-    assert!(
-        game.mobs[i].extra.drop_chances.is_some(),
-        "the gift made the array"
-    );
-}

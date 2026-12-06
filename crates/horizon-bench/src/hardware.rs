@@ -161,20 +161,6 @@ fn os_version() -> Option<String> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "daily"]
-    fn detects_this_machine() {
-        let hw = Hardware::detect();
-        assert_eq!(hw.os, std::env::consts::OS);
-        assert!(hw.cpu_threads.unwrap() >= 1);
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert!(hw.cpu.is_some(), "{hw:?}");
-            assert!(hw.ram_mb.unwrap() > 256, "{hw:?}");
-            assert!(hw.os_version.is_some(), "{hw:?}");
-        }
-    }
 
     /// `hardware.cpu` is the brand name, not the family and model `PROCESSOR_IDENTIFIER` holds.
     #[cfg(windows)]

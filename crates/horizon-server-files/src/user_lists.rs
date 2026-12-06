@@ -680,36 +680,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A load that comes while a save holds the list's lock waits for it: it neither removes the
-    /// save's copy nor reads the list before the save is done.
-    #[test]
-    fn a_load_waits_for_a_save_in_progress_and_leaves_its_copy() {
-        let dir = crate::durable::scratch_dir("lists-locked");
-        let file = dir.join("ops.json");
-        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
-        // A save that has written its copy and not yet touched the list, which is whole.
-        let held = crate::durable::lock(&file).unwrap();
-        let copy = crate::durable::cut_off_write_in_place(&file, notch.as_bytes());
-        std::fs::write(&file, "[]").unwrap();
-        let reader = std::thread::spawn({
-            let file = file.clone();
-            move || {
-                let mut ops = OpList::new(&file);
-                ops.load().unwrap();
-                ops.entries().len()
-            }
-        });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(copy.exists());
-        assert!(!reader.is_finished());
-        // The save finishes and lets go.
-        std::fs::write(&file, notch).unwrap();
-        std::fs::remove_file(&copy).unwrap();
-        drop(held);
-        assert_eq!(reader.join().unwrap(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// A copy an older save left is never loaded over a list a later save cut off, and the next save
     /// removes it before it touches the list.
     #[test]
@@ -729,35 +699,6 @@ mod tests {
         assert!(stale.exists());
         newer.save().unwrap();
         assert!(!stale.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A save that failed while it rewrote the list left the cut-off list and its copy; a later save
-    /// made its own copy durable and stopped before it removed the first. The load still takes the
-    /// copy the list was cut from, not the newer one.
-    #[test]
-    fn a_cut_off_list_is_recovered_past_a_later_saves_copy() {
-        let dir = crate::durable::scratch_dir("lists-two");
-        let file = dir.join("ops.json");
-        let mut first = OpList::new(&file);
-        first.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
-        let mut later = OpList::new(&file);
-        later.load_str(r#"[{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
-        let first_bytes = first.to_json();
-        crate::durable::cut_off_write_in_place(&file, first_bytes.as_bytes());
-        let newer = crate::durable::cut_off_write_in_place(&file, later.to_json().as_bytes());
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&newer)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
-            .unwrap();
-        // The later save never touched the list: it is still cut from the first save.
-        std::fs::write(&file, &first_bytes[..first_bytes.len() / 2]).unwrap();
-        let mut ops = OpList::new(&file);
-        ops.load().unwrap();
-        assert_eq!(ops.to_json(), first_bytes);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), first_bytes);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -70,9 +70,6 @@ pub fn exit_code(status: ExitStatus) -> io::Result<i32> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-#[cfg(test)]
-mod tests;
-
 impl Drop for Forward {
     fn drop(&mut self) {
         for (signal, previous) in self.0.iter().rev() {

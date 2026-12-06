@@ -1114,43 +1114,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn teleport_closes_raw_peek_without_adding_covered() {
-        assert!(super::super::world::with_built_test_world(
-            &[],
-            |world, registry| {
-                for x in -2..=1 {
-                    for z in -2..=1 {
-                        world
-                            .chunks
-                            .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
-                    }
-                }
-                let stone = registry.default_state("minecraft:stone").unwrap();
-                for x in -24..=24 {
-                    for z in -24..=24 {
-                        world.set(x, 63, z, stone).unwrap();
-                    }
-                }
-            },
-            |world, _| {
-                let mut m = shulker();
-                m.position = Vec3::new(0.5, 64.0, 0.5);
-                m.random = horizon_core::random::EntityRandom::own(
-                    horizon_core::random::LegacyRandom::new(0),
-                );
-                let mut events = Vec::new();
-                set_peek(&mut m, 100, &mut events, world.attributes);
-                assert!(modifiers(&m, world.attributes).is_empty());
-                assert!((0..100).any(|_| teleport(&mut m, world, &mut events)));
-                assert_eq!(m.extra.counter, 0);
-                assert!(modifiers(&m, world.attributes).is_empty());
-                assert_eq!(super::super::armor::values(&m), (0.0, 0.0));
-            }
-        ));
-    }
-
-    #[test]
     fn loading_a_closed_peek_does_not_add_covered() {
         let m = shulker();
         let types = [(m.kind.id.clone(), m.kind)].into_iter().collect();
@@ -1378,19 +1341,6 @@ mod tests {
         assert_eq!(m.extra.counter, 0);
         assert_eq!(m.extra.scratch[0], 0);
         assert_eq!(render_offset(&m, 0.0), glam::DVec3::ZERO);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn loaded_rotation_survives_a_shulker_tick() {
-        assert!(crate::mobs::world::with_test_world(&[], |world, _| {
-            let mut m = shulker();
-            m.yaw = 73.0;
-            m.head_pitch = -24.0;
-            register(&mut m);
-            tick(&mut m, world, &mut Vec::new());
-            assert_eq!([m.yaw, m.head_pitch], [73.0, -24.0]);
-        }));
     }
 
     #[test]

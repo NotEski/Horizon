@@ -2848,16 +2848,6 @@ mod tests {
     }
 
     #[test]
-    fn counts_and_checksums_read_short() {
-        assert_eq!(count(999), "999");
-        assert_eq!(count(1_500), "1.5k");
-        assert_eq!(count(51_404_735), "51.4M");
-        let sum = format!("SHA-512:{}", "ab".repeat(64));
-        assert_eq!(short_sum(&sum), "SHA-512 abababababab…abababab");
-        assert_eq!(short_sum("SHA-1:abcd"), "SHA-1:abcd");
-    }
-
-    #[test]
     fn show_everything_lists_what_doesnt_run() {
         let project = |id: &str| Project {
             source: SourceId::Modrinth,

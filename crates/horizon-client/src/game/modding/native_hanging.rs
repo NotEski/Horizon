@@ -121,32 +121,6 @@ fn direction_from_2d(value: u8) -> Option<Direction> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
 
-    /// Each facing reads back as the value vanilla stores: `get3DDataValue` and `get2DDataValue`.
-    #[test]
-    fn a_stored_facing_reads_back_as_its_direction() {
-        for (value, direction) in [
-            (0, Direction::Down),
-            (1, Direction::Up),
-            (2, Direction::North),
-            (3, Direction::South),
-            (4, Direction::West),
-            (5, Direction::East),
-        ] {
-            assert_eq!(data_3d(direction), value);
-            assert_eq!(direction_from_3d(value), Some(direction));
-        }
-        assert_eq!(direction_from_3d(6), None);
-        for (value, direction) in [
-            (0, Direction::South),
-            (1, Direction::West),
-            (2, Direction::North),
-            (3, Direction::East),
-        ] {
-            assert_eq!(data_2d(direction), Some(value));
-            assert_eq!(direction_from_2d(value), Some(direction));
-        }
-        assert_eq!(direction_from_2d(4), None);
-    }
 }

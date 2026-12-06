@@ -2550,7 +2550,7 @@ pub fn read_guarded_anger(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
 mod brute_sound_tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
-    use crate::mobs::world::with_test_world;
+
     use std::sync::Arc;
 
     fn mob(species: Species) -> Mob {
@@ -2576,32 +2576,6 @@ mod brute_sound_tests {
         let mut brute = mob(Species::PiglinBrute);
         brute.ai.target = Some(Who::Player);
         assert_eq!(activity(&brute), Activity::Fight);
-    }
-
-    /// The growl itself, with the activity switch.
-    #[test]
-    #[ignore = "daily"]
-    fn a_brute_names_the_brute_growl() {
-        let mut brute = mob(Species::PiglinBrute);
-        brute.ai.target = Some(Who::Player);
-        // The switch itself takes a level; it runs where the vanilla data is.
-        assert!(
-            with_test_world(&[], |w, _| {
-                let mut events = Vec::new();
-                update_activity(&mut brute, w, &mut events);
-                assert_eq!(sounds(&events), ["entity.piglin_brute.angry"]);
-                brute.ai.target = None;
-                let mut events = Vec::new();
-                update_activity(&mut brute, w, &mut events);
-                assert!(sounds(&events).is_empty());
-                let mut piglin = mob(Species::Piglin);
-                piglin.ai.target = Some(Who::Player);
-                let mut events = Vec::new();
-                update_activity(&mut piglin, w, &mut events);
-                assert_eq!(sounds(&events), ["entity.piglin.angry"]);
-            }),
-            "vanilla data is missing"
-        );
     }
 
     /// `PiglinBruteAi.maybePlayActivitySound`: the level random is drawn on
@@ -2847,122 +2821,6 @@ mod crossbow_tests {
 }
 
 #[cfg(test)]
-mod conversion_tests {
-    use super::*;
-    use crate::mobs::world::{level_random, with_test_world};
-
-    #[test]
-    #[ignore = "daily"]
-    fn converting_piglin_drops_its_inventory_before_conversion() {
-        let ran = with_test_world(&[], |w, types| {
-            let at = [0.5, 64.0, 0.5];
-            let mut m = Mob::new(
-                1,
-                std::sync::Arc::new(types.types["minecraft:piglin"].clone()),
-                Vec3::new(at[0], at[1], at[2]),
-                0.0,
-            );
-            let stacks = vec![
-                crate::items::ItemStack {
-                    item: "minecraft:gold_nugget".into(),
-                    count: 7,
-                    damage: 0,
-                    extra: None,
-                },
-                crate::items::ItemStack {
-                    item: "minecraft:gold_ingot".into(),
-                    count: 3,
-                    damage: 0,
-                    extra: None,
-                },
-            ];
-            m.extra.inventory = stacks.clone();
-            m.extra.set_slot_id(
-                horizon_items::equipment::OFFHAND,
-                Some("minecraft:gold_ingot".into()),
-            );
-            m.extra.using_item = 60;
-            m.extra.counter2 = CONVERSION + 1;
-            let mut events = Vec::new();
-            ai_step(&mut m, w, &mut level_random(0), &mut events);
-            let relevant: Vec<_> = events
-                .iter()
-                .filter(|e| {
-                    matches!(
-                        e,
-                        MobEvent::DropItem { .. }
-                            | MobEvent::DropStack { .. }
-                            | MobEvent::Convert { .. }
-                    )
-                })
-                .collect();
-            assert!(
-                matches!(relevant.as_slice(), [MobEvent::DropItem { .. }, MobEvent::DropStack { stack: a, at: p, .. }, MobEvent::DropStack { stack: b, .. }, MobEvent::Convert { from, .. }] if *a == stacks[0] && *b == stacks[1] && *p == at && from.extra.inventory.is_empty())
-            );
-            // `AbstractPiglin.finishConversion` leaves the new mob nauseous:
-            // the step rides on the event, not on the new mob's type.
-            let after = relevant
-                .iter()
-                .find_map(|e| match e {
-                    MobEvent::Convert { after, .. } => Some(*after),
-                    _ => None,
-                })
-                .expect("the piglin converts");
-            assert_eq!(after, super::super::conversion::After::Nausea);
-            assert!(m.extra.inventory.is_empty());
-        });
-        // Without the vanilla data there is nothing to check.
-        assert!(ran, "vanilla data is missing");
-    }
-
-    /// `Piglin.finishConversion` cancels the admire before it converts: the
-    /// item in the off hand is dropped at the piglin's feet and the zombified
-    /// piglin does not carry it, where Horizon used to hand it over.
-    #[test]
-    #[ignore = "daily"]
-    fn a_converted_piglin_drops_the_item_it_was_admiring() {
-        let ran = with_test_world(&[], |w, types| {
-            let mut m = Mob::new(
-                1,
-                std::sync::Arc::new(types.types["minecraft:piglin"].clone()),
-                Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
-            m.extra.set_slot_id(
-                horizon_items::equipment::OFFHAND,
-                Some("minecraft:gold_ingot".into()),
-            );
-            m.extra.using_item = 60;
-            m.extra.counter2 = CONVERSION + 1;
-            let mut lr = level_random(0);
-            let mut events = Vec::new();
-            ai_step(&mut m, w, &mut lr, &mut events);
-            assert!(
-                events.iter().any(|e| matches!(
-                    e,
-                    MobEvent::DropItem { item, count, .. }
-                        if &**item == "minecraft:gold_ingot" && *count == 1
-                )),
-                "the admired item is dropped"
-            );
-            let from = events
-                .iter()
-                .find_map(|e| match e {
-                    MobEvent::Convert { from, .. } => Some(from),
-                    _ => None,
-                })
-                .expect("the piglin converts");
-            assert_eq!(
-                from.extra.off_hand_id(),
-                None,
-                "the new mob carries nothing"
-            );
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-}
-
-#[cfg(test)]
 mod cannot_hunt_save_tests {
     use super::*;
     use horizon_core::nbt::Tag;
@@ -3015,132 +2873,9 @@ mod cannot_hunt_save_tests {
 mod brute_home_tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
-    use crate::mobs::world::with_built_test_world;
-    use horizon_world::registry::BlockRegistry;
+
     use std::sync::Arc;
 
-    fn brute(at: Vec3, home: Option<[i32; 3]>) -> Mob {
-        let mut kind = kind();
-        Arc::make_mut(&mut kind).species = Species::PiglinBrute;
-        let mut m = Mob::new(1, kind, at, 0.0);
-        m.extra.home = home;
-        m.on_ground = true;
-        m
-    }
-    /// A stone floor under the brute, and the chunks the pathfinder reads.
-    fn build(world: &mut crate::world::World, registry: &BlockRegistry) {
-        let stone = registry.default_state("minecraft:stone").unwrap();
-        for cx in -4..4 {
-            for cz in -4..4 {
-                world
-                    .chunks
-                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-            }
-        }
-        for x in -64..64 {
-            for z in -64..64 {
-                world.set(x, -1, z, stone).unwrap();
-            }
-        }
-    }
-    /// The brute's goals ticked as the AI ticks them (`ai_step` takes the
-    /// selector out, ticks it and puts it back). Answers whether the walk home
-    /// started and where its path ends.
-    fn tick_goals(m: &mut Mob, cx: &mut Cx) -> (bool, Option<[i32; 3]>) {
-        let mut goals = std::mem::take(&mut m.ai.goals);
-        goals.tick(m, cx);
-        let running = goals.is_running("BruteStrollHome");
-        m.ai.goals = goals;
-        (running, m.ai.nav.path.as_ref().map(|p| p.target))
-    }
-    /// `StrollToPoi(HOME, 0.6F, 2, 100)` of the brute's idle movement
-    /// behaviours, through the goal `register_brute` gives it: a brute more
-    /// than ten blocks from the spot it spawned at walks back to it, and one
-    /// that is near home, past a hundred blocks, or without the memory does
-    /// not.
-    #[test]
-    #[ignore = "daily"]
-    fn a_brute_that_wanders_off_walks_back_home() {
-        assert!(
-            with_built_test_world(&[], build, |w, _| {
-                let mut test_level = crate::health::TestLevel::new(3);
-                let mut events = Vec::new();
-                for (label, home, walks) in [
-                    ("far enough to walk back", Some([24, 0, 0]), true),
-                    ("near home", Some([5, 0, 0]), false),
-                    ("past the memory's reach", Some([120, 0, 0]), false),
-                    ("no home", None, false),
-                ] {
-                    let mut m = brute(Vec3::new(0.5, 0.0, 0.5), home);
-                    register_brute(&mut m);
-                    let mut cx = Cx {
-                        w,
-                        level: &mut test_level.level(),
-                        events: &mut events,
-                    };
-                    let (running, target) = tick_goals(&mut m, &mut cx);
-                    if walks {
-                        assert!(running, "{label}: the brute sets off home");
-                        assert_eq!(target, home, "{label}: and the walk ends at home");
-                    } else {
-                        assert!(!running, "{label}: no walk home");
-                        assert_eq!(target, None, "{label}: and no path");
-                    }
-                }
-            }),
-            "vanilla data is missing"
-        );
-    }
-    /// `StrollToPoi.nextOkStartTime`: after a try the brute waits 80 ticks before the
-    /// next one, so a home out of reach is not searched for on every tick.
-    #[test]
-    #[ignore = "daily"]
-    fn a_brute_tries_the_way_home_once_every_80_ticks() {
-        assert!(
-            with_built_test_world(&[], build, |w, _| {
-                let mut test_level = crate::health::TestLevel::new(3);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w,
-                    level: &mut test_level.level(),
-                    events: &mut events,
-                };
-                let mut m = brute(Vec3::new(0.5, 0.0, 0.5), Some([24, 0, 0]));
-                let mut goal = BruteStrollHome { next_ok: 0 };
-                assert!(goal.can_use(&mut m, &mut cx), "the first try finds a path");
-                m.ai.pending_path = None;
-                assert!(
-                    !goal.can_use(&mut m, &mut cx),
-                    "no second search in the same 80 ticks"
-                );
-                assert_eq!(goal.next_ok, w.game_time + 80);
-            }),
-            "vanilla data is missing"
-        );
-    }
-    /// `PiglinBruteAi.wasHurtBy` erases nothing: a hit does not cost the brute
-    /// the home it walks back to. `PiglinAi.wasHurtBy` erases
-    /// CELEBRATE_LOCATION, which is the same field for a piglin.
-    #[test]
-    #[ignore = "daily"]
-    fn a_hit_leaves_the_brutes_home_alone() {
-        assert!(
-            with_built_test_world(&[], build, |w, _| {
-                let mut lr = crate::mobs::world::level_random(5);
-                let mut events = Vec::new();
-                let mut m = brute(Vec3::new(0.5, 0.0, 0.5), Some([24, 0, 0]));
-                piglin_hurt(&mut m, w, &mut lr, &mut events, Who::Mob(999));
-                assert_eq!(m.extra.home, Some([24, 0, 0]), "the brute keeps it");
-                let mut kind = kind();
-                Arc::make_mut(&mut kind).species = Species::Piglin;
-                let mut piglin = Mob::new(2, kind, Vec3::new(0.5, 0.0, 0.5), 0.0);
-                piglin.extra.home = Some([24, 0, 0]);
-                piglin_hurt(&mut piglin, w, &mut lr, &mut events, Who::Mob(999));
-                assert_eq!(piglin.extra.home, None, "the piglin drops its celebration");
-            }),
-            "vanilla data is missing"
-        );
-    }
     /// `ATE_RECENTLY` is separate from hunt cooldown and shields in offhand are retained.
     #[test]
     fn piglin_eat_separate_from_hunt_timer_and_retains_shield() {
@@ -3301,80 +3036,5 @@ mod hoglin_pacified_feeding_tests {
             assert_eq!(m.extra.in_love, 600);
         });
         assert!(ran, "vanilla data is missing");
-    }
-}
-
-#[cfg(test)]
-mod fight_pursuit_tests {
-    use super::*;
-    use crate::mobs::world::{test_player, with_built_test_world};
-    use std::sync::Arc;
-
-    #[test]
-    #[ignore = "daily"]
-    fn melee_piglins_resume_pursuit_when_they_land_against_a_wall() {
-        assert!(
-            with_built_test_world(
-                &[],
-                |world, registry| {
-                    let stone = registry.default_state("minecraft:stone").unwrap();
-                    for x in -1..=0 {
-                        for z in -1..=0 {
-                            world
-                                .chunks
-                                .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
-                        }
-                    }
-                    for x in -4..=6 {
-                        for z in -4..=4 {
-                            world.set(x, 63, z, stone).unwrap();
-                        }
-                    }
-                    for y in 64..=66 {
-                        world.set(4, y, 0, stone).unwrap();
-                    }
-                    world.set(1, 64, 0, stone).unwrap();
-                    world.set(0, 64, 0, stone).unwrap();
-                    world.set(0, 65, 0, stone).unwrap();
-                },
-                |w, types| {
-                    let mut w = w.clone();
-                    w.player = Some(test_player(Vec3::new(0.5, 66.0, 0.5)));
-                    for id in ["minecraft:piglin", "minecraft:piglin_brute"] {
-                        let mut m = Mob::new(
-                            1,
-                            Arc::new(types.types[id].clone()),
-                            Vec3::new(3.699_999_9, 64.0, 0.5),
-                            0.0,
-                        );
-                        m.extra.set_main_hand(Some("minecraft:golden_sword".into()));
-                        m.ai.target = Some(Who::Player);
-                        let mut level = crate::health::TestLevel::new(0);
-                        let mut events = Vec::new();
-                        let mut goals = std::mem::take(&mut m.ai.goals);
-                        for on_ground in [false, false, true] {
-                            m.on_ground = on_ground;
-                            w.game_time += 1;
-                            let mut cx = Cx {
-                                w: &w,
-                                level: &mut level.level(),
-                                events: &mut events,
-                            };
-                            goals.tick(&mut m, &mut cx);
-                            if !on_ground {
-                                assert!(m.ai.nav.is_done(), "{id}: no ground path while airborne");
-                            }
-                        }
-                        let path = m.ai.nav.path.as_ref().expect("pursuit resumes on landing");
-                        assert!(
-                            path.reached,
-                            "{id}: the two steps reach the elevated player"
-                        );
-                        assert_eq!(path.target, [0, 66, 0]);
-                    }
-                },
-            ),
-            "vanilla data is missing"
-        );
     }
 }

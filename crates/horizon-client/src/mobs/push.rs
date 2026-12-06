@@ -32,14 +32,6 @@ pub fn max_collisions() -> u32 {
 }
 #[cfg(test)]
 thread_local!(static TEST_CAP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
-/// Runs `f` with the cap at `cap` on this thread.
-#[cfg(test)]
-pub(crate) fn with_cap<T>(cap: u32, f: impl FnOnce() -> T) -> T {
-    TEST_CAP.with(|c| c.set(Some(cap)));
-    let out = f();
-    TEST_CAP.with(|c| c.set(None));
-    out
-}
 
 /// What the cap says of the next mob a mob would push.
 pub(super) enum Verdict {

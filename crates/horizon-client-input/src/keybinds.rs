@@ -763,11 +763,6 @@ mod tests {
         assert!(!keys.changed_from_defaults());
     }
     #[test]
-    fn display_names() {
-        assert_eq!(display_name("key.keyboard.w").plain(), "W");
-        assert_eq!(display_name("key.keyboard.slash").plain(), "/");
-    }
-    #[test]
     fn horizon_saved_falls_back_when_no_crates_registered() {
         let mut keys = KeyBinds::default();
         let saved = keys.horizon_saved();

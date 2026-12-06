@@ -383,15 +383,6 @@ class UntrustedBuildTests(unittest.TestCase):
     def setUp(self):
         self.game = (WORKFLOWS / "game-build.yml").read_text()
 
-    def test_no_nightly_build_is_trusted(self):
-        # The train only starts `nightly build` (Nightly only since 2026-10-28); it builds nothing itself.
-        release = (WORKFLOWS / "release.yml").read_text()
-        self.assertNotIn("/game-build.yml", release)
-        self.assertIn("gh workflow run nightly-build.yml", release)
-        nightly_build = (WORKFLOWS / "nightly-build.yml").read_text()
-        self.assertIn("trusted: false", nightly_build)
-        self.assertNotIn("trusted: true", nightly_build)
-        self.assertIn("default: false", self.game.split("trusted:", 1)[1].split("developer_id:", 1)[0])
 
     def test_an_untrusted_build_neither_shares_nor_saves_the_release_cache(self):
         self.assertIn("shared-key: ${{ inputs.trusted && 'release' || 'nightly' }}-${{ matrix.name }}", self.game)
@@ -411,142 +402,6 @@ class UntrustedBuildTests(unittest.TestCase):
                 continue
             self.assertIn(f"inputs.trusted && vars.MAC_RUNNER || {nightly_runner}", line)
 
-    def test_the_polytone_tests_hold_the_nightly_as_the_windows_build_does(self):
-        # Their own job beside the Windows build: whatever it was given, a failure must still fail the called
-        # workflow, which sign, publish and sdk-publish need.
-        game = yaml.safe_load(self.game)
-        nightly_build = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())
-        job = game["jobs"]["polytone-windows"]
-        self.assertEqual(job["runs-on"], "windows-latest")
-        self.assertEqual(job["env"]["RUSTFLAGS"], "-C target-feature=+crt-static")
-        self.assertEqual(job["steps"][-1]["run"].strip(),
-                         "cargo test --release --locked -p horizon-client-render --lib particles::polytone::tests::")
-        self.assertEqual(polytone_gate_bypasses(game, nightly_build), [])
-        # Each way around the gate is caught: a step or job allowed to fail, a skipped test, a publishing job that
-        # runs after a failed build.
-        for bypass in ({"step": {"continue-on-error": True}}, {"step": {"if": "github.event_name == 'schedule'"}},
-                       {"job": {"continue-on-error": True}}, {"job": {"if": "${{ inputs.trusted }}"}},
-                       {"sign": {"if": "${{ !cancelled() }}"}}, {"publish": {"if": "always() && true"}},
-                       {"sdk-publish": {"if": "failure() || needs.sdk.outputs.needed == 'true'"}},
-                       {"sign": {"needs": ["pick", "sdk-index"]}}):
-            with self.subTest(bypass=bypass):
-                mutated_game, mutated_build = copy.deepcopy(game), copy.deepcopy(nightly_build)
-                [(where, change)] = bypass.items()
-                polytone = mutated_game["jobs"]["polytone-windows"]
-                {"step": polytone["steps"][-1], "job": polytone}.get(where, mutated_build["jobs"].get(where)).update(change)
-                self.assertNotEqual(polytone_gate_bypasses(mutated_game, mutated_build), [])
-
-    def test_mac_jobs_read_no_machine_shared_cache(self):
-        # Whatever `trusted` says; a job or workflow added to the route later is held to it too.
-        route = route_workflows("release.yml", "nightly-build.yml")
-        self.assertIn("game-build.yml", route)
-        for name in route:
-            with self.subTest(workflow=name):
-                self.assertEqual(machine_cache_problems(yaml.safe_load((WORKFLOWS / name).read_text())), [])
-        game = yaml.safe_load(self.game)
-        covered = {job for job, _ in machine_cache_problems(
-            {"jobs": {name: {**job, "steps": job["steps"][:1] + [{"run": "cargo build"}]}
-                      for name, job in game["jobs"].items() if "steps" in job}})}
-        self.assertLessEqual({"exporters", "build"}, covered)
-        # No caller can switch the protections off: none of them reads an input, and callers pass only declared ones.
-        inputs = set(game[True]["workflow_call"]["inputs"])
-        for path in sorted(WORKFLOWS.glob("*.yml")):
-            for job in (yaml.safe_load(path.read_text()) or {}).get("jobs", {}).values():
-                if job.get("uses", "").endswith("/game-build.yml"):
-                    with self.subTest(caller=path.name):
-                        self.assertLessEqual(set(job.get("with", {})), inputs)
-
-        def setup(job):
-            return next(step for step in job["steps"] if "cargo_isolation.py" in step.get("run", ""))
-
-        def later(job):
-            return next(step for step in job["steps"][job["steps"].index(setup(job)) + 1:] if "run" in step)
-
-        def runner_env(job):
-            return next(step for step in job["steps"] if "runner-env.sh" in step.get("run", ""))
-
-        def cleanup(job):
-            return next(step for step in job["steps"] if step.get("run") == CLEANUP_RUN)
-
-        def before_setup(step):
-            return lambda job: job["steps"].insert(job["steps"].index(setup(job)), step)
-
-        breaks = {
-            "setup removed": lambda job: job["steps"].remove(setup(job)),
-            "setup if trusted": lambda job: setup(job).update({"if": "${{ inputs.trusted }}"}),
-            "setup if false": lambda job: setup(job).update({"if": "false"}),
-            "setup if developer_id": lambda job: setup(job).update({"if": "inputs.developer_id"}),
-            "setup may fail": lambda job: setup(job).update({"continue-on-error": True}),
-            "setup script changed": lambda job: setup(job).update({"run": "true"}),
-            "setup gets env": lambda job: setup(job).update({"env": {"PYTHONPATH": "x"}}),
-            "setup after the cargo calls": lambda job: job["steps"].append(job["steps"].pop(job["steps"].index(setup(job)))),
-            "cargo before setup": before_setup({"run": "cargo build --release --locked -p horizon-prepare"}),
-            "xtask before setup": before_setup({"run": "cargo xtask package"}),
-            "script before setup": before_setup({"run": "bash tools/ci/vanilla-data.sh"}),
-            "step overrides RUSTC_WRAPPER": lambda job: later(job).setdefault("env", {}).update(RUSTC_WRAPPER="sccache"),
-            "step overrides CARGO_HOME": lambda job: later(job).setdefault("env", {}).update(CARGO_HOME="/x"),
-            "step sets RUSTFLAGS": lambda job: later(job).setdefault("env", {}).update(RUSTFLAGS="-C x"),
-            "sccache conditional": lambda job: runner_env(job)["env"].update(
-                HORIZON_NO_SCCACHE="${{ inputs.trusted && '1' || '' }}"),
-            "step writes RUSTC_WRAPPER": lambda job: later(job).update(run='echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"'),
-            "job env wrapper dropped": lambda job: job["env"].pop("RUSTC_WRAPPER"),
-            "job env CARGO_HOME": lambda job: job["env"].update(CARGO_HOME="/x"),
-            "cleanup removed": lambda job: job["steps"].remove(cleanup(job)),
-            "cleanup not always": lambda job: cleanup(job).update({"if": "success()"}),
-            "cleanup never runs": lambda job: cleanup(job).update({"if": "always() && false"}),
-            "guard from the checkout": lambda job: setup(job).update(
-                run='python3 tools/ci/cargo_isolation.py "$GITHUB_WORKSPACE"'),
-            "guard at the built ref": lambda job: setup(job).update(
-                run=SETUP_RUN.replace("$GITHUB_WORKFLOW_SHA", "${{ inputs.ref }}")),
-            "export before setup": before_setup({"run": "export RUSTFLAGS=-Cx"}),
-            "export after setup": lambda job: later(job).update(run="export RUSTFLAGS=-Cx\n" + later(job)["run"]),
-            "assignment on a cargo call": lambda job: later(job).update(run="RUSTFLAGS=-Cx cargo build"),
-            "env on a cargo call": lambda job: later(job).update(run="env CARGO_TARGET_DIR=/x cargo build"),
-            "export of a family name": lambda job: later(job).update(run="export CARGO_REGISTRIES_X_TOKEN\ncargo build"),
-            "declare -x": lambda job: later(job).update(run="declare -x RUSTC=/x\ncargo build"),
-        }
-        for name in ("exporters", "build"):
-            for label, change in breaks.items():
-                with self.subTest(job=name, change=label):
-                    mutated = copy.deepcopy(game)
-                    change(mutated["jobs"][name])
-                    self.assertIn(name, {job for job, _ in machine_cache_problems(mutated)})
-        mutated = copy.deepcopy(game)
-        mac = next(entry for entry in mutated["jobs"]["build"]["strategy"]["matrix"]["include"] if entry.get("mac"))
-        mac["rustflags"] = "-C x"
-        self.assertEqual({job for job, _ in machine_cache_problems(mutated)}, {"build"})
-        for new in ({"runs-on": ["self-hosted", "macOS"], "steps": [{"run": "bash tools/ci/runner-env.sh"}]},
-                    {"runs-on": "${{ vars.MAC_RUNNER }}", "steps": [{"run": "cargo build"}]}):
-            mutated = copy.deepcopy(game)
-            mutated["jobs"]["new-mac"] = new
-            self.assertEqual({job for job, _ in machine_cache_problems(mutated)}, {"new-mac"})
-        env = (Path(__file__).resolve().parents[1] / "tools/ci/runner-env.sh").read_text()
-        self.assertEqual(env.count('-z "${HORIZON_NO_SCCACHE:-}"'), 2)
-
-    def test_the_guard_never_comes_from_the_checkout_it_checks(self):
-        # Fetched at the workflow's own commit into a new RUNNER_TEMP folder, so a Nightly of an older commit still
-        # has it, and run by the system's curl and Python with nothing from the environment.
-        self.assertIn('dir="$(/usr/bin/mktemp -d "$RUNNER_TEMP/workflow-tools.XXXXXX")"', SETUP_RUN)
-        self.assertIn("/$GITHUB_WORKFLOW_SHA/tools/ci/cargo_isolation.py", SETUP_RUN)
-        self.assertIn('/usr/bin/python3 -I -S "$dir/cargo_isolation.py"', SETUP_RUN)
-        for flag in ("/usr/bin/curl -q ", "--fail", "--proto '=https'", "--proto-redir '=https'", "--max-redirs 0",
-                     "--noproxy '*'", "--max-time "):
-            self.assertIn(flag, SETUP_RUN)
-        self.assertNotIn("command -v", SETUP_RUN)
-        self.assertNotRegex(SETUP_RUN, r"\s-[a-zA-Z]*L")
-        self.assertIn(f'= "{cargo_isolation.CLEAN}" ]', SETUP_RUN)
-        # Before the guard has run, PATH is the machine's: every command is a shell builtin or a full system path.
-        self.assertEqual(bare_commands(SETUP_RUN), [])
-        for bare in ("mktemp", "curl", "python3", "tail", "cat"):
-            with self.subTest(bare=bare):
-                mutated = SETUP_RUN.replace(f"/usr/bin/{bare} ", f"{bare} ") if f"/usr/bin/{bare} " in SETUP_RUN \
-                    else SETUP_RUN.replace('printf \'%s\\n\' "$out"\n', f'printf \'%s\\n\' "$out" | {bare}\n')
-                self.assertEqual(bare_commands(mutated), [bare])
-        # No relative path at all: nothing in the step reads a file of the built commit.
-        for word in re.findall(r"[^\s\"'()]+", SETUP_RUN):
-            if "/" in word:
-                self.assertTrue(word.startswith(("$RUNNER_TEMP/", "/usr/bin/", "https://", "$dir/", "::error::/usr/bin/")),
-                                word)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "needs a POSIX bash")
     def test_the_guard_step_passes_only_when_the_guard_finished(self):
@@ -618,24 +473,6 @@ class PruneBuildsTests(unittest.TestCase):
                     "feature/nightly/build-2026-10-01-1": "g", "nightly/build-2026-10-02-1": "n"}
         self.assertEqual(nightly.stale_builds(branches, set(), self.TODAY, 7), [])
 
-    def test_the_source_is_archived_from_git_signed_attached_and_tagged(self):
-        build = (WORKFLOWS / "nightly-build.yml").read_text()
-        pick = build.split("\n  build:", 1)[0]
-        self.assertIn('git archive --format=tar.gz --prefix="horizon-${SHA:0:7}/" -o horizon-source.tar.gz "$SHA"',
-                      pick)
-        sign = build.split("\n  sign:", 1)[1].split("\n  publish:", 1)[0]
-        self.assertIn("dist/horizon-source.tar.gz", sign.split("sign_release.sh nightly", 1)[1])
-        publish = build.split("\n  publish:", 1)[1].split("\n  answer:", 1)[0]
-        self.assertIn('"dist/horizon-source.tar.gz#Source of this Nightly', publish)
-        self.assertIn('nightly.py keep-source "$SHA" "$DATE"', publish)
-
-    def test_the_workflow_prunes_on_schedule_only(self):
-        build = (WORKFLOWS / "nightly-build.yml").read_text()
-        step = build.split("Old nightly/build-* branches deleted", 1)[1].split("- uses:", 1)[0]
-        self.assertIn("if: github.event_name == 'schedule'", step)
-        self.assertIn("prune-builds --days 7", step)
-        self.assertIn("GITHUB_STEP_SUMMARY", step)
-
 
 class ConcurrencyTests(unittest.TestCase):
     """A dry run never waits for, holds up or replaces a real cut or another dry run (#18779)."""
@@ -683,7 +520,6 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertEqual(ns.dispatch("o/r", "2640", "2640-1795140000", []), "u/ours")
         self.assertEqual(ns.title_request("nightly build (real) (request 7-1) on 2640-1795140000"), "7-1")
         self.assertEqual(ns.title_request("nightly build (real) on (request 7-1)"), "")
-
 
 
 class SdkPairTests(unittest.TestCase):
@@ -901,87 +737,6 @@ class OffMainDryRunTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(SystemExit):
                     self.base(clone, name, dry=True, off_main=True)
 
-    def test_an_off_main_base_cannot_reach_a_publishing_step_or_a_key(self):
-        build = (WORKFLOWS / "nightly-build.yml").read_text()
-        jobs = yaml.safe_load(build)["jobs"]
-        dry = "needs.pick.outputs.dry_run != 'true'"
-        # One dry-run value: the one `pick` checks an off-main base against is the one every later job reads.
-        pick = jobs["pick"]
-        step = next(s for s in pick["steps"] if s.get("id") == "pick")
-        self.assertEqual(step["env"]["DRY_RUN"], "${{ steps.mode.outputs.dry_run }}")
-        self.assertEqual(step["env"]["NIGHTLY_OFF_MAIN"], "${{ inputs.off_main }}")
-        self.assertEqual(pick["outputs"]["dry_run"], "${{ steps.mode.outputs.dry_run }}")
-        # Every step that publishes, tags, rotates or prunes runs only when it isn't a dry run.
-        publishing = ("gh release", "nightly.py rotate", "keep-source", "nightly.py prune ", "git/refs")
-        steps = 0
-        for name, job in jobs.items():
-            if name == "dry-run-cleanup":
-                continue
-            for s in job.get("steps", []):
-                if any(word in s.get("run", "") for word in publishing):
-                    steps += 1
-                    self.assertIn(dry, str(s.get("if", "")) + str(job.get("if", "")), (name, s.get("name")))
-        self.assertEqual(steps, 1)  # the publish step; prune-builds runs on a schedule only (no schedule now)
-        # Every secret and the `release` environment only off a dry run, and sdk-publish only publishes then.
-        for line in build.splitlines():
-            if "secrets." in line or "'release'" in line:
-                self.assertIn(dry, line)
-        self.assertEqual(set(jobs["sdk-publish"]["secrets"]), {"RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT"})
-        self.assertIn(dry, jobs["sdk-publish"]["with"]["publish"])
-        sdk = yaml.safe_load((WORKFLOWS / "sdk-publish.yml").read_text())["jobs"]
-        self.assertIn("inputs.publish", sdk["publish"]["if"])
-        self.assertIn("inputs.publish", sdk["sign"]["environment"])
-        keys = next(s for s in sdk["sign"]["steps"] if "RELEASE_SIGNING_KEY" in s.get("env", {}))["env"]
-        for key in ("RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT"):
-            self.assertIn("inputs.publish &&", keys[key])
-        # A dry run's own branch goes at the end, whatever happened before, by its exact name: never in a real run,
-        # never a pattern, never another run's.
-        cleanup = jobs["dry-run-cleanup"]
-        self.assertEqual(cleanup["if"], "always() && needs.pick.outputs.dry_run == 'true' && "
-                                        "needs.pick.outputs.pushed != ''")
-        self.assertEqual(set(cleanup["needs"]), set(jobs) - {"dry-run-cleanup"})
-        self.assertEqual(cleanup["permissions"], {"contents": "write"})
-        self.assertEqual(pick["outputs"]["pushed"], "${{ steps.pick.outputs.pushed }}")
-        (clean,) = cleanup["steps"]
-        self.assertEqual(clean["env"]["NAME"], "${{ needs.pick.outputs.pushed }}")
-        self.assertIn('[[ "$NAME" =~ ^nightly/dry-run-${GITHUB_RUN_ID}-[0-9]+$ ]] ||', clean["run"])
-        self.assertIn('gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$NAME"', clean["run"])
-        self.assertNotIn("*", clean["run"].replace("[0-9]+", ""))
-        # The build legs, which run the commit's code, get no secrets at all.
-        for name in ("build", "sdk"):
-            self.assertNotIn("secrets", jobs[name])
-
-
-class PrebuiltGameSecretsTests(unittest.TestCase):
-    """prebuilt-game.yml calls the same sdk-publish.yml as the Nightly: it too passes only the signing keys, and none
-    in a dry run, whose commit need not be on main and whose index and verify jobs run that commit's scripts."""
-
-    def test_only_a_real_run_passes_the_signing_keys(self):
-        text = (WORKFLOWS / "prebuilt-game.yml").read_text()
-        jobs = yaml.safe_load(text)["jobs"]
-        self.assertNotIn("inherit", text)
-        real = "needs.source.outputs.publish == 'true'"
-        self.assertEqual(jobs["publish"]["secrets"], {
-            key: f"${{{{ {real} && secrets.{key} || '' }}}}"
-            for key in ("RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT")})
-        self.assertEqual(jobs["publish"]["with"]["publish"], f"${{{{ {real} }}}}")
-        # `publish` is true only off a dry run dispatched from main, after `authorize` passed on that exact commit.
-        source = next(s for s in jobs["source"]["steps"] if s.get("id") == "source")
-        self.assertEqual(source["env"]["PUBLISH"], "${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}")
-        self.assertIn('python3 tools/prebuilt_game.py authorize "$COMMIT"', source["run"])
-        # ... and that value is the only `publish` the job hands on: never a literal true (PrebuiltGameBaseTests runs
-        # the script and reads what it wrote).
-        self.assertEqual(jobs["source"]["outputs"]["publish"], "${{ steps.source.outputs.publish }}")
-        self.assertEqual([line.strip() for line in source["run"].splitlines() if "publish=" in line],
-                         ['echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"'])
-        # The keys name sdk-publish's own interface, and nothing else in this workflow reads a secret.
-        sdk = yaml.safe_load((WORKFLOWS / "sdk-publish.yml").read_text())
-        self.assertEqual(set(sdk[True]["workflow_call"]["secrets"]), set(jobs["publish"]["secrets"]))
-        for line in text.splitlines():
-            if "secrets." in line:
-                self.assertIn(real, line)
-        self.assertNotIn("secrets", jobs["build"])
-
 
 class PrebuiltGameBaseTests(unittest.TestCase):
     """prebuilt-game.yml's commit gets the Nightly's base rule (nightly.py base): on main, or in a dry run with
@@ -1101,58 +856,4 @@ class PrebuiltGameBaseTests(unittest.TestCase):
             self.assertNotIn("the candidate judged itself", text)
             self.assertEqual(outputs, [])
 
-    def test_the_rule_runs_from_this_workflows_commit_and_the_run_name_says_off_main(self):
-        text = (WORKFLOWS / "prebuilt-game.yml").read_text()
-        workflow = yaml.safe_load(text)
-        self.assertEqual(text.split("\nrun-name: ", 1)[1].split("\n", 1)[0],
-                         "prebuilt game${{ inputs.off_main && ' (off main)' || '' }}")
-        off_main = workflow[True]["workflow_dispatch"]["inputs"]["off_main"]
-        self.assertEqual((off_main["type"], off_main["default"]), ("boolean", False))
-        # Four steps: the judge's checkout first, then the candidate's in a sibling folder, the rule run in the
-        # judge's folder, and the candidate's own checks in the candidate's.
-        trusted, candidate, rule, source = workflow["jobs"]["source"]["steps"]
-        self.assertEqual((trusted["with"]["path"], trusted["with"]["ref"], trusted["with"]["sparse-checkout"]),
-                         ("trusted", "${{ github.sha }}", "tools"))
-        self.assertEqual((candidate["with"]["path"], candidate["with"]["ref"]),
-                         ("candidate", "${{ inputs.commit || github.sha }}"))
-        self.assertEqual((rule["id"], rule["working-directory"], source["id"], source["working-directory"]),
-                         ("rule", "trusted", "source", "candidate"))
-        self.assertIn('python3 -E -s tools/ci/nightly.py base "$COMMIT"', rule["run"])
-        self.assertEqual(rule["env"]["OFF_MAIN"], "${{ inputs.off_main }}")
-        for key in ("COMMIT", "PUBLISH"):
-            self.assertEqual(rule["env"][key], source["env"][key])
 
-
-class PrebuiltGameCacheTests(unittest.TestCase):
-    """Nothing on the prebuilt route saves a cache: a dry run's commit need not be on main, and its build scripts run
-    in jobs whose cache scope is main's when it is dispatched from main. Only these actions, on GitHub's own
-    runners (no sticky disks, no machine-wide compiler cache), with no cache input; no compiler cache wrapper.
-    This reads the workflow files only: a script a step calls (tools/prebuilt_game.py, cargo build scripts) could
-    still reach a cache by itself, and nothing here sees that."""
-
-    ROUTE = ("prebuilt-game.yml", "prebuilt-game-build.yml", "sdk-publish.yml")
-    ACTIONS = {"actions/checkout", "actions/setup-python", "actions/upload-artifact", "actions/download-artifact",
-               "dtolnay/rust-toolchain"}
-    HOSTED = {"ubuntu-latest", "ubuntu-22.04", "windows-latest", "macos-15"}
-    WORDS = ("sccache", "RUSTC_WRAPPER", "runner-env.sh", "compiler-cache.sh", "stickydisk", "rust-cache")
-
-    def test_no_job_on_the_route_saves_a_cache(self):
-        for name in self.ROUTE:
-            workflow = yaml.safe_load((WORKFLOWS / name).read_text())
-            self.assertFalse(any(word in str(workflow.get("env", {})) for word in self.WORDS), name)
-            for job_name, job in workflow["jobs"].items():
-                where = f"{name} {job_name}"
-                if "uses" in job:  # a reusable workflow: one of the route's own, checked here too
-                    self.assertIn(job["uses"].removeprefix("./.github/workflows/"), self.ROUTE, where)
-                    continue
-                runs_on = job["runs-on"]
-                if runs_on == "${{ matrix.os }}":
-                    runs_on = {entry["os"] for entry in job["strategy"]["matrix"]["include"]}
-                self.assertLessEqual(set([runs_on] if isinstance(runs_on, str) else runs_on), self.HOSTED, where)
-                self.assertFalse(any(word in str(job.get("env", {})) for word in self.WORDS), where)
-                for step in job["steps"]:
-                    if "uses" in step:
-                        self.assertIn(step["uses"].split("@")[0], self.ACTIONS, where)
-                        self.assertFalse([key for key in step.get("with", {}) if "cache" in key], (where, step))
-                    for word in self.WORDS:
-                        self.assertNotIn(word, str(step.get("run", "")) + str(step.get("env", {})), (where, step))

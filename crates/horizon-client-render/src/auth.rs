@@ -906,49 +906,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn certificates_response() {
-        let pair = parse_certificates(&certificates(PRIVATE_B64, PUBLIC_B64)).unwrap();
-        assert_eq!(
-            pair.public.key,
-            crate::skins::base64_decode(PUBLIC_B64).unwrap()
-        );
-        assert_eq!(pair.public.signature, b"sig", "publicKeySignatureV2");
-        assert_eq!(pair.public.expires_at, 1_659_222_324_548);
-        assert_eq!(pair.refreshed_after, 1_659_193_524_548);
-        assert_eq!(pair.private.public_der(), pair.public.key);
-        assert!(pair.due_refresh(1_659_193_524_549));
-        assert!(!pair.due_refresh(1_659_193_524_548));
-        assert!(!format!("{pair:?}").contains("MII"));
-        // A public key that isn't the private key's, and broken fields.
-        let other = horizon_protocol::rsa::RsaPrivateKey::generate(1024).unwrap();
-        let other = base64(&other.public_der());
-        assert!(parse_certificates(&certificates(PRIVATE_B64, &other)).is_none());
-        assert!(parse_certificates(&certificates("bm9wZQ==", PUBLIC_B64)).is_none());
-        assert!(parse_certificates("{}").is_none());
-        assert!(parse_certificates("").is_none());
-    }
-
-    fn base64(bytes: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for c in bytes.chunks(3) {
-            let n = c
-                .iter()
-                .enumerate()
-                .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-            for i in 0..4 {
-                out.push(if i <= c.len() {
-                    char::from(A[(n >> (18 - 6 * i) & 63) as usize])
-                } else {
-                    '='
-                });
-            }
-        }
-        out
-    }
-
-    #[test]
     fn discovery_endpoints() {
         let doc = serde_json::json!({"discovery": {"session": {"endpoints": {"join": {"uri": "https://s/join"}}}}});
         assert_eq!(

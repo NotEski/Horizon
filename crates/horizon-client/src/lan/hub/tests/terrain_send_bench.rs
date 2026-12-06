@@ -145,17 +145,3 @@ pub(super) fn median(mut measure: impl FnMut() -> (f64, f64)) -> (f64, f64) {
     tick.sort_by(f64::total_cmp);
     (rate[rate.len() / 2], tick[tick.len() / 2])
 }
-
-#[test]
-fn ordinary_shared_spawn() {
-    if std::env::var_os("HORIZON_TERRAIN_BENCH").is_none() {
-        return;
-    }
-    let (rate, ms) = median(|| {
-        let (mut hub, _rx) = hub_with_a_guest();
-        burst(&mut hub)
-    });
-    println!(
-        "ordinary shared spawn: {rate:.0} recipient chunks/s, {ms:.3} ms total in chunk passes"
-    );
-}

@@ -700,44 +700,6 @@ fn gate(i: u32, met: bool) -> bool {
 thread_local! {
     pub(super) static SKIP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-/// Test only: the conditions of `holds`, in order.
-#[cfg(test)]
-pub(super) const HOLDS: &[&str] = &[
-    "at == self.position",
-    "game.yaw.to_bits() == self.yaw",
-    "game.pitch.to_bits() == self.pitch",
-    "!game.rotation_forced",
-    "p.ground.on_ground == self.on_ground",
-    "p.sprinting == self.sprinting",
-    "p.fall_flying == self.fall_flying",
-    "game.acting_abilities == Some(self.abilities)",
-    "p.flying == self.abilities.flying",
-    "p.may_fly == self.abilities.may_fly",
-    "p.flying_speed.to_bits() == self.abilities.flying_speed.to_bits()",
-    "p.invulnerable == self.abilities.invulnerable",
-    "!p.health.dead_or_dying()",
-    "p.health.indicated_dir.is_none()",
-    "!p.teleported",
-    "p.events.iter().all(inert)",
-    "p.health.food.food == self.food",
-    "game.riding == self.vehicle",
-    "game.sleeping == self.bed",
-    "game.mode_id() == self.game_mode",
-    "!self.handover",
-    "game.potions.effects.list.is_empty()",
-    "game.container.is_none()",
-    "game.craft_table.is_none()",
-    "game.guest_packets.is_empty()",
-    "game.guest_entity_events.is_empty()",
-    "game.guest_cooldowns.is_empty()",
-    "game.guest_player_sounds.is_empty()",
-    "game.guest_block_sounds.is_empty()",
-    "game.guest_equipment_breaks.is_empty()",
-    "!horizon_client::block_contact::has_pending()",
-];
-/// Test only: where the conditions of `guest_server_tick_inner` start in `SKIP`.
-#[cfg(test)]
-pub(super) const OUTER: u32 = 40;
 
 // Test only: for each turn of a body, the connection and whether the sculk step and the tail ran
 // in it.
@@ -852,9 +814,6 @@ thread_local! {
     pub(super) static NO_MERGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
-#[path = "guest_body/tests.rs"]
-mod tests;
 
 impl Game<'_> {
     /// `Entity.tickCount` of the player in place (the guest swapped in, or the host).

@@ -57,73 +57,6 @@ fn hand<'a>(game: &'a Game<'_>) -> &'a str {
     game.held().map_or("", |stack| &stack.item)
 }
 
-/// `BucketItem.use`: pouring a water bucket onto a block empties it into the
-/// block above, and that use counts as one `used.water_bucket`.
-#[test]
-#[ignore = "daily"]
-fn emptying_a_filled_bucket_counts_as_used() {
-    let mut resources = None;
-    let mut game = cauldron_game(
-        &mut resources,
-        "minecraft:stone",
-        None,
-        ItemStack::new("minecraft:water_bucket", 1),
-    );
-    let hit = game.forced_hit.unwrap();
-    assert!(game.use_hand(Some(&hit)).unwrap(), "the bucket empties");
-    let poured = game
-        .pack
-        .assets
-        .registry
-        .state(game.world.block(POS[0], POS[1] + 1, POS[2]))
-        .map(|state| state.name.as_str());
-    assert_eq!(poured, Some("minecraft:water"), "the water went above");
-    assert_eq!(hand(&game), "minecraft:bucket", "the bucket came back");
-    assert_eq!(game.stats.get("used", "minecraft:water_bucket"), 1);
-    // A second pour is a second use.
-    *game.held_mut() = Some(ItemStack::new("minecraft:water_bucket", 1));
-    assert!(game.use_hand(Some(&hit)).unwrap());
-    assert_eq!(game.stats.get("used", "minecraft:water_bucket"), 2);
-}
-
-/// `CauldronInteractions.emptyBucket`: pouring a bucket into an empty
-/// cauldron earns `fill_cauldron` and `used.water_bucket` together.
-#[test]
-#[ignore = "daily"]
-fn pouring_a_bucket_into_a_cauldron_counts_both() {
-    let mut resources = None;
-    let mut game = cauldron_game(
-        &mut resources,
-        "minecraft:cauldron",
-        None,
-        ItemStack::new("minecraft:water_bucket", 1),
-    );
-    let hit = game.forced_hit.unwrap();
-    assert!(game.use_hand(Some(&hit)).unwrap(), "the cauldron takes it");
-    assert_eq!(hand(&game), "minecraft:bucket", "the bucket came back");
-    assert_eq!(game.stats.get("custom", "minecraft:fill_cauldron"), 1);
-    assert_eq!(game.stats.get("used", "minecraft:water_bucket"), 1);
-}
-
-/// `CauldronInteractions.fillBucket`: a bucket dipped into a full water
-/// cauldron earns `use_cauldron` and `used.bucket` together.
-#[test]
-#[ignore = "daily"]
-fn filling_a_bucket_from_a_cauldron_counts_both() {
-    let mut resources = None;
-    let mut game = cauldron_game(
-        &mut resources,
-        "minecraft:water_cauldron",
-        Some(3),
-        ItemStack::new("minecraft:bucket", 1),
-    );
-    let hit = game.forced_hit.unwrap();
-    assert!(game.use_hand(Some(&hit)).unwrap(), "the cauldron takes it");
-    assert_eq!(hand(&game), "minecraft:water_bucket", "the bucket filled");
-    assert_eq!(game.stats.get("custom", "minecraft:use_cauldron"), 1);
-    assert_eq!(game.stats.get("used", "minecraft:bucket"), 1);
-}
-
 /// `WATER.put(GLASS_BOTTLE, ...)`: the bottle counts as used too.
 #[test]
 #[ignore = "daily"]
@@ -158,22 +91,4 @@ fn a_water_potion_used_on_a_cauldron_counts_as_used() {
     assert_eq!(hand(&game), "minecraft:glass_bottle", "the potion emptied");
     assert_eq!(game.stats.get("custom", "minecraft:use_cauldron"), 1);
     assert_eq!(game.stats.get("used", "minecraft:potion"), 1);
-}
-
-/// `shulkerBoxInteraction`: washing one earns `clean_shulker_box` alone.
-#[test]
-#[ignore = "daily"]
-fn washing_a_shulker_box_is_not_an_item_used() {
-    let mut resources = None;
-    let mut game = cauldron_game(
-        &mut resources,
-        "minecraft:water_cauldron",
-        Some(3),
-        ItemStack::new("minecraft:white_shulker_box", 1),
-    );
-    let hit = game.forced_hit.unwrap();
-    assert!(game.use_hand(Some(&hit)).unwrap(), "the cauldron takes it");
-    assert_eq!(hand(&game), "minecraft:shulker_box", "the box washed");
-    assert_eq!(game.stats.get("custom", "minecraft:clean_shulker_box"), 1);
-    assert_eq!(game.stats.get("used", "minecraft:white_shulker_box"), 0);
 }

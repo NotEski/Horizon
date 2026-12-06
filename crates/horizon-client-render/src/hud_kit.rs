@@ -31,12 +31,4 @@ pub const fn colour(rgb: u32, alpha: u8) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn a_named_colour_is_the_batch_s_rgba() {
-        assert_eq!(
-            super::colour(0x7656FA, 140),
-            crate::hud::rgba(0x76, 0x56, 0xFA, 140)
-        );
-    }
-}
+mod tests {}

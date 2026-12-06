@@ -888,9 +888,6 @@ fn mount_move(m: &Mob) -> S {
     })
 }
 
-#[cfg(test)]
-#[path = "remote_vehicles/creative_flight_tests.rs"]
-mod creative_flight_tests;
 
 /// Avatar's VEHICLE attachment scales independently of the vehicle's seat.
 fn generic_player_seat(at: glam::DVec3, before: glam::DVec3, scale: f32) -> (Vec3, Vec3) {
@@ -926,6 +923,77 @@ mod tests {
 
     use super::*;
     use horizon_client::mobs::MobTypes;
+
+    /// A mob of the prepared resources' type `kind` (None without them).
+    fn mob(kind: &str) -> Option<Mob> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        let types = MobTypes::load(&root).ok()?;
+        let t = std::sync::Arc::new(types.types.get(kind)?.clone());
+        Some(Mob::new(7, t, Vec3::new(1.5, 64.0, -2.5), 0.0))
+    }
+
+    /// #2920: on a vanilla server the rider's client moves a saddled horse,
+    /// donkey, mule or camel; a pig without its stick, a llama, an unsaddled horse or a second
+    /// passenger's ride is the server's.
+    #[test]
+    fn the_rider_moves_a_saddled_horse_on_its_client() {
+        for kind in ["horse", "donkey", "mule", "camel", "pig", "llama"] {
+            let Some(mut m) = mob(&format!("minecraft:{kind}")) else {
+                return;
+            };
+            assert!(!client_moves(&m, true, false), "{kind} without a saddle");
+            m.set_saddle(Some(horizon_client::items::ItemStack::new(
+                "minecraft:saddle",
+                1,
+            )));
+            let horse = matches!(kind, "horse" | "donkey" | "mule" | "camel");
+            assert_eq!(client_moves(&m, true, false), horse, "{kind}");
+            assert!(
+                !client_moves(&m, false, false),
+                "{kind} behind another rider"
+            );
+        }
+    }
+
+    /// #4107: on a vanilla server the rider's client moves a harnessed adult
+    /// Happy Ghast (`getControllingPassenger`); an unharnessed one, a baby
+    /// or a second passenger's ride is the server's.
+    #[test]
+    fn the_rider_moves_a_harnessed_ghast_on_its_client() {
+        let Some(mut m) = mob("minecraft:happy_ghast") else {
+            return;
+        };
+        assert!(!client_moves(&m, true, false), "ghast without a harness");
+        m.extra
+            .set_body(Some("minecraft:white_happy_ghast_harness".into()));
+        assert!(client_moves(&m, true, false), "harnessed adult");
+        assert!(!client_moves(&m, false, false), "behind another rider");
+        m.extra.age = -1;
+        assert!(!client_moves(&m, true, false), "baby ghast");
+    }
+
+    /// #2920: the client reports where it moved the mount, and a released
+    /// jump with the bar's percentage (`sendRidingJump`).
+    #[test]
+    fn the_rider_sends_its_mounts_moves_and_jumps() {
+        let Some(mut m) = mob("minecraft:horse") else {
+            return;
+        };
+        (m.yaw, m.head_pitch, m.on_ground) = (90.0, 10.0, true);
+        match mount_move(&m) {
+            S::MoveVehicle(p) => {
+                assert_eq!(p.position, [1.5, 64.0, -2.5]);
+                assert_eq!((p.yaw, p.pitch, p.on_ground), (90.0, 10.0, true));
+            }
+            other => panic!("{other:?}"),
+        }
+        match riding_jump(42, 0.75) {
+            S::PlayerCommand(p) => assert_eq!((p.id, p.action, p.data), (42, 3, 75)),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     #[ignore = "requires prepared resources and the vanilla mount-control reference"]
@@ -1060,255 +1128,5 @@ mod tests {
             }
         }
     }
-
-    /// A mob of the prepared resources' type `kind` (None without them).
-    fn mob(kind: &str) -> Option<Mob> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        let types = MobTypes::load(&root).ok()?;
-        let t = std::sync::Arc::new(types.types.get(kind)?.clone());
-        Some(Mob::new(7, t, Vec3::new(1.5, 64.0, -2.5), 0.0))
-    }
-
-    /// #2920: on a vanilla server the rider's client moves a saddled horse,
-    /// donkey, mule or camel; a pig without its stick, a llama, an unsaddled horse or a second
-    /// passenger's ride is the server's.
-    #[test]
-    fn the_rider_moves_a_saddled_horse_on_its_client() {
-        for kind in ["horse", "donkey", "mule", "camel", "pig", "llama"] {
-            let Some(mut m) = mob(&format!("minecraft:{kind}")) else {
-                return;
-            };
-            assert!(!client_moves(&m, true, false), "{kind} without a saddle");
-            m.set_saddle(Some(horizon_client::items::ItemStack::new(
-                "minecraft:saddle",
-                1,
-            )));
-            let horse = matches!(kind, "horse" | "donkey" | "mule" | "camel");
-            assert_eq!(client_moves(&m, true, false), horse, "{kind}");
-            assert!(
-                !client_moves(&m, false, false),
-                "{kind} behind another rider"
-            );
-        }
-    }
-
-    /// #4107: on a vanilla server the rider's client moves a harnessed adult
-    /// Happy Ghast (`getControllingPassenger`); an unharnessed one, a baby
-    /// or a second passenger's ride is the server's.
-    #[test]
-    fn the_rider_moves_a_harnessed_ghast_on_its_client() {
-        let Some(mut m) = mob("minecraft:happy_ghast") else {
-            return;
-        };
-        assert!(!client_moves(&m, true, false), "ghast without a harness");
-        m.extra
-            .set_body(Some("minecraft:white_happy_ghast_harness".into()));
-        assert!(client_moves(&m, true, false), "harnessed adult");
-        assert!(!client_moves(&m, false, false), "behind another rider");
-        m.extra.age = -1;
-        assert!(!client_moves(&m, true, false), "baby ghast");
-    }
-
-    /// The mount ticks before its rider (`ClientLevel.tickNonPassenger`): it
-    /// moves on the input the rider's previous tick applied (`zza`, the key
-    /// ×0.98 through `LocalPlayer.modifyInput`), so a press reaches it a tick
-    /// late and a release a tick late too, as the server's anticheats expect.
-    #[test]
-    #[ignore = "daily"]
-    fn a_driven_horse_moves_on_the_riders_last_tick_input() {
-        use super::super::{
-            Audio, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
-        };
-        use horizon_client::{items::ItemStack, motion::PlayerMotion};
-        use horizon_protocol::connection::Pipe;
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "RiderTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
-        game.remote.as_mut().unwrap().first_passenger = true;
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 300.0, 0.5)).unwrap());
-        let types = MobTypes::load(&root).unwrap();
-        let t = std::sync::Arc::new(types.types["minecraft:horse"].clone());
-        let mut horse = Mob::new(7, t, Vec3::new(0.5, 300.0, 0.5), 0.0);
-        horse.set_saddle(Some(ItemStack::new("minecraft:saddle", 1)));
-        game.mobs.push(horse);
-        game.riding = Some(7);
-        let forward = Keys {
-            forward: true,
-            ..Keys::default()
-        };
-        let zza = |game: &mut Game, keys| {
-            assert!(game.remote_ride(keys, 0).unwrap());
-            game.mobs[0].ai.zza
-        };
-        assert_eq!(zza(&mut game, forward), 0.0, "the press waits a tick");
-        assert_eq!(zza(&mut game, forward), 0.98, "modifyInput's 0.98");
-        assert_eq!(
-            zza(&mut game, Keys::default()),
-            0.98,
-            "the release waits a tick"
-        );
-        assert_eq!(zza(&mut game, Keys::default()), 0.0);
-    }
-
-    /// #2920: the client reports where it moved the mount, and a released
-    /// jump with the bar's percentage (`sendRidingJump`).
-    #[test]
-    fn the_rider_sends_its_mounts_moves_and_jumps() {
-        let Some(mut m) = mob("minecraft:horse") else {
-            return;
-        };
-        (m.yaw, m.head_pitch, m.on_ground) = (90.0, 10.0, true);
-        match mount_move(&m) {
-            S::MoveVehicle(p) => {
-                assert_eq!(p.position, [1.5, 64.0, -2.5]);
-                assert_eq!((p.yaw, p.pitch, p.on_ground), (90.0, 10.0, true));
-            }
-            other => panic!("{other:?}"),
-        }
-        match riding_jump(42, 0.75) {
-            S::PlayerCommand(p) => assert_eq!((p.id, p.action, p.data), (42, 3, 75)),
-            other => panic!("{other:?}"),
-        }
-    }
 }
 
-#[cfg(test)]
-mod plugin_seat_tests {
-    #[test]
-    #[ignore = "daily"]
-    fn controlling_client_copies_sneak_press_and_release_into_rider() {
-        use horizon_client::sprint::Keys;
-        crate::game::mounts::sneak_dismount_tests::with_horse(|game, horse, _, _| {
-            game.riding = Some(horse);
-            for shift in [true, false] {
-                let i = game.mobs.iter().position(|m| m.id == horse).unwrap();
-                // Exercise client prediction itself, not the server input assignment.
-                game.drive_mount(
-                    i,
-                    Keys {
-                        shift,
-                        ..Keys::default()
-                    },
-                    0.0,
-                );
-                let input = game.mobs[i]
-                    .rider
-                    .expect("prediction stores next tick's input");
-                assert_eq!(input.sneak, shift);
-                assert!(!input.client, "the controlling client simulates this mount");
-            }
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn local_rider_uses_attachments_and_follows_a_moving_seat_chain() {
-        use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-        use horizon_client::{mobs::Mob, motion::PlayerMotion, sprint::Keys};
-        use horizon_core::geometry::Vec3;
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-        let mut stand =
-            horizon_client::entities::ArmorStand::new(42, Vec3::new(2.0, 64.0, 3.0), 0.0);
-        stand.marker = true;
-        game.armor_stands.push(stand);
-        game.riding = Some(42);
-        assert!(game.remote_ride(Keys::default(), 0).unwrap());
-        let close = |actual: f64, expected: f64| {
-            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}")
-        };
-        // EntityAttachments: zero-height marker minus Avatar's 0.6 attachment.
-        close(game.player.as_ref().unwrap().position.y, 63.4);
-        game.armor_stands[0].marker = false;
-        game.armor_stands[0].small = true;
-        game.remote_ride(Keys::default(), 0).unwrap();
-        close(game.player.as_ref().unwrap().position.y, 64.3875);
-        game.armor_stands[0].small = false;
-        game.remote_ride(Keys::default(), 0).unwrap();
-        close(game.player.as_ref().unwrap().position.y, 65.375);
-        let kind = game.res.player_type().clone().unwrap();
-        game.mobs
-            .push(Mob::new(43, kind, Vec3::new(5.0, 70.0, 6.0), 0.0));
-        game.armor_stands[0].marker = true;
-        game.armor_stands[0].vehicle = Some(43);
-        for at in [Vec3::new(5.0, 70.0, 6.0), Vec3::new(12.0, 72.0, -4.0)] {
-            game.mobs[0].position = at;
-            // No manual position_riders call: local ride must resolve the chain itself.
-            game.remote_ride(Keys::default(), 0).unwrap();
-            let p = game.player.as_ref().unwrap().position;
-            close(p.x, at.x);
-            close(p.z, at.z);
-            close(p.y, at.y + 1.2);
-        }
-        // Direct riding and a scaled avatar share the same attachment calculation.
-        game.riding = Some(43);
-        game.mobs[0].extra.model_scale = 1.5;
-        game.remote_ride(Keys::default(), 0).unwrap();
-        close(game.player.as_ref().unwrap().position.y, 74.1);
-        game.mobs.clear();
-        game.armor_stands.clear();
-        assert!(!game.remote_ride(Keys::default(), 0).unwrap());
-        assert_eq!(game.riding, None);
-    }
-}

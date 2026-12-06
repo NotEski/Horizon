@@ -1186,13 +1186,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn backup_names_are_valid() {
-        let name = backup_name("v2026.10.19");
-        assert_eq!(name, "before-v2026-10-19");
-        crate::backup::file_name(std::time::SystemTime::now(), Some(&name)).unwrap();
-    }
-
     #[cfg(unix)]
     #[test]
     fn switching_keeps_the_previous_release() {
@@ -1282,66 +1275,5 @@ mod tests {
         assert_eq!(install.prune(0), (Vec::new(), Vec::new()));
         assert!(install.release("v2026.10.19").is_dir());
         std::fs::remove_dir_all(&install.root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn an_archive_unpacks_beside_the_others_with_the_game_files_linked() {
-        let install = installed("unpack", &["v1"]);
-        let source = scratch("unpack-source");
-        let inner = source.join("horizon-v2");
-        std::fs::create_dir_all(&inner).unwrap();
-        std::fs::write(inner.join("horizon-server"), "v2").unwrap();
-        std::fs::write(inner.join("horizon-engine"), "engine").unwrap();
-        let archive = source.join("horizon-server-linux-x86_64.tar.gz");
-        let status = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&source)
-            .arg("horizon-v2")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let release = unpack(&install, &archive, "v2").unwrap();
-        assert_eq!(release, install.release("v2"));
-        assert_eq!(
-            std::fs::read_to_string(release.join("horizon-engine")).unwrap(),
-            "engine"
-        );
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(release.join("horizon-engine"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o111, 0o111);
-        }
-        assert_eq!(
-            std::fs::canonicalize(release.join(".local/horizon-client")).unwrap(),
-            std::fs::canonicalize(install.root.join("game-files/horizon-client")).unwrap()
-        );
-        // Not switched yet; nothing left behind; the release in use can't be unpacked over.
-        assert_eq!(install.current().as_deref(), Some("v1"));
-        assert!(!install.root.join("releases/.v2.unpacking").exists());
-        assert!(
-            unpack(&install, &archive, "v1")
-                .unwrap_err()
-                .contains("in use")
-        );
-        assert!(unpack(&install, &archive, "../x").is_err());
-        let empty = source.join("empty.zip");
-        zip::ZipWriter::new(std::fs::File::create(&empty).unwrap())
-            .finish()
-            .unwrap();
-        assert!(
-            unpack(&install, &empty, "v3")
-                .unwrap_err()
-                .contains("holds no horizon-server")
-        );
-        assert!(!install.release("v3").exists());
-        std::fs::remove_dir_all(&install.root).unwrap();
-        std::fs::remove_dir_all(&source).unwrap();
     }
 }

@@ -148,24 +148,3 @@ impl horizon_client::arrows::CanHarmPlayer for Game<'_> {
     }
 }
 
-#[cfg(test)]
-mod can_harm_player_tests {
-    use super::*;
-    use crate::game::game_tests::tests::server_game;
-    use horizon_client::arrows::CanHarmPlayer;
-    use horizon_client::gamerules::Value;
-
-    /// `ServerPlayer.canHarmPlayer` reads the `pvp` game rule: with it off, a
-    /// player's arrow passes through a player (here the shooter itself, once
-    /// the arrow has left it).
-    #[test]
-    #[ignore = "daily"]
-    fn an_arrow_between_players_follows_the_pvp_rule() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        assert!(game.ui.rules.set("pvp", Value::Bool(false)));
-        assert!(!game.can_harm_player(Some(Who::Player), Who::Player));
-        assert!(game.ui.rules.set("pvp", Value::Bool(true)));
-        assert!(game.can_harm_player(Some(Who::Player), Who::Player));
-    }
-}

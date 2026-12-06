@@ -293,11 +293,6 @@ impl ViewedWorlds {
     pub(in crate::game) fn is_new(&self, epoch: i32) -> bool {
         self.latest.is_none_or(|latest| epoch > latest)
     }
-    /// How many levels it views.
-    #[cfg(test)]
-    pub(in crate::game) fn len(&self) -> usize {
-        self.worlds.len()
-    }
     pub(in crate::game) fn get_mut(&mut self, level: i32) -> Option<&mut ViewedWorld> {
         self.worlds.get_mut(&level).map(|(_, world)| world)
     }

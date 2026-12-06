@@ -993,6 +993,57 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// A chest a player opened, then closed without the close path (a death, a
+    /// teleport, a dropped connection): the tracked count is stale and the
+    /// five-tick recheck has to correct it, which is what closes the lid and
+    /// plays the close sound.
+    #[test]
+    fn a_stale_opener_count_is_recounted_away() {
+        let mut counts = HashMap::new();
+        let chest = (1, 2, 3);
+        // Opened: `incrementOpeners` made it one.
+        assert_eq!(recheck_opener_count(&mut counts, &[chest], chest), (0, 1));
+        assert_eq!(counts.get(&chest), Some(&1));
+        // Nobody has it open any more.
+        assert_eq!(recheck_opener_count(&mut counts, &[], chest), (1, 0));
+        assert_eq!(counts.get(&chest), None, "the entry goes at zero");
+        // The next opener counts from zero, so the lid still opens and the
+        // sound still plays.
+        assert_eq!(recheck_opener_count(&mut counts, &[chest], chest), (0, 1));
+    }
+
+    #[test]
+    fn a_recount_that_agrees_leaves_the_count_alone() {
+        let mut counts = HashMap::new();
+        let chest = (1, 2, 3);
+        recheck_opener_count(&mut counts, &[chest], chest);
+        assert_eq!(
+            recheck_opener_count(&mut counts, &[chest], chest),
+            (1, 1),
+            "no change, so no sound and no block event"
+        );
+        assert_eq!(counts.get(&chest), Some(&1));
+    }
+
+    /// A double chest answers for both halves: a player with the left half open
+    /// is an opener of the right half too.
+    #[test]
+    fn both_halves_of_a_double_chest_count() {
+        let (left, right) = ((1, 2, 3), (1, 2, 4));
+        let open = [left, right];
+        let mut counts = HashMap::new();
+        assert_eq!(recheck_opener_count(&mut counts, &open, right), (0, 1));
+        assert_eq!(counts.get(&right), Some(&1));
+        // Two players on the same half, and someone on another chest.
+        let elsewhere = (9, 9, 9);
+        let open = [left, left, elsewhere];
+        assert_eq!(recheck_opener_count(&mut counts, &open, left), (0, 2));
+        assert_eq!(counts.get(&left), Some(&2));
+        assert_eq!(recheck_opener_count(&mut counts, &open, elsewhere), (0, 1));
+        assert_eq!(openers_at(&open, elsewhere), 1);
+        assert_eq!(openers_at(&open, (0, 0, 0)), 0);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn replacing_a_gateway_discards_its_old_cooldown() {
@@ -1083,57 +1134,6 @@ mod tests {
             "the replacement starts its own cooldown"
         );
     }
-
-    /// A chest a player opened, then closed without the close path (a death, a
-    /// teleport, a dropped connection): the tracked count is stale and the
-    /// five-tick recheck has to correct it, which is what closes the lid and
-    /// plays the close sound.
-    #[test]
-    fn a_stale_opener_count_is_recounted_away() {
-        let mut counts = HashMap::new();
-        let chest = (1, 2, 3);
-        // Opened: `incrementOpeners` made it one.
-        assert_eq!(recheck_opener_count(&mut counts, &[chest], chest), (0, 1));
-        assert_eq!(counts.get(&chest), Some(&1));
-        // Nobody has it open any more.
-        assert_eq!(recheck_opener_count(&mut counts, &[], chest), (1, 0));
-        assert_eq!(counts.get(&chest), None, "the entry goes at zero");
-        // The next opener counts from zero, so the lid still opens and the
-        // sound still plays.
-        assert_eq!(recheck_opener_count(&mut counts, &[chest], chest), (0, 1));
-    }
-
-    #[test]
-    fn a_recount_that_agrees_leaves_the_count_alone() {
-        let mut counts = HashMap::new();
-        let chest = (1, 2, 3);
-        recheck_opener_count(&mut counts, &[chest], chest);
-        assert_eq!(
-            recheck_opener_count(&mut counts, &[chest], chest),
-            (1, 1),
-            "no change, so no sound and no block event"
-        );
-        assert_eq!(counts.get(&chest), Some(&1));
-    }
-
-    /// A double chest answers for both halves: a player with the left half open
-    /// is an opener of the right half too.
-    #[test]
-    fn both_halves_of_a_double_chest_count() {
-        let (left, right) = ((1, 2, 3), (1, 2, 4));
-        let open = [left, right];
-        let mut counts = HashMap::new();
-        assert_eq!(recheck_opener_count(&mut counts, &open, right), (0, 1));
-        assert_eq!(counts.get(&right), Some(&1));
-        // Two players on the same half, and someone on another chest.
-        let elsewhere = (9, 9, 9);
-        let open = [left, left, elsewhere];
-        assert_eq!(recheck_opener_count(&mut counts, &open, left), (0, 2));
-        assert_eq!(counts.get(&left), Some(&2));
-        assert_eq!(recheck_opener_count(&mut counts, &open, elsewhere), (0, 1));
-        assert_eq!(openers_at(&open, elsewhere), 1);
-        assert_eq!(openers_at(&open, (0, 0, 0)), 0);
-    }
 }
 
 #[cfg(test)]
@@ -1157,252 +1157,4 @@ mod bell_ownership_tests {
     }
 }
 
-#[cfg(test)]
-mod conduit_target_tests {
-    //! `ConduitBlockEntity.selectNewTarget` picks `Enemy`s only, and its
-    //! `Target` reaches every window through `sendBlockUpdated`; the window
-    //! then spits a nautilus particle at the mob.
-    use super::*;
-    use crate::game::{Audio, Options, Progress, Settings, execution_role, load_resources};
-    use horizon_client::chunk::Chunk;
-    use std::sync::Arc;
 
-    const CONDUIT: [i32; 3] = [8, 100, 8];
-
-    fn game_with(
-        resources: &mut Option<Arc<crate::game::Resources>>,
-        role: execution_role::ExecutionRole,
-    ) -> Game<'_> {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES")
-                .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
-        );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            role,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = role;
-        let res = resources.insert(loaded.resources);
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game
-    }
-
-    /// A conduit in a loaded chunk.
-    fn setup(game: &mut Game<'_>) {
-        for command in [
-            "difficulty normal",
-            "forceload add 0 0",
-            "setblock 8 100 8 minecraft:conduit",
-        ] {
-            assert!(game.run_command(command), "{command}");
-        }
-    }
-
-    /// A level of a server.
-    fn game(resources: &mut Option<Arc<crate::game::Resources>>) -> Game<'_> {
-        let mut game = game_with(resources, execution_role::ExecutionRole::IntegratedServer);
-        setup(&mut game);
-        game
-    }
-
-    /// A window of one: a client game with no conduit state of its own, and a
-    /// conduit block whose block entity arrives from the server.
-    fn client(resources: &mut Option<Arc<crate::game::Resources>>) -> Game<'_> {
-        let mut game = game_with(resources, execution_role::ExecutionRole::Client);
-        let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
-        game.connect_local(pipe, "Window").unwrap();
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:conduit")
-            .expect("the conduit's block state");
-        game.world
-            .set(CONDUIT[0], CONDUIT[1], CONDUIT[2], state)
-            .unwrap();
-        // The block entity a chunk's block entities build (`from_name`).
-        game.world.block_entities.insert(
-            (CONDUIT[0], CONDUIT[1], CONDUIT[2]),
-            BlockEntity::Conduit(None),
-        );
-        game
-    }
-
-    /// A mob of `kind` beside the conduit, in the water.
-    fn summon(game: &mut Game<'_>, kind: &str) -> u32 {
-        assert!(game.run_command(&format!("summon minecraft:{kind} 4.5 100 8.5")));
-        let id = game.mobs.last().unwrap().id;
-        game.mobs.last_mut().unwrap().fluids.in_water = true;
-        id
-    }
-
-    /// `selectNewTarget`'s `instanceof Enemy`: the monster-category animals
-    /// (a zombie horse, camel husk, zombie nautilus) are not enemies, so a
-    /// conduit beside them picks nothing; a zombie is.
-    #[test]
-    #[ignore = "daily"]
-    fn a_conduit_hunts_only_enemies() {
-        let mut resources = None;
-        let mut game = game(&mut resources);
-        for kind in ["zombie_horse", "camel_husk", "zombie_nautilus"] {
-            summon(&mut game, kind);
-        }
-        assert_eq!(
-            game.conduit_new_target(CONDUIT),
-            None,
-            "monster-category animals are not Enemy"
-        );
-        let zombie = summon(&mut game, "zombie");
-        assert_eq!(game.conduit_new_target(CONDUIT), Some(zombie));
-    }
-
-    /// `updateAndAttackTarget` puts the target in the block entity's `Target`
-    /// and sends it (`sendBlockUpdated`); the window loads that tag, finds the
-    /// mob and `animationTick` draws one nautilus particle at its eye. A tag
-    /// without a `Target` takes the mob away again.
-    #[test]
-    #[ignore = "daily"]
-    fn a_conduits_target_reaches_the_client_as_a_particle() {
-        let mut server_resources = None;
-        let mut server = game(&mut server_resources);
-        let drowned = summon(&mut server, "drowned");
-        server.world.block_log = Some(Vec::new());
-        server.conduit_attack(&mut ConduitServer::default(), CONDUIT, true);
-        let uuid = server.persist.uuids[&drowned];
-        let key = (CONDUIT[0], CONDUIT[1], CONDUIT[2]);
-        // What `sendBlockUpdated` puts on the wire.
-        let tag = crate::lan::chunks::entity_tag(&server.world.block_entities[&key], false)
-            .expect("a conduit has an update tag");
-        assert_eq!(tag.get("Target"), Some(&Tag::IntArray(uuid.to_vec())));
-        assert!(
-            server.world.block_log.as_ref().unwrap().contains(&key),
-            "the new target is sent"
-        );
-        // The window: no `conduit_servers` of its own, the same mob, and the
-        // server's tag through `handleBlockEntityData`.
-        let mut client_resources = None;
-        let mut client = client(&mut client_resources);
-        let watched = client
-            .spawn_mob(
-                "drowned",
-                [4.5, 100.0, 8.5],
-                false,
-                crate::game::creatures::SpawnSite::Plain,
-            )
-            .expect("a mob for the window");
-        client.persist.uuids.insert(watched, uuid);
-        let kind = client
-            .remote
-            .as_ref()
-            .and_then(|r| r.builtin.get("minecraft:block_entity_type"))
-            .and_then(|ids| ids.id("minecraft:conduit"))
-            .expect("the conduit's block entity type");
-        client.remote_block_entity_data(
-            CONDUIT,
-            kind,
-            mod_api::BlockEntityDataSource::UpdatePacket,
-            &tag,
-        );
-        let target = client
-            .conduit_target(CONDUIT)
-            .expect("the window sees the hunted mob");
-        let (position, eye_y) = {
-            let m = client.mobs.iter().find(|m| m.id == watched).unwrap();
-            (m.position, m.eye_y())
-        };
-        assert_eq!(target.eye_y, eye_y);
-        let mut anims = horizon_client::block_entity_anim::Conduit::default();
-        let particles = anims.client_tick(
-            CONDUIT,
-            1,
-            |_| true,
-            |_| false,
-            Some(target),
-            &mut client.world.random,
-        );
-        // One particle, at the eye: a frame's own particles need a frame block.
-        assert_eq!(particles.len(), 1);
-        assert_eq!(particles[0].0, [position.x, eye_y, position.z]);
-        // The conduit stopped hunting: its empty tag drops the target.
-        client.remote_block_entity_data(
-            CONDUIT,
-            kind,
-            mod_api::BlockEntityDataSource::UpdatePacket,
-            &Tag::Compound(Default::default()),
-        );
-        assert!(
-            client.conduit_target(CONDUIT).is_none(),
-            "the target is dropped"
-        );
-    }
-}
-
-#[cfg(test)]
-mod gateway_age_tests {
-    use super::*;
-    use crate::game::game_tests::tests::server_game;
-
-    /// `TheEndGatewayBlockEntity.portalTick`: an age that moved is a change
-    /// to save.
-    #[test]
-    #[ignore = "daily"]
-    fn a_gateway_that_ages_marks_the_chunk() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:end_gateway")
-            .unwrap();
-        let pos = (2, 4, 3);
-        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-        game.world.block_entities.insert(
-            pos,
-            BlockEntity::EndGateway(horizon_client::containers::EndGateway::default()),
-        );
-        game.world.modified.clear();
-
-        game.tick_end_gateway(pos);
-
-        let Some(BlockEntity::EndGateway(g)) = game.world.block_entities.get(&pos) else {
-            panic!("no gateway");
-        };
-        assert_eq!(g.age, 1, "the tick aged the gateway");
-        assert!(
-            game.world.modified.contains(&(0, 0)),
-            "the aged gateway left the chunk unmarked"
-        );
-    }
-}

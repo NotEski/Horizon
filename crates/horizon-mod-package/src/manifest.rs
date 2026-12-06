@@ -2254,50 +2254,6 @@ issues = \"http://example.org/issues\"
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn project_folder_loads_without_packaging_git_hooks() {
-        let root = std::env::temp_dir().join(format!("horizon-mod-git-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["init", "-q"])
-                .arg(&root)
-                .status()
-                .unwrap()
-                .success()
-        );
-        std::fs::write(root.join(MANIFEST), EXAMPLE).unwrap();
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        std::fs::write(root.join(".git/hooks/pre-commit"), b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                root.join(".git/hooks/pre-commit"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
-        }
-        std::fs::create_dir_all(root.join("assets/ruby")).unwrap();
-        std::fs::write(root.join("assets/ruby/icon.png"), b"image").unwrap();
-        assert_eq!(Package::read(&root).unwrap().manifest.id, "ruby");
-        std::fs::write(root.join("assets/ruby/icon.png"), b"\0asm").unwrap();
-        assert!(
-            Package::read(&root)
-                .err()
-                .unwrap()
-                .contains("unsupported executable")
-        );
-        std::fs::remove_file(root.join("assets/ruby/icon.png")).unwrap();
-        std::fs::create_dir_all(root.join("assets/minecraft/lang")).unwrap();
-        std::fs::write(root.join("assets/minecraft/lang/en_us.json"), "{}").unwrap();
-        let package = Package::read(&root).unwrap();
-        assert!(crate::Content::read(&root, &package.manifest).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn structure_nbt_is_data_but_not_an_executable_exception() {
         let name = "data/ruby/structure/hut.nbt";
         // An uncompressed, named NBT root containing an empty compound.

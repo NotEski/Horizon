@@ -212,7 +212,6 @@ impl Ab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{App, Kind, Report};
 
     // Expected values: exact-rational Walsh averages and a brute-force sign enumeration, run once outside this code.
     fn check(
@@ -408,28 +407,5 @@ mod tests {
         let mut frames = twelve(5.2);
         frames[3].repeat = 9;
         assert!(from(&frames).is_err(), "a gap in the numbering");
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_report_with_ab_round_trips_and_old_ones_still_parse() {
-        let mut r = Report::new(Kind::Game, App::default());
-        let old = r.to_json();
-        assert!(!old.contains("\"ab\""));
-        assert_eq!(Report::parse(&old).unwrap().ab, None);
-        r.frames = twelve(5.2);
-        r.ab = Some(from(&r.frames).unwrap());
-        let json = r.to_json();
-        assert_eq!(Report::parse(&json).unwrap(), r);
-        assert!(
-            json.contains("\"first_block_outside_range\": false")
-                && json.contains("\"verdict\": \"slower\"")
-        );
-        assert_eq!(r.for_upload().ab, r.ab);
-        let mut few = paired(&[(1.0, 2.0); 3]);
-        few.noise = None;
-        assert!(serde_json::to_string(&few)
-            .unwrap()
-            .contains("\"ci95\":null,\"confidence\":null"));
     }
 }

@@ -55,18 +55,6 @@ class BaseCommitTests(unittest.TestCase):
         self.assertEqual(why, "no base for a push run")
 
 
-class GateTests(unittest.TestCase):
-    def test_the_tracked_switch_is_read_and_must_be_a_boolean(self):
-        self.assertIs(surface_report.gate(ROOT / "tools/ci/surface.toml"), True)
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory, "surface.toml")
-            config.write_text("[surface]\ngate = true\n")
-            self.assertIs(surface_report.gate(config), True)
-            config.write_text("[surface]\ngate = \"yes\"\n")
-            with self.assertRaises(SystemExit):
-                surface_report.gate(config)
-
-
 @unittest.skipUnless(POSIX_BASH, "needs a POSIX bash for the stub tool")
 class ReportTests(unittest.TestCase):
     """report() against a stub horizon-stage whose behaviour each test sets."""

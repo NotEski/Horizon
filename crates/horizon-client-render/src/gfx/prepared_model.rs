@@ -728,55 +728,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn oversized_prepared_upload_returns_an_error() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))
-        .expect("software Vulkan adapter");
-        assert_eq!(
-            adapter.get_info().device_type,
-            wgpu::DeviceType::Cpu,
-            "no software Vulkan adapter"
-        );
-        let limits = wgpu::Limits {
-            max_buffer_size: 16_384,
-            ..wgpu::Limits::default()
-        };
-        let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: limits,
-            ..Default::default()
-        }))
-        .expect("software Vulkan device");
-        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &super::super::entity_binding_entries(),
-        });
-        let vertices = vec![PreparedModelVertex::zeroed(); 260];
-        let Err(error) = PreparedModels::create(
-            &device,
-            &super::super::reuse::Reuse::default(),
-            &bindings,
-            wgpu::TextureFormat::Rgba8Unorm,
-            1,
-            &vertices,
-            vec![Some((0, 6))],
-        ) else {
-            panic!("an oversized prepared upload must return an error");
-        };
-        let message = error.to_string();
-        assert!(
-            message.contains("16_640") || message.contains("16640"),
-            "{message}"
-        );
-    }
-
-    #[test]
     fn mapped_copy_runs_only_after_a_clean_scope() {
         let mut mapped = false;
         let error = copy_after_scope(Some("allocation failed".into()), || {

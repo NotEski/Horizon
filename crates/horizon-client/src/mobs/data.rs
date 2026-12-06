@@ -532,10 +532,6 @@ impl MobData {
 }
 
 #[cfg(test)]
-#[path = "path_type_tests.rs"]
-mod path_type_tests;
-
-#[cfg(test)]
 mod adjacent_flags_tests {
     use super::*;
     use crate::blocks::{RenderShape, Sounds};

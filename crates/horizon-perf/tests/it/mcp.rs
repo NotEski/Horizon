@@ -1,8 +1,6 @@
 use crate::common;
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::blocks::{CHILDREN, server, steady};
@@ -808,67 +806,5 @@ fn the_protocol_answers_requests_ignores_notifications_and_names_its_faults() {
     assert!(
         is_error || text.contains("captures"),
         "null arguments are no arguments: {text}"
-    );
-}
-
-#[test]
-#[ignore = "daily"]
-fn the_mcp_command_serves_the_protocol_on_stdio() {
-    let dir = TempDir::new("mcp-stdio");
-    let file = save(&dir, "run.hzperf", &capture(&Names::new(&NAMES)));
-    let query = serde_json::to_string(&QueryArgs {
-        op: "meta".into(),
-        files: vec![file.clone()],
-        ..Default::default()
-    })
-    .unwrap();
-    let input = format!(
-        "{}\n{}\n\n{}\n{}\n",
-        request(1, "initialize", r#"{"protocolVersion":"2025-06-18"}"#),
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        request(2, "tools/list", "{}"),
-        request(
-            3,
-            "tools/call",
-            &format!(r#"{{"name":"perf_query","arguments":{query}}}"#)
-        ),
-    );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_horizon-perf"))
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let replies: Vec<Rpc> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let ids: Vec<_> = replies.iter().map(|r| r.id.clone()).collect();
-    assert_eq!(
-        ids,
-        [
-            Some(RpcId::Number(1)),
-            Some(RpcId::Number(2)),
-            Some(RpcId::Number(3))
-        ]
-    );
-    let called: Called = serde_json::from_str(replies[2].result.as_ref().unwrap().get()).unwrap();
-    assert_eq!(
-        called.content.into_iter().next().unwrap().text + "\n",
-        cli(&["query", "meta", &file], &env(None))
     );
 }

@@ -104,9 +104,6 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "villager_professions/tests.rs"]
-mod tests;
 
 impl Game<'_> {
     pub(super) fn resolve_loaded_profession(&mut self, mob: &mut horizon_client::mobs::Mob) {

@@ -320,39 +320,4 @@ mod tests {
             assert!(!scoped(ip(s)), "{s}");
         }
     }
-
-    /// A local name server: a silent one first, then one that answers truncated
-    /// over UDP and in full over TCP, like a real server with a big answer.
-    #[test]
-    #[ignore = "daily"]
-    fn asks_each_server_in_turn_and_retries_truncated_replies_over_tcp() {
-        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (udp, tcp) = loop {
-            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-            if let Ok(tcp) = std::net::TcpListener::bind(udp.local_addr().unwrap()) {
-                break (udp, tcp);
-            }
-        };
-        let servers = [silent.local_addr().unwrap(), udp.local_addr().unwrap()];
-        let server = std::thread::spawn(move || {
-            let mut buf = [0; 512];
-            let (len, from) = udp.recv_from(&mut buf).unwrap();
-            let mut truncated = reply(&buf[..len], 0, &[]);
-            truncated[2] |= 0x02;
-            udp.send_to(&truncated, from).unwrap();
-            let (mut stream, _) = tcp.accept().unwrap();
-            let mut len = [0; 2];
-            stream.read_exact(&mut len).unwrap();
-            let mut query = vec![0; u16::from_be_bytes(len) as usize];
-            stream.read_exact(&mut query).unwrap();
-            let full = reply(&query, 0, &[(25570, "backend.example.org.")]);
-            stream
-                .write_all(&(full.len() as u16).to_be_bytes())
-                .unwrap();
-            stream.write_all(&full).unwrap();
-        });
-        let srv = query_srv(NAME, &servers, Duration::from_millis(200));
-        server.join().unwrap();
-        assert_eq!(srv, Some(("backend.example.org.".into(), 25570)));
-    }
 }

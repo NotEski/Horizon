@@ -22,7 +22,7 @@ pub(in crate::game) const MAX_TABLE: usize = 256;
 
 /// One entity of a viewed level, as its packets left it. Nothing reads it but the tests until a
 /// viewed level is drawn (gap 13).
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(in crate::game) struct ViewedEntity {
     pub(in crate::game) uuid: u128,
     /// Its type's id in the `minecraft:entity_type` registry.

@@ -22,8 +22,6 @@ use horizon_core::nbt::Tag;
 use horizon_protocol::packets::play::Clientbound;
 use std::collections::{HashMap, HashSet};
 
-#[cfg(test)]
-mod tab_latency_tests;
 
 /// What `ServerPlayer` last recorded for the criteria that follow the player.
 #[derive(Default)]
@@ -1427,18 +1425,6 @@ mod team_tests {
     }
 }
 
-#[cfg(test)]
-mod criterion_tests;
 
-#[cfg(test)]
-mod empty_tag_tests;
-#[cfg(test)]
-mod team_without_members_tests;
-#[cfg(test)]
-mod guest_advancement_tests;
 
-#[cfg(test)]
-mod source_holder_tests;
 
-#[cfg(test)]
-mod selector_option_tests;

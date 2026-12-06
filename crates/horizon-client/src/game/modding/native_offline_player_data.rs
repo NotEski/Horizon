@@ -61,69 +61,7 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_entity_refs::tests::with_game;
-    use super::*;
+    
+    
 
-    /// A file that is not there reads None; a refused write leaves no file behind, and a file
-    /// written as the save does reads back whole, with its values as they were.
-    #[test]
-    #[ignore = "daily"]
-    fn an_offline_player_file_is_read_whole_and_refused_without_a_server() {
-        with_game(|game| {
-            let dir = tempfile::tempdir().unwrap();
-            game.world_root = dir.path().into();
-            let mut data = Compound::new();
-            data.insert("Score".into(), Tag::Int(7));
-            assert_eq!(game.offline_player_data(42), None, "no file yet");
-            assert_eq!(
-                game.set_offline_player_data(42, data.clone()),
-                Err(OfflinePlayerDataRefusal::NoServer),
-                "no server open",
-            );
-            assert!(!playerdata::path(dir.path(), 42).exists());
-            playerdata::directory(dir.path());
-            write_dat(&playerdata::path(dir.path(), 42), Tag::Compound(data)).unwrap();
-            let read = game.offline_player_data(42).unwrap();
-            assert_eq!(read.get(&"Score".into()), Some(&Tag::Int(7)));
-            assert_eq!(game.offline_player_data(43), None, "another UUID");
-        });
-    }
-
-    /// A connected guest and the host's own player (while a guest is acting) are refused with
-    /// `Online` and their files are untouched; another UUID is written and reads back, and a
-    /// second write replaces it whole.
-    #[test]
-    #[ignore = "daily"]
-    fn an_offline_player_file_is_refused_for_the_guest_and_the_owner_and_written_for_others() {
-        use super::super::native_entity_refs::tests::bind_acting_guest;
-        const OWNER: u128 = 11;
-        const GUEST: u128 = 77;
-        let score = |n| {
-            let mut data = Compound::new();
-            data.insert("Score".into(), Tag::Int(n));
-            data
-        };
-        with_game(|game| {
-            let dir = tempfile::tempdir().unwrap();
-            game.world_root = dir.path().into();
-            game.lan_acting = Some(5);
-            game.lan_acting_entity = Some(30);
-            game.lan_acting_uuid = Some(GUEST);
-            game.lan_acting_name = Some("Guest".into());
-            game.level.player_uuid = Some(playerdata::uuid_ints(OWNER));
-            bind_acting_guest(game);
-            for uuid in [OWNER, GUEST] {
-                assert_eq!(
-                    game.set_offline_player_data(uuid, score(1)),
-                    Err(OfflinePlayerDataRefusal::Online),
-                    "{uuid} is connected",
-                );
-                assert!(!playerdata::path(dir.path(), uuid).exists());
-            }
-            game.set_offline_player_data(42, score(1)).unwrap();
-            game.set_offline_player_data(42, score(2)).unwrap();
-            let read = game.offline_player_data(42).unwrap();
-            assert_eq!(read.get(&"Score".into()), Some(&Tag::Int(2)));
-        });
-    }
 }

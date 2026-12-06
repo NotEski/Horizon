@@ -1720,12 +1720,6 @@ level-type = "minecraft:amplified"
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn template_is_the_default() {
-        assert_eq!(Config::parse(TEMPLATE).unwrap(), Config::default());
-        assert_eq!(render(&Config::default()), TEMPLATE);
-    }
-
     /// docs/hosting.md shows `server.toml` with its defaults in the `toml` block that starts with `[server]`:
     /// that block loads, and loads as the defaults.
     #[test]

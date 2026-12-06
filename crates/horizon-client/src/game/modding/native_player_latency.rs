@@ -17,22 +17,7 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_guest_turn_tests::with_guests;
-    use std::sync::atomic::Ordering;
+    
+    
 
-    /// The latency is the one the connection's keep-alives measure, per player.
-    #[test]
-    #[ignore = "daily"]
-    fn player_latency_reads_the_connections_keep_alive_average() {
-        with_guests(|game| {
-            let a = game.player(12).unwrap();
-            let b = game.player(13).unwrap();
-            let hub = &game.lan.as_ref().unwrap().hub;
-            hub.guest(12).unwrap().latency.store(87, Ordering::Relaxed);
-            assert_eq!(game.player_latency(a), Some(87));
-            assert_eq!(game.player_latency(b), Some(0));
-            let gone = mod_api::__private::game::player_ref(a.entity(), 999);
-            assert_eq!(game.player_latency(gone), None);
-        });
-    }
 }

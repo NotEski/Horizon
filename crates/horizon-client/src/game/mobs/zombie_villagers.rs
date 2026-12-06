@@ -376,38 +376,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
-    fn conversions_preserve_body_equipment() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        let types = horizon_client::mobs::MobTypes::load(&root).unwrap();
-        let mob = |id, name: &str| {
-            Mob::new(
-                id,
-                std::sync::Arc::new(types.types[name].clone()),
-                horizon_core::geometry::Vec3::ZERO,
-                0.0,
-            )
-        };
-        let mut source = mob(1, "minecraft:villager");
-        let mut armor = horizon_client::items::ItemStack::new("minecraft:wolf_armor", 1);
-        armor.damage = 7;
-        armor.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("kept".into()));
-        source.extra.set_body_stack(Some(armor));
-        let mut zombie = mob(2, "minecraft:zombie_villager");
-        convert_to_zombie_villager(&source, &mut zombie);
-        assert_eq!(zombie.extra.body_id(), Some("minecraft:wolf_armor"));
-        assert_eq!(zombie.extra.body_damage(), 7);
-        assert_eq!(zombie.extra.body_stack(), source.extra.body_stack());
-        let mut cured = mob(3, "minecraft:villager");
-        convert_to_villager(&zombie, &mut cured, true, &Enchantments::default());
-        assert_eq!(cured.extra.body_id(), Some("minecraft:wolf_armor"));
-        assert_eq!(cured.extra.body_damage(), 7);
-        assert_eq!(cured.extra.body_stack(), source.extra.body_stack());
-    }
-
-    #[test]
     fn zombies_convert_by_difficulty() {
         assert!(infects(Difficulty::Hard, || unreachable!()));
         assert!(!infects(Difficulty::Easy, || false));

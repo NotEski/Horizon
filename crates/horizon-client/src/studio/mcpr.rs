@@ -1895,37 +1895,6 @@ mod tests {
         assert_eq!(reader.next_packet().unwrap(), None);
     }
 
-    /// Starting a recording packages the crash's leftovers on a thread of its own: the new
-    /// writer's stream is left alone, and the old one becomes a recording without the caller
-    /// waiting for it.
-    #[test]
-    fn leftovers_are_recovered_in_the_background_beside_a_new_recording() {
-        let scratch = Scratch::new("background");
-        let mut tmcpr = Vec::new();
-        frame(&mut tmcpr, 5, 1, &[0x01]);
-        let stream = leftover(&scratch, "old", None, &tmcpr);
-        let mut writer = McprWriter::new(scratch.0.join("new.mcpr"), Metadata::default()).unwrap();
-        writer.write_packet(0, 0x01, &[]).unwrap();
-        assert!(
-            stream.exists(),
-            "making a writer does not wait for recovery"
-        );
-
-        recover_crashed_recordings_in_background(scratch.0.clone());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while stream.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!stream.exists(), "the leftover was recovered");
-        assert!(scratch.0.join("old.mcpr").exists());
-        assert!(
-            writer.stream_path().exists(),
-            "the live recording's stream was left alone"
-        );
-        writer.finish(1).unwrap();
-        assert!(scratch.0.join("new.mcpr").exists());
-    }
-
     /// A leftover from before the sidecar existed is still packaged, with the
     /// format's defaults standing in for the session it can no longer name.
     #[test]

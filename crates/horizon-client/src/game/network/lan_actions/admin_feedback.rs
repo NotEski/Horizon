@@ -19,6 +19,3 @@ pub(super) fn is_op(hub: &Hub, uuid: u128) -> bool {
     hub.ops.contains_key(&uuid)
 }
 
-#[cfg(test)]
-#[path = "admin_feedback/tests.rs"]
-mod tests;

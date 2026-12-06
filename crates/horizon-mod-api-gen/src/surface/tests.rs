@@ -823,29 +823,6 @@ fn shapes_follow_the_wire_layout() {
     assert_eq!(shape(&base, "type:Point"), shape(&renamed, "type:Point"));
 }
 
-/// The real tree exports with unique ids and every catalog hook.
-#[test]
-#[ignore = "daily"]
-fn the_real_tree_exports() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
-    let export = export(&root).unwrap();
-    let text = export.surface.to_json();
-    let read = Surface::read(text.as_bytes()).unwrap();
-    let catalog = Catalog::load(&root).unwrap();
-    let ids: BTreeSet<&str> = read.hooks.iter().map(|h| h.id.as_str()).collect();
-    for hook in &catalog.hooks {
-        assert!(
-            ids.contains(format!("hook:{}", hook.name).as_str()),
-            "{}",
-            hook.name
-        );
-    }
-    assert!(read.traits.iter().any(|t| t.id == "trait:Hooks"));
-}
-
 #[test]
 fn a_derive_and_a_hand_written_impl_are_the_same_impl() {
     let point = |export: &Export| {

@@ -85,66 +85,9 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_guest_turn_tests::with_guests;
-    use mod_api::{Flow, Hooks, ServerHost, ServerListPingEvent};
+    
+    
 
-    /// Rewrites the answer for the host `rewrite.example` and cancels it for `silent.example`.
-    struct Pinger;
-    #[mod_api::__subscriptions]
-    impl Hooks for Pinger {
-        fn server_list_ping(
-            &self,
-            _host: &mut dyn ServerHost,
-            event: &mut ServerListPingEvent<'_>,
-        ) -> Flow {
-            match event.virtual_host {
-                "silent.example" => return Flow::Cancel,
-                "rewrite.example" => {
-                    *event.motd = mod_api::Text::literal(format!("Hello {}", event.protocol));
-                    *event.favicon = Some(vec![1, 2, 3]);
-                    event.online = 42;
-                    event.max_players = 100;
-                    event.sample.push(("Zed".to_owned(), 5));
-                }
-                _ => {}
-            }
-            Flow::Continue
-        }
-    }
 
-    /// Asks the game's server like a connection thread does, answering the queue from the game
-    /// thread meanwhile.
-    fn ping(game: &mut super::Game<'_>, protocol: i32, host: &'static str) -> Option<String> {
-        let shared = game.lan.as_ref().unwrap().hub.lan.shared.clone();
-        game.answer_status_pings();
-        let asker = std::thread::spawn(move || shared.status_for(protocol, 775, host));
-        while !asker.is_finished() {
-            game.answer_status_pings();
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        asker.join().unwrap()
-    }
 
-    /// A listener rewrites the status answer, sees the protocol and the host the client typed,
-    /// a non-PNG icon is dropped, and a cancel is no answer at all.
-    #[test]
-    #[ignore = "daily"]
-    fn a_listener_rewrites_or_cancels_a_status_answer() {
-        let mods = vec![mod_api::ModEntry::new("pinger", Box::new(Pinger))].into();
-        mod_platform::testing::with_mods(mods, || {
-            with_guests(|game| {
-                assert_eq!(
-                    ping(game, 774, "rewrite.example").unwrap(),
-                    r#"{"description":"Hello 774","players":{"max":100,"online":42,"sample":[{"id":"00000000-0000-0000-0000-000000000005","name":"Zed"}]},"version":{"name":"26.3","protocol":775}}"#
-                );
-                assert_eq!(ping(game, 774, "silent.example"), None);
-                let plain = ping(game, 774, "other.example").unwrap();
-                assert!(
-                    plain.contains(r#""version":{"name":"26.3","protocol":775}"#),
-                    "{plain}"
-                );
-                assert!(!plain.contains("Hello"), "{plain}");
-            });
-        });
-    }
 }

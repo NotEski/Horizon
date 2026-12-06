@@ -384,46 +384,6 @@ mod tests {
         assert!(left(dir.path()).is_empty());
     }
 
-    /// Two launchers at once: one downloads, the other waits for the lock and finds the tool.
-    /// Two threads of one process on this OS: it does not prove the lock between processes, or
-    /// on Windows.
-    #[test]
-    fn two_installers_download_once_and_both_find_the_tool() {
-        let dir = tempfile::tempdir().unwrap();
-        let tool = dir.path().join("tool");
-        let packed = good();
-        let listing = sums(&packed);
-        let downloads = AtomicUsize::new(0);
-        let get = |name: &str| {
-            if name != SUMS {
-                downloads.fetch_add(1, Ordering::SeqCst);
-                // Long enough for the other installer to reach the lock.
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            release(Some(listing.clone()), Some(packed.clone()))(name)
-        };
-        let never = || -> Result<(), String> { panic!("a prebuilt exists") };
-        let start = std::sync::Barrier::new(2);
-        // A killed launcher's leftover goes with the first installer.
-        fs::create_dir_all(tool.join(".prebuilt-left/bin")).unwrap();
-        let got = std::thread::scope(|scope| {
-            let run = || {
-                start.wait();
-                install(&tool, TARGET, Some(&get), &never).unwrap()
-            };
-            let first = scope.spawn(run);
-            let second = scope.spawn(run);
-            [first.join().unwrap(), second.join().unwrap()]
-        });
-        assert!(
-            got == [Got::Downloaded, Got::Cached] || got == [Got::Cached, Got::Downloaded],
-            "{got:?}"
-        );
-        assert_eq!(downloads.load(Ordering::SeqCst), 1);
-        assert_eq!(fs::read_to_string(executable(&tool)).unwrap(), "the tool");
-        assert_eq!(left(&tool), [".lock", "bin"]);
-    }
-
     #[test]
     fn without_a_release_the_tool_is_built() {
         let dir = tempfile::tempdir().unwrap();

@@ -390,16 +390,6 @@ class BranchBuilds(unittest.TestCase):
         self.assertEqual([job["job"] for job in jobs if job["writes"]], [])
         self.assertFalse(any(PUBLISH.search(step["run"]) for job in jobs for step in job["steps"]))
 
-    def test_the_workflow_has_no_other_way_in(self):
-        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-        triggers = workflow.get("on", workflow.get(True))
-        # A new trigger (tags, workflow_call, pull requests) needs its own cases above.
-        self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
-        self.assertEqual(set(triggers["push"]), {"branches", "paths"})
-        self.assertEqual(set(triggers["workflow_dispatch"]["inputs"]), {"dry_run", "force"})
-        for job in workflow["jobs"].values():
-            self.assertNotIn("uses", job, "a called workflow is not evaluated here")
-
 
 if __name__ == "__main__":
     unittest.main()

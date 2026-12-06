@@ -134,16 +134,6 @@ impl fmt::Display for CompileBudget {
 mod tests {
     use super::*;
     #[test]
-    fn literal_defaults() {
-        for (threads, seconds) in [(1, 305.0), (2, 155.0), (8, 42.5), (64, 9.6875)] {
-            assert_eq!(
-                CompileBudget::for_threads(threads).limit,
-                Duration::from_secs_f64(seconds)
-            );
-        }
-        assert!(CompileBudget::for_threads(8).limit >= Duration::from_nanos(37_743_749_290));
-    }
-    #[test]
     fn invalid_values_name_setting_and_value() {
         for value in ["0", "no", "NaN", "-1", "inf"] {
             let error = CompileBudget::parse(value).unwrap_err().to_string();

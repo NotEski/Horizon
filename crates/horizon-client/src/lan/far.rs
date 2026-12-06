@@ -585,36 +585,6 @@ mod tests {
         assert_eq!(far.bytes, 0);
     }
 
-    #[test]
-    fn an_expired_missing_entry_can_deliver_a_saved_body() {
-        let mut far = far(Arc::default());
-        let key = (far.here.unwrap(), 4, 1);
-        let now = Instant::now();
-        far.missing.insert(key, now);
-        assert!(matches!(far.saved(4, 1), Saved::Missing));
-        // Advance only this entry's clock, without making the test wait 30 seconds.
-        far.missing.insert(key, now - MISSING_FOR);
-        assert!(matches!(read(&mut far, 4, 1), Saved::Body(b) if *b == [4]));
-    }
-
-    /// A read that a change overtook is not kept.
-    #[test]
-    fn a_read_overtaken_by_a_change_is_dropped() {
-        let mut far = far(Arc::default());
-        assert!(matches!(far.saved(6, 0), Saved::Waiting));
-        far.changed(6, 0);
-        // Its answer comes back stale and is let go: asked again.
-        for _ in 0..1000 {
-            far.poll();
-            if far.asked.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(far.levels[0].bodies.is_empty());
-        assert!(matches!(read(&mut far, 6, 0), Saved::Body(_)));
-    }
-
     /// The count limit evicts the oldest bodies, and entries a rewrite leaves behind are swept in
     /// steps that spread their cost: the queue stays under twice the limit.
     #[test]

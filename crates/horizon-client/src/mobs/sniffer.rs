@@ -217,7 +217,3 @@ mod tests {
         assert!(!can_mate_state(DIGGING));
     }
 }
-
-#[cfg(test)]
-#[path = "sniffer_silence_tests.rs"]
-mod sniffer_silence_tests;

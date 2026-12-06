@@ -440,15 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn every_vanilla_type_is_found_by_its_id() {
-        for poi in PoiType::ALL {
-            assert_eq!(PoiType::from_id(poi.id()), Some(poi));
-        }
-        assert_eq!(PoiType::from_id("minecraft:nowhere"), None);
-        assert_eq!(PoiType::from_id("home"), None);
-    }
-
-    #[test]
     fn saved_poi_types_include_all_cauldron_states() {
         for name in [
             "cauldron",

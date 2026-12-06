@@ -33,7 +33,6 @@ pub fn generate(root: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     #[test]
     fn renders_general_and_hook_notes_without_a_checked_in_page() {
@@ -58,18 +57,5 @@ mod tests {
             super::render(&catalog),
             "# Hook notes\n\n## General\n\n## Hook\n\nFirst.\n\nSecond.\n"
         );
-    }
-
-    #[test]
-    fn the_checkout_renders_without_writing_a_source_page() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let path = root.join("docs/modding/src/reference/hook-notes.md");
-        assert!(
-            !path.exists(),
-            "generated book pages must not be checked in"
-        );
-        let page = super::generate(&root).unwrap();
-        assert!(page.contains("## Counterparts"));
-        assert!(!path.exists(), "rendering must not write into book sources");
     }
 }

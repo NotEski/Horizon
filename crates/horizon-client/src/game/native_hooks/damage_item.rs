@@ -7,10 +7,6 @@ thread_local! {
 }
 
 impl Game<'_> {
-    #[cfg(test)]
-    pub(in crate::game) fn damage_item_dispatches(&self) -> usize {
-        DISPATCHES.with(std::cell::Cell::get)
-    }
 
     /// `IItemExtension.damageItem`: `stack`, worn or used by `entity`, is
     /// about to lose `amount` points of durability (`ItemStack.hurtAndBreak`),

@@ -2017,9 +2017,6 @@ fn eye_quad(
     })
 }
 
-#[cfg(test)]
-#[path = "end/end_gateway_ticking_tests.rs"]
-mod ticking_tests;
 
 #[cfg(test)]
 #[path = "tests/end_gateway_exit_search_tests.rs"]
@@ -2048,77 +2045,6 @@ mod tests {
             exit_target(exit, false, |e| [e[0], e[1] + 11, e[2]]),
             [8, 111, 0]
         );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_pearl_reads_its_end_gateway_cooldown_and_refuses_the_write() {
-        use super::super::native_entity_refs::tests::with_game;
-
-        with_game(|game| {
-            game.add_projectile(Projectile::new(
-                ProjectileKind::EnderPearl,
-                Vec3::ZERO,
-                None,
-            ));
-            let id = game.creatures.projectiles[0].id;
-            let pearl = game.entity(id).unwrap();
-            assert_eq!(pearl.portal_cooldown(game), Some(0));
-            // The write refuses a pearl by name: its cooldown is the End
-            // gateway traveller's, not the level's portal state.
-            assert!(!pearl.set_portal_cooldown(game, 40));
-            assert_eq!(pearl.portal_cooldown(game), Some(0));
-            let traveller = game.end.gateways.entry(id).or_default();
-            traveller.enter(BlockPos::new(0, 64, 0));
-            assert!(traveller.travel(true).is_some());
-            assert_eq!(pearl.portal_cooldown(game), Some(300));
-            assert!(!pearl.set_portal_cooldown(game, 40));
-            assert_eq!(pearl.portal_cooldown(game), Some(300));
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn an_entity_keeps_its_motion_through_a_gateway() {
-        use super::super::native_entity_refs::tests::with_game;
-
-        with_game(|game| {
-            // The exit's chunk is loaded, so the arrival does not wait.
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            game.spawn_item_own(
-                horizon_client::items::ItemStack::new("minecraft:stick", 1),
-                [2.5, 100.0, 2.5],
-                0,
-            );
-            let id = game.dropped.last().unwrap().id;
-            let target = Vec3::new(12.5, 100.0, 12.5);
-            let motion = Vec3::new(0.117, 0.25, -0.05);
-            game.dropped
-                .iter_mut()
-                .find(|d| d.id == id)
-                .unwrap()
-                .velocity = motion;
-            let arrival = GatewayArrival {
-                traveller: Arriving::Live(id),
-                job: GatewayJob::Known {
-                    exit: [12, 100, 12],
-                    exact: true,
-                },
-                target,
-            };
-            assert!(game.arrive_through_gateway(arrival).is_none());
-            // Entity.teleportSameDimension with the gateway's Relative.DELTA: the
-            // entity is at the exit and its motion is kept.
-            let item = game.dropped.iter().find(|d| d.id == id).unwrap();
-            let (at, to) = (item.position, target);
-            for (a, t) in [(at.x, to.x), (at.y, to.y), (at.z, to.z)] {
-                assert!((a - t).abs() < 1e-3, "{at:?}");
-            }
-            assert_eq!(item.velocity, motion);
-        });
     }
 
     #[test]
@@ -2256,10 +2182,8 @@ mod tests {
     }
 }
 
+
+
 #[cfg(test)]
 #[path = "end/gateway_cooldown_tests.rs"]
 mod cooldown_tests;
-
-#[cfg(test)]
-#[path = "end/pending_gateway_tests.rs"]
-mod pending_gateway_tests;

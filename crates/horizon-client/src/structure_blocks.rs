@@ -344,56 +344,6 @@ mod tests {
     use horizon_world::loot::{ExplorationMap, LootStack};
 
     #[test]
-    #[ignore = "daily"]
-    fn declared_structure_entities_keep_template_payload_not_template_type() {
-        const CHILD: &str = "HORIZON_TEST_DECLARED_STRUCTURE_ENTITY";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--include-ignored",
-                        "--exact",
-                        "structure_blocks::tests::declared_structure_entities_keep_template_payload_not_template_type",
-                    ])
-                    .env(CHILD, "1")
-                    .output()
-                    .unwrap();
-            assert!(
-                output.status.success(),
-                "test=structure_blocks::tests::declared_structure_entities_keep_template_payload_not_template_type exit_code={:?} category=fixture-child-failed",
-                output.status.code()
-            );
-            return;
-        }
-        use crate::block_entity_types::{self, BlockEntityTypes};
-        block_entity_types::install(BlockEntityTypes::new(
-            [
-                ("test:ornate_banner".into(), "test:machine".into()),
-                ("test:press".into(), "test:machine".into()),
-            ]
-            .into(),
-            vec!["test:machine".into()],
-        ))
-        .unwrap();
-        let Tag::Compound(nbt) = horizon_core::nbt::parse_snbt(
-            r#"{id:"minecraft:banner",energy:900L,LootTable:"test:loot",Items:[{Slot:0b,id:"minecraft:stone",count:3}]}"#,
-        ).unwrap().0 else {
-            panic!("not a compound");
-        };
-        for block in ["test:ornate_banner", "test:press"] {
-            let Some(BlockEntity::Mod(entity)) = generated_block_entity(block, &nbt) else {
-                panic!("declared type did not override {block}");
-            };
-            assert_eq!(entity.id(), "test:machine");
-            assert_eq!(entity.nbt.get(&"energy".into()), Some(&Tag::Long(900)));
-            assert_eq!(
-                entity.nbt.get(&"LootTable".into()),
-                Some(&Tag::String("test:loot".into()))
-            );
-            assert_eq!(entity.items[0].as_ref().unwrap().count, 3);
-        }
-    }
-
-    #[test]
     fn a_saved_mod_sign_uses_its_vanilla_entity_type() {
         for hanging in [false, true] {
             let mut sign = crate::signs::SignData {

@@ -383,60 +383,6 @@ fn chunk_storage_edit_preserves_unknown_fields_and_other_blocks() {
     assert_eq!(record.nbt(Limits::default()).unwrap(), root);
 }
 
-/// Saving one chunk into a full region: the whole file rewritten (every
-/// chunk read and written again, then the new file published), against
-/// vanilla's in-place write. Run with --ignored --nocapture.
-#[test]
-#[ignore = "microbenchmark; run with --ignored --nocapture"]
-fn benchmark_saving_into_a_full_region() {
-    let dir = Directory::new();
-    let chunks: Vec<ChunkPos> = (0..1024)
-        .map(|i| ChunkPos::new(-32 + i % 32, i / 32))
-        .collect();
-    // About what a compressed overworld chunk weighs: two sectors.
-    let saved = record(6000);
-    let mut region = RegionFile::open_writable(dir.region(), true).unwrap();
-    for &c in &chunks {
-        region.write(c, &saved).unwrap();
-    }
-    region.sync().unwrap();
-    drop(region);
-    let rounds = 100;
-    let start = std::time::Instant::now();
-    for round in 0..rounds {
-        let changed = chunks[round * 7 % 1024];
-        let mut existing = RegionFile::open(dir.region()).unwrap();
-        let mut records = Vec::new();
-        for (p, _) in existing.chunks().collect::<Vec<_>>() {
-            let r = if p == changed {
-                saved.clone()
-            } else {
-                existing.read(p).unwrap().unwrap()
-            };
-            records.push((p, r));
-        }
-        let staging = dir.0.join("staging");
-        fs::create_dir_all(&staging).unwrap();
-        let temporary = staging.join("r.-1.0.mca");
-        let _ = fs::remove_file(&temporary);
-        let mut writer = RegionWriter::create(&temporary).unwrap();
-        for (p, r) in &records {
-            writer.write(*p, r).unwrap();
-        }
-        writer.finish().unwrap();
-        fs::rename(&temporary, dir.region()).unwrap();
-    }
-    let rewrite = start.elapsed() / rounds as u32;
-    let mut region = RegionFile::open_writable(dir.region(), false).unwrap();
-    let start = std::time::Instant::now();
-    for round in 0..rounds {
-        region.write(chunks[round * 7 % 1024], &saved).unwrap();
-        region.sync().unwrap();
-    }
-    let in_place = start.elapsed() / rounds as u32;
-    println!("one chunk into a full region: rewrite {rewrite:?}, in place {in_place:?}");
-}
-
 /// `RegionFileStorage.read` reads the root straight off the decompressing
 /// stream (#5064): bytes after it and a damaged stream past it are never read,
 /// so the chunk loads. A root cut short still fails.

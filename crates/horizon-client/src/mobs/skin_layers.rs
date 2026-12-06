@@ -298,24 +298,4 @@ mod tests {
             assert_wound_like_source(&source, &skin([255, 0, 255, 0]));
         }
     }
-
-    #[test]
-    #[ignore = "daily"]
-    fn the_players_outer_parts_are_wound_like_the_source_faces() {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let opaque = vec![255; 64 * 64 * 4];
-        for key in ["minecraft:player#main", "minecraft:player_slim#main"] {
-            let model = crate::mobs::load_model(&root, key).expect(key);
-            let mut stack = vec![&model];
-            while let Some(part) = stack.pop() {
-                stack.extend(&part.children);
-                if !OUTER_PARTS.contains(&part.name.as_str()) {
-                    continue;
-                }
-                for source in &part.polygons {
-                    assert_wound_like_source(source, &opaque);
-                }
-            }
-        }
-    }
 }

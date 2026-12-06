@@ -9,19 +9,12 @@ Game::new
 # The prepared-data game fixtures (crates/horizon-client/src/game/**): they read HORIZON_TEST_RESOURCES and build a Game.
 with_game
 with_game_at
-with_game_of
 with_game_role
-with_game_states
 with_role_game
-with_survival_game
-with_save_game
-with_packet_game
 with_command_game
 with_client_game
-with_interaction_game
 
 # A test run again in a fresh child of its own test executable (crates/horizon-client/src/game.rs and
 # game/modding/native_entity_refs.rs): a game's process-wide state, so the child is a game process.
-in_own_process
 run_fresh_cases
 run_fresh_cases_at_once

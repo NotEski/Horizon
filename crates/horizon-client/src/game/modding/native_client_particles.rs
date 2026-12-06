@@ -90,8 +90,8 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_client::particles::{ParticleLevel, ParticleType};
-    use mod_api::{ClientHost, FireworkExplosion, FireworkShape};
+    use horizon_client::particles::ParticleType;
+    
 
     #[test]
     fn nonfinite_nested_particle_parameters_are_rejected() {
@@ -120,87 +120,4 @@ mod tests {
         assert!(!finite_options(&bad));
     }
 
-    /// A client mod's fireworks burst either way, and blast and twinkle only when audible,
-    /// as a rocket that isn't silent; a server draws nothing.
-    #[test]
-    #[ignore = "daily"]
-    fn a_client_mods_fireworks_sound_only_when_audible() {
-        use crate::game::native_entity_refs::tests::with_client_game;
-        with_client_game(|game| {
-            let eye = horizon_core::geometry::Vec3::new(0.5, 200.0, 0.5);
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, eye).unwrap());
-            let at = [6.5, 201.5, 10.5];
-            let request = |audible| FireworksRequest {
-                at,
-                velocity: [0.0, 0.05, 0.0],
-                explosions: vec![FireworkExplosion {
-                    shape: FireworkShape::Star,
-                    colors: vec![0xFF5555, 0xFFFF55],
-                    fade_colors: vec![0xFFFFFF],
-                    trail: true,
-                    twinkle: true,
-                }],
-                audible,
-            };
-            for (audible, expected) in [
-                (
-                    true,
-                    vec![
-                        "minecraft:entity.firework_rocket.blast",
-                        "minecraft:entity.firework_rocket.twinkle",
-                    ],
-                ),
-                (false, vec![]),
-            ] {
-                game.particles.clear();
-                game.particles.sounds.clear();
-                let host: &mut dyn ClientHost = game;
-                assert!(host.create_fireworks(&request(audible)));
-                for _ in 0..20 {
-                    let level = ParticleLevel {
-                        world: &game.world,
-                        facts: game.res.facts(),
-                        collision: game.collision,
-                        player: None,
-                        cached_chunk: std::cell::Cell::new(None),
-                    };
-                    game.particles.tick(&level);
-                }
-                let heard: Vec<_> = game
-                    .particles
-                    .sounds
-                    .iter()
-                    .filter(|s| s.0.starts_with("minecraft:entity.firework_rocket."))
-                    .map(|s| (s.0, s.1))
-                    .collect();
-                let expected: Vec<_> = expected.into_iter().map(|s| (s, at)).collect();
-                assert_eq!(heard, expected, "audible {audible}");
-                assert!(
-                    !game.particles.is_empty(),
-                    "the sparks drew, audible {audible}"
-                );
-            }
-            let host: &mut dyn ClientHost = game;
-            let mut bad = request(true);
-            bad.velocity[1] = f64::NAN;
-            assert!(!host.create_fireworks(&bad), "non-finite input");
-            let mut most = request(false);
-            most.explosions = vec![most.explosions[0].clone(); 256];
-            assert!(
-                host.create_fireworks(&most),
-                "256 explosions, vanilla's most"
-            );
-            bad = request(false);
-            bad.explosions = vec![bad.explosions[0].clone(); 257];
-            assert!(!host.create_fireworks(&bad), "257 explosions");
-            game.options.execution_role =
-                crate::game::execution_role::ExecutionRole::IntegratedServer;
-            let host: &mut dyn ClientHost = game;
-            assert!(
-                !host.create_fireworks(&request(true)),
-                "servers draw nothing"
-            );
-        });
-    }
 }

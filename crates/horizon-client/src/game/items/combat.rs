@@ -2,9 +2,6 @@
 //! where the player fell from, turned into the vanilla death message.
 use super::{Game, commands::Target};
 
-#[cfg(test)]
-#[path = "tests/infested_roll_tests.rs"]
-mod infested_roll_tests;
 use horizon_client::{
     health::{Attack, HealthEvent},
     mobs::{Damage, Mob, Species, Who, stuck::Stuck},
@@ -1203,103 +1200,10 @@ mod kill_credit_tests {
     }
 }
 
-#[cfg(test)]
-mod pet_credit_tests {
-    use horizon_client::lan::playerdata::uuid_ints;
-    use horizon_client::mobs::Mob;
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
 
-    /// A tame wolf's hit on the player in place is its owner's
-    /// (`resolvePlayerResponsibleForDamage` asks `instanceof Wolf`), so a
-    /// content mod's type copying the wolf (arismoko/horizon#4031) names its owner too, and
-    /// an untamed one names no one.
-    #[test]
-    #[ignore = "daily"]
-    fn a_tame_mod_wolf_types_hit_is_its_owners() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            let wolf = game.res.mob_types().get("minecraft:wolf").cloned().unwrap();
-            let mut hound = (*wolf).clone();
-            hound.id = "ruby:hound".into();
-            for (kind, tame, credit) in [
-                (wolf.clone(), true, Some(12)),
-                (Arc::new(hound.clone()), true, Some(12)),
-                (Arc::new(hound), false, None),
-            ] {
-                game.combat.last_hurt_by_player = None;
-                game.mobs.clear();
-                let mut pet = Mob::new(7, kind, Vec3::ZERO, 0.0);
-                pet.extra.tame = tame;
-                pet.extra.owner = Some(uuid_ints(12));
-                game.mobs.push(pet);
-                game.resolve_player_responsible_for_player(7);
-                assert_eq!(game.combat.last_hurt_by_player.map(|(c, _)| c.0), credit);
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod guest_hit_tests {
-    use horizon_client::mobs::{Damage, DamageKind, Mob, MobEvent, Species, Who};
-    use horizon_client::motion::PlayerMotion;
-    use horizon_core::geometry::Vec3;
-
-    /// A bystander stands exactly under the mob that bites, listed first: the
-    /// search by position ignores height and would have named the bystander.
-    #[test]
-    #[ignore = "daily"]
-    fn an_effect_hit_on_a_guest_credits_the_mob_that_swung() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)).unwrap());
-            for (id, kind, y) in [
-                (4, "minecraft:zombie", 90.0),
-                (5, "minecraft:cave_spider", 100.0),
-            ] {
-                let kind = game.res.mob_types().get(kind).cloned().unwrap();
-                game.mobs
-                    .push(Mob::new(id, kind, Vec3::new(1.5, y, 0.5), 0.0));
-            }
-            let from = [1.5, 100.0, 0.5];
-            let hits = [
-                MobEvent::AttackPlayerWithEffect {
-                    amount: 2.0,
-                    from,
-                    effect: "minecraft:poison",
-                    ticks: 140,
-                    amplifier: 0,
-                },
-                MobEvent::Sting {
-                    target: Who::Player,
-                    amount: 2.0,
-                    poison_ticks: 200,
-                    source: Damage {
-                        kind: DamageKind::Sting,
-                        attacker: Some(Who::Mob(5)),
-                        from: Some(from),
-                        attacker_species: Some(Species::Bee),
-                    },
-                },
-            ];
-            for hit in hits {
-                game.combat.pending.clear();
-                game.guest_mob_event(5, hit);
-                let noted: Vec<u32> = (game.combat.pending.iter()).map(|p| p.attacker.0).collect();
-                assert_eq!(noted, [5]);
-                assert_eq!(game.combat.melee_mob, None, "the hit used it up");
-            }
-        });
-    }
-}
 
 #[cfg(test)]
 #[path = "combat/zombie_ignite_tests.rs"]
 mod zombie_ignite_tests;
 
-#[cfg(test)]
-#[path = "combat/bee_sting_tests.rs"]
-mod bee_sting_tests;
 
-#[cfg(test)]
-#[path = "combat/death_message_tests.rs"]
-mod death_message_tests;

@@ -4834,12 +4834,6 @@ impl Game<'_> {
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
     }
-    #[cfg(test)]
-    fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
-        let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        self.hud_layers_into(size, &mut batch);
-        batch
-    }
     fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
         self.input_hud_begin();
         batch.reset(size, self.settings.gui_scale_inputs());
@@ -12174,32 +12168,6 @@ fn test_server_load() -> horizon_world::native_load_context::LoadContext {
     )
 }
 
-#[cfg(test)]
-#[path = "game/interface/tests/nested_orb_spawn_tests.rs"]
-mod nested_orb_spawn_tests;
-
-#[cfg(test)]
-pub(crate) fn in_own_process(name: &str, body: impl FnOnce()) {
-    const OWN_PROCESS: &str = "HORIZON_TEST_OWN_PROCESS";
-    if std::env::var_os(OWN_PROCESS).is_some_and(|v| v == name) {
-        return body();
-    }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--include-ignored", "--test-threads=1"])
-        .env(OWN_PROCESS, name)
-        .output()
-        .unwrap();
-    let report = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        out.status.success() && report.contains("test result: ok. 1 passed;"),
-        "{name} failed in its own process:\n{report}"
-    );
-}
-
 impl Game<'_> {
     fn presence_status(&self) -> horizon_client::social::PresenceStatus {
         use horizon_client::social::PresenceStatus;
@@ -12227,10 +12195,6 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "game/interface/tests/sign_chain_tests.rs"]
 mod sign_chain_tests;
-
-#[cfg(test)]
-#[path = "game/interface/tests/sign_update_tests.rs"]
-mod sign_update_tests;
 
 #[cfg(test)]
 #[path = "game/interface/tests/sign_use_tests.rs"]

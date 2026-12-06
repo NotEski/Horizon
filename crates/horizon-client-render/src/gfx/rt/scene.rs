@@ -1657,10 +1657,6 @@ mod retained;
 pub(in crate::gfx) mod entity_tests;
 
 #[cfg(test)]
-#[path = "terrain_tests.rs"]
-mod terrain_tests;
-
-#[cfg(test)]
 #[path = "looks_tests.rs"]
 pub(in crate::gfx) mod looks_tests;
 

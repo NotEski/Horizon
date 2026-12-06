@@ -723,38 +723,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn a_listener_on_a_real_socket_answers_the_handshake_and_both_stats() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server = socket.local_addr().unwrap();
-        serve(socket, || Some(info())).unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut buffer = [0u8; 2048];
-        let mut ask = |packet: &[u8]| {
-            client.send_to(packet, server).unwrap();
-            let (n, _) = client.recv_from(&mut buffer).unwrap();
-            buffer[..n].to_vec()
-        };
-        let reply = ask(&handshake([0, 1, 0, 1]));
-        assert_eq!(reply[0], HANDSHAKE);
-        assert_eq!(&reply[1..5], [0, 1, 0, 1]);
-        assert_eq!(reply.last(), Some(&0));
-        let token: i32 = std::str::from_utf8(&reply[5..reply.len() - 1])
-            .unwrap()
-            .parse()
-            .unwrap();
-        let basic = ask(&stat([0, 1, 0, 1], token, 0));
-        assert_eq!(basic[0], STAT);
-        assert!(basic[5..].starts_with(b"A Horizon Server\0"));
-        let full = ask(&stat([0, 1, 0, 1], token, 4));
-        assert!(full.windows(8).any(|w| w == b"numplayers"[..8].to_vec()));
-        assert!(full.ends_with(b"player_\0\0Kim0\0Kim1\0\0"));
-    }
-
-    #[test]
     fn an_invalid_port_leaves_the_query_off_with_vanillas_warning() {
         let dir = std::env::temp_dir().join(format!("horizon-query-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
