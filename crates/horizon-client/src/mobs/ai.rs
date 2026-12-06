@@ -8303,7 +8303,12 @@ mod no_ai_block_effect_tests {
             lift.properties.insert("drag".into(), "false".into());
             let lift = registry.resolve(&lift).unwrap();
             world
-                .set(1, 63, 1, registry.default_state("minecraft:soul_sand").unwrap())
+                .set(
+                    1,
+                    63,
+                    1,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
                 .unwrap();
             for y in 64..=68 {
                 world.set(1, y, 1, lift).unwrap();
@@ -8344,7 +8349,12 @@ mod no_ai_block_effect_tests {
             );
             let lift = registry.default_state("minecraft:bubble_column").unwrap();
             world
-                .set(1, 63, 1, registry.default_state("minecraft:magma_block").unwrap())
+                .set(
+                    1,
+                    63,
+                    1,
+                    registry.default_state("minecraft:magma_block").unwrap(),
+                )
                 .unwrap();
             for y in 64..=68 {
                 world.set(1, y, 1, lift).unwrap();
