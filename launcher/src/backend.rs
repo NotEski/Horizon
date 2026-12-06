@@ -516,18 +516,32 @@ pub(crate) fn get_signed_release_file_as(
     url: &str,
     catalog: bool,
 ) -> Result<Option<crate::release_mirror::Fetched>, String> {
+    Ok(get_signed_release_file_from(url, catalog)?.map(|(found, _)| found))
+}
+
+/// [`get_signed_release_file_as`], with whether Horizon's download mirror gave it (its built-in
+/// table's copy or the signed catalog's), not GitHub.
+pub(crate) fn get_signed_release_file_from(
+    url: &str,
+    catalog: bool,
+) -> Result<Option<(crate::release_mirror::Fetched, bool)>, String> {
     use crate::release_mirror::Fetched;
+    let mirrored = std::cell::Cell::new(false);
     let found = crate::release_mirror::signed_file(
         url,
         crate::release_mirror::base().as_deref(),
         crate::release_mirror::RELEASES,
         |url| get_unless_missing(url).map(|r| r.map(Fetched::of)),
-        |url| crate::release_mirror::get(url).map(|r| r.map(Fetched::of)),
+        |url| {
+            let found = crate::release_mirror::get(url)?;
+            mirrored.set(found.is_some());
+            Ok(found.map(Fetched::of))
+        },
         crate::release_mirror::gate_open,
     )?;
     match found {
-        Some(found) => Ok(Some(found)),
-        None if catalog => crate::mirror_catalog::release_file(url),
+        Some(found) => Ok(Some((found, mirrored.get()))),
+        None if catalog => Ok(crate::mirror_catalog::release_file(url)?.map(|found| (found, true))),
         None => Ok(None),
     }
 }
@@ -1398,13 +1412,26 @@ pub(crate) fn download(
     to: &Path,
     progress: &impl Fn(f32),
 ) -> Result<(), String> {
-    let file = get_signed_release_file(url)?.ok_or_else(|| format!("{url} answered 404"))?;
+    download_from(url, size, sha256, to, progress).map(|_| ())
+}
+
+/// [`download`], with whether Horizon's download mirror gave the file, not GitHub.
+pub(crate) fn download_from(
+    url: &str,
+    size: u64,
+    sha256: &str,
+    to: &Path,
+    progress: &impl Fn(f32),
+) -> Result<bool, String> {
+    let (file, mirrored) =
+        get_signed_release_file_from(url, true)?.ok_or_else(|| format!("{url} answered 404"))?;
     let size = match size {
         0 => file.length.unwrap_or(0),
         n => n,
     };
     let name = url.rsplit('/').next().unwrap_or(url);
-    save_checked(file.reader, size, name, sha256, to, progress)
+    save_checked(file.reader, size, name, sha256, to, progress)?;
+    Ok(mirrored)
 }
 
 /// Saves `reader` as `to` once all of it has arrived and its SHA-256 is `sha256`: until then it

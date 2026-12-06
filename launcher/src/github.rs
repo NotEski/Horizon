@@ -137,7 +137,8 @@ pub(crate) fn json_with_mode(
 /// nothing for that read), and a copy it gave earlier may be used, with only the releases the
 /// launcher lists (`release_mirror::still_listed`). While GitHub couldn't be asked, such a copy is
 /// only the last resort, once GitHub and `mirror` both failed (a player offline keeps the list);
-/// while GitHub shows the repository, or the mirror is off, it is never the answer. A 404 from
+/// while GitHub shows the repository, or the mirror is off, it is never the answer and is removed,
+/// and an answer the mirror gives once GitHub shows the repository is dropped. A 404 from
 /// GitHub while it shows the repository is the answer. `network_only`: a copy on disk is never the
 /// answer, only its ETag is sent.
 #[allow(clippy::too_many_arguments)]
@@ -154,9 +155,11 @@ pub(crate) fn json_with_sources(
     let file = cache.join(cache_name(url));
     // A copy the download mirror gave counts only while that mirror may answer (or GitHub couldn't
     // be asked), and only with the releases this launcher lists (it may have been saved by a build
-    // with another list).
+    // with another list). Once GitHub shows the repository (or the mirror is off) every such copy
+    // is removed, not passed over: GitHub later not answering must not bring one back as the last
+    // resort. Found when the gate is asked anyway, or when GitHub answers a read of the repository.
     let kept = read_kept(&file, url)
-        .filter(|k| !k.mirror || hidden() != Some(false))
+        .filter(|k| !k.mirror || !forgotten(cache, &file, &hidden))
         .and_then(|mut k| {
             if k.mirror {
                 k.body = crate::release_mirror::still_listed(k.body)?;
@@ -184,6 +187,9 @@ pub(crate) fn json_with_sources(
     let reached = not_found || matches!(answer, Answer::RateLimited);
     let why = match answer {
         Answer::Fresh(body, etag) => {
+            if is_horizons(url) {
+                forget_mirror_copies(cache);
+            }
             write_kept(&file, url, etag.as_deref().unwrap_or(""), &body, now, false);
             return Ok(Some(body));
         }
@@ -199,9 +205,12 @@ pub(crate) fn json_with_sources(
         Answer::RateLimited => RATE_LIMITED.to_owned(),
         Answer::Failed(e) => e,
     };
+    // Asked again once the answer is in: GitHub may have shown the repository meanwhile, and then
+    // the answer is neither saved nor given.
     let served = (reached && is_horizons(url) && hidden() == Some(true))
         .then(|| releases(url))
-        .flatten();
+        .flatten()
+        .filter(|_| hidden() != Some(false));
     if not_found && served.is_none() {
         return Ok(None);
     }
@@ -223,7 +232,9 @@ pub(crate) fn json_with_sources(
     };
     // Asked again: GitHub may have been found showing the repository (or the mirror turned off)
     // while the requests above were out, and then a copy the download mirror gave is gone.
-    if let Some(k) = kept.filter(|k| !network_only && (!k.mirror || hidden() != Some(false))) {
+    if let Some(k) =
+        kept.filter(|k| !network_only && (!k.mirror || !forgotten(cache, &file, &hidden)))
+    {
         return Ok(Some(k.body));
     }
     Err(match from_mirror {
@@ -232,6 +243,54 @@ pub(crate) fn json_with_sources(
         ),
         None => why,
     })
+}
+
+/// Whether the copy the download mirror gave, saved at `file`, is gone for good: the mirror may not
+/// answer (GitHub shows the repository, or the mirror is off), so it is removed, and every other
+/// one in `cache` with it.
+fn forgotten(cache: &Path, file: &Path, hidden: &impl Fn() -> Option<bool>) -> bool {
+    let gone = hidden() == Some(false);
+    if gone {
+        let _ = std::fs::remove_file(file);
+        forget_mirror_copies(cache);
+    }
+    gone
+}
+
+/// Beside the kept answers: there since every copy the download mirror gave was last removed
+/// ([`forget_mirror_copies`]); saving one removes it.
+const SWEPT: &str = "mirror-copies-removed";
+
+/// Removes every copy the download mirror gave from the kept answers in `cache`, unless none was
+/// saved since they last were ([`SWEPT`]).
+fn forget_mirror_copies(cache: &Path) {
+    #[derive(serde::Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        mirror: bool,
+    }
+    let swept = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(cache.join(SWEPT));
+    // There already, or nothing is kept at all.
+    if swept.is_err() {
+        return;
+    }
+    for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+        use std::io::Read;
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let read = fs::File::open(&path).and_then(|f| f.take(MAX_KEPT + 1).read_to_end(&mut bytes));
+        let mirror =
+            read.is_ok() && serde_json::from_slice::<Saved>(&bytes).is_ok_and(|saved| saved.mirror);
+        if mirror {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 const RATE_LIMITED: &str = "GitHub's rate limit was reached for your network";
@@ -511,6 +570,9 @@ fn write_kept(
     let partial = file.with_extension("partial");
     if fs::create_dir_all(dir).is_ok() && fs::write(&partial, text).is_ok() {
         let _ = fs::rename(&partial, file);
+    }
+    if mirror {
+        let _ = fs::remove_file(dir.join(SWEPT));
     }
 }
 

@@ -70,7 +70,19 @@ fn staging(root: &Path, tag: &str) -> Result<tempfile::TempDir, String> {
 thread_local! {
     /// What a test runs on an install's thread once its download is checked, before it unpacks.
     pub(crate) static AFTER_DOWNLOAD: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Set by a test: the install's download counts as Horizon's mirror's.
+    pub(crate) static MIRRORED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Why nothing is installed while GitHub couldn't be asked whether it shows Horizon's repository,
+/// with Horizon's download mirror on: the release may come from the list the mirror gave, kept
+/// offline, which is never a reason to install.
+pub(crate) const GATE_UNKNOWN: &str = "GitHub couldn't be asked whether it shows Horizon's \
+     repository, so nothing was installed. Try again once GitHub can be reached.";
+
+/// Why a build downloaded from Horizon's mirror is not put in place: GitHub shows Horizon again.
+pub(crate) const GATE_SHOWN: &str = "GitHub shows Horizon's repository again, so the build \
+     downloaded from Horizon's mirror was not installed. Try again to install it from GitHub.";
 
 pub(crate) fn install_as(
     release: &Release,
@@ -79,6 +91,10 @@ pub(crate) fn install_as(
     requested_architecture: Option<GameArchitecture>,
     progress: impl Fn(f32),
 ) -> Result<(), String> {
+    use crate::release_mirror::Gate;
+    if crate::release_mirror::base().is_some() && crate::mirror_catalog::gate() == Gate::Unknown {
+        return Err(GATE_UNKNOWN.to_owned());
+    }
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
     let (url, size) = release
@@ -89,7 +105,9 @@ pub(crate) fn install_as(
     let staging = staging(&root, tag)?;
     let partial = staging.path();
     let archive = partial.join("download");
-    download(&url, size, sha256, &archive, &progress)?;
+    let mirrored = download_from(&url, size, sha256, &archive, &progress)?;
+    #[cfg(test)]
+    let mirrored = mirrored || MIRRORED_IN_TEST.with(std::cell::Cell::get);
     #[cfg(test)]
     AFTER_DOWNLOAD.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -132,6 +150,11 @@ pub(crate) fn install_as(
     let target = version_dir(tag);
     // No build copies the folder while it is replaced.
     let replacing = version_lock(tag, true)?;
+    // The mirror was asked while GitHub hid Horizon; asked again once the download is in and the
+    // lock (which may have waited for a build) is held, before anything is replaced.
+    if mirrored && crate::mirror_catalog::gate() == Gate::Visible {
+        return Err(GATE_SHOWN.to_owned());
+    }
     let _ = fs::remove_dir_all(&target);
     fs::rename(&top, &target).map_err(|e| e.to_string())?;
     crate::run_leases::publish(&target).map_err(crate::native_mods::cache_error)?;

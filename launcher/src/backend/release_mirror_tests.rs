@@ -355,9 +355,10 @@ fn a_release_deleted_while_hidden_stays_gone_once_github_shows_the_repository() 
     };
     let error = offline(Some(false));
     assert!(error.is_err(), "{error:?}");
-    // When GitHub couldn't be asked whether it hides the repository, and GitHub and Kira's mirror
-    // both fail, the copy is the last resort: a player offline keeps the list.
-    assert_eq!(offline(None).unwrap().unwrap()["name"], TITLE);
+    // Nor later, when GitHub couldn't be asked whether it hides the repository and GitHub and
+    // Kira's mirror both fail: once GitHub showed the repository, the copy was removed.
+    let error = offline(None);
+    assert!(error.is_err(), "{error:?}");
     // It is never the answer before GitHub is asked.
     let asked = std::cell::Cell::new(false);
     let got = json_with_sources(
@@ -1345,6 +1346,118 @@ fn a_saved_mirror_answer_offers_only_the_listed_releases() {
     )
     .unwrap();
     assert_eq!(kept, None);
+}
+
+/// The mirror's list, asked for while GitHub hid Horizon, comes in once GitHub shows it: it is
+/// neither the answer nor saved. After GitHub's 404 there is no list; after its rate limit, Kira's
+/// mirror answers.
+#[test]
+fn a_mirror_list_arriving_once_github_shows_horizon_is_dropped() {
+    use std::cell::Cell;
+    let kira = serde_json::json!([{"tag_name": "from Kira"}]);
+    for (rate_limited, expected) in [(false, None), (true, Some(kira.clone()))] {
+        let cache = tempfile::tempdir().unwrap();
+        let shown = Cell::new(false);
+        let got = json_with_sources(
+            LIST,
+            cache.path(),
+            1,
+            false,
+            |_, _| match rate_limited {
+                true => Answer::RateLimited,
+                false => Answer::NotFound,
+            },
+            |_| Answer::Fresh(kira.clone(), None),
+            |url| {
+                shown.set(true);
+                mirror_answer(url)
+            },
+            || Some(!shown.get()),
+        );
+        assert!(shown.get());
+        assert_eq!(got, Ok(expected.clone()));
+        let saved = json_with_sources(
+            LIST,
+            cache.path(),
+            2,
+            false,
+            |_, _| Answer::Failed("offline".into()),
+            |_| Answer::Failed("offline".into()),
+            |_| None,
+            || None,
+        );
+        assert_eq!(saved.ok().flatten(), expected);
+    }
+}
+
+/// Once GitHub shows Horizon, every list the mirror gave is removed, not only the one read then:
+/// when GitHub later can't be asked and every source fails, none is the last resort.
+#[test]
+fn a_mirror_list_is_removed_once_github_shows_horizon() {
+    let cache = tempfile::tempdir().unwrap();
+    list_while_hidden(cache.path());
+    let tag = json_with_sources(
+        NIGHTLY_TAG,
+        cache.path(),
+        1,
+        false,
+        |_, _| Answer::NotFound,
+        never("Kira's mirror"),
+        mirror_answer,
+        || Some(true),
+    );
+    assert_eq!(tag.unwrap().unwrap()["name"], TITLE);
+    let offline = |url: &str, now: u64, hidden: Option<bool>| {
+        json_with_sources(
+            url,
+            cache.path(),
+            now,
+            false,
+            |_, _| Answer::Failed("offline".into()),
+            |_| Answer::Failed("offline".into()),
+            |_| panic!("the download mirror must not be asked"),
+            move || hidden,
+        )
+    };
+    // Until then, a player offline keeps them as the last resort.
+    assert_eq!(
+        offline(NIGHTLY_TAG, 2, None).unwrap().unwrap()["name"],
+        TITLE
+    );
+    // Only the list is read while GitHub shows Horizon.
+    assert!(offline(LIST, 2, Some(false)).is_err());
+    for url in [LIST, NIGHTLY_TAG] {
+        let got = offline(url, 3, None);
+        assert!(got.is_err(), "{url}: {got:?}");
+    }
+    // GitHub answering a read of the repository shows it too: the tag's copy goes, without the
+    // gate being asked.
+    list_while_hidden(cache.path());
+    json_with_sources(
+        NIGHTLY_TAG,
+        cache.path(),
+        4,
+        false,
+        |_, _| Answer::NotFound,
+        never("Kira's mirror"),
+        mirror_answer,
+        || Some(true),
+    )
+    .unwrap();
+    let other = "https://api.github.com/repos/horizon-rust/horizon/releases/tags/v0.2.97";
+    json_with_sources(
+        other,
+        cache.path(),
+        4 + crate::github::FRESH_SECS,
+        false,
+        |_, _| Answer::Fresh(serde_json::json!({"tag_name": "v0.2.97"}), None),
+        never("Kira's mirror"),
+        |_| panic!("the download mirror must not be asked"),
+        || panic!("the gate must not be asked"),
+    )
+    .unwrap();
+    let got = offline(NIGHTLY_TAG, 5 + crate::github::FRESH_SECS, None);
+    assert!(got.is_err(), "{got:?}");
 }
 
 mod frozen {
