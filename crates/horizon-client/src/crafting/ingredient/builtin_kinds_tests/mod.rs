@@ -14,14 +14,6 @@ fn parse(source: &str, items: &Items) -> Ingredient {
     Ingredient::parse(&serde_json::from_str(source).unwrap(), items).unwrap()
 }
 
-fn resources() -> Items {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources"),
-    );
-    let defaults = horizon_world::item_defaults::read(&root).unwrap();
-    Items::catalog(&root, &horizon_world::loot::PackOverlay::NONE, &defaults).unwrap()
-}
-
 mod families {
     use super::*;
     include!(concat!(

@@ -3349,30 +3349,6 @@ mod tests {
             }
         }
     }
-    /// A furnace's recipe lookup, once per lit furnace per tick.
-    #[test]
-    #[ignore]
-    fn cook_cost() {
-        let recipes = cooking_book();
-        let stacks: Vec<ItemStack> = (0..1000)
-            .map(|n| ItemStack::new(&format!("minecraft:item_{}", n % 400), 1))
-            .collect();
-        let t = std::time::Instant::now();
-        let a = stacks
-            .iter()
-            .filter(|s| recipes.cook_scan(lc(), "smelting", s).cloned().is_some())
-            .count();
-        let before = t.elapsed().as_secs_f64() * 1e3;
-        recipes.cook(lc(), "smelting", &stacks[0]);
-        let t = std::time::Instant::now();
-        let b = stacks
-            .iter()
-            .filter(|s| recipes.cook(lc(), "smelting", s).is_some())
-            .count();
-        let after = t.elapsed().as_secs_f64() * 1e3;
-        assert_eq!(a, b);
-        println!("1000 furnace lookups (scan and clone -> index): {before:.3} ms -> {after:.3} ms");
-    }
     fn run(special: &Special, cells: &[ItemStack]) -> Option<ItemStack> {
         let recipes = Recipes {
             mod_read_only: Vec::new(),

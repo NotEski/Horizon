@@ -594,68 +594,6 @@ pub fn draw_loading_overlay_with_style(
     );
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires a software Vulkan adapter"]
-fn styled_loading_overlay_blends_both_logo_halves_on_gpu() {
-    use crate::{gfx::entity_pixel_test::render_hud, resource_source::ResourceSource};
-    use std::fs;
-
-    let dir = tempfile::tempdir().unwrap();
-    let title = dir.path().join("assets/minecraft/textures/gui/title");
-    fs::create_dir_all(&title).unwrap();
-    let file = fs::File::create(title.join("mojangstudios.png")).unwrap();
-    let mut encoder = png::Encoder::new(file, 120, 120);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().unwrap();
-    let mut texels = [200, 100, 50, 128].repeat(120 * 60);
-    texels.extend([100, 200, 250, 255].repeat(120 * 60));
-    writer.write_image_data(&texels).unwrap();
-    writer.finish().unwrap();
-    let atlas = HudAtlas::build(&ResourceSource::directory(dir.path().to_owned())).unwrap();
-    assert!(atlas.sprites.contains_key(MOJANG_STUDIOS_LOGO));
-
-    let size = [320, 240];
-    let assert_pixel = |pixels: &[u8], x: usize, y: usize, expected: [u8; 4]| {
-        let offset = (y * size[0] as usize + x) * 4;
-        let rgba = &pixels[offset..offset + 4];
-        assert!(
-            rgba.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 1),
-            "pixel ({x}, {y}): got {rgba:?}, expected {expected:?}"
-        );
-    };
-    let mut styled = HudBatch::scratch(size);
-    let mut style = LoadingOverlayStyle::new(0xFF18_648C);
-    style.bar_background = Some(0xFF30_4050);
-    style.bar_fill = 0xFFA0_B0C0;
-    style.bar_border = 0xFF01_0203;
-    style.logo = LoadingOverlayLogo::ChannelDeltas {
-        darken: 0xC0FF_80C8,
-        lighten: 0x80A0_C85A,
-    };
-    draw_loading_overlay_with_style(&mut styled, &atlas, "", 0.5, &style);
-    let pixels = render_hud(&styled, &atlas, size).expect("styled overlay software Vulkan draw");
-    // Each pass scales the color delta by texel RGB, texel alpha, and delta alpha.
-    // Red darkens to zero on both halves before the lighten pass can add to it.
-    assert_pixel(&pixels, 100, 120, [32, 101, 130, 255]);
-    assert_pixel(&pixels, 220, 120, [32, 103, 44, 255]);
-    assert_pixel(&pixels, 5, 5, [24, 100, 140, 255]);
-    assert_pixel(&pixels, 200, 199, [48, 64, 80, 255]);
-    assert_pixel(&pixels, 100, 199, [160, 176, 192, 255]);
-    assert_pixel(&pixels, 200, 194, [1, 2, 3, 255]);
-
-    let mut original = HudBatch::scratch(size);
-    draw_loading_overlay(&mut original, &atlas, "", 0.5, false);
-    let pixels = render_hud(&original, &atlas, size).expect("stock overlay software Vulkan draw");
-    assert_pixel(&pixels, 100, 120, [219, 75, 55, 255]);
-    assert_pixel(&pixels, 220, 120, [100, 200, 250, 255]);
-    assert_pixel(&pixels, 5, 5, [239, 50, 61, 255]);
-    assert_pixel(&pixels, 200, 199, [239, 50, 61, 255]);
-    assert_pixel(&pixels, 100, 199, [255; 4]);
-    assert_pixel(&pixels, 200, 194, [255; 4]);
-}
-
 /// Mods' startup bars under the stage bar, newest first, each with its label above it, as many
 /// as fit and at most four; and their lines in the top left corner (NeoForge's
 /// `StartupNotificationManager`). Labels and lines are cut to one line.

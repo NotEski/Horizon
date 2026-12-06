@@ -366,59 +366,6 @@ pub(crate) fn main() {
     run(Path::new(&output));
 }
 
-#[cfg(test)]
-pub(crate) fn run_daily() {
-    const OUTPUT: &str = "HORIZON_GPU_ENTITY_FIXTURE_OUTPUT";
-    if let Some(output) = std::env::var_os(OUTPUT) {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        pollster::block_on(instance.request_adapter(&Default::default()))
-            .expect("standard_pack_gpu_entities refused: no Vulkan adapter");
-        run(Path::new(&output));
-        return;
-    }
-
-    // Keep render slots, the event loop and every writable home in a fresh process.
-    let scratch = tempfile::tempdir().unwrap();
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            "standard_pack_gpu_entities",
-            "--ignored",
-            "--nocapture",
-        ])
-        .current_dir(scratch.path())
-        .env(OUTPUT, scratch.path().join("output"))
-        .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-        .env("HORIZON_NO_AUDIO", "1")
-        .env("HORIZON_TELEMETRY_URL", "off");
-    for name in [
-        "HORIZON_HOME",
-        "HORIZON_LAUNCHER_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_RUNTIME_DIR",
-        "HORIZON_LAUNCHER_TRASH",
-        "HORIZON_LAUNCHER_CLIPBOARD",
-        "HORIZON_LAUNCHER_DESKTOP",
-    ] {
-        let home = scratch.path().join(name);
-        std::fs::create_dir(&home).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        command.env(name, home);
-    }
-    assert!(
-        command.status().unwrap().success(),
-        "GPU entity fixture failed"
-    );
-}
-
 fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
     Frame {
         weather: &[],

@@ -1,65 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "daily"]
-fn components_removal_requires_absence_including_defaults() {
-    let items = resources();
-    let ingredient = parse(
-        r#"{"type":"neoforge:components","items":"minecraft:diamond_sword","components":{"!minecraft:enchantments":{}}}"#,
-        &items,
-    );
-    assert!(!ingredient.shown.as_ref().unwrap()[0].carries_component(
-        items.get("minecraft:diamond_sword"),
-        "minecraft:enchantments"
-    ));
-    let load = load();
-    let context = load.loop_context(LoopSide::Server, []);
-    let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
-    assert!(!ingredient.test_in(&context, &sword));
-    let patch = Tag::compound([("!minecraft:enchantments", Tag::Compound(Default::default()))]);
-    (_, sword.extra) = crate::item_data::decode_components(Some(&patch));
-    assert!(ingredient.test_in(&context, &sword));
-    sword = ItemStack::new("minecraft:diamond_sword", 1);
-    sword.data_mut().set_loot_component(
-        "minecraft:enchantments",
-        &Some(Tag::Compound(Default::default())),
-    );
-    assert!(!ingredient.test_in(&context, &sword));
-}
-
-#[test]
-#[ignore = "daily"]
-fn block_tag_logs_uses_block_items_and_rejects_hash() {
-    let items = resources();
-    let ingredient = parse(
-        r#"{"type":"neoforge:block_tag","tag":"minecraft:logs"}"#,
-        &items,
-    );
-    let load = load();
-    let context = load.loop_context(LoopSide::Server, []);
-    assert!(ingredient.test_in(&context, &ItemStack::new("minecraft:oak_log", 1)));
-    assert!(!ingredient.test_in(&context, &ItemStack::new("minecraft:stone", 1)));
-    assert!(ingredient.is_simple());
-    let mut alias_items = items.clone();
-    alias_items.block_tag_order.insert(
-        "fixture:wall_signs".into(),
-        vec!["minecraft:oak_wall_sign".into()],
-    );
-    let wall = parse(
-        r#"{"type":"neoforge:block_tag","tag":"fixture:wall_signs"}"#,
-        &alias_items,
-    );
-    assert_eq!(wall.order, ["minecraft:oak_sign"]);
-    assert!(
-        Ingredient::parse(
-            &serde_json::json!({"type":"neoforge:block_tag","tag":"#minecraft:logs"}),
-            &items
-        )
-        .is_none()
-    );
-}
-
-#[test]
 fn custom_display_matches_base_but_shows_another_item() {
     let items = Items::empty();
     let ingredient = parse(

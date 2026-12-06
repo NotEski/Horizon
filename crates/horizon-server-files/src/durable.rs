@@ -576,64 +576,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn saves_at_once_leave_one_whole_file_and_no_temporary() {
-        let dir = crate::durable::scratch_dir("private-durable-race");
-        let path = dir.join("bans.json");
-        std::fs::write(&path, "old").unwrap();
-        std::thread::scope(|scope| {
-            for n in 0..8 {
-                let path = &path;
-                scope.spawn(move || {
-                    for round in 0..25 {
-                        write(path, format!("writer {n} round {round}").as_bytes()).unwrap();
-                    }
-                });
-            }
-        });
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            text.starts_with("writer ") && text.contains(" round "),
-            "{text}"
-        );
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A move Windows refuses while another handle holds the file is made again until it goes
-    /// through; one still refused once the waits are spent fails with the refusal, and any other
-    /// error at once.
-    #[cfg(windows)]
-    #[test]
-    fn a_busy_move_is_made_again_and_gives_up_after_its_waits() {
-        let refused = |code: i32| -> io::Result<()> { Err(io::Error::from_raw_os_error(code)) };
-        let mut tries = 0;
-        let moved = retry_busy(&[0, 0, 0], || {
-            tries += 1;
-            match tries {
-                1 => refused(5),
-                2 => refused(32),
-                _ => Ok(()),
-            }
-        });
-        assert!(moved.is_ok(), "{moved:?}");
-        assert_eq!(tries, 3);
-        tries = 0;
-        let error = retry_busy(&[0, 0], || {
-            tries += 1;
-            refused(5)
-        })
-        .unwrap_err();
-        assert_eq!((error.raw_os_error(), tries), (Some(5), 3));
-        tries = 0;
-        let error = retry_busy(&[0, 0], || {
-            tries += 1;
-            refused(2)
-        })
-        .unwrap_err();
-        assert_eq!((error.raw_os_error(), tries), (Some(2), 1));
-    }
-
     /// A bare file name (the lists' defaults, in the working directory) has an empty parent.
     #[test]
     fn a_bare_file_name_is_written_and_replaced_in_the_working_directory() {

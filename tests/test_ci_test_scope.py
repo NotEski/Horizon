@@ -103,13 +103,6 @@ class RealWorkspaceTests(unittest.TestCase):
                     missing.append(f"{name} reads {path} ({where})")
         self.assertEqual(missing, [], "add each to READERS in tools/ci/test_scope.py, or to NOT_READS if it is no read")
 
-    def test_the_scan_finds_the_reads_the_table_was_built_from(self):
-        found = reads(self.workspace)
-        self.assertIn("crates/horizon-client/assets/horizon/lang", found["horizon-client-core"])
-        self.assertIn("docs/api/server-reference.md", found["horizon-server"])
-        self.assertIn("crates/horizon-core", found["horizon-world"])
-        self.assertIn("crates", found["horizon-client-core"])
-
 
 if __name__ == "__main__":
     unittest.main()

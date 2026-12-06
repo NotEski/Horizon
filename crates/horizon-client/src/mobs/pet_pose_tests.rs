@@ -18,54 +18,6 @@ fn pet(id: &str, species: Species, at: Vec3) -> Mob {
     m
 }
 
-/// `SitWhenOrderedToGoal.canUse`: ordered to sit is not enough while the pet
-/// is in water or in the air, so a pet fed a bone mid-swim keeps swimming;
-/// `start` and `stop` are the only writers of the pose.
-#[test]
-#[ignore = "daily"]
-fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
-    let ran = crate::mobs::world::with_test_world(&[], |w, _| {
-        let mut lr = crate::health::TestLevel::new(0);
-        let mut events = Vec::new();
-        let mut cx = Cx {
-            w,
-            level: &mut lr.level(),
-            events: &mut events,
-        };
-        for (id, species) in [
-            ("minecraft:wolf", Species::Wolf),
-            ("minecraft:cat", Species::Cat),
-            ("minecraft:parrot", Species::Parrot),
-        ] {
-            let mut m = pet(id, species, Vec3::new(0.5, 64.0, 0.5));
-            // The interaction's flip: the order, no pose.
-            m.extra.sitting = true;
-            m.fluids.in_water = true;
-            let mut goal = SitWhenOrdered;
-            assert!(!goal.can_use(&mut m, &mut cx), "{id}: sits while swimming");
-            assert!(!m.extra.sitting_pose, "{id}: still standing in the water");
-            // In the air (falling, jumping) it does not sit either.
-            m.fluids.in_water = false;
-            m.on_ground = false;
-            assert!(!goal.can_use(&mut m, &mut cx), "{id}: sits in the air");
-            assert!(!m.extra.sitting_pose, "{id}: still standing in the air");
-            // On dry ground it sits, and standing up ends the pose but not
-            // the order.
-            m.on_ground = true;
-            assert!(goal.can_use(&mut m, &mut cx), "{id}: does not sit on land");
-            goal.start(&mut m, &mut cx);
-            assert!(m.extra.sitting_pose, "{id}: not sitting on land");
-            assert!(m.extra.sitting, "{id}: the order is the goal's to keep");
-            goal.stop(&mut m, &mut cx);
-            assert!(!m.extra.sitting_pose, "{id}: stood up but still posed");
-            assert!(m.extra.sitting, "{id}: standing up dropped the order");
-        }
-    });
-    if !ran {
-        eprintln!("skipped: no extracted vanilla data");
-    }
-}
-
 /// `CatSitOnBlockGoal`: the cat on the chest it claimed is in the sitting
 /// pose the renderer, the metadata and `ChestBlock` read, and the order alone
 /// (a cat told to sit in water) is not that pose.

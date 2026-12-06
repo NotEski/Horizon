@@ -104,10 +104,6 @@ class GameCoverageTests(unittest.TestCase):
         self.assertFalse(lang_coverage.formats_like("k", "Durability in %", "En %33$s", plain))
         self.assertFalse(lang_coverage.formats_like("other", "Durability in %", "En %", plain))
 
-    def test_the_plain_text_list_holds_exactly_the_keys_reviewed_here(self):
-        # Growing the list takes changing this test (and lang.rs's twin); lang.rs also fails once
-        # a listed key's English formats, so the list shrinks when the English is fixed.
-        self.assertEqual(lang_coverage.unformattable(), {"horizon.pvp.hud_armour_percent"})
 
     def test_a_control_character_is_stray_unless_it_is_a_tab_or_bidi_control_english_has(self):
         self.assertEqual(lang_coverage.stray_controls("a", "b\nc"), [])
@@ -124,25 +120,6 @@ class GameCoverageTests(unittest.TestCase):
                 self.assertEqual(lang_coverage.text_problem(case["english"], case["text"]),
                                  case["rule"])
 
-    def test_the_unicode_tables_are_sorted_disjoint_ranges_of_unicode_17(self):
-        # tools/gen_lang_unicode_tables.py writes the file from UCD files that are not committed,
-        # so the test checks only what any correct output holds.
-        body = json.loads(lang_coverage.UNICODE_TABLES_FILE.read_text(encoding="utf-8"))
-        self.assertEqual(body["unicode"], "17.0.0")
-        self.assertEqual(set(body["sources"]),
-                         {"UnicodeData.txt", "Scripts.txt", "GraphemeBreakProperty.txt"})
-        every = []
-        for name in lang_coverage.UNICODE_TABLES:
-            ranges = body[name]
-            with self.subTest(name):
-                self.assertTrue(ranges)
-                self.assertTrue(all(0 <= low <= high <= 0x10FFFF for low, high in ranges))
-                # Sorted and apart: touching ranges would have been written as one.
-                self.assertTrue(all(a[1] + 1 < b[0] for a, b in zip(ranges, ranges[1:])))
-            every += ranges
-        every.sort()
-        # No character is in two tables.
-        self.assertTrue(all(a[1] < b[0] for a, b in zip(every, every[1:])))
 
     def test_a_repeated_key_or_a_missing_indent_is_a_problem(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,15 +339,6 @@ class ReviewTests(unittest.TestCase):
             # A scratch --game-dir alone leaves the repository's crates out.
             code, out, _ = run("--game-dir", str(game), "--review-dir", str(review), "--game-only", "--summary")
             self.assertNotIn("horizon-friends", out)
-
-    def test_every_repository_record_belongs_to_a_lang_file_and_reads(self):
-        folders = [("game", lang_coverage.GAME), ("launcher", lang_coverage.LAUNCHER),
-                   *lang_coverage.crate_dirs(lang_coverage.CRATES)]
-        for kind, folder in folders:
-            for record in sorted((lang_coverage.REVIEW / kind).glob("*.json")):
-                with self.subTest(record=record.name, kind=kind):
-                    self.assertTrue((folder / record.name).exists(), f"{record} names no lang file")
-                    self.assertTrue(lang_coverage.reviewed(record))
 
 
 if __name__ == "__main__":

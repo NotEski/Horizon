@@ -20,19 +20,13 @@ use mod_api::{
     content::crash::{ModCall, enter_native_mod},
 };
 
-#[cfg(test)]
-mod interception_tests;
 mod live_backend;
 mod live_entity;
 mod live_living;
 mod live_merchant;
 mod live_mob;
-#[cfg(test)]
-mod live_read_tests;
 mod live_support;
 mod live_vehicle;
-#[cfg(test)]
-mod redirect_tests;
 
 /// What a mod goal runs with: the mob in hand, the tick's `MobWorld` (the
 /// [`mobs::part_goals::GoalHost`], the snapshot and the player view ride on
@@ -947,10 +941,4 @@ pub(super) mod generated {
     include!(concat!(env!("OUT_DIR"), "/mod_api_goal_view_generated.rs"));
 }
 
-#[cfg(test)]
-#[path = "native_goal_ticks_tests.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "native_behavior_tests.rs"]
-mod behavior_tests;

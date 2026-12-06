@@ -2,7 +2,7 @@
 use super::{armor_stands::ArmorStandAssets, boats::BoatModels, minecarts::CartModels};
 use horizon_client::mobs::{EntityModelDocument, Part, load_model};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, hint::black_box, path::Path, time::Instant};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const WOODS: [&str; 11] = [
     "oak",
@@ -281,53 +281,6 @@ fn equipment_assets_load_from_resource_namespaces_without_a_content_marker() {
             vec![("gems:entity/equipment/humanoid_leggings/ruby".into(), None)]
         );
     }
-}
-
-#[test]
-#[ignore = "opt-in benchmark; requires ENTITY_MODEL_BENCH_DOCUMENT"]
-fn entity_model_document_benchmark() {
-    let input = std::env::var("ENTITY_MODEL_BENCH_DOCUMENT").unwrap();
-    let root = FixtureRoot::new();
-    let bytes = fs::read(&input).unwrap();
-    fs::write(root.0.join("entity-models.json"), &bytes).unwrap();
-    assert_equivalent(&root.0);
-    let model_count = optimized(&root.0).len();
-    let repetitions: usize = std::env::var("ENTITY_MODEL_BENCH_REPETITIONS")
-        .unwrap_or_else(|_| "15".into())
-        .parse()
-        .unwrap();
-    assert!(repetitions > 0);
-    for _ in 0..3 {
-        black_box(baseline(black_box(&root.0)));
-        black_box(optimized(black_box(&root.0)));
-    }
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    for i in 0..repetitions {
-        for optimized_first in [i % 2 == 0, i % 2 != 0] {
-            let started = Instant::now();
-            if optimized_first {
-                black_box(optimized(black_box(&root.0)));
-                after.push(started.elapsed().as_secs_f64() * 1000.0);
-            } else {
-                black_box(baseline(black_box(&root.0)));
-                before.push(started.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
-    }
-    before.sort_by(f64::total_cmp);
-    after.sort_by(f64::total_cmp);
-    let old = before[repetitions / 2];
-    let new = after[repetitions / 2];
-    println!(
-        "{}",
-        json!({
-            "document_bytes": bytes.len(), "selected_models": model_count,
-            "warmup_pairs": 3, "repetitions": repetitions,
-            "baseline_ms": before, "optimized_ms": after,
-            "baseline_median_ms": old, "optimized_median_ms": new, "speedup": old / new
-        })
-    );
 }
 
 #[test]

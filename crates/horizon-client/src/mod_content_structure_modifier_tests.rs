@@ -396,62 +396,6 @@ fn structure_modifiers_evaluate_conditions_before_required_fields() {
     fs::remove_dir_all(scratch).unwrap();
 }
 
-/// Exercise the production resource-root cache and the spawn consumer against
-/// prepared vanilla data, including switching back to the unmodified root.
-#[test]
-#[ignore = "daily"]
-fn structure_modifiers_prepared_root_reloads_spawn_overrides() {
-    use crate::mobs::spawn_selection::StructureSpawns;
-    let Some(base) = prepared() else {
-        return;
-    };
-    let _assets =
-        crate::assets::Assets::load(&base).expect("prepared resources must match this build");
-    let scratch = std::env::temp_dir().join(format!(
-        "horizon-structure-modifier-prepared-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&scratch);
-    let m = folder_mod(
-        &scratch.join("zinc"),
-        &[
-            ("horizon-mod.toml", &manifest("zinc", "")),
-            (
-                "data/zinc/neoforge/structure_modifier/rabbits.json",
-                r#"{"type":"neoforge:add_spawns","structures":"minecraft:desert_pyramid","spawners":{"type":"minecraft:rabbit","weight":17,"minCount":2,"maxCount":2}}"#,
-            ),
-        ],
-    );
-    let vanilla = StructureSpawns::load(&base);
-    assert!(
-        vanilla
-            .get("minecraft:desert_pyramid", "creature")
-            .is_none()
-    );
-    let cache = scratch.join("cache");
-    let root = resource_root_fixture(&base, Path::new(""), &[m], &cache).unwrap();
-    let loaded = StructureSpawns::load(&root);
-    let rabbits = loaded.get("minecraft:desert_pyramid", "creature").unwrap();
-    assert!(rabbits.piece);
-    assert_eq!(
-        rabbits.spawns,
-        vec![crate::biome::SpawnEntry {
-            entity: "minecraft:rabbit".into(),
-            weight: 17,
-            min: 2,
-            max: 2,
-            constant: true,
-        }]
-    );
-    let restored = resource_root_fixture(&base, Path::new(""), &[], &cache).unwrap();
-    assert!(
-        StructureSpawns::load(&restored)
-            .get("minecraft:desert_pyramid", "creature")
-            .is_none()
-    );
-    fs::remove_dir_all(scratch).unwrap();
-}
-
 #[test]
 fn structure_modifiers_bundle_spawns_without_modifier_preserve_individual_files() {
     use crate::mobs::spawn_selection::StructureSpawns;

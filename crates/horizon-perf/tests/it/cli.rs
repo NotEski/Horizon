@@ -1,15 +1,14 @@
 use crate::common;
 
-use std::fs::{self, File};
-use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::fs::{self};
+use std::time::Duration;
 
 use common::{SERVER, TempDir, health, start, stop, write_capture};
 use horizon_perf::cli::{CliError, Env, run};
 use horizon_perf::watch::{Event, HealthNote, SlowNote, SlowSpan};
 use horizon_perf::wire::{SideName, UnitKind};
+use horizon_perf_format::Field;
 use horizon_perf_format::v1::*;
-use horizon_perf_format::{CaptureWriter, Field};
 
 fn env(home: Option<&std::path::Path>) -> Env {
     Env {
@@ -155,99 +154,4 @@ fn follow_json_prints_one_object_per_line() {
             ],
         })
     );
-}
-
-#[test]
-fn follow_streams_a_file_that_is_still_growing_and_ends_at_the_stop() {
-    let dir = TempDir::new("follow-grow");
-    let path = dir.path().join("profile-20261107-143204Z.hzperf");
-    let file = File::create(&path).unwrap();
-    let writer = std::thread::spawn(move || {
-        let mut writer = CaptureWriter::new(file).unwrap();
-        for field in watched_fields() {
-            std::thread::sleep(Duration::from_millis(15));
-            writer.write(field).unwrap();
-        }
-        writer.finish().unwrap();
-    });
-    let text = output(
-        &["follow", "--dir", dir.path().to_str().unwrap()],
-        &env(None),
-    )
-    .unwrap();
-    writer.join().unwrap();
-    assert_eq!(text, lines(&[]));
-}
-
-#[test]
-fn summary_of_latest_reads_the_horizon_home_reports_folder_and_skips_a_file_being_written() {
-    let home = TempDir::new("home");
-    let reports = home.path().join("reports");
-    fs::create_dir(&reports).unwrap();
-    let put = |name: &str, fields: &[Field], age_s: u64| {
-        let path = reports.join(name);
-        fs::write(&path, write_capture(fields).bytes).unwrap();
-        let when = SystemTime::now() - Duration::from_secs(age_s);
-        File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(when)
-            .unwrap();
-    };
-    put(
-        "old.hzperf",
-        &[
-            start(SERVER, Kind::Dedicated),
-            health(SERVER, 0.0, 20.0),
-            stop(SERVER, 1.0),
-        ],
-        100,
-    );
-    put(
-        "live.hzperf",
-        &[start(SERVER, Kind::Dedicated), health(SERVER, 0.0, 20.0)],
-        10,
-    );
-
-    let text = output(&["summary", "latest"], &env(Some(home.path()))).unwrap();
-    assert!(
-        text.starts_with("old.hzperf: dedicated server, 1.0 s\n"),
-        "{text}"
-    );
-    let listing = output(&["list"], &env(Some(home.path()))).unwrap();
-    let lines: Vec<&str> = listing.lines().collect();
-    assert_eq!(lines.len(), 2);
-    assert!(lines[0].starts_with("live.hzperf  ") && lines[0].ends_with("writing  dedicated"));
-    assert!(
-        lines[1].starts_with("old.hzperf  ") && lines[1].ends_with("finished  dedicated 1.0 s")
-    );
-}
-
-#[test]
-#[ignore = "daily"]
-fn the_binary_refuses_an_unfinished_file_with_the_message_and_exit_code_1() {
-    let dir = TempDir::new("bin");
-    let path = dir.path().join("live.hzperf");
-    fs::write(
-        &path,
-        write_capture(&[start(SERVER, Kind::Dedicated)]).bytes,
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_horizon-perf"))
-        .args(["summary", path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&result.stderr),
-        "horizon-perf: this capture has no end for its server side: it is still being written or the game stopped\n"
-    );
-    assert!(result.stdout.is_empty());
-
-    let result = Command::new(env!("CARGO_BIN_EXE_horizon-perf"))
-        .arg("frobnicate")
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(2));
 }

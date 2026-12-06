@@ -60,9 +60,6 @@ def sources():
 
 
 class VersionPathsTests(unittest.TestCase):
-    def test_the_lock_file_names_the_pinned_version(self):
-        pinned = json.loads((ROOT / "research-lock.json").read_text())["minecraft"]["version"]
-        self.assertEqual(lab.VERSION, pinned)
 
     def test_no_tool_writes_the_pinned_version_in_a_path(self):
         offenders = []

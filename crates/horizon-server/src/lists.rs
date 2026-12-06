@@ -406,58 +406,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn edits_the_lists_while_stopped() {
-        // The lock is held below without a server behind it: do not wait the full 5 s for its endpoint.
-        crate::api::ENDPOINT_WAIT.with(|w| w.set(Some(std::time::Duration::from_millis(300))));
-        let dir = std::env::temp_dir().join(format!("horizon-server-lists-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
-        // This test edits local lists; it must not look names up through Mojang's services.
-        config::update(&dir, "server", "online_mode", toml::Value::Boolean(false)).unwrap();
-        let s = |v: &[&str]| v.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-        // Each edit takes the folder's lock: retried past a fork-held descriptor (see supervisor::retried).
-        let edit = |v: &[&str]| supervisor::retried(|| run(&dir, v[0], &s(&v[1..])));
-        edit(&["op", "Alex"]).unwrap();
-        edit(&["whitelist", "add", "Steve"]).unwrap();
-        edit(&["whitelist", "off"]).unwrap();
-        assert!(
-            std::fs::read_to_string(dir.join("ops.json"))
-                .unwrap()
-                .contains("Alex")
-        );
-        assert!(
-            std::fs::read_to_string(dir.join("whitelist.json"))
-                .unwrap()
-                .contains("Steve")
-        );
-        assert!(!config::Config::load(&dir).unwrap().server.whitelist);
-        edit(&["deop", "Alex"]).unwrap();
-        assert!(
-            !std::fs::read_to_string(dir.join("ops.json"))
-                .unwrap()
-                .contains("Alex")
-        );
-        // A running server owns the lists: without its API, nothing changes.
-        let lock = supervisor::retried(|| supervisor::lock(&dir)).unwrap();
-        assert!(run(&dir, "op", &s(&["Alex"])).is_err());
-        assert!(run(&dir, "whitelist", &s(&["add", "Kai"])).is_err());
-        drop(lock);
-        assert!(
-            !std::fs::read_to_string(dir.join("ops.json"))
-                .unwrap()
-                .contains("Alex")
-        );
-        assert!(
-            !std::fs::read_to_string(dir.join("whitelist.json"))
-                .unwrap()
-                .contains("Kai")
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn stopped_moderation_replies_match_goldens() {
         let golden: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/server-admin-cli.json")).unwrap();

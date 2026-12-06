@@ -13,9 +13,6 @@ use horizon_client::{
 use horizon_core::nbt::Tag;
 use winit::keyboard::KeyCode;
 
-#[cfg(test)]
-#[path = "tests/player_score_tests.rs"]
-mod player_score_tests;
 
 impl Screen {
     /// The screens whose own `keyPressed` takes every press: the social

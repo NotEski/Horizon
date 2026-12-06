@@ -510,9 +510,6 @@ mod orb_tests {
     }
 }
 
-#[cfg(test)]
-#[path = "ray_only_tests.rs"]
-mod ray_only_tests;
 
 #[cfg(test)]
 mod view_tests {

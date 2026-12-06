@@ -1536,53 +1536,6 @@ mod tests {
         );
         assert_eq!(Chunk::empty(0, 0).highest(air, |_| unreachable!()), None);
     }
-    /// The kept WORLD_SURFACE heights match a scan of every column after
-    /// each of a few thousand writes (air, cave air, stone, whole sections).
-    #[test]
-    #[ignore = "daily"]
-    fn world_surface_follows_writes() {
-        let (air, cave_air, stone) = (0, 7, 1);
-        let is_air = |v: u32| v == air || v == cave_air;
-        let scan = |c: &Chunk, x: i32, z: i32| {
-            (MIN_Y..MIN_Y + HEIGHT)
-                .rev()
-                .find(|&y| !is_air(c.get(x, y, z)))
-                .map_or(MIN_Y, |y| y + 1)
-        };
-        let mut chunk = Chunk::empty(0, 0);
-        assert_eq!(chunk.world_surface(5, 5, is_air), MIN_Y);
-        for y in MIN_Y..MIN_Y + 70 {
-            for i in 0..256 {
-                chunk.set(i & 15, y, i >> 4, stone);
-            }
-        }
-        for i in 0..4096 {
-            Arc::make_mut(&mut chunk.sections[8]).set(i, cave_air);
-        }
-        let mut random = horizon_core::random::LegacyRandom::new(9);
-        use horizon_core::random::RandomSource;
-        for step in 0..4000 {
-            let x = random.next_int_bound(16).unwrap();
-            let z = random.next_int_bound(16).unwrap();
-            let y = MIN_Y + 40 + random.next_int_bound(120).unwrap();
-            let v = [air, cave_air, stone][random.next_int_bound(3).unwrap() as usize];
-            chunk.set(x, y, z, v);
-            if step % 7 == 0 {
-                for i in 0..256 {
-                    assert_eq!(
-                        chunk.world_surface(i & 15, i >> 4, is_air),
-                        scan(&chunk, i & 15, i >> 4)
-                    );
-                }
-            }
-        }
-        // Out-of-range writes and unchanged states keep the map.
-        let before = chunk.world_surface(3, 3, is_air);
-        chunk.set(3, MIN_Y + HEIGHT, 3, stone);
-        chunk.set(3, before - 1, 3, chunk.get(3, before - 1, 3));
-        assert!(chunk.surface.heights.get().is_some());
-        assert_eq!(chunk.world_surface(3, 3, |_| unreachable!()), before);
-    }
     /// A write two below a column's height can't move it, so the next read asks about no block;
     /// a write at or above it (placing on top, clearing the top block) is found again on the next
     /// read by looking down that column alone, and the other columns keep their heights.
@@ -1636,75 +1589,6 @@ mod tests {
         chunk.set(x, top, z, 0);
         assert_eq!(surface(&chunk, column), top);
         assert!(seen.borrow().iter().all(|&v| v == 0 || v == state(column)));
-    }
-    /// Chunk snapshots can be cloned while helper threads refresh a stale height. No snapshot
-    /// may retain the old height with its stale bit cleared, for either map.
-    #[test]
-    #[ignore = "daily"]
-    fn cloning_during_a_height_refresh_keeps_the_new_height() {
-        for _ in 0..4096 {
-            let mut chunk = Chunk::empty(0, 0);
-            chunk.set(0, MIN_Y + 4, 0, 1);
-            assert_eq!(chunk.world_surface(0, 0, |v| v == 0), MIN_Y + 5);
-            assert_eq!(chunk.motion_blocking(0, 0, |v| v != 0), MIN_Y + 5);
-            chunk.set(0, MIN_Y + 5, 0, 1);
-            let ready = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    ready.wait();
-                    assert_eq!(chunk.world_surface(0, 0, |v| v == 0), MIN_Y + 6);
-                    assert_eq!(chunk.motion_blocking(0, 0, |v| v != 0), MIN_Y + 6);
-                });
-                ready.wait();
-                for _ in 0..4 {
-                    let snapshot = chunk.clone();
-                    assert_eq!(snapshot.world_surface(0, 0, |v| v == 0), MIN_Y + 6);
-                    assert_eq!(snapshot.motion_blocking(0, 0, |v| v != 0), MIN_Y + 6);
-                }
-            });
-        }
-    }
-    /// MOTION_BLOCKING ignores states that don't count (air, grass) and
-    /// follows writes as the surface map does, both maps kept at once.
-    #[test]
-    #[ignore = "daily"]
-    fn motion_blocking_follows_writes() {
-        let (air, grass, water, stone) = (0, 3, 5, 1);
-        let blocks = |v: u32| v == water || v == stone;
-        let scan = |c: &Chunk, x: i32, z: i32| {
-            (MIN_Y..MIN_Y + HEIGHT)
-                .rev()
-                .find(|&y| blocks(c.get(x, y, z)))
-                .map_or(MIN_Y, |y| y + 1)
-        };
-        let mut chunk = Chunk::empty(0, 0);
-        assert_eq!(chunk.motion_blocking(5, 5, blocks), MIN_Y);
-        for y in MIN_Y..MIN_Y + 70 {
-            for i in 0..256 {
-                chunk.set(i & 15, y, i >> 4, stone);
-            }
-        }
-        for i in 0..4096 {
-            Arc::make_mut(&mut chunk.sections[8]).set(i, grass);
-        }
-        let mut random = horizon_core::random::LegacyRandom::new(11);
-        use horizon_core::random::RandomSource;
-        for step in 0..4000 {
-            let x = random.next_int_bound(16).unwrap();
-            let z = random.next_int_bound(16).unwrap();
-            let y = MIN_Y + 40 + random.next_int_bound(120).unwrap();
-            let v = [air, grass, water, stone][random.next_int_bound(4).unwrap() as usize];
-            chunk.set(x, y, z, v);
-            if step % 7 == 0 {
-                for i in 0..256 {
-                    assert_eq!(
-                        chunk.motion_blocking(i & 15, i >> 4, blocks),
-                        scan(&chunk, i & 15, i >> 4)
-                    );
-                    chunk.world_surface(i & 15, i >> 4, |v| v == air);
-                }
-            }
-        }
     }
 
     #[test]

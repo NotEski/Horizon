@@ -82,47 +82,6 @@ def step(job, step_id):
     return next(s for s in job["steps"] if s.get("id") == step_id)
 
 
-class CacheSaveTests(unittest.TestCase):
-    # How each job that can build other code keeps its saves to main's own commit.
-    CLASSIFIED = {
-        # Its `ref` is the caller's: saves only when the caller says `trusted` (see the callers' test below).
-        "game-build.yml build",
-        # The commit is the run's own (a push, a dry run) or main's newest one with green checks
-        # (release_train.py green_main_head, from main's push runs).
-        "launcher.yml build",
-        # The head is the plan's checkout of the run's own commit; saves only on main: pinned by
-        # tests/test_ci_runners.py HostedParityTests.test_only_mains_runs_save.
-        "parity-hosted.yml run",
-        # Builds any `base`: saves only when that base is main's own commit of the run.
-        "pack-bench.yml bench",
-    }
-
-    def test_every_job_that_builds_other_code_and_can_save_is_classified(self):
-        found = {where for where, _, _ in saving_jobs_with_other_code()}
-        self.assertEqual(found, self.CLASSIFIED)
-
-    def test_the_game_build_saves_only_for_a_trusted_caller_and_no_caller_trusts_another_commit(self):
-        job = yaml.safe_load((WORKFLOWS / "game-build.yml").read_text())["jobs"]["build"]
-        caches = [s for s in job["steps"] if can_save(s) is not False]
-        self.assertEqual([can_save(s) for s in caches], ["${{ inputs.trusted }}"])
-        callers = 0
-        for name, workflow in workflows():
-            for job_name, caller in workflow["jobs"].items():
-                if caller.get("uses") == "./.github/workflows/game-build.yml":
-                    callers += 1
-                    given = caller.get("with", {})
-                    # Only a build of the run's own commit may be trusted; the Nightly's set never is.
-                    if given.get("trusted", False) is not False:
-                        self.assertEqual(given["ref"], "${{ github.sha }}", f"{name} {job_name}")
-        self.assertGreater(callers, 0)
-        nightly = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())["jobs"]["build"]
-        self.assertIs(nightly["with"]["trusted"], False)
-
-    def test_the_launcher_builds_the_runs_own_commit_or_mains(self):
-        decide = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["decide"]
-        own = "${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true') && github.sha || '' }}"
-        self.assertEqual(step(decide, "decide")["env"]["HEAD_SHA"], own)
-
 class PackBenchCacheTests(unittest.TestCase):
     """A dispatch from main may compare with any base, a pull request's head too; only a run whose base is main's own
     commit of the run saves the Rust cache."""

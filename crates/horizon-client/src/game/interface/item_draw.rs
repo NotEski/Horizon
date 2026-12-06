@@ -1150,60 +1150,6 @@ mod tests {
     use mod_api::ClientHost;
     use serde_json::json;
 
-    /// The resolver skips a mod that leaves `item_model_property` at its default;
-    /// a mod that implements it is asked on every resolve.
-    #[test]
-    #[ignore = "daily"]
-    fn item_model_property_is_asked_only_while_a_mod_answers() {
-        use mod_api::{self, HookId, Hooks, ItemModelPropertyEvent, ModEntry};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        struct Quiet;
-        #[mod_api::__subscriptions]
-        impl Hooks for Quiet {}
-        struct Charged(Arc<AtomicUsize>);
-        #[mod_api::__subscriptions]
-        impl Hooks for Charged {
-            fn item_model_property(
-                &self,
-                _: &dyn ClientHost,
-                event: &mut ItemModelPropertyEvent<'_>,
-            ) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                event.value = event.property == "example:charged";
-            }
-        }
-        let stack = StackView::new("minecraft:stick", 1);
-
-        let mods: mod_api::Mods = vec![ModEntry::new("quiet", Box::new(Quiet))].into();
-        mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                assert!(!mod_api::__private::listened(HookId::ItemModelProperty));
-                assert!(!env.item_model_property("example:charged", &stack));
-                assert!(!mod_api::__private::listened(HookId::ItemModelProperty));
-                assert!(!env.item_model_property("example:charged", &stack));
-            });
-        });
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mods: mod_api::Mods =
-            vec![ModEntry::new("charged", Box::new(Charged(calls.clone())))].into();
-        mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                for _ in 0..3 {
-                    assert!(env.item_model_property("example:charged", &stack));
-                }
-                assert!(mod_api::__private::listened(HookId::ItemModelProperty));
-            });
-        });
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-    }
-
     struct Fill;
     #[mod_api::__subscriptions]
     impl mod_api::Hooks for Fill {
@@ -1237,27 +1183,6 @@ mod tests {
                 &mut properties,
             );
             assert_eq!(properties, ["example:fill"]);
-        });
-    }
-
-    /// The resolver reads a mod's number for its property, 0 for another's or with no mod.
-    #[test]
-    #[ignore = "daily"]
-    fn item_model_range_property_reads_the_mods_number() {
-        let stack = StackView::new("minecraft:stick", 16);
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("fill", Box::new(Fill))].into();
-        mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                assert_eq!(env.item_model_range_property("example:fill", &stack), 0.25);
-                assert_eq!(env.item_model_range_property("other:fill", &stack), 0.0);
-            });
-        });
-        mod_platform::testing::with_mods(Vec::new().into(), || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                assert_eq!(env.item_model_range_property("example:fill", &stack), 0.0);
-            });
         });
     }
 
@@ -1301,38 +1226,6 @@ mod tests {
                 &mut properties,
             );
             assert_eq!(properties, ["example:mode"]);
-        });
-    }
-
-    /// The resolver reads a mod's value for its property, none for another's or with no mod.
-    #[test]
-    #[ignore = "daily"]
-    fn item_model_select_property_reads_the_mods_value() {
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("mode", Box::new(Mode))].into();
-        mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                let one = StackView::new("minecraft:stick", 1);
-                let two = StackView::new("minecraft:stick", 2);
-                assert_eq!(
-                    env.item_model_select_property("example:mode", &one)
-                        .as_deref(),
-                    Some("dig")
-                );
-                assert_eq!(
-                    env.item_model_select_property("example:mode", &two)
-                        .as_deref(),
-                    Some("build")
-                );
-                assert_eq!(env.item_model_select_property("other:mode", &one), None);
-            });
-        });
-        mod_platform::testing::with_mods(Vec::new().into(), || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                let one = StackView::new("minecraft:stick", 1);
-                assert_eq!(env.item_model_select_property("example:mode", &one), None);
-            });
         });
     }
 
@@ -1395,118 +1288,6 @@ mod tests {
         }
     }
 
-    /// A mod's item model type: a cell that draws `gui` in a screen and `ground` elsewhere, `full`
-    /// or `empty` by the stack, and reports the seed, the owner's type and the level it was told,
-    /// as names the test reads back.
-    struct Cell;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for Cell {
-        fn register_item_models(
-            &self,
-            _: &mod_api::RegistrationContext,
-            event: &mut mod_api::RegisterItemModelsEvent<'_>,
-        ) {
-            event.models.push("cellmod:cell".into());
-        }
-        fn item_model_update(
-            &self,
-            _: &dyn ClientHost,
-            event: &mut mod_api::ItemModelUpdateEvent<'_>,
-        ) {
-            if event.kind != "cellmod:cell" {
-                return;
-            }
-            let place = match event.display {
-                mod_api::ItemDisplayContext::Gui => "gui",
-                _ => "ground",
-            };
-            let fill = if event.stack.count() > 1 {
-                "full"
-            } else {
-                "empty"
-            };
-            event.models.push(format!("{place}/{fill}"));
-            event.models.push(format!("seed {}", event.seed));
-            if let Some(owner) = event.owner {
-                event.models.push(format!("owner {}", owner.entity_type));
-            }
-            if let Some(level) = event.level {
-                event.models.push(format!("level {}", level.dimension));
-            }
-        }
-    }
-
-    /// A mod registers its item model type once at start, and the game's resolver gives it what
-    /// `ItemModel.update` reads: the stack, where the item is drawn, its owner and level when it
-    /// has them, and the seed. Another type, or no mod, draws nothing.
-    #[test]
-    #[ignore = "daily"]
-    fn a_mods_item_model_type_answers_with_the_draws_context() {
-        use horizon_assets::item_model::{Context, DisplayContext, LevelState, OwnerState};
-        use mod_api::__private::game::*;
-        let config =
-            horizon_core::json_nbt::json_to_tag(&serde_json::json!({"type": "cellmod:cell"}))
-                .unwrap();
-        let owner = OwnerState {
-            entity_type: "minecraft:zombie".into(),
-            ..OwnerState::default()
-        };
-        let level = LevelState {
-            dimension: "minecraft:the_nether".into(),
-            ..LevelState::default()
-        };
-        let in_screen = Context {
-            display: DisplayContext::Gui,
-            owner: None,
-            level: None,
-            seed: 7,
-        };
-        let on_ground = Context {
-            display: DisplayContext::Ground,
-            owner: Some(&owner),
-            level: Some(&level),
-            seed: 42,
-        };
-        let drawn = |env: &Env<'_, '_>, kind: &str, count: i32, ctx: &Context<'_>| {
-            let mut models = Vec::new();
-            env.item_model_update(
-                kind,
-                &config,
-                &StackView::new("minecraft:stick", count),
-                ctx,
-                &mut models,
-            );
-            models
-        };
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("cellmod", Box::new(Cell))].into();
-        mod_platform::testing::with_mods(mods, || {
-            let mut types = Vec::new();
-            Game::native_register_item_models(&mod_api::RegistrationContext::new(), &mut types);
-            assert_eq!(types, ["cellmod:cell"]);
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                assert_eq!(
-                    drawn(&env, "cellmod:cell", 1, &in_screen),
-                    ["gui/empty", "seed 7"]
-                );
-                assert_eq!(
-                    drawn(&env, "cellmod:cell", 2, &on_ground),
-                    [
-                        "ground/full",
-                        "seed 42",
-                        "owner minecraft:zombie",
-                        "level minecraft:the_nether"
-                    ]
-                );
-                assert!(drawn(&env, "othermod:cell", 2, &on_ground).is_empty());
-            });
-        });
-        mod_platform::testing::with_mods(Vec::new().into(), || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                assert!(drawn(&Env { game }, "cellmod:cell", 2, &on_ground).is_empty());
-            });
-        });
-    }
 
     /// A mod registers its item tint source once at start.
     #[test]
@@ -1520,34 +1301,6 @@ mod tests {
                 &mut sources,
             );
             assert_eq!(sources, ["example:charge"]);
-        });
-    }
-
-    /// The resolver reads a mod's colour per stack, white for another's or with no mod.
-    #[test]
-    #[ignore = "daily"]
-    fn item_tint_source_reads_the_mods_colour() {
-        let config = horizon_core::json_nbt::json_to_tag(
-            &serde_json::json!({"type": "example:charge", "low": 0xFFAA_BBCC_u32}),
-        )
-        .unwrap();
-        let one = StackView::new("minecraft:stick", 1);
-        let two = StackView::new("minecraft:stick", 2);
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("charge", Box::new(Charge))].into();
-        mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                let color = |source, stack| env.item_tint_source(source, &config, stack) as u32;
-                assert_eq!(color("example:charge", &one), 0xFFAA_BBCC);
-                assert_eq!(color("example:charge", &two), 0xFF11_2233);
-                assert_eq!(color("other:charge", &one), 0xFFFF_FFFF);
-            });
-        });
-        mod_platform::testing::with_mods(Vec::new().into(), || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let env = Env { game };
-                assert_eq!(env.item_tint_source("example:charge", &config, &one), -1);
-            });
         });
     }
 

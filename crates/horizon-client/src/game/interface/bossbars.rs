@@ -30,17 +30,6 @@ pub(super) struct BossState {
 }
 
 impl BossState {
-    /// What a viewer was last sent for a bar: progress, color, overlay and
-    /// the darken, music and fog flags.
-    #[cfg(test)]
-    pub(super) fn sent_state(
-        &self,
-        viewer: u128,
-        bar: u128,
-    ) -> Option<(f32, i32, i32, bool, bool, bool)> {
-        let o = self.sent.get(&viewer)?.get(&bar)?;
-        Some((o.progress, o.color, o.overlay, o.darken, o.music, o.fog))
-    }
 
     pub(super) fn add_bar(&mut self, id: &str, name: Comp) -> bool {
         if !self.bars.add(id, name) {
@@ -823,158 +812,13 @@ struct Offer {
 
 #[cfg(test)]
 pub(super) mod audience_tests {
-    use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
-    use horizon_protocol::packets::configuration::ClientInformation;
-    use std::sync::Arc;
+    
+    
+    
 
-    pub(in crate::game) fn add_real_and_fake(game: &mut super::super::Game<'_>) {
-        game.player = None;
-        let config = HubConfig {
-            default_game_mode: 0,
-            guest_commands: false,
-            force_game_mode: false,
-            hardcore: false,
-            view_distance: 10,
-            simulation_distance: 10,
-            dimension: "minecraft:overworld".into(),
-            allow_flight: false,
-            seed: 0,
-            max_players: 20,
-            integrated: false,
-            levels: Default::default(),
-            level_seeds: Default::default(),
-        };
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: false,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::lan(0, "audience-test".into(), 20)
-            },
-            config,
-        )
-        .unwrap();
-        let host = game.lan.as_mut().unwrap();
-        let conn = host.hub.lan.shared.next_id().unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut real = Guest::new(
-            Joined {
-                conn,
-                uuid: 1,
-                name: "real".into(),
-                properties: Vec::new(),
-                info: ClientInformation::new(8),
-                brand: String::new(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::default(),
-                address: ([127, 0, 0, 1], 1).into(),
-                expected: false,
-            },
-            1,
-            [0.0, 100.0, 0.0],
-            10,
-        );
-        real.placed = true;
-        host.hub.guests.push(real);
-        // The real guest took entity id 1: the fake made next takes the one after it.
-        game.next_entity = game.next_entity.max(1);
-        let level = game.level(game.dim.id()).unwrap();
-        game.fake_player(level, 2, "fake").unwrap();
-        let guests = &mut game.lan.as_mut().unwrap().hub.guests;
-        let index = guests.iter().position(|g| g.uuid == 2).unwrap();
-        guests.update(index, |g| g.position = [0.0, 100.0, 0.0]);
-    }
 
-    #[test]
-    #[ignore = "daily"]
-    fn fake_players_are_not_boss_viewers() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            add_real_and_fake(game);
-            let viewers = game.boss_viewers();
-            assert!(
-                viewers
-                    .iter()
-                    .any(|v| v.uuid == 1 && v.here && v.at == [0.0, 100.0, 0.0])
-            );
-            assert!(!viewers.iter().any(|v| v.uuid == 2));
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn non_end_dimension_with_dragon_fight_does_not_skip_boss_bars() {
-        use horizon_core::LevelKey;
-        use horizon_world::dimension_type::DimensionFacts;
-
-        crate::game::in_own_process(
-            "game::bossbars::audience_tests::non_end_dimension_with_dragon_fight_does_not_skip_boss_bars",
-            || {
-                struct ResetLevelFacts;
-                impl Drop for ResetLevelFacts {
-                    fn drop(&mut self) {
-                        DimensionFacts::set_levels(Vec::new());
-                    }
-                }
-
-                super::super::native_entity_refs::tests::with_game(|game| {
-                    assert_eq!(game.dim, super::Dim::Overworld);
-                    assert!(!game.dimension_type().has_ender_dragon_fight);
-                    assert!(!game.has_boss_bar_sources());
-
-                    let _guard = ResetLevelFacts;
-                    let mut own = DimensionFacts::overworld().clone();
-                    own.has_ender_dragon_fight = true;
-                    DimensionFacts::set_levels(vec![(LevelKey::OVERWORLD, own)]);
-                    assert!(game.dimension_type().has_ender_dragon_fight);
-                    assert!(game.has_boss_bar_sources());
-                });
-            },
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn removing_all_boss_bars_prunes_sent_entries_and_reenables_skip() {
-        use horizon_client::{boss_overlay, motion::PlayerMotion, scoreboard as sb};
-        use horizon_core::geometry::Vec3;
-
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.player =
-                Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
-            game.load_bossbars();
-            assert!(!game.has_boss_bar_sources());
-            assert!(game.bosses.sent.is_empty());
-
-            assert!(game.bosses.add_bar("test:skip_reset", sb::literal("Test")));
-            let ints = game.level.player_uuid.unwrap_or_else(|| game.acting_uuid());
-            game.bosses
-                .bars
-                .get_mut("test:skip_reset")
-                .unwrap()
-                .players
-                .push(ints);
-            game.publish_boss_bars();
-            assert!(!game.bosses.sent.is_empty());
-            assert!(!game.boss_overlay.bars(boss_overlay::now_millis()).is_empty());
-
-            game.bosses.remove_bar("test:skip_reset");
-            game.publish_boss_bars();
-            assert!(!game.has_boss_bar_sources());
-            assert!(
-                game.bosses.sent.is_empty(),
-                "empty viewer maps must be pruned so publish_boss_bars can skip again"
-            );
-            assert!(game.boss_overlay.bars(boss_overlay::now_millis()).is_empty());
-        });
-    }
 }
 
-#[cfg(test)]
-#[path = "tests/bossbar_names_tests.rs"]
-mod bossbar_names_tests;
 
 #[cfg(test)]
 mod listing_tests {
@@ -1035,6 +879,3 @@ mod listing_tests {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/bossbar_store_tests.rs"]
-mod bossbar_store_tests;

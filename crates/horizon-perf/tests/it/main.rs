@@ -15,7 +15,6 @@ mod golden;
 mod mcp;
 mod pacing_fixture;
 mod part_cut;
-mod query_cli;
 mod query_gpu;
 mod query_samples;
 mod query_sections;

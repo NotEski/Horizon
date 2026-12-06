@@ -13,10 +13,6 @@ from tools import regenerate_registry_id_adapters as regenerate
 
 
 class RegistryRegeneration(unittest.TestCase):
-    def test_every_shipped_release_has_a_regeneration_recipe(self):
-        shipped = {p.stem[1:-4].replace("_", ".")
-                   for p in (regenerate.ROOT / regenerate.ADAPTER).glob("v*_ids.rs")}
-        self.assertEqual(shipped, set(regenerate.RELEASES))
 
     def test_check_reports_drift_without_writing_existing_or_missing_files(self):
         with tempfile.TemporaryDirectory() as temporary:

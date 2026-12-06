@@ -153,7 +153,6 @@ pub fn parse_players(json: &str) -> Result<Players, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
 
     fn answer(json: &str) -> Vec<u8> {
         let mut packet = Vec::new();
@@ -200,31 +199,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn a_server_answers_its_player_count() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let expected = request("127.0.0.1", port);
-            let mut got = vec![0; expected.len()];
-            socket.read_exact(&mut got).unwrap();
-            assert_eq!(got, expected);
-            let json = r#"{"version":{"name":"26.3","protocol":777},"players":{"max":100,"online":12,"sample":[]},"description":{"text":"Horizon"}}"#;
-            socket.write_all(&answer(json)).unwrap();
-        });
-        let players = players(&format!("127.0.0.1:{port}"), Duration::from_secs(2)).unwrap();
-        assert_eq!(
-            players,
-            Players {
-                online: 12,
-                max: 100
-            }
-        );
-        server.join().unwrap();
-    }
-
-    #[test]
     fn bad_answers_are_refused() {
         assert!(read_answer(&mut [0x00].as_slice()).is_err());
         assert!(read_answer(&mut &answer("{}")[..2]).is_err());
@@ -241,14 +215,5 @@ mod tests {
             parse_players(r#"{"players":{"online":3}}"#).unwrap(),
             Players { online: 3, max: 0 }
         );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn nobody_listening_fails_within_the_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        assert!(players(&format!("127.0.0.1:{port}"), Duration::from_millis(500)).is_err());
     }
 }

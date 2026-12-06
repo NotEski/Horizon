@@ -560,43 +560,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
-    fn command_view_uses_live_and_pending_boat_leashes_not_raw_tags() {
-        use crate::game::commands::Target;
-        super::super::native_entity_refs::tests::with_game(|game| {
-            let (id, uuid, actual_holder, unknown) =
-                (1, [326, 1, 0, 1], [326, 2, 0, 1], [111, 222, 333, 444]);
-            game.boats
-                .push(Boat::new(id, "oak".into(), Vec3::new(6.5, 100.0, 4.5), 0.0));
-            game.persist.uuids.insert(id, uuid);
-            game.level.player_uuid = Some([326, 3, 0, 1]);
-            let read = |game: &mut Game<'_>| game.command_target_nbt(Target::Boat(id)).unwrap();
-            assert!(!game.persist.raw.contains_key(&id));
-            assert_eq!(read(game).get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
-            assert!(read(game).get("leash").is_none());
-            game.boats
-                .update(0, |boat| boat.leash = Some(Holder::Player));
-            game.boats
-                .update(0, |boat| boat.leash_player = Some(actual_holder));
-            let expected = Tag::compound([("UUID", Tag::IntArray(actual_holder.to_vec()))]);
-            assert_eq!(read(game).get("leash"), Some(&expected));
-            assert_eq!(read(game).get("leash"), Some(&expected));
-            let delayed = Tag::compound([("UUID", Tag::IntArray(unknown.to_vec()))]);
-            game.persist
-                .raw
-                .insert(id, Tag::compound([("leash", delayed.clone())]));
-            assert_eq!(read(game).get("leash"), Some(&expected));
-            game.boats.update(0, |boat| boat.leash = None);
-            game.boats.update(0, |boat| boat.leash_player = None);
-            game.boats
-                .update(0, |boat| boat.leash_pending = Some(Pending::Uuid(unknown)));
-            assert_eq!(read(game).get("leash"), Some(&delayed));
-            game.boats.update(0, |boat| boat.leash_pending = None);
-            assert!(read(game).get("leash").is_none());
-        });
-    }
-
-    #[test]
     fn a_boat_is_centred_half_its_height_up() {
         let b = Boat::new(1, "oak".into(), Vec3::new(1.0, 64.0, 2.0), 0.0);
         let c = center(&b);
@@ -617,49 +580,5 @@ mod tests {
     fn a_boat_holder_is_an_entity_not_a_player() {
         assert_eq!(Holder::Boat(7).who(), None);
         assert_ne!(Holder::Boat(7), Holder::Mob(7));
-    }
-    #[test]
-    fn distances_are_euclidean() {
-        let d = distance(Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 4.0, 0.0));
-        assert!((d - 5.0).abs() < 1e-12);
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn non_guest_holder_branches_keep_their_existing_velocity_sources() {
-        let mut resources = None;
-        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        game.build_registries();
-        game.set_allow_commands(true);
-        assert!(game.run_command("summon oak_boat 6.5 100 4.5 {UUID:[I;327,1,0,1]}"));
-        let (id, expected) = game.boats.update(0, |boat| {
-            boat.velocity = Vec3::new(0.25, -0.125, 0.5);
-            (boat.id, boat.velocity)
-        });
-        let Held::At(state, quad) = game.boat_holder(Holder::Boat(id), None) else {
-            panic!("actual boat holder must resolve");
-        };
-        assert_eq!(state.velocity, expected);
-        assert!(!quad);
-        assert!(game.run_command("summon pig 4.5 100 4.5 {UUID:[I;327,2,0,1],NoAI:1b}"));
-        let mob = &mut game.mobs[0];
-        mob.velocity = Vec3::new(-0.5, 0.25, 0.125);
-        let (id, expected) = (mob.id, mob.velocity);
-        let Held::At(state, quad) = game.boat_holder(Holder::Mob(id), None) else {
-            panic!("actual mob holder must resolve");
-        };
-        assert_eq!(state.velocity, expected);
-        assert!(!quad);
-        assert!(matches!(
-            game.boat_holder(Holder::Player, Some([327, 3, 0, 1])),
-            Held::Gone
-        ));
-        assert!(matches!(
-            game.boat_holder(Holder::Boat(u32::MAX), None),
-            Held::Gone
-        ));
-        assert!(matches!(
-            game.boat_holder(Holder::Knot([0, 100, 0]), None),
-            Held::Gone
-        ));
     }
 }

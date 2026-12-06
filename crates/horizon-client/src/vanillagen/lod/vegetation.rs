@@ -462,10 +462,6 @@ impl Vegetation {
             ..surface
         });
     }
-    #[cfg(test)]
-    pub(super) fn chorus_count(&self, biome: u16) -> Option<f64> {
-        self.chorus.get(&biome).map(|chorus| chorus.count)
-    }
 }
 
 #[cfg(test)]

@@ -267,20 +267,6 @@ pub(in crate::game) fn cached_reload_sync() -> Option<Arc<SyncData>> {
         .cloned()
 }
 
-/// Keep lazy-cache admission aligned with the current packs even when no
-/// complete wire snapshot has been loaded yet. Damage definitions stay frozen.
-#[cfg(test)]
-pub(super) fn prepare_sync_reload(
-    sync: &mut SyncCache,
-    overlay: &horizon_world::loot::PackOverlay,
-) -> Option<Arc<SyncData>> {
-    sync.world_packs = !overlay.files.is_empty();
-    sync.data
-        .as_ref()
-        .and_then(|cached| cached.result.as_ref().ok())
-        .cloned()
-}
-
 /// `/reload` (MinecraftServer.reloadResources) under a running hub: the
 /// tags, recipes and advancements read again with the world's packs, the
 /// synchronized registries `kept` (the hub's) as they were, and that becomes

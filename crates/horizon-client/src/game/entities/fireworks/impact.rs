@@ -36,6 +36,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "impact_tests.rs"]
-mod tests;

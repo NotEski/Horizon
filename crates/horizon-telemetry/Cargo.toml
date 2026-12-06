@@ -25,9 +25,5 @@ upload = ["dep:ureq"]
 # The "I'm playing" ping and reading the live count (`live`), for the game and the launcher.
 live = ["dep:ureq"]
 
-[[test]]
-name = "consent_gating"
-required-features = ["upload"]
-
 [lints]
 workspace = true

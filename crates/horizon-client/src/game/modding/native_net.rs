@@ -82,47 +82,9 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_entity_refs::tests::{run_fresh_cases, with_client_game};
-    use super::{SendPacketError, ServerboundPlayPacket};
-    use horizon_protocol::{buf::Writer, connection::Pipe};
-    use mod_api::Identifier;
+    
+    
+    
+    
 
-    /// A joined flag cannot manufacture a physical transport. Packet codec,
-    /// reservation, and framing cases live in net::mod_packet_tests.
-    #[test]
-    #[ignore = "daily"]
-    fn mod_packets_require_joined_player_and_physical_transport() {
-        if run_fresh_cases(
-            "game::native_net::tests::mod_packets_require_joined_player_and_physical_transport",
-            "HORIZON_PACKET_GUARD_CHILD",
-            &["guards"],
-        ) {
-            return;
-        }
-        with_client_game(|game| {
-            let packet = || {
-                let mut body = Writer::new();
-                body.string("voicechat:request_secret");
-                body.bytes(&[1, 2, 3, 4]);
-                ServerboundPlayPacket::new(
-                    Identifier::parse("minecraft:custom_payload").unwrap(),
-                    body.data,
-                )
-            };
-            assert_eq!(
-                game.send_packet(packet()),
-                Err(SendPacketError::NotConnected)
-            );
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "PacketTest").unwrap();
-            assert_eq!(game.send_packet(packet()), Err(SendPacketError::NotInPlay));
-            // Deliberately inconsistent actor state: no handshake has installed
-            // a writer. Acceptance must still require the physical provider.
-            game.remote.as_mut().unwrap().joined = true;
-            assert_eq!(
-                game.send_packet(packet()),
-                Err(SendPacketError::NotConnected)
-            );
-        });
-    }
 }

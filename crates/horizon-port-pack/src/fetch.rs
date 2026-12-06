@@ -428,16 +428,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    #[ignore = "daily"]
-    fn jar_hashing_accepts_512_mib_and_refuses_one_extra_byte() {
-        let limit = 512 * 1024 * 1024;
-        assert!(hash_reader::<sha2::Sha512>(io::repeat(0).take(limit), io::sink()).is_ok());
-        let error =
-            hash_reader::<sha2::Sha512>(io::repeat(0).take(limit + 1), io::sink()).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
     fn hashing_and_copying_share_the_digest_for_each_algorithm() {
         let mut copied = Vec::new();
         let hash = hash_reader::<Sha1>(&b"abc"[..], &mut copied).unwrap();

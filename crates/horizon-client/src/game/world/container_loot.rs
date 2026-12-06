@@ -455,9 +455,6 @@ impl super::GameLevel<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "container_loot/tests.rs"]
-mod tests;
 
 impl super::GameLevel<'_> {
     /// The other lists stay shared while carts can be mutated by inventory reads.

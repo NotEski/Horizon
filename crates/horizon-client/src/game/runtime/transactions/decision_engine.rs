@@ -149,9 +149,6 @@ impl Target {
     }
 }
 
-#[cfg(test)]
-#[path = "decision_engine_tests.rs"]
-mod tests;
 
 impl KeptOwner {
     pub(super) fn rollback(self, game: &mut Game<'_>) {

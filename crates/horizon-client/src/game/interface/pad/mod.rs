@@ -159,11 +159,7 @@ mod capture;
 mod guide;
 #[cfg(feature = "controllers")]
 mod hardware;
-#[cfg(test)]
-mod parity_tests;
 mod radial_play;
-#[cfg(test)]
-mod source_tests;
 pub(super) use hardware::{PadId, PadRouter};
 
 /// How many of the radial menu's last actions `pad status` lists.

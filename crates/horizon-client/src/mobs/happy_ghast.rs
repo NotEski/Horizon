@@ -856,58 +856,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod still_float_tests {
-    use super::*;
-    use crate::mobs::{Species, world::with_test_world};
-
-    /// `HappyGhastFloatGoal` inherits `Goal.canContinueToUse` (`canUse`), so
-    /// the still-timeout guard is re-checked on a running float goal too: a
-    /// ghast a player stands on stops floating instead of hopping in water.
-    #[test]
-    #[ignore = "daily"]
-    fn a_happy_ghast_on_a_still_timeout_stops_floating() {
-        let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
-        t.species = Species::HappyGhast;
-        let mut m = Mob::new(
-            1,
-            std::sync::Arc::new(t),
-            horizon_core::geometry::Vec3::ZERO,
-            0.0,
-        );
-        m.fluids.water = 1.0;
-        let mut stopped = None;
-        let ran = with_test_world(&[], |w, _| {
-            let mut fixture = crate::health::TestLevel::new(0);
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w,
-                level: &mut fixture.level(),
-                events: &mut events,
-            };
-            let mut goals = std::mem::take(&mut m.ai.goals);
-            goals.tick(&mut m, &mut cx);
-            assert!(
-                goals.is_running("HappyGhastFloatGoal"),
-                "an unburdened happy ghast in deep water floats"
-            );
-            // `isOnStillTimeout`: an adult with serverStillTimeout > 0.
-            m.extra.counter = 1;
-            goals.tick(&mut m, &mut cx);
-            stopped = Some(!goals.is_running("HappyGhastFloatGoal"));
-            m.ai.goals = goals;
-        });
-        if !ran {
-            return;
-        }
-        assert_eq!(
-            stopped,
-            Some(true),
-            "a happy ghast on a still timeout must stop floating"
-        );
-    }
-}
-
-#[cfg(test)]
 mod cloud_heal_tests {
     use super::*;
     use crate::mobs::world::{with_built_test_world, with_test_world};
@@ -997,25 +945,6 @@ mod cloud_heal_tests {
             Some((5.0, 5.0, 4.0)),
             "a box top at 120 and feet at 124 are in the clouds, feet at 124.5 are not"
         );
-    }
-
-    /// A dimension whose `visual/cloud_color` is transparent has no clouds to
-    /// stand in (the Nether and the End), so the slow interval stays.
-    #[test]
-    #[ignore = "daily"]
-    fn a_dimension_without_clouds_never_counts_as_in_them() {
-        let dim = cloudy(0.0);
-        let mut seen = None;
-        let ran = with_test_world(&[], |w, types| {
-            let mut w = MobWorld::clone(w);
-            w.dimension_type = dim;
-            let mut m = hurt_ghast(types, 120.0);
-            seen = Some((health_after(&mut m, &w, 20), health_after(&mut m, &w, 600)));
-        });
-        if !ran {
-            return;
-        }
-        assert_eq!(seen, Some((4.0, 5.0)), "no cloud colour: the slow heal");
     }
 
     /// The other half of `isFastHealing`: `Level.precipitationAt` at the

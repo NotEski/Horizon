@@ -222,6 +222,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/campfire_tests.rs"]
-mod campfire_tests;

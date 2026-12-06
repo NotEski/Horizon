@@ -13,8 +13,6 @@ const IDENTITY: &str = "horizon-prebuilt.json";
 /// Names the folder of a prebuilt game built from a developer install's checkout
 /// (`tools/prebuilt_game.py build`). Read for developer installs only: their commit has no release.
 pub(super) const DEVELOPER_SDK: &str = "HORIZON_LAUNCHER_DEVELOPER_SDK";
-#[cfg(test)]
-pub(super) const TEMPLATE: &str = "native_main.rs.template";
 /// The optimization level of the `release` profile the prebuilt game is built with: the mods' code
 /// matches the game's.
 const OPT_LEVEL: &str = "opt-level=3";

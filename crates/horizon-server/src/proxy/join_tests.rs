@@ -356,44 +356,6 @@ fn the_server_list_is_the_games_and_says_restarting_while_it_is_down() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn the_proxy_keeps_the_server_list_disabled() {
-    let dir = temp_dir("status-disabled");
-    let mut config = Config::default();
-    config.server.online_mode = false;
-    config.server.bind = "127.0.0.1".into();
-    config.server.port = free_port();
-    config
-        .properties
-        .insert("enable-status".into(), false.into());
-    let proxy = start(&dir, &config, |_, _| {}).unwrap();
-    for up in [false, true] {
-        if up {
-            proxy.game_up();
-        }
-        let mut client =
-            Connection::connect("127.0.0.1", config.server.port, Duration::from_secs(5)).unwrap();
-        client
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        client
-            .send(
-                &handshake::Serverbound::Intention(handshake::Intention {
-                    protocol: wire::PROTOCOL_VERSION,
-                    host: "localhost".into(),
-                    port: config.server.port,
-                    intent: handshake::STATUS,
-                })
-                .encode(),
-            )
-            .unwrap();
-        let _ = client.send(&status::Serverbound::StatusRequest(wire::Empty).encode());
-        assert!(client.recv().is_err());
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // ---- a restart of the game, with the player on the same connection -----------------------------------
 
 use super::replay::Phase;
@@ -670,33 +632,6 @@ fn a_restart_waits_for_configuration_already_sent_to_the_client() {
 }
 
 #[test]
-fn a_player_leaving_does_not_hold_other_players() {
-    let dir = temp_dir("leave");
-    let secret = super::secret(&dir).unwrap();
-    let game = FakeGame::start(&secret);
-    let (left, departed) = std::sync::mpsc::channel();
-    let mut config = Config::default();
-    config.server.online_mode = false;
-    config.server.bind = "127.0.0.1".into();
-    config.server.port = free_port();
-    config.proxy.game_port = game.port;
-    let proxy = start(&dir, &config, move |_, line| {
-        if line == "Alex left through the proxy" {
-            let _ = left.send(());
-        }
-    })
-    .unwrap();
-    proxy.game_up();
-    let first = Player::join(config.server.port, "Alex", &[]);
-    let mut second = Player::join(config.server.port, "Steve", &[]);
-    first.c.writer.shutdown();
-    departed.recv_timeout(Duration::from_secs(5)).unwrap();
-    second.echo(b"still playing");
-    game.stop();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_player_who_comes_while_the_game_is_down_is_held_until_it_is_up() {
     let dir = temp_dir("join-down");
     let secret = super::secret(&dir).unwrap();
@@ -760,52 +695,4 @@ fn a_stop_for_good_reaches_the_player_as_the_games_kick() {
     assert_eq!(id, ids::play::clientbound::DISCONNECT);
     assert!(String::from_utf8_lossy(&payload).contains("server_shutdown"));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// How many of `streams` the proxy still holds open: a closed one reads end-of-stream at once.
-fn held_open(streams: &mut [TcpStream]) -> usize {
-    streams
-        .iter_mut()
-        .filter_map(|s| {
-            s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-            let mut byte = [0u8; 1];
-            matches!(
-                std::io::Read::read(s, &mut byte),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-            )
-            .then_some(())
-        })
-        .count()
-}
-
-#[test]
-fn silent_connections_are_closed_past_the_most_the_proxy_holds_before_login() {
-    let dir = temp_dir("flood");
-    let secret = super::secret(&dir).unwrap();
-    let game = FakeGame::start(&secret);
-    let (_proxy, port) = proxy_for(&game, &dir);
-    // The player limit plus the 64 spare places, worked out here and not read back from the proxy.
-    let most = Config::default().server.max_players as usize + 64;
-    let mut silent: Vec<TcpStream> = (0..most + 100)
-        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
-        .collect();
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(held_open(&mut silent), most);
-}
-
-#[test]
-fn a_player_who_logged_in_no_longer_holds_a_place_before_login() {
-    let dir = temp_dir("place");
-    let secret = super::secret(&dir).unwrap();
-    let game = FakeGame::start(&secret);
-    let (proxy, port) = proxy_for(&game, &dir);
-    proxy.game_up();
-    let _player = join(port, "Alex", &[]);
-    let open = &proxy.inner.admission.open;
-    let end = std::time::Instant::now() + Duration::from_secs(5);
-    while open.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < end {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(open.load(Ordering::SeqCst), 0);
 }

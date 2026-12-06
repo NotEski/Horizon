@@ -188,33 +188,3 @@ fn a_profile_comes_with_its_libraries_checked() {
         .contains("asm-9.7.jar is not the one"));
     fs::remove_dir_all(&dir).unwrap();
 }
-
-/// The real services and repositories (network): `cargo test loaders -- --ignored`.
-#[test]
-#[ignore]
-fn the_real_loaders_install() {
-    for kind in ["fabric", "quilt"] {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-loaders-{kind}-{}", std::process::id()));
-        let loader = choose(kind, "1.21.4", None).unwrap();
-        let id = install(
-            &loader,
-            "1.21.4",
-            &dir,
-            Path::new("java"),
-            &crate::backend::get_bytes,
-            &|l| eprintln!("{l}"),
-        )
-        .unwrap();
-        assert_eq!(id, loader.kind.profile_id(&loader.version, "1.21.4"));
-        let kept: Value = serde_json::from_slice(
-            &fs::read(dir.join(format!("versions/{id}/{id}.json"))).unwrap(),
-        )
-        .unwrap();
-        for library in kept["libraries"].as_array().unwrap() {
-            let path = library["downloads"]["artifact"]["path"].as_str().unwrap();
-            assert!(dir.join("libraries").join(path).is_file(), "{path}");
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-}

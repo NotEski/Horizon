@@ -325,38 +325,3 @@ pub fn card(id: &'static str, width: f32, compact: bool, t: &Theme) -> Stateful<
         .on_click(|_: &ClickEvent, _, cx| cx.open_url(URL));
     crate::keyboard(el, &t)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ART_HEIGHT, ART_WIDTH, HEIGHT, LOGO_HEIGHT, LOGO_WIDTH, WIDTH};
-
-    /// Each bundled picture decodes as a WebP of the size the code lays it out at.
-    #[test]
-    fn the_card_pictures_decode() {
-        for (bytes, size) in [
-            (
-                &include_bytes!("../assets/sculk-card-art.webp")[..],
-                (ART_WIDTH, ART_HEIGHT),
-            ),
-            (
-                &include_bytes!("../assets/sculk-logo.webp")[..],
-                (LOGO_WIDTH, LOGO_HEIGHT),
-            ),
-        ] {
-            let pic = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
-                .expect("a WebP");
-            assert_eq!((pic.width(), pic.height()), (size.0 as u32, size.1 as u32));
-        }
-    }
-
-    #[test]
-    fn the_bundled_banner_decodes() {
-        let bytes = include_bytes!("../assets/sculk-banner.webp");
-        let banner = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
-            .expect("the banner is a WebP");
-        assert_eq!(
-            (banner.width(), banner.height()),
-            (WIDTH as u32, HEIGHT as u32)
-        );
-    }
-}

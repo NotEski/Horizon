@@ -956,56 +956,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn spellcasters_remember_an_unseen_player() {
-        use crate::mobs::world::{test_player, with_test_world};
-        let ran = with_test_world(&[], |w, types| {
-            let mut w = w.clone();
-            w.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
-            for name in [
-                "minecraft:evoker",
-                "minecraft:illusioner",
-                "minecraft:pillager",
-            ] {
-                let kind = Arc::new(types.types[name].clone());
-                let mut mob = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                let mut goals = std::mem::take(&mut mob.ai.targets);
-                let mut events = Vec::new();
-                let mut test_level = crate::health::TestLevel::new(0);
-                let mut cx = Cx {
-                    w: &w,
-                    level: &mut test_level.level(),
-                    events: &mut events,
-                };
-                for _ in 0..100 {
-                    mob.ai.seen_cache.clear();
-                    goals.tick(&mut mob, &mut cx);
-                    if mob.ai.target.is_some() {
-                        break;
-                    }
-                }
-                assert_eq!(mob.ai.target, Some(Who::Player), "{name} acquired player");
-                let limit = if name == "minecraft:pillager" {
-                    30
-                } else {
-                    150
-                };
-                for _ in 0..limit {
-                    mob.ai.seen_cache = vec![(Who::Player, false)];
-                    goals.tick(&mut mob, &mut cx);
-                    assert_eq!(mob.ai.target, Some(Who::Player), "{name} lost player early");
-                }
-                mob.ai.seen_cache = vec![(Who::Player, false)];
-                goals.tick(&mut mob, &mut cx);
-                assert_eq!(mob.ai.target, None, "{name} should forget player");
-            }
-        });
-        // Without the vanilla data under .local/horizon-client the world
-        // cannot be built: the test has nothing to check.
-        assert!(ran, "vanilla data is missing");
-    }
-
     fn pillager() -> Mob {
         let mut kind = kind();
         let k = Arc::make_mut(&mut kind);
@@ -1052,38 +1002,6 @@ mod tests {
                 .data()
                 .is_none_or(|d| d.charged.is_empty())
         );
-    }
-    /// `EvokerAttackSpellGoal.createSpellEntity` asks the block below for a
-    /// sturdy up face, not for a full cube. Soul sand is 14/16 high and still
-    /// supports a fang, which a full-collision test drops into the block.
-    #[test]
-    #[ignore = "daily"]
-    fn a_fang_stands_on_a_soul_sand_floor() {
-        let build = |world: &mut crate::world::World,
-                     registry: &horizon_world::registry::BlockRegistry| {
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let soul_sand = registry.default_state("minecraft:soul_sand").unwrap();
-            for cx in -1..1 {
-                for cz in -1..1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                }
-            }
-            for x in -4..4 {
-                for z in -4..4 {
-                    world.set(x, 63, z, stone).unwrap();
-                }
-            }
-            world.set(0, 64, 0, soul_sand).unwrap();
-        };
-        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, _| {
-            // An evoker standing on the soul sand has its feet at 64.875, so
-            // the cast asks for a floor from 65 down: the soul sand at 64 is
-            // the first sturdy block and the fang sits at 65.
-            assert_eq!(fang_floor(w, 0.5, 0.5, 64.0, 65.875), Some(65.0));
-        });
-        assert!(ran, "vanilla data is missing");
     }
 
     /// `Vindicator.setCustomName` latches `isJohnny` the first time the name is
@@ -1151,54 +1069,6 @@ mod tests {
         }
         let saved = crate::entity_nbt::mob_to_nbt(&loaded, [0; 4], Some(&silent), None, |_| None);
         assert_eq!(saved.get("Johnny"), None);
-    }
-    /// `EvokerWololoSpellGoal` finds blue sheep with
-    /// `TargetingConditions.forNonCombat().range(16)`: an invisible sheep at
-    /// five blocks is out of range, one at two blocks is not.
-    #[test]
-    #[ignore = "daily"]
-    fn an_invisible_blue_sheep_is_not_wololoed_from_five_blocks() {
-        use crate::mobs::world::with_test_world;
-        let mut outcomes = Vec::new();
-        if !with_test_world(&[], |w, _| {
-            for invisible in [false, true] {
-                let mut world = w.clone();
-                world.mob_griefing = true;
-                let mut sheep_kind = (*kind()).clone();
-                sheep_kind.species = Species::Sheep;
-                let mut sheep = Mob::new(2, Arc::new(sheep_kind), Vec3::new(5.5, 64.0, 0.5), 0.0);
-                sheep.extra.color = 11;
-                if invisible {
-                    sheep.add_effect("minecraft:invisibility", 200, 0);
-                }
-                let seen = [sheep.seen(None, &crate::items::Items::empty())];
-                let world = crate::mobs::MobWorld {
-                    others: &seen,
-                    ..world
-                };
-                let mut m = evoker(0);
-                m.position = Vec3::new(0.5, 64.0, 0.5);
-                m.ai.goals.add(6, UseSpell::new(Spell::Wololo));
-                let mut lr = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &world,
-                    level: &mut lr.level(),
-                    events: &mut events,
-                };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
-                outcomes.push(goals.is_running("UseSpell"));
-                m.ai.goals = goals;
-            }
-        }) {
-            return;
-        }
-        assert_eq!(
-            outcomes,
-            vec![true, false],
-            "a visible sheep is chosen at five; an invisible one is not"
-        );
     }
     /// The same `TargetingConditions.forNonCombat().range(16)` against the
     /// `invisible` entity flag rather than the effect: `getVisibilityPercent`

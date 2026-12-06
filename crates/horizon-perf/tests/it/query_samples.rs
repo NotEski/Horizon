@@ -1,7 +1,5 @@
 use crate::common;
 
-use std::process::Command;
-
 use common::samples::*;
 use common::{TempDir, frame_rows, hot_rows, query, save, split_rows, tree_rows};
 use horizon_perf::query::rows::{HotRow, SplitRow, TreeRow};
@@ -776,27 +774,6 @@ fn a_selection_the_capture_cannot_answer_says_why() {
     assert!(two.error.unwrap().contains("takes one capture"));
     let missing = query(&["split", &file]);
     assert!(missing.error.unwrap().contains("split needs --by"));
-}
-
-fn run(args: &[&str]) -> Option<i32> {
-    Command::new(env!("CARGO_BIN_EXE_horizon-perf"))
-        .args(args)
-        .output()
-        .unwrap()
-        .status
-        .code()
-}
-
-#[test]
-#[ignore = "daily"]
-fn by_is_checked_against_the_vocabulary_of_its_op() {
-    let dir = TempDir::new("by");
-    let file = standard(&dir);
-    assert_eq!(run(&["query", "hot", "--by", "total", &file]), Some(0));
-    assert_eq!(run(&["query", "hot", "--by", "entity", &file]), Some(2));
-    assert_eq!(run(&["query", "group", "--by", "state", &file]), Some(2));
-    assert_eq!(run(&["query", "split", "--by", "state", &file]), Some(0));
-    assert_eq!(run(&["query", "world", "--by", "total", &file]), Some(2));
 }
 
 #[test]

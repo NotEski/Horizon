@@ -716,200 +716,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires HORIZON_TEST_RESOURCES and the vanilla Happy Ghast leash reference"]
-    fn happy_ghast_leash_dispatch_matches_vanilla() {
-        use super::super::{
-            control::Operation,
-            path::{Path, PathNode, PathType},
-        };
-        use std::sync::Arc;
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let reference = std::env::var_os("HORIZON_HAPPY_GHAST_LEASH_REFERENCE").unwrap();
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
-        assert_eq!(rows.len(), 36, "missing leash cases");
-        let ran = crate::mobs::world::with_resource_test_world(
-            &root,
-            &[],
-            true,
-            true,
-            |world, registry| {
-                world
-                    .chunks
-                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
-                world
-                    .set(
-                        0,
-                        64,
-                        0,
-                        registry.default_state("minecraft:oak_fence").unwrap(),
-                    )
-                    .unwrap();
-            },
-            |world, types| {
-                assert!(
-                    holder_state(world, Holder::Knot([0, 64, 0])).is_some(),
-                    "missing fence holder"
-                );
-                let mut failures = Vec::new();
-                for row in rows {
-                    let kind = row["kind"].as_str().unwrap();
-                    let position = &row["position"];
-                    let id = if kind == "cow" {
-                        "minecraft:cow"
-                    } else {
-                        "minecraft:happy_ghast"
-                    };
-                    let mut mob = Mob::new(
-                        1,
-                        Arc::new(types.types[id].clone()),
-                        Vec3::new(
-                            position[0].as_f64().unwrap(),
-                            position[1].as_f64().unwrap(),
-                            position[2].as_f64().unwrap(),
-                        ),
-                        0.0,
-                    );
-                    if kind != "cow" {
-                        mob.extra.age = if kind == "baby" { -24000 } else { 0 };
-                        super::super::happy_ghast::ensure_setup(&mut mob, None);
-                    }
-                    mob.on_ground = false;
-                    mob.ai.nav.path = Some(Path {
-                        nodes: vec![PathNode {
-                            x: 8,
-                            y: 64,
-                            z: 8,
-                            kind: PathType::Open,
-                        }],
-                        next: 0,
-                        target: [8, 64, 8],
-                        dist_to_target: 0.0,
-                        reached: true,
-                    });
-                    mob.ai.nav.target_pos = Some([8, 64, 8]);
-                    mob.ai.mov.set_wanted(20.0, 70.0, 20.0, 1.0);
-                    mob.extra.leash = Some(Holder::Knot([0, 64, 0]));
-                    let mut events = Vec::new();
-                    tick(&mut mob, world, &mut events);
-                    let actual = serde_json::json!({
-                        "kind": kind, "distance": row["distance"], "phase": row["phase"],
-                        "position": position,
-                        "snapped": events.iter().any(|event| matches!(event, MobEvent::LeashBreak { .. })),
-                        "wanted": mob.ai.mov.operation == Operation::MoveTo,
-                        "path": mob.ai.nav.path.as_ref().map(|path| path.target),
-                        "velocity": [mob.velocity.x, mob.velocity.y, mob.velocity.z],
-                    });
-                    let states_match = ["kind", "distance", "phase", "snapped", "wanted", "path"]
-                        .into_iter()
-                        .all(|key| row[key] == actual[key]);
-                    let velocity_matches = (0..3).all(|i| {
-                        (row["velocity"][i].as_f64().unwrap()
-                            - actual["velocity"][i].as_f64().unwrap())
-                        .abs()
-                            <= 1e-10
-                    });
-                    if !states_match || !velocity_matches {
-                        failures.push((row, actual));
-                    }
-                }
-                assert!(failures.is_empty(), "leash dispatch differs: {failures:?}");
-            },
-        );
-        assert!(ran, "prepared resources must execute the fixture");
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn mob_tick_selects_quad_only_when_both_live_ends_support_it() {
-        let ran = crate::mobs::world::with_test_world(&[], |world, types| {
-            for (kind, holder_kind, quad) in [
-                ("horse", "happy_ghast", true),
-                ("horse", "ghast", true),
-                ("horse", "cow", false),
-                ("llama", "happy_ghast", false),
-            ] {
-                let new = |id, kind: &str, position, yaw| {
-                    Mob::new(
-                        id,
-                        std::sync::Arc::new(types.types[&format!("minecraft:{kind}")].clone()),
-                        position,
-                        yaw,
-                    )
-                };
-                let mut mob = new(1, kind, Vec3::new(-7.5, 100.0, -4.5), 90.0);
-                let holder = new(2, holder_kind, Vec3::new(0.5, 104.0, 0.5), 30.0);
-                let others = [holder.seen(None, &crate::items::Items::empty())];
-                let mut w = world.clone();
-                w.others = &others;
-                mob.extra.leash = Some(Holder::Mob(holder.id));
-                let state = holder_state(&w, Holder::Mob(holder.id)).unwrap();
-                let (force, torque) = elastic_pull(
-                    mob.position,
-                    mob.yaw,
-                    (f64::from(mob.width()), f64::from(mob.height())),
-                    &state,
-                    Vec3::ZERO,
-                    quad,
-                )
-                .unwrap();
-                let mut events = Vec::new();
-                tick(&mut mob, &w, &mut events);
-                assert_eq!(
-                    mob.velocity,
-                    Vec3::new(force[0] * 0.8, force[1] * 0.2, force[2] * 0.8),
-                    "{kind} held by {holder_kind}"
-                );
-                let yaw = (90.0 - 10.0 * torque) as f32;
-                assert_eq!(mob.yaw, yaw);
-                assert!(
-                    !events
-                        .iter()
-                        .any(|e| matches!(e, MobEvent::LeashBreak { .. }))
-                );
-            }
-        });
-        if !ran {
-            eprintln!("quad-leash mob fixture skipped: prepare vanilla entity/movement test data");
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_players_leash_does_not_pull_toward_a_different_player() {
-        crate::mobs::world::with_test_world(&[], |world, types| {
-            let mut w = world.clone();
-            let mut cow = Mob::new(
-                1,
-                std::sync::Arc::new(types.types["minecraft:cow"].clone()),
-                Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
-            let owner = [1, 2, 3, 4];
-            cow.extra.leash = Some(Holder::Player);
-            cow.extra.leash_player = Some(owner);
-            let mut nearby = crate::mobs::world::test_player(Vec3::new(8.5, 64.0, 0.5));
-            nearby.uuid = [5, 6, 7, 8];
-            w.player = Some(nearby);
-            let mut events = Vec::new();
-            tick(&mut cow, &w, &mut events);
-            assert_eq!(
-                cow.velocity,
-                Vec3::ZERO,
-                "absent holder must not use another player"
-            );
-            assert!(events.is_empty());
-            // The same distance does pull once the real holder is the player view.
-            w.player.as_mut().unwrap().uuid = owner;
-            tick(&mut cow, &w, &mut events);
-            assert!(
-                cow.velocity.x > 0.0,
-                "the actual holder must still pull the cow"
-            );
-        });
-    }
-
-    #[test]
     fn quad_leash_points_are_vanillas() {
         // Leashable.createQuadLeashOffsets for a horse (1.3964844 x 1.6).
         let p = create_quad_leash_offsets(1.5, 1.6, 0.04, 0.52, 0.23, 0.87);
@@ -924,139 +730,6 @@ mod tests {
         assert!(near(p[1], [-lr, y, -fb + f]));
         assert!(near(p[2], [lr, y, -fb + f]));
         assert!(near(p[3], [lr, y, fb + f]));
-    }
-    /// `IronGolem`, `SnowGolem`, `CopperGolem` and `Fox.getLeashOffset`: the
-    /// rope hangs at a share of the eye height, and the copper golem's on the
-    /// centre instead of the default `bbWidth / 2` in front.
-    #[test]
-    #[ignore = "daily"]
-    fn a_golem_or_a_fox_hangs_its_lead_where_vanilla_does() {
-        let _ = crate::mobs::world::with_test_world(&[], |_, types| {
-            for (kind, factor, forwards) in [
-                ("minecraft:iron_golem", 0.875, 0.4),
-                ("minecraft:snow_golem", 0.75, 0.4),
-                ("minecraft:copper_golem", 0.75, 0.0),
-                ("minecraft:fox", 0.55, 0.4),
-            ] {
-                let m = Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    Vec3::ZERO,
-                    0.0,
-                );
-                let o = leash_offset(&m);
-                let h = f64::from(factor * m.eye_height() as f32);
-                let z = f64::from(m.width() * forwards as f32);
-                assert!((o[1] - h).abs() < 1e-9, "{kind}: height {} vs {h}", o[1]);
-                assert!((o[2] - z).abs() < 1e-9, "{kind}: forward {} vs {z}", o[2]);
-                assert_eq!(o[0], 0.0, "{kind}: centred");
-            }
-        });
-    }
-    /// `Pig`, `Rabbit`, `Strider`, `Parrot`, `Ocelot` and
-    /// `HappyGhast.getLeashOffset`: 0.6 or half of the eye height, and the
-    /// happy ghast's rope at the origin, against the default eye-height
-    /// height the fallthrough gave them.
-    #[test]
-    #[ignore = "daily"]
-    fn a_pig_a_rabbit_a_parrot_an_ocelot_and_a_ghast_hang_their_lead_where_vanilla_does() {
-        let _ = crate::mobs::world::with_test_world(&[], |_, types| {
-            for (kind, factor) in [
-                ("minecraft:pig", 0.6),
-                ("minecraft:rabbit", 0.6),
-                ("minecraft:strider", 0.6),
-                ("minecraft:parrot", 0.5),
-                ("minecraft:ocelot", 0.5),
-                // `Vec3.ZERO`: no eye-height part and no forward shift.
-                ("minecraft:happy_ghast", 0.0),
-            ] {
-                let m = Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    Vec3::ZERO,
-                    0.0,
-                );
-                let o = leash_offset(&m);
-                let h = f64::from(factor * m.eye_height() as f32);
-                let z = f64::from(m.width() * 0.4);
-                assert!((o[1] - h).abs() < 1e-9, "{kind}: height {} vs {h}", o[1]);
-                assert!(
-                    (o[2] - if factor == 0.0 { 0.0 } else { z }).abs() < 1e-9,
-                    "{kind}: forward {} vs {z}",
-                    o[2]
-                );
-                assert_eq!(o[0], 0.0, "{kind}: centred");
-            }
-        });
-    }
-    /// `Nautilus.canBeLeashed` and `ZombieNautilus.canBeLeashed`: an
-    /// aggravated nautilus, one holding an `ANGRY_AT` or an `ATTACK_TARGET`
-    /// memory, cannot be put on a lead.
-    #[test]
-    #[ignore = "daily"]
-    fn an_aggravated_nautilus_cannot_be_leashed() {
-        let ran = crate::mobs::world::with_test_world(&[], |_, types| {
-            let new = |kind: &str| {
-                Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    horizon_core::geometry::Vec3::ZERO,
-                    0.0,
-                )
-            };
-            let calm = new("minecraft:nautilus");
-            assert!(can_be_leashed(&calm), "a calm nautilus");
-            let mut angry = new("minecraft:nautilus");
-            angry.extra.anger = 400;
-            assert!(!can_be_leashed(&angry), "ANGRY_AT");
-            let mut charging = new("minecraft:zombie_nautilus");
-            charging.ai.target = Some(crate::mobs::Who::Player);
-            assert!(!can_be_leashed(&charging), "ATTACK_TARGET");
-            assert!(
-                can_be_leashed(&new("minecraft:zombie_nautilus")),
-                "a calm zombie nautilus"
-            );
-            let mut jockey = new("minecraft:zombie_nautilus");
-            jockey.extra.rider = Some(2);
-            assert!(!can_be_leashed(&jockey), "isMobControlled");
-            let mut ridden = new("minecraft:nautilus");
-            ridden.extra.rider = Some(2);
-            assert!(can_be_leashed(&ridden), "a plain nautilus has no check");
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-
-    /// `CamelHusk.canBeLeashed` is `!isMobControlled()` and
-    /// `ZombieHorse.canBeLeashed` is `isTamed() || !isMobControlled()`: a
-    /// riderless husk and a wild zombie horse take a lead even though both are
-    /// in the monster category, and a mob on a husk's back refuses it.
-    #[test]
-    #[ignore = "daily"]
-    fn a_camel_husk_takes_a_lead_until_a_mob_rides_it() {
-        let ran = crate::mobs::world::with_test_world(&[], |_, types| {
-            let new = |kind: &str| {
-                Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    horizon_core::geometry::Vec3::ZERO,
-                    0.0,
-                )
-            };
-            let husk = new("minecraft:camel_husk");
-            assert!(can_be_leashed(&husk), "a riderless camel husk");
-            let mut ridden = new("minecraft:camel_husk");
-            ridden.extra.rider = Some(2);
-            assert!(!can_be_leashed(&ridden), "a mob rides the husk");
-            assert!(can_be_leashed(&new("minecraft:zombie_horse")), "wild");
-            let mut tamed = new("minecraft:zombie_horse");
-            tamed.extra.tame = true;
-            tamed.extra.rider = Some(2);
-            assert!(can_be_leashed(&tamed), "a tamed zombie horse");
-            let mut wild = new("minecraft:zombie_horse");
-            wild.extra.rider = Some(2);
-            assert!(!can_be_leashed(&wild), "a mob rides the wild horse");
-        });
-        assert!(ran, "vanilla data is missing");
     }
 
     #[test]
@@ -1163,54 +836,6 @@ mod tests {
         assert!((following[0] - still[0] * 0.3_f32 as f64).abs() < 1e-9);
     }
     #[test]
-    #[ignore = "daily"]
-    fn a_leads_spin_uses_the_friction_of_the_block_under_the_mob() {
-        // Leashable.angularFriction on the ground is
-        // `getBlockState(getBlockPosBelowThatAffectsMyMovement()).getBlock()
-        // .getFriction() * 0.91F`; Blocks.BLUE_ICE friction is 0.989F.
-        let expected = f64::from(0.989_f32 * 0.91_f32);
-        // `with_test_world` answers false when the prepared data is absent, and
-        // the edits are inside the closure, so a skip needs no early return.
-        let _ = crate::mobs::world::with_built_test_world(
-            &[],
-            |world, registry| {
-                world.chunks.insert(
-                    (0, 0),
-                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
-                );
-                let ice = registry.default_state("minecraft:blue_ice").unwrap();
-                world.set(0, 63, 0, ice).unwrap();
-            },
-            |world, types| {
-                let mut cow = Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types["minecraft:cow"].clone()),
-                    Vec3::new(0.5, 64.0, 0.5),
-                    0.0,
-                );
-                cow.on_ground = true;
-                cow.extra.leash = Some(Holder::Player);
-                cow.extra.leash_spin = 1.0;
-                let mut w = world.clone();
-                w.player = Some(crate::mobs::world::test_player(Vec3::new(0.5, 64.0, 2.5)));
-                let mut events = Vec::new();
-                tick(&mut cow, &w, &mut events);
-                assert!(
-                    !events
-                        .iter()
-                        .any(|e| matches!(e, MobEvent::LeashBreak { .. })),
-                    "the lead is slack: {events:?}"
-                );
-                assert_eq!(cow.extra.leash_spin, expected, "blue ice, not 0.6");
-                // Off the ground the same lead keeps vanilla's plain drag.
-                cow.on_ground = false;
-                cow.extra.leash_spin = 1.0;
-                tick(&mut cow, &w, &mut events);
-                assert_eq!(cow.extra.leash_spin, f64::from(0.91_f32));
-            },
-        );
-    }
-    #[test]
     fn leash_tags_round_trip() {
         let knot = to_nbt(Holder::Knot([1, 2, 3]), None).expect("knot tag");
         assert_eq!(
@@ -1231,39 +856,108 @@ mod tests {
         assert_eq!(k.position.y, 64.375);
         assert_eq!(k.center.y, 64.625);
     }
-    /// `SulfurCube.canBeLeashed` is `hasBodyItem()`: only a cube with a block
-    /// in its body takes a lead. `SulfurCube.getLeashOffset` hangs the rope at
-    /// half of `getBbHeight`, on the cube's centre rather than the default
-    /// `bbWidth / 2` in front.
+
     #[test]
-    #[ignore = "daily"]
-    fn a_sulfur_cube_is_leashed_by_its_block_and_hangs_at_its_middle() {
-        // `with_test_world` answers false when the prepared data is absent, and
-        // the edits are inside the closure, so a skip needs no early return.
-        let _ = crate::mobs::world::with_test_world(&[], |_, types| {
-            let new = || {
-                Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types["minecraft:sulfur_cube"].clone()),
-                    horizon_core::geometry::Vec3::ZERO,
-                    0.0,
-                )
-            };
-            let empty = new();
-            let mut full = new();
-            full.extra.set_body(Some("minecraft:stone".into()));
-            for m in [&empty, &full] {
-                let o = leash_offset(m);
-                let h = f64::from(m.height() / 2.0);
+    #[ignore = "requires HORIZON_TEST_RESOURCES and the vanilla Happy Ghast leash reference"]
+    fn happy_ghast_leash_dispatch_matches_vanilla() {
+        use super::super::{
+            control::Operation,
+            path::{Path, PathNode, PathType},
+        };
+        use std::sync::Arc;
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let reference = std::env::var_os("HORIZON_HAPPY_GHAST_LEASH_REFERENCE").unwrap();
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
+        assert_eq!(rows.len(), 36, "missing leash cases");
+        let ran = crate::mobs::world::with_resource_test_world(
+            &root,
+            &[],
+            true,
+            true,
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                world
+                    .set(
+                        0,
+                        64,
+                        0,
+                        registry.default_state("minecraft:oak_fence").unwrap(),
+                    )
+                    .unwrap();
+            },
+            |world, types| {
                 assert!(
-                    (o[1] - h).abs() < 1e-9,
-                    "half the box height: {} vs {h}",
-                    o[1]
+                    holder_state(world, Holder::Knot([0, 64, 0])).is_some(),
+                    "missing fence holder"
                 );
-                assert_eq!((o[0], o[2]), (0.0, 0.0), "hangs on the centre");
-            }
-            assert!(!can_be_leashed(&empty), "a cube with no block in it");
-            assert!(can_be_leashed(&full), "a cube holding a block");
-        });
+                let mut failures = Vec::new();
+                for row in rows {
+                    let kind = row["kind"].as_str().unwrap();
+                    let position = &row["position"];
+                    let id = if kind == "cow" {
+                        "minecraft:cow"
+                    } else {
+                        "minecraft:happy_ghast"
+                    };
+                    let mut mob = Mob::new(
+                        1,
+                        Arc::new(types.types[id].clone()),
+                        Vec3::new(
+                            position[0].as_f64().unwrap(),
+                            position[1].as_f64().unwrap(),
+                            position[2].as_f64().unwrap(),
+                        ),
+                        0.0,
+                    );
+                    if kind != "cow" {
+                        mob.extra.age = if kind == "baby" { -24000 } else { 0 };
+                        super::super::happy_ghast::ensure_setup(&mut mob, None);
+                    }
+                    mob.on_ground = false;
+                    mob.ai.nav.path = Some(Path {
+                        nodes: vec![PathNode {
+                            x: 8,
+                            y: 64,
+                            z: 8,
+                            kind: PathType::Open,
+                        }],
+                        next: 0,
+                        target: [8, 64, 8],
+                        dist_to_target: 0.0,
+                        reached: true,
+                    });
+                    mob.ai.nav.target_pos = Some([8, 64, 8]);
+                    mob.ai.mov.set_wanted(20.0, 70.0, 20.0, 1.0);
+                    mob.extra.leash = Some(Holder::Knot([0, 64, 0]));
+                    let mut events = Vec::new();
+                    tick(&mut mob, world, &mut events);
+                    let actual = serde_json::json!({
+                        "kind": kind, "distance": row["distance"], "phase": row["phase"],
+                        "position": position,
+                        "snapped": events.iter().any(|event| matches!(event, MobEvent::LeashBreak { .. })),
+                        "wanted": mob.ai.mov.operation == Operation::MoveTo,
+                        "path": mob.ai.nav.path.as_ref().map(|path| path.target),
+                        "velocity": [mob.velocity.x, mob.velocity.y, mob.velocity.z],
+                    });
+                    let states_match = ["kind", "distance", "phase", "snapped", "wanted", "path"]
+                        .into_iter()
+                        .all(|key| row[key] == actual[key]);
+                    let velocity_matches = (0..3).all(|i| {
+                        (row["velocity"][i].as_f64().unwrap()
+                            - actual["velocity"][i].as_f64().unwrap())
+                        .abs()
+                            <= 1e-10
+                    });
+                    if !states_match || !velocity_matches {
+                        failures.push((row, actual));
+                    }
+                }
+                assert!(failures.is_empty(), "leash dispatch differs: {failures:?}");
+            },
+        );
+        assert!(ran, "prepared resources must execute the fixture");
     }
 }

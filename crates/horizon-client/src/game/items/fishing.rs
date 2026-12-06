@@ -1785,10 +1785,6 @@ impl Hook {
     pub(in crate::game) fn open_water(&self) -> bool {
         self.open_water
     }
-    #[cfg(test)]
-    pub(in crate::game) fn set_hooked_in(&mut self, id: u32) {
-        self.state = State::Hooked(id);
-    }
     /// A server's update of this client's own hook (`handleMoveEntity` also
     /// sets `onGround`).
     pub(super) fn move_to(&mut self, target: [f64; 3], on_ground: bool) {
@@ -2633,10 +2629,4 @@ mod tests {
 #[path = "fishing_tests/block_hit.rs"]
 mod incoming_block_hit_tests;
 
-#[cfg(test)]
-#[path = "fishing_tests/fishing_air_tests.rs"]
-mod fishing_air_tests;
 
-#[cfg(test)]
-#[path = "fishing_tests/fishing_catch_tests.rs"]
-mod fishing_catch_tests;

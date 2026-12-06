@@ -181,28 +181,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn angular_sector_matches_all_triangle_search() {
-        for alpha in [0.0011f32, 0.05, 0.6, 1.0] {
-            for z in [-0.2f32, 0.3] {
-                let sun = Vec3::new(0.0, (1.0 - z * z).sqrt(), z);
-                let normals = normals(alpha, sun);
-                for yaw in 0..360 {
-                    for pitch in -89..90 {
-                        let (y, p) = ((yaw as f32).to_radians(), (pitch as f32).to_radians());
-                        let d = Vec3::new(y.cos() * p.cos(), p.sin(), y.sin() * p.cos());
-                        let (got, want) = (sector_weight(alpha, sun, d), weight(&normals, d));
-                        assert!(
-                            (got - want).abs() < 1e-4,
-                            "alpha={alpha} z={z} d={d} {got} != {want}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// The shader's former per-pixel Möller-Trumbore over the same vertices.
     fn reference(alpha: f32, sun: Vec3, d: Vec3) -> f32 {
         let (apex, rim) = vertices(alpha, sun);

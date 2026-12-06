@@ -407,7 +407,6 @@ fn ordinary_vertices_before(vertices: &[Vertex], cut: u32, oit: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{hint::black_box, time::Instant};
 
     #[test]
     fn ordinary_cuts_skip_shadows_and_text() {
@@ -869,72 +868,6 @@ mod tests {
             equivalent(&mut batch, entities, &[], &[]);
             assert_eq!(batch.runs.each_ref().map(|b| b.capacity()), capacities);
             assert_eq!(batch.combined.capacity(), capacity);
-        }
-    }
-
-    #[test]
-    #[ignore = "manual production-helper microbenchmark"]
-    fn benchmark_entity_batch() {
-        let additive = geometry(16, false);
-        let hand = geometry(8, false);
-        for (name, mixed, quads) in [
-            ("mixed", true, 65_536),
-            ("single", false, 65_536),
-            ("runs", true, 65_536),
-            ("mixed", true, 262_144),
-            ("single", false, 262_144),
-        ] {
-            let mut entities = geometry(quads, mixed);
-            if name == "runs" {
-                // Model/material runs: normal 16, glint 4, overlay 4, shadow 2.
-                for (index, quad) in entities.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let layer = match index % 26 {
-                        0..16 => 0,
-                        16..20 => 11,
-                        20..24 => 12,
-                        _ => 4,
-                    };
-                    for vertex in quad {
-                        vertex.layer = layer;
-                    }
-                }
-            }
-            let mut batch = EntityBatch::default();
-            equivalent(&mut batch, &entities, &additive, &hand);
-            for _ in 0..50 {
-                black_box(baseline(black_box(&entities), &additive, &hand));
-                black_box(batch.update(black_box(&entities), &additive, &hand, &[], false));
-                black_box(&batch.combined);
-            }
-            let mut before = Vec::new();
-            let mut after = Vec::new();
-            for _ in 0..15 {
-                let start = Instant::now();
-                for _ in 0..100 {
-                    black_box(baseline(black_box(&entities), &additive, &hand));
-                }
-                before.push(start.elapsed().as_nanos() / 100);
-                let start = Instant::now();
-                for _ in 0..100 {
-                    black_box(batch.update(black_box(&entities), &additive, &hand, &[], false));
-                    black_box(&batch.combined);
-                }
-                after.push(start.elapsed().as_nanos() / 100);
-            }
-            before.sort_unstable();
-            after.sort_unstable();
-            println!(
-                "{name}: {quads} quads, baseline={} ns/frame optimized={} ns/frame speedup={:.2}x scratch={} bytes",
-                before[7],
-                after[7],
-                before[7] as f64 / after[7] as f64,
-                batch.combined.capacity() * std::mem::size_of::<Vertex>()
-                    + batch
-                        .runs
-                        .iter()
-                        .map(|b| b.capacity() * std::mem::size_of::<(usize, usize)>())
-                        .sum::<usize>()
-            );
         }
     }
 }

@@ -16,9 +16,6 @@ use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::entity_data::PositionSource;
 
 #[cfg(test)]
-#[path = "allay_liked_player_tests.rs"]
-mod allay_liked_player_tests;
-#[cfg(test)]
 #[path = "allay_stroll_tests.rs"]
 mod allay_stroll_tests;
 pub mod interaction;

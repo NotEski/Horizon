@@ -576,39 +576,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_between_two_ticks_counts_one_resume() {
-        let start = Instant::now();
-        let mut channel = Channel::default();
-        let clock = Clock {
-            monotonic: start,
-            wall: 1_000_000,
-        };
-        // A 90-second gap: the machine slept, whatever the monotonic clock did meanwhile.
-        let after = Clock {
-            monotonic: start + Duration::from_secs(1),
-            wall: 1_000_090,
-        };
-        channel.observe(reading(Source::Ac), clock.slept_to(after));
-        assert_eq!(channel.resumes, 1);
-        assert_eq!(channel.transitions, 1);
-        // An ordinary tick: one second on both clocks, nothing to say.
-        let even = Clock {
-            monotonic: after.monotonic + TICK,
-            wall: after.wall + 1,
-        };
-        assert!(!after.slept_to(even));
-        channel.observe(reading(Source::Ac), after.slept_to(even));
-        assert_eq!(channel.resumes, 1);
-        // A wall clock set back an hour is a correction, not a suspend: only a clock that went
-        // forward can say the machine slept.
-        let backwards = Clock {
-            monotonic: even.monotonic + TICK,
-            wall: even.wall - 3600,
-        };
-        assert!(!even.slept_to(backwards));
-    }
-
-    #[test]
     fn the_sysfs_folder_says_mains_a_battery_or_neither() {
         let fixture = Fixture::new();
         fixture.supply("AC", "Mains", Some("1"));

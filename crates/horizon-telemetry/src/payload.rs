@@ -452,18 +452,6 @@ impl Timings {
 mod tests {
     use super::*;
 
-    /// `cargo test -p horizon-telemetry -- --ignored --nocapture what_this_machine_sends`
-    #[test]
-    #[ignore]
-    fn what_this_machine_sends() {
-        let home = std::env::current_dir().unwrap();
-        let mut system = System::detect_in(Some(&home));
-        system.vram_mb = crate::system::vram_mb("nvidia")
-            .or_else(|| crate::system::vram_mb("amd"))
-            .unwrap_or(0);
-        println!("{}", serde_json::to_string_pretty(&system).unwrap());
-    }
-
     #[test]
     fn the_item_describes_this_machine_and_leaves_the_gpu_to_the_game() {
         let machine = crate::system::Machine::detect();

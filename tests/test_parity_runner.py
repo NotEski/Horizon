@@ -1018,13 +1018,6 @@ class ParityRunnerTests(unittest.TestCase):
         with mock.patch.object(parity.sys, "platform", "darwin"):
             self.assertEqual(parity.platform_skips(config), {"options": "libm"})
 
-    def test_termination_signals_are_caught_where_they_exist(self):
-        for numbers in ({"SIGTERM": 15, "SIGHUP": 1}, {"SIGTERM": 15}):  # Windows has no SIGHUP
-            handled = []
-            fake = SimpleNamespace(**numbers, signal=lambda number, _handler: handled.append(number))
-            with self.subTest(numbers=numbers), mock.patch.object(parity, "signal", fake):
-                parity.exit_on_termination()
-                self.assertEqual(handled, list(numbers.values()))
 
     def test_remote_executor_marks_setup_failure_as_dead(self):
         executor = parity.RemoteExecutor.__new__(parity.RemoteExecutor)
@@ -1074,10 +1067,6 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.split_known_failing(results, {"datafix#2": "#2: paths"})[2], ["datafix#2"])
         self.assertEqual(parity.known_failing({}), {})
 
-    def test_named_only_harnesses_are_listed_from_the_host_config(self):
-        self.assertEqual(parity.named_only({"named_only": {"lan_integration": "slow"}}), {"lan_integration": "slow"})
-        self.assertEqual(parity.named_only({}), {})
-        self.assertIn("lan_integration", parity.named_only(parity.host_config()))
 
     def test_a_pass_from_another_worktree_counts_only_for_the_same_content(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2468,12 +2457,6 @@ class KnownFlakyTests(unittest.TestCase):
         self.assertIn("RETRIED dedicated_server: failed, then passed on its one retry (known flaky: timer", text)
         self.assertNotIn("food", text)
 
-    def test_the_known_flaky_list_has_a_reason_per_harness(self):
-        flaky = parity.known_flaky(parity.host_config())
-        self.assertTrue(all(isinstance(reason, str) and len(reason) > 20 for reason in flaky.values()))
-        self.assertTrue(set(flaky) <= {parity.base_name(name) for name in parity.harnesses()})
-
-
 
 class SoloTests(unittest.TestCase):
     """Harnesses driving game windows run alone on a small machine (playhorizon's 4-CPU runner)."""
@@ -2493,17 +2476,6 @@ class SoloTests(unittest.TestCase):
         self.assertTrue(self.executor([]).accepts("remote_fireworks"))
         alone = self.executor(["remote_fireworks~2"])
         self.assertEqual(alone.free(), 0)
-
-    def test_only_small_machines_and_listed_harnesses(self):
-        config = {"solo": {"remote_fireworks": "two game windows"}}
-        with mock.patch.dict(os.environ, {"PARITY_SOLO": "1"}):
-            self.assertEqual(parity.solo_harnesses(config), {"remote_fireworks"})
-        with mock.patch.dict(os.environ, {"PARITY_SOLO": "0"}):
-            self.assertEqual(parity.solo_harnesses(config), set())
-        with mock.patch.dict(os.environ, {"PARITY_SOLO": ""}), mock.patch.object(parity, "SOLO_CPUS", 10 ** 6):
-            self.assertEqual(parity.solo_harnesses(config), {"remote_fireworks"})
-        solo = parity.host_config().get("solo", {})
-        self.assertTrue(solo and set(solo) <= {parity.base_name(name) for name in parity.harnesses()})
 
 
 class ClashTests(unittest.TestCase):

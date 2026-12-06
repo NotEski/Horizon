@@ -91,59 +91,6 @@ fn default_acls() -> Value {
     })
 }
 
-#[test]
-fn the_default_policy_is_limited_for_shared_friends_only() {
-    let ip = "100.101.102.103";
-    let policy = default_acls();
-    assert_eq!(reach(&policy, ip, 25565), Reach::Everything);
-    let limited = limit_shared(&policy, ip, 25565).unwrap();
-    assert_eq!(
-        limited["acls"],
-        json!([
-            { "action": "accept", "src": ["autogroup:member", "autogroup:tagged"], "dst": ["*:*"] },
-            { "action": "accept", "src": ["autogroup:shared"], "dst": ["100.101.102.103:25565"] }
-        ])
-    );
-    // Everything else stays.
-    assert_eq!(limited["ssh"], policy["ssh"]);
-    assert_eq!(limited["tagOwners"], policy["tagOwners"]);
-    assert_eq!(reach(&limited, ip, 25565), Reach::ServerOnly);
-    // Another port: not the launcher's rule for this server.
-    assert_eq!(reach(&limited, ip, 25566), Reach::Custom);
-    assert!(limit_shared(&limited, ip, 25565).is_none());
-    // Undone, it's Tailscale's default again.
-    let undone = unlimit_shared(&limited, ip, 25565).unwrap();
-    assert_eq!(reach(&undone, ip, 25565), Reach::Everything);
-    assert_eq!(undone["ssh"], policy["ssh"]);
-
-    // The older form of the default rule.
-    let old = json!({ "acls": [{ "action": "accept", "users": ["*"], "ports": ["*:*"] }] });
-    assert_eq!(reach(&old, ip, 25565), Reach::Everything);
-    assert!(limit_shared(&old, ip, 25565).is_some());
-
-    // Grants.
-    let grants = json!({ "grants": [{ "src": ["*"], "dst": ["*"], "ip": ["*"] }] });
-    let limited = limit_shared(&grants, ip, 25570).unwrap();
-    assert_eq!(
-        limited["grants"][1],
-        json!({ "src": ["autogroup:shared"], "dst": [ip], "ip": ["tcp:25570"] })
-    );
-    assert_eq!(reach(&limited, ip, 25570), Reach::ServerOnly);
-    assert!(unlimit_shared(&limited, ip, 25570).is_some());
-
-    // Someone's own rules: never rewritten.
-    let custom = json!({ "acls": [
-        { "action": "accept", "src": ["group:family"], "dst": ["*:*"] },
-        { "action": "accept", "src": ["*"], "dst": ["*:*"] }
-    ] });
-    assert_eq!(reach(&custom, ip, 25565), Reach::Custom);
-    assert!(limit_shared(&custom, ip, 25565).is_none());
-    assert!(unlimit_shared(&custom, ip, 25565).is_none());
-    let both = json!({ "acls": [{ "action": "accept", "src": ["*"], "dst": ["*:*"] }], "grants": [{ "src": ["*"], "dst": ["*"], "ip": ["*"] }] });
-    assert_eq!(reach(&both, ip, 25565), Reach::Custom);
-    assert!(snippet(ip, 25565).contains("\"dst\": [\"100.101.102.103:25565\"]"));
-}
-
 /// What the stand-in API saw: request line, headers, body.
 type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
 

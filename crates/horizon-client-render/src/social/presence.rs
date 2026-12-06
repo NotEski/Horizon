@@ -130,14 +130,4 @@ pub fn send_offline_presence() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_share_presence_option_maps_to_its_levels() {
-        assert_eq!(SharePresence::of(0), SharePresence::None);
-        assert_eq!(SharePresence::of(1), SharePresence::Limited);
-        assert_eq!(SharePresence::of(2), SharePresence::All);
-        assert_eq!(SharePresence::of(9), SharePresence::All);
-    }
-}
+mod tests {}

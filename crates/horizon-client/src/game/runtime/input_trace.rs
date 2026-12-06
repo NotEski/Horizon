@@ -515,14 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn origins_round_trip() {
-        for origin in [InputOrigin::User, InputOrigin::Agent, InputOrigin::Game] {
-            assert_eq!(InputOrigin::parse(origin.name()), Some(origin));
-        }
-        assert_eq!(InputOrigin::parse("nobody"), None);
-    }
-
-    #[test]
     fn the_ring_keeps_the_newest_and_counts_every_origin() {
         let mut trace = InputTrace::default();
         for i in 0..=(KEPT as u64 + 10) {

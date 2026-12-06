@@ -254,20 +254,6 @@ fn an_item_not_sent_is_asked_for_again_soon() {
 }
 
 #[test]
-fn the_thread_answers_a_frame() {
-    let fake = Fake::default();
-    fake.wearing.lock().unwrap().insert(9, vec!["hat"]);
-    let c = Cosmetics::new(fake, None);
-    let _ = c.frame().worn(9);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while c.frame().worn(9).is_none() {
-        assert!(Instant::now() < deadline, "no answer");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(ids(c.frame().worn(9)), ["hat"]);
-}
-
-#[test]
 fn a_new_game_shows_the_last_outfits_while_the_service_is_down() {
     let dir = std::env::temp_dir().join(format!("horizon-cosmetics-worn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

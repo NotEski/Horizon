@@ -1,7 +1,9 @@
 //! The GPU tests' `wgpu::Instance` and adapters.
 
+#[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(test)]
 static GPU_TEST: Mutex<()> = Mutex::new(());
 
 /// Serialize an entire GPU test, including driver initialization and teardown.
@@ -9,6 +11,7 @@ static GPU_TEST: Mutex<()> = Mutex::new(());
 /// Bind this guard before creating any GPU objects, in the test itself rather
 /// than a helper returning those objects. Locals then drop before the guard,
 /// including during unwinding; one guard also covers tests opening several devices.
+#[cfg(test)]
 pub(crate) fn lock() -> MutexGuard<'static, ()> {
     GPU_TEST.lock().unwrap_or_else(|poison| poison.into_inner())
 }

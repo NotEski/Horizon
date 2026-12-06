@@ -719,13 +719,6 @@ impl Game<'_> {
             o.server_difficulty(difficulty, locked);
         }
     }
-    #[cfg(test)]
-    pub(super) fn test_open_remote_rules(&mut self, entries: Vec<play::GameRuleEntry>) -> bool {
-        self.world_options = Some(tests::options(true, false));
-        self.world_options.as_mut().unwrap().view = View::GameRules;
-        self.remote_world_options_rules(entries);
-        self.world_options.as_ref().unwrap().rules.is_some()
-    }
 
     pub(super) fn remote_world_options_rules(&mut self, entries: Vec<play::GameRuleEntry>) {
         let Some(o) = self

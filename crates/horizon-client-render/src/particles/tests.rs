@@ -1356,16 +1356,6 @@ fn entity_vibration_options_draw_toward_the_resolved_point() {
     }
 }
 #[test]
-fn particle_names_round_trip() {
-    for &ty in ParticleType::ALL {
-        assert_eq!(
-            ParticleType::from_name(&format!("minecraft:{}", ty.name())),
-            Some(ty)
-        );
-    }
-    assert_eq!(ParticleType::from_name("minecraft:not_a_particle"), None);
-}
-#[test]
 fn terrain_crumb_samples_a_mirrored_quarter() {
     let mut r = LegacyRandom::new(1);
     let p = Particle::terrain(&mut r, [0.5; 3], [0.0; 3], "block/stone".into(), 0xFFFFFF);

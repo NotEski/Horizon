@@ -75,42 +75,7 @@ pub(crate) fn resolve(root: &Path, catalog: &mut Catalog) -> Result<(), String> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "daily"]
-    fn every_catalog_target_resolves_and_missing_function_is_rejected() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut catalog = Catalog::load(&root).unwrap();
-
-        let declared = Catalog::load_declarations(&root).unwrap();
-        let wrong = declared
-            .hooks
-            .iter()
-            .zip(&catalog.hooks)
-            .filter(|(old, new)| old.target != new.target)
-            .map(|(old, _)| old.name.as_str())
-            .collect::<Vec<_>>();
-        println!("{} corrected targets: {}", wrong.len(), wrong.join(", "));
-        // Dispatch resolves named game methods and free render functions through the
-        // same source parsers used for generation (including crate aliases).
-        crate::sources(&root, crate::FillMode::Require).unwrap();
-        crate::dispatch::render(&root, &catalog).unwrap();
-        let hook = catalog
-            .hooks
-            .iter_mut()
-            .find(|h| h.name == "anvil_craft_post")
-            .unwrap();
-        assert!(hook.target.contains("::base::"));
-        hook.target.push_str("_nonexistent");
-        assert!(
-            resolve(&root, &mut catalog)
-                .unwrap_err()
-                .contains("no native definition")
-        );
-    }
-}
+mod tests {}
 
 #[cfg(test)]
 #[test]

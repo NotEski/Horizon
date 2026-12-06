@@ -74,6 +74,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/bucket_spawn_protection_tests.rs"]
-mod bucket_spawn_protection_tests;

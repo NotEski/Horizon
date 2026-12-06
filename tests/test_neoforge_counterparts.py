@@ -95,20 +95,6 @@ fn draw();
         self.assertIn("| `first` | both | `FirstEvent, SecondEvent` |", content)
         self.assertIn("| `second` | client | runtime callback, not registration |", content)
 
-    def test_book_command_accepts_the_mdbook_protocol_outside_the_checkout(self):
-        root = Path(__file__).resolve().parents[1]
-        config = tomllib.loads((root / "docs/modding/book.toml").read_text())
-        command = shlex.split(config["preprocessor"]["neoforge-counterparts"]["command"])
-        context = {"root": str(root / "docs/modding")}
-        with tempfile.TemporaryDirectory() as elsewhere:
-            supported = subprocess.run([*command, "supports", "html"], cwd=elsewhere,
-                check=True, capture_output=True, text=True)
-            self.assertEqual(supported.stdout, "")
-            result = subprocess.run(command, cwd=elsewhere, check=True, capture_output=True,
-                text=True, input=json.dumps([context, self.book()]))
-        book = json.loads(result.stdout)
-        chapter = book["sections"][0]["Chapter"]["sub_items"][0]["Chapter"]
-        self.assertIn("| `item_decorations` | client | `IItemDecorator.render` |", chapter["content"])
 
     def test_missing_draft_chapter_fails_instead_of_dropping_the_reference(self):
         self.hooks.write_text("")

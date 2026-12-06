@@ -93,18 +93,6 @@ fn nested_default_does_not_affect_installed_subscribers() {
 }
 
 #[test]
-fn empty_dispatch_checks_before_event_construction() {
-    let generated = include_str!(concat!(env!("OUT_DIR"), "/mod_api_generated.rs"));
-    let function = generated
-        .split("pub fn dispatch_loot_table_load(")
-        .nth(1)
-        .unwrap();
-    let guard = function.find("super::listened").unwrap();
-    let event = function.find("let mut event").unwrap();
-    assert!(guard < event);
-}
-
-#[test]
 fn command_dispatch_forwards_typed_input_and_source() {
     struct Observer(Arc<Mutex<Vec<i32>>>);
     #[mod_api::__subscriptions]

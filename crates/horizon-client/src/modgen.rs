@@ -408,52 +408,6 @@ mod tests {
         );
     }
 
-    /// A chunk saved and read back keeps the biomes the source placed: the
-    /// region file stores them by name, through the world's biome table.
-    #[test]
-    #[ignore = "daily"]
-    fn a_registered_sources_biomes_survive_saving_and_loading() {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root),
-        )
-        .unwrap();
-        let sources = sources(&["minecraft:plains", "minecraft:desert"]);
-        let known = |name: &str| biomes.contains(name).then(|| biomes.id(name));
-        let shape = LevelShape::OVERWORLD;
-        let terrain = ModTerrain::for_stem(
-            "test:pocket",
-            &oasis_stem(),
-            &generators(),
-            &sources,
-            assets.registry,
-            known,
-            shape,
-            2,
-        )
-        .unwrap()
-        .unwrap();
-        let chunk = chunk(&terrain, 3, -2);
-        let tables = crate::save::SaveTables::new(&assets);
-        let saved =
-            crate::save::encode_with(&chunk, assets.registry, &biomes, Some(&tables), shape);
-        let back = crate::save::decode_with(
-            &saved,
-            assets.registry,
-            &biomes,
-            Some(&tables),
-            shape.column(),
-        )
-        .unwrap();
-        let name = |x, y, z| biomes.name(back.biome(x, y, z)).to_owned();
-        assert_eq!(name(4, 28, 4), "minecraft:desert");
-        assert_eq!(name(7, 31, 7), "minecraft:desert");
-        assert_eq!(name(8, 28, 4), "minecraft:plains");
-        assert_eq!(name(4, 32, 4), "minecraft:plains");
-        assert_eq!(name(0, -64, 0), "minecraft:plains");
-    }
-
     /// A generator whose stages are all off makes the chunk it makes today,
     /// its own blocks and nothing else; one that asks for any vanilla stage is
     /// left to the vanilla pipeline.

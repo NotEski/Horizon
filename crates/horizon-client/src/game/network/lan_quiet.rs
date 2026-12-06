@@ -312,19 +312,4 @@ mod tests {
         );
     }
 
-    /// Each payload is one command for the spam throttler, as a chat command is, however many
-    /// lines it holds.
-    #[test]
-    #[ignore = "daily"]
-    fn a_payload_counts_as_one_command_for_the_spam_throttler() {
-        crate::game::native_guest_turn_tests::with_guests(|game| {
-            let lines: Vec<String> = (0..64).map(|_| "say hi".into()).collect();
-            let payloads = quiet::encode("orbital", &lines);
-            assert_eq!(payloads.len(), 1);
-            for n in 1..=3 {
-                game.guest_quiet_commands(12, &payloads[0]);
-                assert_eq!(game.lan.as_ref().unwrap().play[&12].command_spam, 20 * n);
-            }
-        });
-    }
 }

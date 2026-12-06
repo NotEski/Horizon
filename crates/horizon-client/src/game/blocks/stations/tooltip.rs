@@ -327,74 +327,6 @@ fn layout(sizes: &[[f32; 2]], extra_space: bool) -> ([f32; 2], Vec<f32>) {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "daily"]
-    fn rendered_image_callback_receives_whole_box() {
-        use mod_api::{
-            ClientHost, Hooks, ItemPart, ModEntry, Mods, Registrar,
-            RenderTooltipGatherComponentsEvent, TooltipComponentDrawEvent, TooltipComponentEvent,
-        };
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static DRAWN: AtomicBool = AtomicBool::new(false);
-        #[derive(Clone)]
-        struct Image;
-        #[mod_api::horizon_part]
-        impl ItemPart for Image {
-            fn tooltip_component(
-                &self,
-                _: &dyn ClientHost,
-                _: &mut TooltipComponentEvent<'_>,
-            ) -> Option<[f32; 2]> {
-                Some([70.0, 16.0])
-            }
-            fn tooltip_component_draw(
-                &self,
-                _: &dyn ClientHost,
-                event: &mut TooltipComponentDrawEvent<'_>,
-            ) {
-                assert_eq!(event.origin, [22.0, 20.0]);
-                assert_eq!(event.size, [70.0, 46.0]);
-                DRAWN.store(true, Ordering::Relaxed);
-            }
-        }
-        struct Mod;
-        #[mod_api::__subscriptions]
-        impl Hooks for Mod {
-            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
-                let key = r.item_key("minecraft:stick");
-                r.item_part(key, Image);
-            }
-            fn render_tooltip_gather_components(
-                &self,
-                _: &dyn ClientHost,
-                event: &mut RenderTooltipGatherComponentsEvent<'_>,
-            ) -> mod_api::Flow {
-                assert!(matches!(event.elements[1], TooltipElement::Image(_)));
-                let image = event.elements[1].clone();
-                *event.elements = vec![
-                    TooltipElement::Text(mod_api::Text::literal("A"), u32::MAX),
-                    image,
-                    TooltipElement::Text(mod_api::Text::literal("B"), u32::MAX),
-                    TooltipElement::Text(mod_api::Text::literal("C"), u32::MAX),
-                ];
-                mod_api::Flow::Continue
-            }
-        }
-        let mods: Mods = vec![ModEntry::new("image", Box::new(Mod))].into();
-        crate::game::api_values::install_parts(&mods).unwrap();
-        mod_platform::testing::with_mods(mods, || {
-            crate::game::native_entity_refs::tests::with_game(|game| {
-                DRAWN.store(false, Ordering::Relaxed);
-                game.draw_stack_tooltip(
-                    &mut HudBatch::scratch([320, 240]),
-                    &ItemStack::new("minecraft:stick", 1),
-                    10.0,
-                    20.0,
-                );
-                assert!(DRAWN.load(Ordering::Relaxed));
-            });
-        });
-    }
-    #[test]
     fn image_between_lines_draws_at_its_position_after_all_text() {
         let elements = [false, true, false, false];
         let mut calls = Vec::new();
@@ -435,6 +367,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "tooltip_bundle_tests.rs"]
-mod bundle_tests;

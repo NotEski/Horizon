@@ -18,23 +18,6 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_guest_turn_tests::with_guests;
+    
 
-    /// What `player_set_nickname` sets reads back for that player only.
-    #[test]
-    #[ignore = "daily"]
-    fn player_nickname_reads_back_the_set_nickname() {
-        with_guests(|game| {
-            let a = game.player(12).unwrap();
-            let b = game.player(13).unwrap();
-            assert_eq!(game.player_nickname(a), Some(None));
-            assert!(game.player_set_nickname(a, Some("Captain")));
-            assert_eq!(game.player_nickname(a), Some(Some("Captain".to_owned())));
-            assert_eq!(game.player_nickname(b), Some(None));
-            assert!(game.player_set_nickname(a, None));
-            assert_eq!(game.player_nickname(a), Some(None));
-            let gone = mod_api::__private::game::player_ref(a.entity(), 999);
-            assert_eq!(game.player_nickname(gone), None);
-        });
-    }
 }

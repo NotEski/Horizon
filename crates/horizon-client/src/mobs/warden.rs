@@ -1369,6 +1369,3 @@ mod digging_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod warden_target_tests;

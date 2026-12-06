@@ -815,6 +815,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/cushion_drop_tests.rs"]
-mod cushion_drop_tests;

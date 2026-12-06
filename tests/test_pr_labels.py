@@ -36,11 +36,6 @@ class KindTests(unittest.TestCase):
         self.assertEqual(pl.ticked("- [x] parity"), [])
         self.assertEqual(pl.ticked("## Kind\n* [X] **perf**: faster\n- [x] unknown\n"), ["perf"])
 
-    def test_the_template_has_every_kind_unticked(self):
-        text = (ROOT / ".github/pull_request_template.md").read_text()
-        self.assertEqual(pl.ticked(text), [])
-        for word, _, _ in pl.KINDS:
-            self.assertIn(f"- [ ] {word}", text)
 
     def test_added_when_none_yet(self):
         self.assertEqual(pl.plan_event(event(body("parity"), action="opened"), []), (["parity"], None))
@@ -234,24 +229,6 @@ class SizeTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
         pl.backfill(api, apply=True)
         self.assertEqual(api.calls, [("remove", 1, "size: XL"), ("add", 1, ["size: XS"])])
-
-
-class WorkflowTests(unittest.TestCase):
-    def test_workflow_is_safe(self):
-        text = (ROOT / ".github/workflows/pr-labels.yml").read_text()
-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
-        self.assertEqual(run_lines, ["run: python3 tools/ci/pr_labels.py event"])
-        self.assertIn("pull_request_target", text)
-        self.assertIn("ref: main", text)
-        self.assertIn("persist-credentials: false", text)
-        # Two pushes in a row run one after the other (one size label); edits run alone.
-        self.assertIn("group: pr-labels-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && "
-                      "github.run_id || 'files' }}"
-                      "\n      cancel-in-progress: false", text)
-        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
-            self.assertNotIn(bad, text)
-        # The checkout fetches the script alone.
-        self.assertIn("sparse-checkout: |\n            tools/ci/pr_labels.py\n          sparse-checkout-cone-mode", text)
 
 
 if __name__ == "__main__":

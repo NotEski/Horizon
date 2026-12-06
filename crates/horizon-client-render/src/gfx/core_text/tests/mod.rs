@@ -153,44 +153,6 @@ fn a_pack_text_shader_reads_the_light_as_vanilla_does() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn vanillas_text_shader_makes_both_world_text_pipelines() {
-    let _gpu = crate::gfx::test_gpu::lock();
-    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client")
-                .join(horizon_core::VANILLA_VERSION)
-        });
-    let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
-    let vertex = read("assets/minecraft/shaders/core/text.vsh").expect("vanilla's text.vsh");
-    let fragment = read("assets/minecraft/shaders/core/text.fsh").expect("vanilla's text.fsh");
-    let include = |id: &str| {
-        let (namespace, path) = id.split_once(':')?;
-        read(&format!("assets/{namespace}/{path}"))
-    };
-    let translate = |defines: &[&str], glue: &Glue| {
-        crate::core_shader::translate_core(&vertex, &fragment, defines, &include, glue)
-            .expect("vanilla's text shader translates")
-    };
-    let world = translate(&[], &WORLD_GLUE);
-    let see_through = translate(&["IS_SEE_THROUGH"], &SEE_THROUGH_GLUE);
-    let (device, _) = device().expect("a GPU");
-    let text = CoreText::new(
-        &device,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &TextShaders {
-            world: Some(Arc::new(world)),
-            see_through: Some(Arc::new(see_through)),
-            ..Default::default()
-        },
-    )
-    .expect("the pack's world text pipelines");
-    assert!(text.polygon_offset[0].is_some() && text.see_through[0].is_some());
-}
-
-#[test]
 fn translated_world_text_binds_real_pages_in_normal_offset_and_see_through_runs() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = device() else {

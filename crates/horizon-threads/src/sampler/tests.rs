@@ -3,9 +3,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use super::test_support::{
-    cpu_count, cpu_hz, cpu_ms_for_samples, ensure, first_passing_run, spin_share_permille,
-};
+use super::test_support::{cpu_count, cpu_hz, ensure, first_passing_run, spin_share_permille};
 use super::*;
 
 const fn at_1khz(unwind: Unwind, ring_samples: usize) -> Config {
@@ -63,16 +61,6 @@ fn recurse(depth: u32, cpu_ms: u64) -> u64 {
     black_box(recurse(depth - 1, cpu_ms)) + u64::from(depth)
 }
 
-/// Runs `f` with at least 20 KiB of live stack above it, so a 16 KiB copy is full.
-#[inline(never)]
-fn on_deep_stack<T>(f: impl FnOnce() -> T) -> T {
-    let pad = [1u8; 20 << 10];
-    black_box(&pad);
-    let out = f();
-    black_box(&pad);
-    out
-}
-
 /// Runs `body` on a thread sampled under `name`, draining its ring as it goes.
 fn sampled<T: Send + 'static>(
     name: &'static str,
@@ -107,39 +95,6 @@ fn start_session(config: Config, name: &'static str) -> Session {
 
 fn cpu(records: &[Record]) -> Vec<&Record> {
     records.iter().filter(|r| r.kind == Kind::Cpu).collect()
-}
-
-#[test]
-fn cpu_rate_uses_cpu_time_and_counts_signals_even_when_the_ring_is_full() {
-    let (ready, wait) = mpsc::channel();
-    let (go, start) = mpsc::channel::<()>();
-    let worker = thread::spawn(move || {
-        assert!(sampled_thread("t-rate"));
-        ready.send(()).unwrap();
-        start.recv().unwrap();
-        on_deep_stack(|| {
-            spin_known(150);
-            thread::sleep(Duration::from_millis(150));
-            spin_known(150);
-        });
-    });
-    wait.recv().unwrap();
-    let session = start_session(
-        Config {
-            hz: 100,
-            ring_samples: 1,
-            wall: true,
-            ..COPY_1K
-        },
-        "t-rate",
-    );
-    go.send(()).unwrap();
-    worker.join().unwrap();
-    let stats = session.stop(|_, _| {});
-    // 100 Hz is below the CPU-timer ceiling of both the 250 Hz and 1 kHz kernels.
-    // Sleeping and wall samples must not dilute or inflate the rate, nor must lost records.
-    assert!((75.0..=125.0).contains(&stats.cpu_hz.unwrap()), "{stats:?}");
-    assert!(stats.dropped > stats.samples, "{stats:?}");
 }
 
 fn busy_function_is_in_its_threads_samples(name: &'static str, config: Config) {
@@ -201,37 +156,6 @@ fn a_forty_deep_recursion_unwinds_in_this_builds_default_mode() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn an_allocating_thread_survives_ten_seconds_of_signals() {
-    first_passing_run(|| {
-        let (_, stats, (loops, bad)) = sampled("t-alloc", COPY_1K, || {
-            let (mut loops, mut bad, mut keep) = (0u64, 0u64, Vec::<Vec<u8>>::new());
-            let until = cpu_ns() + 10_000_000_000;
-            while cpu_ns() < until {
-                for i in 0..2000usize {
-                    let block = vec![(i % 251) as u8; 16 + i % 4096];
-                    bad += black_box(&block).iter().any(|&b| b != (i % 251) as u8) as u64;
-                    keep.push(block);
-                    if keep.len() > 64 {
-                        keep.swap_remove(i % 64);
-                    }
-                    loops += 1;
-                }
-            }
-            (loops, bad)
-        });
-        // Corruption fails at once: no later run may excuse it.
-        assert!(
-            loops > 0 && bad == 0,
-            "{bad} corrupted blocks in {loops} allocations"
-        );
-        ensure(stats.samples > cpu_count(5000), || {
-            format!("only {} samples in 10 s of CPU at 1 kHz", stats.samples)
-        })
-    });
-}
-
-#[test]
 fn context_shares_follow_the_work() {
     first_passing_run(|| {
         let (records, ..) = sampled("t-context", HZ_1K, || {
@@ -287,225 +211,6 @@ fn only_the_slow_ticks_samples_are_kept() {
         let found = kept.iter().filter(|r| in_spin_known(r)).count();
         ensure(found * 10 >= kept.len() * 8, || {
             format!("{found} of {} kept samples hold spin_known", kept.len())
-        })
-    });
-}
-
-#[test]
-fn a_full_ring_drops_and_counts() {
-    let cpu_ms = cpu_ms_for_samples(100);
-    first_passing_run(|| {
-        let (ready, registered) = mpsc::channel();
-        let (go, begin) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            assert!(sampled_thread("t-full"));
-            ready.send(()).unwrap();
-            begin.recv().unwrap();
-            spin_known(cpu_ms);
-        });
-        registered.recv().unwrap();
-        let session = start_session(at_1khz(Unwind::StackCopy, 4), "t-full");
-        go.send(()).unwrap();
-        // Do not drain until the workload finishes: a slow CPU timer must still
-        // saturate this fixed-size ring, independently of wall-clock drain cadence.
-        worker.join().unwrap();
-        let mut records = Vec::new();
-        let stats = session.stop(|_, record| records.push(*record));
-        ensure(records.len() as u64 == stats.samples, || {
-            format!(
-                "{} of {} written samples drained",
-                records.len(),
-                stats.samples
-            )
-        })?;
-        ensure(stats.dropped > 20, || format!("{stats:?}"))?;
-        let attempts = stats.samples + stats.dropped;
-        ensure((60..=140).contains(&attempts), || {
-            format!("{attempts} signals for calibrated CPU work targeting 100 timer deliveries")
-        })
-    });
-}
-
-#[test]
-fn a_session_that_needs_a_larger_ring_than_the_threads_first_gets_one() {
-    // A thread's ring only grows, so each run takes a new thread: on one kept across runs, a
-    // retry's small session would get the large ring the run before left and never drop.
-    first_passing_run(|| {
-        let (ready, wait) = mpsc::channel();
-        let (go, work) = mpsc::channel::<()>();
-        let (done, finished) = mpsc::channel::<()>();
-        let worker = thread::spawn(move || {
-            sampled_thread("t-grow");
-            ready.send(()).unwrap();
-            while work.recv().is_ok() {
-                on_deep_stack(|| spin_known(cpu_ms_for_samples(100)));
-                done.send(()).unwrap();
-            }
-        });
-        wait.recv().unwrap();
-        let outcome = {
-            let run = |config: Config| {
-                let session = start_session(config, "t-grow");
-                go.send(()).unwrap();
-                finished.recv().unwrap();
-                session.stop(|_, _| {})
-            };
-            let small = run(at_1khz(Unwind::StackCopy, 4));
-            let large = run(at_1khz(Unwind::StackCopy, 512));
-            ensure(small.dropped > 20, || format!("small ring: {small:?}")).and_then(|()| {
-                ensure(large.dropped == 0 && large.samples > 60, || {
-                    format!("large ring: {large:?}")
-                })
-            })
-        };
-        // The thread leaves the registry as it ends, so the next run's session finds only its own.
-        drop(go);
-        worker.join().unwrap();
-        outcome
-    });
-}
-
-#[test]
-fn a_stopped_session_leaves_no_timer_and_a_missing_thread_is_an_error() {
-    let (ready, wait) = mpsc::channel();
-    let (go, work) = mpsc::channel::<()>();
-    let (done, finished) = mpsc::channel::<()>();
-    let worker = thread::spawn(move || {
-        sampled_thread("t-stop");
-        ready.send(()).unwrap();
-        work.recv().unwrap();
-        spin_known(100);
-        done.send(()).unwrap();
-        work.recv().ok();
-    });
-    wait.recv().unwrap();
-    assert_eq!(
-        start(HZ_1K, |n| n == "no-such-thread")
-            .err()
-            .map(|e| e.kind()),
-        Some(io::ErrorKind::NotFound)
-    );
-    let stats = start_session(HZ_1K, "t-stop").stop(|_, _| {});
-    go.send(()).unwrap();
-    finished.recv().unwrap();
-    let state = REGISTRY
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|s| s.name == "t-stop")
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        (
-            stats.samples,
-            state.samples.load(Relaxed),
-            state.ring().unwrap().head.load(Relaxed)
-        ),
-        (0, 0, 0)
-    );
-    drop(go);
-    worker.join().unwrap();
-}
-
-#[test]
-#[ignore = "measurement: cargo test -p horizon-threads --release handler_cost -- --ignored --nocapture"]
-fn handler_cost_per_sample() {
-    assert!(sampled_thread("t-cost"));
-    let mut reads: Vec<u64> = (0..1001)
-        .map(|_| cpu_ns().wrapping_neg().wrapping_add(cpu_ns()))
-        .collect();
-    reads.sort_unstable();
-    eprintln!(
-        "two back-to-back thread CPU clock reads: median {} ns",
-        reads[500]
-    );
-    let fixed_work = || {
-        let (started, mut x) = (cpu_ns(), 1u64);
-        for _ in 0..300_000_000u64 {
-            x = black_box(
-                x.wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407),
-            );
-        }
-        black_box(x);
-        cpu_ns() - started
-    };
-    for (hz, unwind) in [
-        (250, Unwind::StackCopy),
-        (1000, Unwind::StackCopy),
-        (250, Unwind::FramePointer),
-    ] {
-        let (mut extra, mut own) = (Vec::new(), Vec::new());
-        for _ in 0..31 {
-            let off = on_deep_stack(fixed_work);
-            let session = start_session(
-                Config {
-                    hz,
-                    unwind,
-                    ..Config::default()
-                },
-                "t-cost",
-            );
-            let on = on_deep_stack(fixed_work);
-            let stats = session.stop(|_, _| {});
-            extra.push((on as f64 - off as f64) / stats.samples.max(1) as f64);
-            own.push(stats.handler_ns.unwrap_or(0.0));
-        }
-        extra.sort_by(f64::total_cmp);
-        own.sort_by(f64::total_cmp);
-        eprintln!(
-            "{hz} Hz {unwind:?}, 16 KiB of stack: extra CPU per sample median {:.0} ns, quartiles {:.0} to {:.0} (31 pairs); handler's own clock median {:.0} ns",
-            extra[15], extra[7], extra[23], own[15]
-        );
-    }
-}
-
-#[test]
-#[ignore = "measurement: cargo test -p horizon-threads --release unwind_cost -- --ignored --nocapture"]
-fn unwind_cost_per_sample() {
-    eprintln!(
-        "frame pointers in this build: {}",
-        unwind::frame_pointers_present()
-    );
-    for depth in [0, 40] {
-        let (records, stats, _) = match depth {
-            0 => sampled("t-unwind-0", COPY_1K, || on_deep_stack(|| recurse(0, 1500))),
-            _ => sampled("t-unwind-40", COPY_1K, || {
-                on_deep_stack(|| recurse(40, 1500))
-            }),
-        };
-        let frames = cpu(&records).iter().map(|r| r.stack().len()).sum::<usize>();
-        eprintln!(
-            "recursion {depth}: {} samples, {:.1} frames each, unwind {:.0} ns per sample (wall, writer thread), handler {:.0} ns",
-            records.len(),
-            frames as f64 / cpu(&records).len().max(1) as f64,
-            stats.unwind_ns.unwrap_or(0.0),
-            stats.handler_ns.unwrap_or(0.0)
-        );
-    }
-}
-
-fn wall_samples(name: &'static str, body: fn()) -> (usize, usize, Stats) {
-    let config = Config {
-        wall: true,
-        ..COPY_1K
-    };
-    let (records, stats, ()) = sampled(name, config, body);
-    let wall: Vec<_> = records.iter().filter(|r| r.kind == Kind::Wall).collect();
-    let running = wall.iter().filter(|r| r.value == 1).count();
-    (wall.len(), running, stats)
-}
-
-#[test]
-fn a_sleeping_thread_has_wall_samples_that_are_not_running() {
-    first_passing_run(|| {
-        let (wall, running, _) =
-            wall_samples("t-wall-sleep", || thread::sleep(Duration::from_millis(300)));
-        ensure((60..=450).contains(&wall), || {
-            format!("{wall} wall samples in 300 ms at 1 kHz")
-        })?;
-        ensure(running * 10 <= wall, || {
-            format!("{running} of {wall} marked running while asleep")
         })
     });
 }

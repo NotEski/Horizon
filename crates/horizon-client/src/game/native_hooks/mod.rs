@@ -25,8 +25,6 @@ use super::{
     native_panel_recipes::RecipePage,
 };
 use horizon_client::block_contact::Pending;
-#[cfg(test)]
-use horizon_client::mobs::Damage;
 use horizon_client::{
     atlas_sources::qualified,
     biome::{BiomeColors, SpawnEntry},
@@ -126,6 +124,5 @@ pub(in crate::game) use bounce_restitution::install_block_contact_hooks;
 pub(in crate::game) use fishing_medium::NativeFishingMedium;
 pub(in crate::game) use living_change_target::NativeHookHost;
 pub(in crate::game) use living_death::death_listened;
-include!("shared.rs");
-
 use mod_api::ModBlockEntity;
+include!("shared.rs");

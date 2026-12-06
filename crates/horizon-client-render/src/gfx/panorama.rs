@@ -463,34 +463,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn original_resolution_texels_and_vanilla_cube_orientation_are_preserved() {
-        let f = Fixture::new(1024);
-        let faces = Faces::try_load(
-            &ResourceSource::directory(f.0.clone()),
-            &ResourceSource::directory(f.0.clone()),
-        )
-        .unwrap();
-        assert_eq!(faces.size, 1024);
-        // The texels decoded while loading, then decoded again for the next cube.
-        let (loaded, again) = (faces.texels(), faces.texels());
-        assert_eq!(loaded, again);
-        assert_eq!(again.len(), 6 * 1024 * 1024 * 4);
-        // CubeMapTexture's actual layer suffixes, with each source row flipped vertically.
-        for (layer, source_face) in [1, 3, 5, 4, 0, 2].into_iter().enumerate() {
-            for y in 0..1024 {
-                for x in 0..1024 {
-                    let at = ((layer * 1024 + y) * 1024 + x) * 4;
-                    assert_eq!(
-                        again[at..at + 4],
-                        [source_face, (x % 251) as u8, ((1023 - y) % 253) as u8, 255]
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn placeholders_load_and_incomplete_or_mismatched_cubes_fall_back() {
         let f = Fixture::new(1);
         assert_eq!(

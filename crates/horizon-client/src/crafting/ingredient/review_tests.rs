@@ -59,24 +59,6 @@ fn intersection_filters_default_stacks_without_losing_concrete_predicate() {
     assert!(!only_damaged.test_in(&ctx, &sword));
 }
 #[test]
-#[ignore = "daily"]
-fn malformed_and_unknown_component_patches_reject_whole_recipe() {
-    let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let defaults = horizon_world::item_defaults::read(&root).unwrap();
-    let items = Items::catalog(&root, &horizon_world::loot::PackOverlay::NONE, &defaults).unwrap();
-    let load = context();
-    for patch in [
-        serde_json::json!({"!fixture:not_registered":{}}),
-        serde_json::json!({"minecraft:damage":"not a number"}),
-    ] {
-        let ingredient = serde_json::json!({"type":"neoforge:components","items":"minecraft:diamond_sword","components":patch});
-        assert!(Ingredient::parse(&ingredient, &items).is_none());
-        let recipes=crate::crafting::Recipes::from_sources(&root,&items,&horizon_world::loot::PackOverlay::NONE,vec![("fixture:invalid_component".into(),serde_json::json!({"type":"minecraft:crafting_shapeless","ingredients":[ingredient],"result":{"id":"minecraft:diamond"}}))],&load).unwrap();
-        assert!(recipes.crafting.is_empty());
-        assert!(recipes.by_type.values().all(|recipes| recipes.is_empty()));
-    }
-}
-#[test]
 fn component_display_is_patched_and_candidate_matching_allocates_nothing() {
     let mut items = Items::empty();
     items.component_defaults = std::sync::Arc::new(std::collections::HashMap::from([

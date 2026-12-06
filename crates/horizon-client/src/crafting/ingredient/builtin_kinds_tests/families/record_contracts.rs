@@ -173,27 +173,6 @@ fn tooltip_default_prototype_and_optional_null_fields_match_defaults() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn tooltip_hidden_set_accepts_a_real_transient_registry_type() {
-    use serde_json::json;
-    let items = resources();
-    let source = json!({"type":"neoforge:components","items":"minecraft:paper","components":{"minecraft:tooltip_display":{"hidden_components":["minecraft:creative_slot_lock"]}}});
-    components::validate_recipe_components(&source, &items).unwrap();
-    let ingredient = Ingredient::parse(&source, &items).unwrap();
-    let mut paper = ItemStack::new("minecraft:paper", 1);
-    paper.data_mut().set_other(
-        "minecraft:tooltip_display",
-        Some(Tag::compound([(
-            "hidden_components",
-            Tag::List(vec![Tag::String("minecraft:creative_slot_lock".into())]),
-        )])),
-    );
-    let load = load();
-    let ctx = load.loop_context(LoopSide::Server, []);
-    assert!(ingredient.test_in(&ctx, &paper));
-}
-
-#[test]
 fn tracker_and_container_optional_nulls_preserve_defaults_but_required_nulls_fail() {
     use serde_json::json;
     let items = Items::empty();

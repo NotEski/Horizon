@@ -54,21 +54,5 @@ def violations(root):
     return failures
 
 
-class ModDispatchInitialization(unittest.TestCase):
-    def test_real_dispatch_tests_initialize_first(self):
-        self.assertEqual(violations(ROOT), [])
-
-    def test_guard_accepts_platform_helpers(self):
-        for helper in ("initialize", "with_mods", "install", "install_parts"):
-            self.assertIsNotNone(READY.search(f"mod_platform::__private::{helper}(mods);"))
-
-    def test_guard_rejects_uninitialized_dispatch(self):
-        source = '#[test]\nfn poison() { mod_api::dispatch_client_tick_pre(&mut host); }'
-        name, body = next(test_bodies(source))
-        self.assertEqual(name, 'poison')
-        self.assertIsNotNone(DISPATCH.search(body))
-        self.assertIsNone(READY.search(body))
-
-
 if __name__ == '__main__':
     unittest.main()

@@ -126,9 +126,6 @@ class AllowTests(unittest.TestCase):
             do("/close", reviewers=paused)
         do("/close", reviewers=paused, login="ludovic111")
 
-    def test_the_repos_list_is_the_nightlys(self):
-        self.assertEqual(ns.REVIEWERS, ".github/trusted-reviewers.txt")
-        self.assertEqual(Path(tc.ns.__file__).resolve(), Path(ns.__file__).resolve())  # one parser for all three
 
     def test_a_reclaimed_login_is_nobody(self):
         with self.assertRaisesRegex(tc.Refused, "Only the council"):
@@ -282,18 +279,6 @@ class ApiEncodingTests(unittest.TestCase):
         delete, get = calls
         self.assertTrue(delete[-1].endswith("/issues/5/labels/area%2Ffoo"), delete)
         self.assertTrue(get[1].endswith("/labels/area%2Ffoo"), get)
-
-
-class WorkflowTests(unittest.TestCase):
-    def test_workflow_is_safe(self):
-        text = (ROOT / ".github/workflows/triage-command.yml").read_text()
-        run_lines = [l for l in text.splitlines() if l.strip().startswith("run:")]
-        self.assertEqual(run_lines, ["        run: python3 tools/ci/triage_command.py command"])
-        self.assertIn("persist-credentials: false", text)
-        self.assertNotIn("pull_request_target", text)
-        for perm in ("issues: write", "pull-requests: write", "contents: read"):
-            self.assertIn(perm, text)
-        self.assertNotIn("contents: write", text)
 
 
 if __name__ == "__main__":

@@ -2008,9 +2008,6 @@ impl ServerPlayerHurtWorld for Environment<'_> {
 }
 
 #[cfg(test)]
-mod datapack_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -2827,3 +2824,6 @@ mod tests {
         assert_eq!((record.armor, record.toughness), (7.0, 7.0));
     }
 }
+
+#[cfg(test)]
+mod datapack_tests;

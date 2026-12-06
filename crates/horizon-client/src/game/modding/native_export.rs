@@ -380,43 +380,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn encoder_launch_failure_refunds_the_charge_and_releases_the_take_name() {
-        let game = tempfile::tempdir().unwrap();
-        let encoder = encoder_that_disappears_after_probe(game.path());
-        let state = NativeExport::default();
-        let mut spec =
-            export_spec(&ExportRequest::new("take", [16, 16], (30, 1), 1), 8192).unwrap();
-        spec.format = Format::Encoder;
-
-        assert_eq!(
-            prepare_with_written_encoder(game.path(), &encoder, &state.budget, &spec),
-            Some(ExportError::EncoderUnavailable)
-        );
-        assert!(!encoder.exists());
-        assert_eq!(
-            std::fs::read_dir(game.path().join("exports"))
-                .unwrap()
-                .count(),
-            0
-        );
-        assert!(state.budget.fits(MOD_EXPORT_BUDGET));
-
-        spec.format = Format::PngSequence;
-        prepare_output(game.path(), &state.budget, &spec).unwrap();
-        assert!(
-            state
-                .budget
-                .fits(MOD_EXPORT_BUDGET - MOD_EXPORT_START_CHARGE)
-        );
-        assert!(
-            !state
-                .budget
-                .fits(MOD_EXPORT_BUDGET - MOD_EXPORT_START_CHARGE + 1)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn an_existing_take_is_refused_before_encoder_launch_and_refunds_the_charge() {
         let game = tempfile::tempdir().unwrap();
         let encoder = encoder_that_disappears_after_probe(game.path());

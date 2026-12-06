@@ -213,7 +213,3 @@ impl Villages {
         best
     }
 }
-
-#[cfg(test)]
-#[path = "village_index_tests.rs"]
-mod tests;

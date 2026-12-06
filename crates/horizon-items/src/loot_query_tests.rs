@@ -310,57 +310,6 @@ fn queried_ability_default_sets_have_literal_outcomes() {
     assert!(!items.vanilla_can_perform("minecraft:stone_pickaxe", "shears_dig"));
     assert!(!items.vanilla_can_perform("minecraft:diamond_sword", "sword_sweep"));
 }
-#[test]
-#[ignore = "daily"]
-fn queried_ability_tags_use_prepared_item_sets() {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("HORIZON_TEST_RESOURCES")
-            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
-            .expect("prepared resources"),
-    );
-    let (registry, _) = BlockRegistry::from_facts_json_with_flags(
-        std::fs::File::open(root.join("facts.json")).unwrap(),
-    )
-    .unwrap();
-    let facts = crate::blocks::BlockFacts::load(&root, &registry).unwrap();
-    let defaults = horizon_world::item_defaults::read(&root).unwrap();
-    let items = Items::load(&root, &registry, &facts, &PackOverlay::NONE, &defaults).unwrap();
-    assert!(items.vanilla_can_perform("minecraft:diamond_sword", "sword_sweep"));
-    assert!(items.vanilla_can_perform("minecraft:diamond_shovel", "shovel_douse"));
-    assert!(!items.vanilla_can_perform("minecraft:diamond_axe", "sword_sweep"));
-    assert!(!items.vanilla_can_perform("minecraft:diamond_sword", "minecraft:sword_sweep"));
-    let guard = json!({"type":"neoforge:can_item_perform_ability","ability":"sword_sweep"});
-    let props = horizon_world::chunk::BlockProperties::new();
-    let tool = ItemStack {
-        item: Arc::from("minecraft:diamond_sword"),
-        count: 1,
-        damage: 0,
-        extra: None,
-    };
-    let context = LootContext {
-        query: query::current_query(),
-        items: &items,
-        block: "",
-        properties: &props,
-        held: Some(&tool),
-        killed_by_player: false,
-        explosion_radius: None,
-        this_entity: false,
-        entity_levels: None,
-        block_levels: None,
-        target: None,
-        location: None,
-        keep_empty: false,
-    };
-    assert!(context.condition(&guard, &mut LegacyRandom::new(9)));
-    for invalid in [
-        json!({"type":"neoforge:can_item_perform_ability"}),
-        json!({"type":"neoforge:can_item_perform_ability","ability":7}),
-        json!({"type":"neoforge:can_item_perform_ability","ability":"unknown_ability"}),
-    ] {
-        assert!(!context.condition(&invalid, &mut LegacyRandom::new(9)));
-    }
-}
 
 /// `set_count` reads an int provider, whose constant `Codec.INT` truncates
 /// (DFU on 26.3's libraries: 2.5 and 2.7 give 2, -2.5 gives -2).

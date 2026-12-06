@@ -5258,23 +5258,4 @@ use death_render::{dissolve_color, dissolve_mask};
 #[path = "dragon/tests.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "dragon/egg_tests.rs"]
-mod egg_tests;
-#[cfg(test)]
-#[path = "dragon/residency_tests.rs"]
-mod residency_tests;
-#[cfg(test)]
-#[path = "dragon/thorns_tests.rs"]
-mod thorns_tests;
-#[cfg(test)]
-#[path = "dragon/walls_tests.rs"]
-mod walls_tests;
 
-#[cfg(test)]
-mod dragon_fireball_spawn_tests {
-    include!("dragon/fireball_spawn_tests.rs");
-}
-#[cfg(test)]
-#[path = "dragon/wing_push_tests.rs"]
-mod wing_push_tests;

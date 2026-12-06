@@ -921,43 +921,6 @@ pub fn gpu_vendor(name: &str, vendor_id: u32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    /// This process and a child it started have resident memory and CPU time, which grows with
-    /// work; a process that doesn't exist has neither.
-    #[test]
-    #[ignore = "daily"]
-    fn a_process_has_resident_memory_and_cpu_time() {
-        let me = std::process::id();
-        assert!(super::rss_bytes(me).is_some_and(|b| b > 1 << 20), "own RSS");
-        let before = super::cpu_seconds(me).expect("own CPU time");
-        let start = std::time::Instant::now();
-        let mut n = 0u64;
-        while start.elapsed() < std::time::Duration::from_millis(300) {
-            n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(7));
-        }
-        let after = super::cpu_seconds(me).unwrap();
-        assert!(
-            after > before,
-            "{before} s, then {after} s after 0.3 s of work"
-        );
-        assert_eq!(super::rss_bytes(u32::MAX), None);
-        assert_eq!(super::cpu_seconds(u32::MAX), None);
-        // Another process: the dedicated server reads its game's, the benchmark its client's.
-        let mut child = if cfg!(windows) {
-            std::process::Command::new("ping")
-                .args(["-n", "4", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-        } else {
-            std::process::Command::new("sleep").arg("3").spawn()
-        }
-        .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let (rss, cpu) = (super::rss_bytes(child.id()), super::cpu_seconds(child.id()));
-        child.kill().ok();
-        child.wait().ok();
-        assert!(rss.is_some_and(|b| b > 0), "child RSS {rss:?}");
-        assert!(cpu.is_some(), "child CPU time");
-    }
 
     #[test]
     fn an_arm64_kernels_cpuinfo_names_the_core_by_implementer_and_part() {
@@ -1182,28 +1145,5 @@ mod tests {
             "intel"
         );
         assert_eq!(gpu_vendor("llvmpipe (LLVM 19)", 0x10005), "software");
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn this_machine_is_described() {
-        let machine = Machine::detect();
-        assert_eq!(machine.os, std::env::consts::OS);
-        assert!(machine.threads > 0);
-        assert!(machine.cores == 0 || machine.cores <= machine.threads);
-        assert!(["", "ac", "battery"].contains(&machine.power));
-        assert!(["", "laptop", "desktop"].contains(&machine.form));
-        let dir = std::env::temp_dir();
-        assert!(["", "nvme", "ssd", "hdd"].contains(&Machine::detect_in(Some(&dir)).storage));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn this_process_is_measured() {
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert!(load_average().is_some());
-            assert!(rss_bytes(std::process::id()).unwrap() > 1 << 20);
-            assert!(cpu_seconds(std::process::id()).unwrap() >= 0.0);
-        }
     }
 }

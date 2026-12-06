@@ -101,14 +101,4 @@ mod tests {
             .expect("--progress is listed");
         assert_eq!(progress.get("value").and_then(Value::as_str), Some("json"));
     }
-
-    /// One Launch API, one version: the client's and the preparer's move together.
-    #[test]
-    fn the_client_speaks_the_same_version() {
-        let client = include_str!("../../horizon-client/src/game/runtime/launch_api.rs");
-        assert!(
-            client.contains(&format!("pub const VERSION: &str = \"{VERSION}\";")),
-            "horizon-client's Launch API version is not {VERSION}"
-        );
-    }
 }

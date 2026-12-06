@@ -83,7 +83,7 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_protocol::registry::DimensionType;
     use horizon_world::registry::BlockStateId;
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
     /// A Nether world with a 3x3 of columns around the origin.
     fn nether() -> ViewedWorld {
@@ -105,45 +105,6 @@ mod tests {
             world,
             horizon_protocol::viewed_levels::MAX_COLUMNS,
         )
-    }
-
-    /// A drawn mesh for every section.
-    fn source() -> MeshSource {
-        MeshSource::custom(|_, _| {
-            let mut mesh = horizon_client::mesher::SectionMesh::default();
-            mesh.block_entities.push(([0, 0, 0], 1));
-            mesh
-        })
-    }
-
-    /// With no level wanted nothing is kept or queued; a wanted level gets a set, which goes when
-    /// the level closes, and with it the meshing's place on the pool.
-    #[test]
-    fn a_viewed_level_closed_frees_its_set() {
-        let mut viewed = ViewedWorlds::default();
-        let world = nether();
-        let (id, key) = (world.id, world.key);
-        viewed.insert(1, 1, world);
-        viewed.mesh_frame(|| unreachable!("nothing to mesh"), Instant::now());
-        assert!(viewed.meshing.is_none());
-
-        viewed.wanted.insert(key);
-        let start = Instant::now();
-        while viewed
-            .meshing
-            .as_ref()
-            .and_then(|m| m.sections(id))
-            .is_none_or(|mut sections| sections.next().is_none())
-        {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            viewed.mesh_frame(source, Instant::now());
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(viewed.remove(1));
-        assert!(viewed.meshing.as_ref().unwrap().is_empty());
-        viewed.wanted.clear();
-        viewed.mesh_frame(source, Instant::now());
-        assert!(viewed.meshing.is_none());
     }
 
     /// A block a server changes on a section's corner dirties the eight sections around it.

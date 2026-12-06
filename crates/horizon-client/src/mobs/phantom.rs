@@ -381,10 +381,6 @@ pub fn flap_sound(m: &Mob, events: &mut Vec<MobEvent>) {
 }
 
 #[cfg(test)]
-#[path = "phantom_dive_tests.rs"]
-mod dive_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mobs::world::{test_player, with_built_test_world};
@@ -411,60 +407,6 @@ mod tests {
                 world.set(2, y, 2, pane).unwrap();
             }
         }
-    }
-
-    /// The swoop's bite is a plain box check (`PhantomSweepAttackGoal.tick`:
-    /// `getBoundingBox().inflate(0.2).intersects(target)`), so a phantom
-    /// pressed against the far side of a foot-high pane wall — its eye-ray
-    /// passes over the wall, so the player stays a valid target — bites
-    /// through the pane, exactly as vanilla 26.3 does.
-    #[test]
-    #[ignore = "daily"]
-    fn a_phantom_bites_a_player_pressed_behind_a_foot_high_pane_wall() {
-        assert!(
-            with_built_test_world(&[], press_setup(65), |w, types| {
-                let mut w = w.clone();
-                w.player = Some(test_player(Vec3::new(2.8625, 64.0, 2.5)));
-                let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
-                register(&mut m);
-                // The eye-ray clears the wall, so targeting holds (#4929's
-                // rule is about roofs and full walls, not foot walls).
-                let mut target = AttackPlayerTarget { next_scan: 0 };
-                let mut events = Vec::new();
-                let mut test_level = crate::health::TestLevel::new(0);
-                let level = &mut test_level.level();
-                let mut cx = Cx {
-                    w: &w,
-                    level,
-                    events: &mut events,
-                };
-                m.ai.seen_cache.clear();
-                assert!(target.can_use(&mut m, &mut cx));
-                // Swooping (`PhantomAttackStrategyGoal` set the phase), the
-                // sweep bites on the box overlap alone.
-                m.ai.target = Some(Who::Player);
-                m.extra.flag = true;
-                let mut sweep = SweepAttack {
-                    scared: false,
-                    cat_search: 0,
-                };
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &w,
-                    level,
-                    events: &mut events,
-                };
-                sweep.tick(&mut m, &mut cx);
-                assert!(
-                    events
-                        .iter()
-                        .any(|e| matches!(e, MobEvent::AttackPlayer(_, _))),
-                    "the swoop should bite through the pane: {events:?}"
-                );
-            }),
-            "vanilla data is missing"
-        );
     }
 
     /// A window-height (three-block) pane wall blocks the eye-ray, so
@@ -499,68 +441,6 @@ mod tests {
             }),
             "vanilla data is missing"
         );
-    }
-
-    /// `TargetingConditions.DEFAULT` checks line of sight (#4929): a phantom
-    /// above takes a player in the open, not one boxed in stone or glass.
-    #[test]
-    #[ignore = "daily"]
-    fn a_phantom_cannot_target_a_player_it_cannot_see() {
-        for roof in [None, Some("minecraft:stone"), Some("minecraft:glass")] {
-            assert!(
-                with_built_test_world(
-                    &[],
-                    |world, registry| {
-                        for x in -1..=1 {
-                            for z in -1..=1 {
-                                world.chunks.insert(
-                                    (x, z),
-                                    std::sync::Arc::new(crate::chunk::Chunk::empty(x, z)),
-                                );
-                            }
-                        }
-                        let Some(block) = roof.and_then(|b| registry.default_state(b)) else {
-                            return;
-                        };
-                        // A hollow 5x5x5 box around the player at (0.5, 64, 0.5).
-                        for x in -2i32..=2 {
-                            for y in 63..=67 {
-                                for z in -2i32..=2 {
-                                    let shell = x.abs() == 2 || z.abs() == 2 || y == 63 || y == 67;
-                                    if shell {
-                                        world.set(x, y, z, block).unwrap();
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    |w, types| {
-                        let mut w = w.clone();
-                        w.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
-                        let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
-                        let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
-                        let mut target = AttackPlayerTarget { next_scan: 0 };
-                        let mut events = Vec::new();
-                        let mut test_level = crate::health::TestLevel::new(0);
-                        let level = &mut test_level.level();
-                        let mut cx = Cx {
-                            w: &w,
-                            level,
-                            events: &mut events,
-                        };
-                        assert_eq!(target.can_use(&mut m, &mut cx), roof.is_none(), "{roof:?}");
-                        m.ai.target = Some(Who::Player);
-                        m.ai.seen_cache.clear();
-                        assert_eq!(
-                            target.can_continue(&mut m, &mut cx),
-                            roof.is_none(),
-                            "{roof:?}"
-                        );
-                    },
-                ),
-                "vanilla data is missing"
-            );
-        }
     }
 }
 

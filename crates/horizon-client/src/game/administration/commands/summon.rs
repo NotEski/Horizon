@@ -57,6 +57,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "summon_execute_tests.rs"]
-mod tests;

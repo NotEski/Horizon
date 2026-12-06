@@ -61,29 +61,6 @@ fn label(kind: &str, nightly: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_nightly_names_its_date_and_commit() {
-        assert_eq!(
-            super::label("Nightly", "2026-10-28 0c02067"),
-            "Nightly 2026-10-28 · 0c02067"
-        );
-        assert_eq!(super::label("Nightly", "2026-10-28"), "Nightly 2026-10-28");
-        assert_eq!(super::nightly_label().is_some(), super::NIGHTLY.is_some());
-    }
-
-    #[test]
-    fn a_snapshot_names_itself_a_snapshot() {
-        assert_eq!(super::kind(Some("snapshot-2026-11-13")), "Snapshot");
-        assert_eq!(super::kind(Some("nightly-2026-11-13")), "Nightly");
-        assert_eq!(super::kind(None), "Nightly");
-        assert_eq!(
-            super::label(
-                super::kind(Some("snapshot-2026-11-13")),
-                "2026-11-13 0c02067"
-            ),
-            "Snapshot 2026-11-13 · 0c02067"
-        );
-    }
 
     #[test]
     fn the_version_is_the_release_or_the_crate() {

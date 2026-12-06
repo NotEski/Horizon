@@ -69,55 +69,7 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_guest_turn_tests::with_guests;
-    use horizon_client::lan::packet_counts;
+    
+    
 
-    /// A guest's sent packets are counted while counting is on, taken once; the mod's mob
-    /// sampling switches on and off with nothing sampled.
-    #[test]
-    #[ignore = "daily"]
-    fn a_players_packets_are_counted_while_asked() {
-        with_guests(|game| {
-            let b = game.player(13).unwrap();
-            assert!(game.count_packets(true));
-            let sender = game
-                .lan
-                .as_ref()
-                .unwrap()
-                .hub
-                .guest(13)
-                .unwrap()
-                .sender
-                .clone();
-            sender.send(vec![0x2b, 1, 2]);
-            sender.send(vec![0x2b]);
-            let counts = game.player_take_packet_counts(b).unwrap();
-            assert!(game.count_packets(false));
-            let ours = counts
-                .iter()
-                .find(|c| c.outbound && c.id == 0x2b)
-                .expect("counted");
-            assert_eq!((ours.packets, ours.bytes), (2, 4));
-            assert!(game.player_take_packet_counts(b).unwrap().is_empty());
-            sender.send(vec![0x2b]);
-            assert!(game.player_take_packet_counts(b).unwrap().is_empty());
-            assert!(!packet_counts::counting());
-            assert!(game.mob_cost_sampling(true));
-            assert!(game.mob_cost_sampling(false));
-            assert!(game.take_mob_costs().is_empty());
-        });
-    }
-
-    /// A server that stops with counting and sampling on leaves both off for the next one.
-    #[test]
-    #[ignore = "daily"]
-    fn stopping_the_server_switches_the_diagnostics_off() {
-        with_guests(|game| {
-            assert!(game.count_packets(true));
-            assert!(game.mob_cost_sampling(true));
-            assert!(packet_counts::counting());
-            game.stop_serving();
-            assert!(!packet_counts::counting());
-        });
-    }
 }

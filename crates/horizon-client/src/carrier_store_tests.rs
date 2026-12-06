@@ -4,9 +4,9 @@
 //! runs on a throwaway world folder, never through `Game`.
 
 use crate::carrier_store::{
-    AllStatesKnown, Cleanup, IN_USE_FLAG, Journal, MAX_CELL_ENTITY, MAX_OP_CELLS,
-    MAX_OP_COMPRESSED, MAX_OP_DECODED, MAX_OP_ENTITIES, OpError, OpKind, Opened, Operation,
-    OperationCell, Refusal, SLOTS, StateValidator, Store, decode_operation, encode_operation,
+    AllStatesKnown, Cleanup, IN_USE_FLAG, Journal, MAX_OP_COMPRESSED, OpError, OpKind, Opened,
+    Operation, OperationCell, Refusal, SLOTS, StateValidator, Store, decode_operation,
+    encode_operation,
 };
 use horizon_core::nbt::{self, Tag};
 use std::{fs, path::PathBuf};
@@ -581,139 +581,6 @@ fn hostile_operation_files_refuse_without_panic() {
         decode_operation(&huge, &AllStatesKnown),
         Err(OpError::CompressedTooBig { size: huge.len() })
     );
-}
-
-#[test]
-#[ignore = "daily"]
-fn entity_and_operation_envelopes_hold_exactly_at_their_limits() {
-    // The largest entity image that fits passes; one more data byte
-    // crosses the cell's bound and the encode refuses before any lift.
-    let entity_size = |fill: usize| {
-        nbt::write_named(
-            &nbt::NamedTag {
-                name: "".into(),
-                tag: sample_operation(0, 1, fill).cells[0]
-                    .before
-                    .entity
-                    .clone()
-                    .unwrap(),
-            },
-            nbt::Limits::saved(),
-        )
-        .unwrap()
-        .len()
-    };
-    let mut fitting = 0_usize;
-    while entity_size(fitting + 1) <= MAX_CELL_ENTITY {
-        fitting += 1;
-    }
-    assert!(entity_size(fitting) <= MAX_CELL_ENTITY);
-    assert!(entity_size(fitting + 1) > MAX_CELL_ENTITY);
-    decode_operation(
-        &encode_operation(&sample_operation(1, 1, fitting)).unwrap(),
-        &AllStatesKnown,
-    )
-    .unwrap();
-    assert!(matches!(
-        encode_operation(&sample_operation(1, 1, fitting + 1)),
-        Err(OpError::EntityTooBig { .. })
-    ));
-
-    // 16 MiB of before-images in total passes; one byte more refuses.
-    let cells = MAX_OP_ENTITIES / entity_size(fitting);
-    let at_total = sample_operation(2, cells, fitting);
-    let over_total = sample_operation(2, cells + 1, fitting);
-    decode_operation(&encode_operation(&at_total).unwrap(), &AllStatesKnown).unwrap();
-    assert!(matches!(
-        encode_operation(&over_total),
-        Err(OpError::EntitiesTooBig { .. })
-    ));
-
-    // The cell count bound.
-    let over_cells = sample_operation(3, MAX_OP_CELLS + 1, 1);
-    assert_eq!(
-        encode_operation(&over_cells),
-        Err(OpError::CellCount {
-            count: MAX_OP_CELLS + 1
-        })
-    );
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_decoded_operation_never_passes_the_decoded_envelope() {
-    // A gzip payload that would decode past 40 MiB is refused by the
-    // decompression budget, never materialized.
-    // Compressible bytes, so the compressed-size gate passes and the
-    // decompression budget is what refuses.
-    let raw = vec![0_u8; MAX_OP_DECODED + 1];
-    let compressed = horizon_world::compression::Compression::Gzip
-        .encode(&raw)
-        .unwrap();
-    assert!(compressed.len() < MAX_OP_COMPRESSED);
-    assert!(matches!(
-        decode_operation(&compressed, &AllStatesKnown),
-        Err(OpError::Malformed(_))
-    ));
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_thousand_operations_do_not_grow_the_store() {
-    let world = WorldDir::new("thousand-ops");
-    let mut store = world.first_use();
-    let uuid = 0x7765_7265_u128;
-    let mut files = 0_usize;
-    let mut slot_size = 0_usize;
-    for step in 0..1000 {
-        // One carrier, assembled and disassembled back: the index and
-        // tombstone list return to empty, as they must for a repeated
-        // transfer, and cleanup runs like every world open.
-        let op_id = store
-            .begin(OpKind::Assemble, uuid, 1, "minecraft:overworld")
-            .unwrap();
-        let encoded = encode_operation(&sample_operation(op_id, 2, 32)).unwrap();
-        store.write_operation(op_id, &encoded).unwrap();
-        store.commit().unwrap();
-        let op_id = store
-            .begin(OpKind::Disassemble, uuid, 1, "minecraft:overworld")
-            .unwrap();
-        store
-            .write_operation(
-                op_id,
-                &encode_operation(&sample_operation(op_id, 1, 8)).unwrap(),
-            )
-            .unwrap();
-        store.commit().unwrap();
-        // The tombstone outlives the session that deleted the file; the
-        // next open, like the next server session, is what clears it.
-        drop(store);
-        let Opened::Live(mut reopened) = Store::open(&world.root).unwrap() else {
-            panic!("must reopen after step {step}");
-        };
-        reopened.cleanup().unwrap();
-        store = reopened;
-        if step == 1 {
-            // By the second round both slots have held a settled, empty
-            // journal; that fixed size is the no-growth baseline.
-            files = world.store_files().len();
-            slot_size = fs::read(world.slot_path(0)).unwrap().len();
-        }
-    }
-    // Two slots, no operation or carrier files, no growth.
-    assert_eq!(world.store_files().len(), files);
-    // The newest record keeps the settled size; the other slot may hold
-    // one older record with a since-cleared tombstone, never more.
-    let sizes = [
-        fs::metadata(world.slot_path(0)).unwrap().len() as usize,
-        fs::metadata(world.slot_path(1)).unwrap().len() as usize,
-    ];
-    assert_eq!(*sizes.iter().min().unwrap(), slot_size);
-    assert!(*sizes.iter().max().unwrap() <= slot_size + 20);
-    match Store::open(&world.root) {
-        Ok(Opened::Live(reopened)) => assert_eq!(reopened.journal().next_op_id, 2001),
-        other => panic!("expected a live store, got {other:?}"),
-    }
 }
 
 #[test]

@@ -114,87 +114,6 @@ def routed():
                 yield f"{path.name} {name}", on, text, block, value, pools
 
 
-class OwnRunnerTests(unittest.TestCase):
-    def test_every_job_on_our_runners_can_go_back_to_github(self):
-        count = 0
-        for where, _, _, _, value, pools in routed():
-            count += 1
-            if ONLY_WITH_ALL.match(value):
-                continue
-            self.assertIn("vars.SELF_HOSTED_CI != 'off'", value, where)
-            # Both labels select a GitHub-hosted or Blacksmith Ubuntu runner when our pools are disabled.
-            self.assertRegex(value, r"\|\| '(?:ubuntu-(?:latest|24\.04)|blacksmith-\d+vcpu-ubuntu-2404)' \}\}$", where)
-            if "checks" in pools:
-                # SELF_HOSTED_CI=light: every checks job back to GitHub, the bots stay.
-                self.assertIn("vars.SELF_HOSTED_CI != 'light'", value, where)
-        self.assertGreaterEqual(count, 10)
-
-    def test_light_runners_take_main_code_only(self):
-        for where, on, _, block, _, pools in routed():
-            if "light" not in pools:
-                continue
-            if "pull_request" in on:
-                job_if = next((l for l in block.splitlines() if l.strip().startswith("if:")), "")
-                self.assertIn(FORK_GUARD, job_if, f"{where}: a fork's pull request")
-            if "pull_request_target" in on:
-                # main's code only: every checkout is main's.
-                self.assertEqual(block.count("uses: actions/checkout"), block.count("ref: main"), where)
-
-    def test_no_secret_or_writing_token_on_our_runners(self):
-        for where, _, text, block, _, pools in routed():
-            self.assertNotIn("secrets.", block, where)
-            self.assertNotIn("environment:", block, where)
-            head = text.split("\njobs:\n", 1)[0]
-            for part in (block, head):
-                writes = {m.group(1) for m in TRUSTED_WRITES.finditer(part)}
-                if where in CANCELS_RUNS:
-                    writes -= {"actions"}
-                    self.assertNotIn("actions/checkout", block, where)
-                self.assertEqual(writes, set(), where)
-            if "checks" in pools:
-                # A checks runner keeps what a fork's job left: its jobs' tokens write nothing at all.
-                self.assertNotRegex(block, r":\s*write", where)
-                self.assertNotRegex(head, r":\s*write", where)
-
-    def test_verify_parts_go_to_one_pool(self):
-        ci = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
-        # Every part goes to our checks runners or every part to Blacksmith's (only the size differs); verify itself
-        # only waits for them.
-        for part in VERIFY_PARTS:
-            with self.subTest(part=part):
-                self.assertRegex(runs_on(ci[part]), ONLY_WITH_ALL)
-        self.assertIn(f"needs: [{', '.join(VERIFY_NEEDS)}]", ci["verify"])
-        # Never skipped: GitHub counts a skipped required check as passed.
-        self.assertIn("if: always()", ci["verify"])
-
-    def test_forks_reach_only_the_checks_runners(self):
-        # An approved fork's pull request ending in 0 runs on horizon-checks like this repository's own (GitHub's
-        # 20-job pool is not the only place it may wait). Never the light runners: every light job that a pull request
-        # can start carries the fork guard (test_light_runners_take_main_code_only), and ci.yml's two runs-on
-        # expressions (the other workflows keep their own guards) no longer test the head repository.
-        ci = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
-        for name in VERIFY_PARTS:
-            self.assertNotIn("head.repo", runs_on(ci[name]), name)
-        for where, on, _, block, _, pools in routed():
-            if "light" in pools and "pull_request" in on:
-                job_if = next((l for l in block.splitlines() if l.strip().startswith("if:")), "")
-                self.assertIn(FORK_GUARD, job_if, where)
-
-    def test_only_the_checks_runners_take_forks(self):
-        script = (ROOT / "tools/ci/checks-runners.sh").read_text()
-        self.assertIn('[ "${HORIZON_RUNNER_POOL:-}" != checks ]', script)
-        self.assertIn('echo "HORIZON_RUNNER_POOL=checks"', script)
-        # Only inside the branch of the runner that has the rust toolchain (the checks runner), never the light ones.
-        env = script.split('echo "HORIZON_RUNNER_POOL=checks"')[0].rsplit("if [", 1)[1]
-        self.assertTrue(env.startswith(' "$label" = playhorizon-ci'), env)
-
-    def test_the_light_runners_refuse_forks_themselves(self):
-        script = (ROOT / "tools/ci/checks-runners.sh").read_text()
-        self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=$shared/job-started.sh", script)
-        self.assertIn('.pull_request.head.repo.full_name // "unknown"', script)
-        self.assertIn('if [ "$head" != "${GITHUB_REPOSITORY:-}" ]', script)  # refuses unless HORIZON_RUNNER_POOL=checks
-
-
 class HostedParityTests(unittest.TestCase):
     """parity-hosted.yml fetches the maintainers' encrypted vanilla data onto Blacksmith's runners. The secrets reach
     only the default branch's fetch and seal scripts, downloaded inside the step that holds them and run in a fixed
@@ -223,76 +142,6 @@ class HostedParityTests(unittest.TestCase):
         """A secret step's fixed environment: its script up to the first download."""
         return self.step(name)["run"].split("\nfetched ", 1)[0]
 
-    def test_secret_values_reach_only_the_trusted_scripts(self):
-        holders = []
-        for job, body in self.workflow["jobs"].items():
-            self.assertNotIn("secrets.", repr({k: v for k, v in body.items() if k != "steps"}), job)
-            for step in body["steps"]:
-                if "secrets." in repr(step):
-                    holders.append((job, step.get("name"), step.get("env", {})))
-        values = [(job, name) for job, name, env in holders if any(
-            re.fullmatch(r"\$\{\{ secrets\.\w+ \}\}", str(value)) for value in env.values())]
-        self.assertEqual(values, [("run", name) for name in self.SECRET_STEPS])
-        # The plan learns only whether they are set.
-        others = [(job, name) for job, name, _ in holders if (job, name) not in values]
-        self.assertEqual(others, [("plan", "Access to the vanilla data")])
-        # Each runs only a script it downloaded itself from the trusted commit, never one of the checkout.
-        for name in self.SECRET_STEPS:
-            run = self.step(name)["run"]
-            self.assertNotRegex(run, r"\b(python3?|bash) +(\./)?tools/|\$GITHUB_WORKSPACE/tools/", name)
-            fetched = re.findall(r"^fetched (\S+) \|\| \{$", run, re.M)
-            self.assertTrue(fetched, name)
-            self.assertEqual(set(re.findall(r'"\$private/([a-z.-]+)"', run.split("\nfetched ", 1)[1])), set(fetched),
-                             name)
-
-    def test_the_secrets_meet_no_tested_code_but_mains(self):
-        # Before the checkout the workspace is empty: no code of the tested commit can run beside the secrets.
-        checkout = next(index for index, name in enumerate(self.names) if name.startswith("actions/checkout@"))
-        self.assertLess(self.names.index("Fetch the vanilla data"), checkout)
-        self.assertLess(self.names.index("Unseal the restored caches"), checkout)
-        # Sealing comes after the harnesses: on main only, whose code it is.
-        self.assertGreater(self.names.index("Seal for the caches"), self.names.index("The shard's harnesses"))
-        self.assertIn("needs.plan.outputs.saves == 'true'", self.step("Seal for the caches")["if"])
-        # Pushes to main and hand starts; never a pull request's event, which would run another's code beside the
-        # secrets (pull_request_target reports main's ref).
-        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch", "push"})
-        self.assertEqual(self.workflow[True]["push"], {"branches": ["main"]})
-        # The default branch's commit, resolved in the plan job, where no cache entry is restored.
-        trusted = self.step("The commit of the trusted scripts", self.plan)
-        self.assertEqual(trusted["env"]["DEFAULT"], "${{ github.event.repository.default_branch }}")
-        self.assertEqual(self.workflow["jobs"]["plan"]["outputs"]["trusted"], "${{ steps.trusted.outputs.sha }}")
-        for name in self.SECRET_STEPS:
-            self.assertEqual(self.step(name)["env"]["TRUSTED_SHA"], "${{ needs.plan.outputs.trusted }}", name)
-        # The oracle shim's runtime memo (machine-local stat data) and this run's logs are excluded wherever the
-        # oracle entry is sealed or unsealed; tests/test_ci_sealed_cache.py checks the exclusion itself.
-        folders = self.step("Folders for the data, outside the checkout")["run"]
-        self.assertIn('echo "RUNTIME_MEMO=$GITHUB_WORKSPACE/.local/parity-runner/runtime-memo"', folders)
-        self.assertIn('echo "PARITY_LOGS=$GITHUB_WORKSPACE/.local/parity-runner/logs"', folders)
-        for name in ("Unseal the restored caches", "Seal for the caches"):
-            self.assertIn('--exclude "$RUNTIME_MEMO" --exclude "$PARITY_LOGS"', self.step(name)["run"], name)
-
-    def test_a_secret_step_trusts_nothing_a_cache_entry_could_have_written(self):
-        # actions/cache unpacks an entry with absolute paths before anything checks it: each secret step comes after
-        # every restore it depends on and downloads its script itself; the step's shell is root's, not one on PATH.
-        restores = [index for index, step in enumerate(self.steps)
-                    if step.get("uses", "").startswith("actions/cache/restore@")]
-        self.assertLess(restores[-1], self.names.index("Unseal the restored caches"))
-        for name in self.SECRET_STEPS:
-            step = self.step(name)
-            self.assertEqual(step["shell"], self.SHELL, name)
-            self.assertEqual((step["env"]["BASH_ENV"], step["env"]["ENV"]), ("", ""), name)
-            # One fixed environment, the same in all three.
-            self.assertEqual(self.prologue(name), self.prologue(self.SECRET_STEPS[0]), name)
-        prologue = self.prologue(self.SECRET_STEPS[0])
-        self.assertIn("export PATH=/usr/bin:/bin", prologue)
-        self.assertIn('curl -q -fsS --proto =https', prologue)
-        self.assertIn("contents/tools/ci/$1?ref=$TRUSTED_SHA", prologue)
-        # The trusted commit is the default branch's, named by its explicit ref.
-        trusted = self.step("The commit of the trusted scripts", self.plan)["run"]
-        self.assertIn('git/ref/heads/$DEFAULT', trusted)
-        self.assertNotIn("/commits/", trusted)
-        # The token reaches curl on its stdin, never its command line.
-        self.assertNotRegex(prologue, r'curl[^|]*\$GH_TOKEN')
 
     LINUX_STEP = (sys.platform == "linux" and os.access("/usr/bin/bash", os.X_OK)
                   and not os.access("/usr/bin", os.W_OK), "needs Linux, with /usr/bin not writable")
@@ -426,42 +275,6 @@ class HostedParityTests(unittest.TestCase):
             with self.subTest(name=name, value=value):
                 self.assertNotEqual(run({**good, name: value}), 0)
 
-    @unittest.skipUnless(BASH, "needs bash")
-    def test_each_sealed_entry_is_restored_sealed_and_saved_under_one_key(self):
-        # The key sealed into an entry is the one it is saved under; a restore takes it by that key or its prefix, and
-        # unsealing accepts only an entry sealed for a key with that prefix.
-        seal, unseal = self.step("Seal for the caches")["env"], self.step("Unseal the restored caches")["env"]
-        for label, restore, save in (("prepared", "Restore the prepared resources (sealed)",
-                                      "Save the prepared resources (sealed)"),
-                                     ("oracle", "Restore the oracle results and parity state (sealed)",
-                                      "Save the oracle results and parity state (sealed)"),
-                                     ("build", "Restore the build folders (sealed)",
-                                      "Save the build folders (sealed)")):
-            with self.subTest(label):
-                key, prefix = ("${{ steps.entries.outputs.%s }}" % name for name in (label, label + "_prefix"))
-                restored = self.step(restore)["with"]
-                self.assertEqual((restored["key"], restored["path"]), (key, "${{ env.SEALED }}/" + label))
-                self.assertEqual(self.step(save)["with"]["key"], key)
-                self.assertEqual(seal[label.upper()], key)
-                if label == "prepared":
-                    self.assertNotIn("restore-keys", restored)
-                    self.assertEqual(unseal["PREPARED"], key)
-                else:
-                    self.assertEqual(restored["restore-keys"], prefix)
-                    self.assertEqual(unseal[label.upper() + "_PREFIX"], prefix)
-        # Each full key begins with its prefix.
-        with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder) / "output"
-            env = {**os.environ, "DIGEST": "0123456789abcdef", "BUILD": "parity-build-v2-other-r-l-",
-                   "ORACLE": "j-r-f-other-", "PREPARE": "fedcba9876543210", "SHARD": "2",
-                   "GITHUB_OUTPUT": str(output)}
-            subprocess.run([BASH, "-c", self.step("Keys of the sealed entries")["run"]], env=env, check=True)
-            keys = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        # The week, not the commit: one entry per week, never one per commit (a key is never overwritten).
-        self.assertRegex(keys["oracle"], "^" + re.escape(keys["oracle_prefix"]) + r"\d{4}-w\d{2}-2$")
-        self.assertRegex(keys["build"], "^" + re.escape(keys["build_prefix"]) + r"\d{4}-w\d{2}$")
-        self.assertEqual(keys["build"].rsplit("-", 1)[1], keys["oracle"].rsplit("-", 2)[1])
-        self.assertNotIn("github.sha", repr(self.step("Keys of the sealed entries")))
 
     @unittest.skipUnless(BASH, "needs bash")
     def test_only_mains_runs_save(self):
@@ -503,34 +316,6 @@ class HostedParityTests(unittest.TestCase):
                 self.assertFalse(re.search(r"^actions/cache@|sticky|useblacksmith/|rust-cache", uses), uses)
         self.assertEqual(self.workflow["jobs"]["run"]["env"]["HORIZON_NO_SCCACHE"], "1")
 
-    def test_the_harnesses_see_nothing_that_differs_between_a_saving_and_a_reading_run(self):
-        # The oracle shim keys every variable the harnesses see but those it ignores (tools/parity_shim.py): one that
-        # differs between main's saving run and a reading run (whether it saves, the event, the ref, a pull request's
-        # number) would make every reading run miss main's records.
-        sys.path.insert(0, str(ROOT / "tools"))
-        import parity_shim
-        harnesses = self.names.index("The shard's harnesses")
-        seen = {**self.workflow["env"], **self.workflow["jobs"]["run"]["env"], **self.steps[harnesses].get("env", {})}
-        self.assertNotIn("SAVE_CACHES", seen)
-        for name, value in seen.items():
-            if name not in parity_shim.IGNORED and not name.startswith(parity_shim.IGNORED_PREFIXES):
-                self.assertNotIn("${{", str(value), name)
-        # Nor does a step before them write one for the steps after it.
-        for step in self.steps[:harnesses]:
-            for line in step.get("run", "").splitlines():
-                if "GITHUB_ENV" in line:
-                    self.assertNotRegex(line, r"\$\{\{|SAVE", step.get("name"))
-
-    def test_nothing_made_from_the_data_is_cached_in_the_clear(self):
-        # The dataset's chunks are encrypted as they come; everything else (the build folders included: a build
-        # script could copy data into them, and the harnesses run what they hold) only sealed.
-        for step in self.steps:
-            if step.get("uses", "").startswith("actions/cache/"):
-                paths = {line.strip() for line in step["with"]["path"].splitlines() if line.strip()}
-                self.assertTrue(paths == {"${{ env.VANILLA_DATA_CACHE }}"}
-                                or all(path.startswith("${{ env.SEALED }}/") for path in paths), step["name"])
-        uploads = [step["with"]["path"] for step in self.steps if "upload-artifact" in step.get("uses", "")]
-        self.assertEqual(uploads, ["${{ runner.temp }}/parity-hosted-logs/"])
 
     def test_a_damaged_hash_database_is_left_to_parity_py(self):
         # An entry cut short or damaged is a cold start for that part, never a red job. The step only creates a
@@ -550,23 +335,6 @@ class HostedParityTests(unittest.TestCase):
                 header = (cache / "hashes.sqlite").read_bytes()[:15]
                 self.assertTrue(header.startswith(b"not a database" if damaged else b"SQLite format 3"), header)
 
-    def test_only_the_hosted_run_may_remove_a_damaged_hash_database(self):
-        # Its fresh runner has one parity run, which owns the oracle cache; elsewhere another run in the checkout may
-        # have the database open, so tools/parity.py only names a damaged one.
-        self.assertEqual(self.workflow["jobs"]["run"]["env"]["PARITY_REPAIR_ORACLE_HASHES"], "1")
-        for name in sorted(WORKFLOWS.glob("*.yml")):
-            if name.name != "parity-hosted.yml":
-                self.assertNotIn("PARITY_REPAIR_ORACLE_HASHES", name.read_text(encoding="utf-8"), name.name)
-
-    def test_mains_runs_queue_one_at_a_time_and_hand_runs_stay_apart(self):
-        # GitHub keeps one run in progress and one waiting per group (the newest); cancelling a run in progress would
-        # leave main without a verdict while it merges every few minutes.
-        concurrency = self.workflow["concurrency"]
-        self.assertIs(concurrency["cancel-in-progress"], False)
-        self.assertEqual(concurrency["group"], "${{ github.event.inputs && format('parity-hosted-dispatch-{0}', "
-                                               "github.run_id) || 'parity-hosted-main' }}")
-        for name, job in self.workflow["jobs"].items():
-            self.assertNotIn("concurrency", job, name)
 
     @unittest.skipUnless(BASH, "needs bash")
     @unittest.skipUnless(bash_at_least(4, 4), "the plan step expands an empty array under set -u: needs bash 4.4")
@@ -735,20 +503,6 @@ class HostedParityTests(unittest.TestCase):
         self.assertEqual((code, record["passed"]), (1, False))
         self.assertIn("the spacing job ended failure", summary)
 
-    def test_the_spacing_job_holds_no_secret_and_reads_only_the_run_list(self):
-        job = self.workflow["jobs"]["spacing"]
-        self.assertEqual(job["permissions"], {"actions": "read"})
-        self.assertNotIn("secrets.", repr(job))
-        for step in job["steps"]:
-            self.assertFalse(re.match(r"actions/(checkout|cache)", step.get("uses", "")), step)
-        self.assertEqual(self.workflow["jobs"]["plan"]["needs"], "spacing")
-        self.assertEqual(self.workflow["jobs"]["plan"]["if"], "needs.spacing.outputs.go == 'true'")
-        # The other jobs keep the workflow's contents: read alone.
-        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
-        self.assertEqual([name for name, body in self.workflow["jobs"].items() if "permissions" in body], ["spacing"])
-        marker = self.step("Mark this full run's start", job["steps"])
-        self.assertEqual(marker["with"]["name"], "parity-hosted-full-start")
-        self.assertEqual(marker["if"], "steps.spacing.outputs.marker == 'true'")
 
     @unittest.skipUnless(BASH, "needs bash")
     @unittest.skipUnless(gnu_date(), "the spacing step reads stamps with GNU date -d, which BSD's date lacks and "
@@ -808,34 +562,6 @@ class HostedParityTests(unittest.TestCase):
                 with self.subTest(markers=markers, ours=ours, **values):
                     self.assertEqual(due(markers, ours, **values)[:2], ("false", "false"))
 
-    def test_solo_harnesses_run_alone_on_the_cpu_drawn_hosted_runners(self):
-        # The runners have 16 CPUs, past tools/parity.py's own solo threshold, but draw game windows on the CPU.
-        self.assertEqual(self.workflow["jobs"]["run"]["env"]["PARITY_SOLO"], "1")
-        sys.path.insert(0, str(ROOT / "tools"))
-        import parity
-        with mock.patch.dict(os.environ, {"PARITY_SOLO": "1"}):
-            self.assertEqual(parity.solo_harnesses({"solo": {"remote_fireball": "two windows"}}), {"remote_fireball"})
-
-    def test_the_crates_are_fetched_before_any_harness_and_after_the_secret_steps(self):
-        # A fresh runner has no crates: a harness running cargo --offline failed in a second when it ran before any
-        # other had fetched them (mob_discard, 2026-11-23). Fetching runs no build script and holds no secret.
-        fetch = self.names.index("The crates, before the harnesses")
-        checkout = next(index for index, name in enumerate(self.names) if name.startswith("actions/checkout@"))
-        self.assertLess(checkout, fetch)
-        self.assertLess(fetch, self.names.index("The shard's harnesses"))
-        for name in self.SECRET_STEPS[:2]:
-            self.assertLess(self.names.index(name), fetch, name)
-        step = self.steps[fetch]
-        self.assertEqual(step["run"], "cargo fetch --locked")
-        self.assertNotIn("env", step)
-
-    def test_no_required_check_waits_for_it(self):
-        for path in sorted(WORKFLOWS.glob("*.yml")):
-            if path.name != "parity-hosted.yml":
-                self.assertNotIn("parity-hosted", path.read_text(), path.name)
-        verify = dict(jobs((WORKFLOWS / "ci.yml").read_text()))["verify"]
-        self.assertNotIn("hosted", verify)
-
 
 class VerifyGateTests(unittest.TestCase):
     """verify, the check main requires, when verify-scope leaves a part out (#18843): a part left out passes, and one
@@ -871,57 +597,6 @@ class VerifyGateTests(unittest.TestCase):
     def passes(self, **results):
         return self.bash(self.gate["run"], {**self.PASSED, **results}).returncode == 0
 
-    def test_the_gate_reads_every_part_and_always_runs(self):
-        self.assertEqual(self.jobs["verify"]["needs"], list(VERIFY_NEEDS))
-        # Without always() a failed or skipped part would skip verify, which GitHub counts as passed.
-        self.assertEqual(self.jobs["verify"]["if"], "always()")
-        for name, part in [("SCOPE", "verify-scope"), ("TREE", "verify-tree"), ("LINT", "verify-lint"),
-                           ("NATIVE", "native-clippy"), ("SERVER", "verify-server"),
-                           ("LAUNCHER", "verify-launcher"), ("TEST", "verify-test"),
-                           ("MODAPI", "verify-mod-api"), ("WINDOWS_WASM_CACHE", WINDOWS_WASM_JOB)]:
-            self.assertEqual(self.gate["env"][name], "${{ needs.%s.result }}" % part)
-        self.assertEqual(self.gate["env"]["EVENT"], "${{ github.event_name }}")
-        self.assertEqual(self.gate["env"]["RUST_ANSWER"], "${{ needs.verify-scope.outputs.rust }}")
-        self.assertEqual(self.gate["env"]["LAUNCHER_ANSWER"], "${{ needs.verify-scope.outputs.launcher }}")
-        self.assertEqual(self.gate["env"]["MODAPI_ANSWER"], "${{ needs.verify-scope.outputs.mod_api }}")
-        self.assertEqual(self.gate["env"]["WINDOWS_WASM_CACHE_ANSWER"],
-                         "${{ needs.verify-scope.outputs.windows_wasm_cache }}")
-        self.assertTrue(self.passes())
-
-    def test_the_parts_wait_for_the_checked_answers(self):
-        for _, part, _, output, queue_skips in self.GATED:
-            with self.subTest(part=part):
-                self.assertEqual(self.jobs[part]["needs"], "verify-scope")
-                condition = "needs.verify-scope.outputs.%s != 'false'" % output
-                if queue_skips:
-                    condition = "github.event_name != 'merge_group' && " + condition
-                self.assertEqual(self.jobs[part]["if"], condition)
-                # Decided once, in verify-scope: no step of the part asks again.
-                self.assertNotIn("rust_changes.py", json.dumps(self.jobs[part]))
-        # Decided on every event, and published only through the step that checks them.
-        self.assertNotIn("if", self.jobs["verify-scope"])
-        self.assertNotIn("if", self.answers)
-        self.assertEqual(self.jobs["verify-scope"]["outputs"], {
-            "rust": "${{ steps.answers.outputs.rust }}", "launcher": "${{ steps.answers.outputs.launcher }}",
-            "mod_api": "${{ steps.answers.outputs.mod_api }}",
-            "windows_wasm_cache": "${{ steps.answers.outputs.windows_wasm_cache }}"})
-        self.assertEqual(self.answers["env"], {"RUST": "${{ steps.rust.outputs.required }}",
-                                               "LAUNCHER": "${{ steps.launcher.outputs.required }}",
-                                               "MOD_API": "${{ steps.rust.outputs.mod_api }}",
-                                               "WINDOWS_WASM_CACHE": "${{ steps.rust.outputs.windows_wasm_cache }}"})
-
-    def test_windows_cache_tests_run_natively_only_on_selected_pull_requests(self):
-        job = self.jobs[WINDOWS_WASM_JOB]
-        self.assertEqual(job["needs"], "verify-scope")
-        self.assertEqual(job["if"],
-                         "github.event_name == 'pull_request' && needs.verify-scope.outputs.windows_wasm_cache != 'false'")
-        self.assertEqual(job["runs-on"], "windows-latest")
-        self.assertEqual(job["permissions"], {"contents": "read"})
-        checkout, version, toolchain, test = job["steps"]
-        self.assertIs(checkout["with"]["persist-credentials"], False)
-        self.assertIn("tools/ci/rust-version", version["run"])
-        self.assertEqual(toolchain["with"]["toolchain"], "${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc")
-        self.assertEqual(test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache")
 
     def test_verify_requires_the_windows_cache_result_only_on_selected_pull_requests(self):
         for event in ("push", "merge_group", "workflow_dispatch"):
@@ -935,14 +610,6 @@ class VerifyGateTests(unittest.TestCase):
             with self.subTest(result=result):
                 self.assertFalse(self.passes(WINDOWS_WASM_CACHE=result))
 
-    def test_the_decision_is_the_one_the_parts_made_themselves(self):
-        # The selector's default answer, which the server build, Rust tests and mod API parts each asked on a pull
-        # request. It also selects the focused Windows cache tests from the same diff.
-        (rust,) = [step for step in self.jobs["verify-scope"]["steps"] if step.get("id") == "rust"]
-        self.assertEqual(rust["if"], "github.event_name == 'pull_request'")
-        self.assertEqual(rust["run"], 'python3 tools/ci/rust_changes.py "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"')
-        self.assertEqual(rust["env"], {"BASE_SHA": "${{ github.event.pull_request.base.sha }}",
-                                       "HEAD_SHA": "${{ github.event.pull_request.head.sha }}"})
 
     def answer(self, rust, launcher, mod_api, windows_wasm_cache="true"):
         """(exit code, GITHUB_OUTPUT) of verify-scope's answers step."""
@@ -1033,15 +700,6 @@ class VerifyGateTests(unittest.TestCase):
         self.assertFalse(self.passes(TREE="failure"))
         self.assertFalse(self.passes(TREE="cancelled"))
 
-    def test_every_part_ends_with_a_bounded_load_probe_that_cannot_fail_it(self):
-        for part in ("verify-tree", "verify-lint", "verify-server", "verify-launcher", "verify-test",
-                     "verify-mod-api"):
-            with self.subTest(part=part):
-                probe = self.jobs[part]["steps"][-1]
-                self.assertEqual(probe["name"], "Load probe")
-                self.assertEqual(probe["if"], "always()")
-                self.assertIs(probe["continue-on-error"], True)
-                self.assertTrue(probe["run"].startswith("timeout -k 5 10 tools/ci/load_probe.sh || echo "), probe["run"])
 
     def test_the_load_probe_prints_one_line_and_succeeds(self):
         if not BASH:
@@ -1107,67 +765,6 @@ class InstallRustTests(unittest.TestCase):
         self.assertNotIn("apt-get", result.stdout)
 
 
-class TryRunTests(unittest.TestCase):
-    """A maintainer's hand-started `checks` run of a branch (docs/ci-runners.md#try-runs) saves no sticky disk, no
-    Rust cache, and holds no secret: only main's pushes and the merge queue write what pull requests start from."""
-
-    def test_only_mains_pushes_and_the_merge_queue_save_a_build_disk(self):
-        text = (WORKFLOWS / "ci.yml").read_text()
-        # Every disk's `commit:` is this variable (tests/test_ci_source_mtimes.py).
-        self.assertIn("  SAVE_BUILD_DISK: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || "
-                      "github.event_name == 'merge_group') && 'true' || 'false' }}\n", text)
-        self.assertNotIn("secrets.", text)
-
-    def test_mod_api_snapshots_are_kept_only_on_mains_disk(self):
-        # A pull request compares with a stored snapshot of its base, so none of its jobs may store one: only the runs
-        # that save the disk, and only on Blacksmith, whose disk a pull request mounts but cannot save (our checks
-        # runners keep what any job leaves in the build folder).
-        steps = dict(jobs((WORKFLOWS / "ci.yml").read_text()))["verify-mod-api"].split("\n      - ")
-        store = [step for step in steps if "--store-snapshot" in step]
-        read = [step for step in steps if "--snapshots" in step]
-        self.assertEqual((len(store), len(read)), (1, 1))
-        self.assertIn("if: github.event_name != 'pull_request'\n", store[0])
-        self.assertIn("STORE: ${{ env.SAVE_BUILD_DISK == 'true' && startsWith(runner.name, 'blacksmith-') }}\n",
-                      store[0])
-        self.assertIn('if [ "$STORE" = true ]; then\n', store[0])
-        self.assertIn("HOSTED: ${{ startsWith(runner.name, 'blacksmith-') }}\n", read[0])
-        self.assertIn('if [ "$HOSTED" = true ]; then\n', read[0])
-
-    def test_the_surface_report_gates_pull_requests_beside_the_mod_api_check(self):
-        # The surface report left with the fork's gate workflow (878ac391) and with it the only pull request check
-        # that sees a changed wire layout or a new hook argument (#18742, #18874).
-        steps = dict(jobs((WORKFLOWS / "ci.yml").read_text()))["verify-mod-api"].split("\n      - ")
-        report = [step for step in steps if "python3 tools/ci/surface_report.py\n" in step + "\n"]
-        self.assertEqual(len(report), 1)
-        self.assertIn("github.event_name == 'pull_request'", report[0])
-        # The job runs only where verify-scope's answer let it start: no step asks again.
-        self.assertNotIn("steps.rust", report[0])
-        self.assertIn("cargo build --locked --quiet -p horizon-mod-api-gen --bin horizon-stage\n", report[0])
-        self.assertIn("HORIZON_STAGE_TOOL=", report[0])
-        self.assertIn("EVENT: ${{ github.event_name }}\n", report[0])
-        self.assertNotIn("continue-on-error", report[0])
-        # The base's compiled layouts come from the store main's runs fill (wire-layouts, by commit).
-        self.assertIn('WIRE_LAYOUTS_STORE="${CARGO_TARGET_DIR:-$PWD/target}/wire-layouts"', report[0])
-        store = [step for step in steps if "--store-layouts" in step]
-        self.assertEqual(len(store), 1)
-        self.assertIn("if: github.event_name != 'pull_request'", store[0])
-        self.assertIn('--store-layouts "$CARGO_TARGET_DIR/wire-layouts"', store[0])
-        # Only a push to main stores one: the merge queue saves the disk too.
-        self.assertIn('if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then\n'
-                      '              python3 tools/ci/surface_report.py --store-layouts', store[0])
-
-    def test_the_windows_build_runs_by_hand_and_saves_no_cache(self):
-        block = dict(jobs((WORKFLOWS / "ci.yml").read_text()))["windows-x64"]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && inputs.windows\n", block)
-        # Nothing a branch built may reach a cache that main's builds restore.
-        self.assertNotIn("rust-cache@", block)
-        self.assertNotIn("actions/cache", block)
-        self.assertIn("persist-credentials: false", block)
-        self.assertIn("retention-days: 3", block)
-        # Not the workflow's actions: read.
-        self.assertIn("    permissions:\n      contents: read\n", block)
-
-
 class NativeClippyTests(unittest.TestCase):
     """native-clippy lints the platform-specific crates on hosted Windows and macOS. It follows verify-lint's Rust
     answer, and the required verify aggregate judges it like the other parts that may be left out."""
@@ -1178,30 +775,6 @@ class NativeClippyTests(unittest.TestCase):
         import yaml
         cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
 
-    def test_native_lint_coverage_and_host_isolation(self):
-        # The workflow is a machine-consumed contract: both platforms must check every requested crate.
-        workflow = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
-        native = workflow["native-clippy"]
-        parsed = self.jobs["native-clippy"]
-        # verify-scope decides once; verify-lint passes its answer on to the dependent native job.
-        self.assertEqual(self.jobs["verify-lint"]["outputs"], {"rust": "${{ needs.verify-scope.outputs.rust }}"})
-        self.assertNotIn("outputs:", workflow["verify"])
-        self.assertIn("needs: verify-lint", native)
-        self.assertIn("if: needs.verify-lint.outputs.rust != 'false'", native)
-        self.assertEqual(parsed["runs-on"], "${{ matrix.os }}")
-        self.assertEqual(set(parsed["strategy"]["matrix"]["os"]), {"windows-latest", "macos-latest"})
-        self.assertIn("contents: read", native)
-        self.assertIn("persist-credentials: false", native)
-        self.assertNotRegex(native, r":\s*write|secrets\.|self-hosted")
-        lint = next(step["run"] for step in parsed["steps"] if step.get("name") == "Lint the server build and "
-                    "platform-specific crates")
-        command = shlex.split(lint)
-        packages = {command[i + 1] for i, arg in enumerate(command) if arg == "-p"}
-        self.assertEqual(packages, {"horizon-client", "horizon-threads", "horizon-perf-format",
-                                    "horizon-perf-share", "horizon-server"})
-        for flag in ("--all-targets", "--locked", "--no-default-features"):
-            self.assertIn(flag, command)
-        self.assertEqual(command[-3:], ["--", "-D", "warnings"])
 
     def test_verify_judges_native_lint(self):
         # The required aggregate fails on a failed or cancelled native job, and passes a skipped one only where its

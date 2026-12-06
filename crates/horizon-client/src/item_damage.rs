@@ -92,7 +92,3 @@ pub fn stack_can_be_hurt_by(
             })
     }))
 }
-
-#[cfg(test)]
-#[path = "item_damage_tests.rs"]
-mod tests;

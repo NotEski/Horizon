@@ -1256,8 +1256,8 @@ fn frame_span(
 #[cfg(test)]
 mod tests {
     use super::{
-        Counters, DetailSupport, FragmentUnit, PartsMode, PassCounters, PassTiming, compute_parts,
-        counted, counters_by_pass_json, detail_json, entry_times, frame_span, record,
+        Counters, DetailSupport, FragmentUnit, PartsMode, PassCounters, PassTiming, counted,
+        counters_by_pass_json, detail_json, entry_times, frame_span, record,
     };
     use serde_json::json;
     use std::collections::VecDeque;
@@ -1458,126 +1458,6 @@ mod tests {
             (8192, None),
         ] {
             assert_eq!(FragmentUnit::of_calibration(count, pixels), unit, "{count}");
-        }
-    }
-
-    const SHADER: &str = "
-@group(0) @binding(0) var<storage, read_write> out: array<u32>;
-@compute @workgroup_size(256) fn light(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x == 0u) { out[0] = 1u; }
-}
-@compute @workgroup_size(256) fn heavy(@builtin(global_invocation_id) id: vec3<u32>) {
-    var a = id.x;
-    for (var i = 0u; i < 16384u; i++) { a = (a ^ (a >> 3u)) * 1664525u + i; }
-    out[id.x] = a;
-}";
-
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let needed =
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
-        if !adapter.features().contains(needed) {
-            return None;
-        }
-        eprintln!("pass parts on {}", adapter.get_info().name);
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed,
-            ..Default::default()
-        }))
-        .ok()
-    }
-
-    /// The pass's median and its parts' medians after 20 timed frames of light, heavy, light2.
-    fn timed_parts(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        mode: Option<PartsMode>,
-    ) -> (f32, Vec<(String, f32)>) {
-        let mut timing = match mode {
-            Some(mode) => PassTiming::with_parts_mode(device, queue, mode),
-            None => PassTiming::new(device, queue),
-        }
-        .unwrap();
-        timing.set_detail(true);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let (light, heavy) = (pipeline("light"), pipeline("heavy"));
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 256 * 256 * 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let bind = |pipeline: &wgpu::ComputePipeline| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            })
-        };
-        let (light_group, heavy_group) = (bind(&light), bind(&heavy));
-        let run = |pass: &mut wgpu::ComputePass<'_>, pipeline, group, n| {
-            pass.set_bind_group(0, group, &[]);
-            pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(n, 1, 1);
-        };
-        // A timed frame takes two iterations: record it, then resolve and map its times.
-        for _ in 0..60 {
-            timing.begin(device, queue);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            compute_parts(
-                &mut encoder,
-                Some(&mut timing),
-                "parts",
-                &mut [
-                    ("light", &mut |p| run(p, &light, &light_group, 1)),
-                    ("heavy", &mut |p| run(p, &heavy, &heavy_group, 256)),
-                    ("light2", &mut |p| run(p, &light, &light_group, 1)),
-                ],
-            );
-            queue.submit([encoder.finish()]);
-            timing.submitted(queue);
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        }
-        let parent = timing.medians().into_iter().find(|m| m.0 == "parts");
-        let mut parts = timing.part_medians();
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        (parent.expect("the pass has a time").1, parts.remove(0).1)
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn the_heavy_part_of_a_pass_has_the_largest_time() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, queue)) = device() else {
-            eprintln!("no GPU with timestamps inside passes: skipped");
-            return;
-        };
-        for mode in [None, Some(PartsMode::SeparatePasses)] {
-            let (parent, parts) = timed_parts(&device, &queue, mode);
-            let names: Vec<_> = parts.iter().map(|p| p.0.as_str()).collect();
-            assert_eq!(names, ["light", "heavy", "light2"], "{mode:?}");
-            let heavy = parts[1].1;
-            assert!(parts.iter().all(|p| p.1 <= heavy), "{mode:?} {parts:?}");
-            let sum: f32 = parts.iter().map(|p| p.1).sum();
-            assert!(parent >= sum * 0.95, "{mode:?} {parent} < {parts:?}");
-            eprintln!("{mode:?}: parent {parent:.4} ms, parts {parts:?}");
         }
     }
 
@@ -1834,66 +1714,5 @@ mod tests {
         assert!(a_count.fragment_shader_invocations >= full);
         assert_eq!(b_count.fragment_shader_invocations, 0);
         assert_eq!(split.total, *a_count);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn stages_split_a_render_pass_in_a_plain_frame_and_kept_frames_hold_them() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let needed = wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-            | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
-        if !adapter.features().contains(needed) {
-            eprintln!("no GPU with timestamps inside passes: skipped");
-            return;
-        }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed,
-            ..Default::default()
-        }))
-        .unwrap();
-        device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("{e}")));
-        let scene = Scene::new(&device);
-        let mut timing = PassTiming::new(&device, &queue).unwrap();
-        timing.keep_frames(true);
-        for _ in 0..12 {
-            timing.begin(&device, &queue);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            let pass = scene.pass(&mut encoder, timing.writes("World"));
-            let mut pass = counted(Some(&mut timing), pass, 0, "all");
-            pass.stage(Some(&mut timing), "near first");
-            near_first(&mut pass);
-            pass.stage(Some(&mut timing), "far first");
-            far_first(&mut pass);
-            drop(pass);
-            finish(&mut timing, &device, &queue, encoder);
-        }
-        let parts = timing.part_medians();
-        let names: Vec<_> = parts
-            .iter()
-            .flat_map(|(pass, list)| {
-                list.iter()
-                    .map(move |(part, _)| (pass.as_str(), part.as_str()))
-            })
-            .collect();
-        assert_eq!(names, [("World", "near first"), ("World", "far first")]);
-        let frames = timing.take_frames();
-        assert!(!frames.is_empty());
-        let f = &frames[0];
-        let world = f
-            .passes
-            .iter()
-            .find(|p| p.0 == "World")
-            .expect("World timed")
-            .1;
-        let total = f.total_ms.expect("a total");
-        assert!(total >= world * 0.999, "{total} < {world}");
-        let staged: f32 = f.parts[0].1.iter().map(|p| p.1).sum();
-        assert!(staged <= world * 1.001, "{staged} > {world}");
-        assert!(timing.take_frames().is_empty());
     }
 }

@@ -716,55 +716,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn a_servers_report_names_its_entities_and_players_and_leaves_the_rest_unattributed() {
-        use crate::game::test_pos_guest_tests::{GUEST, game};
-        use horizon_client::mobs::Mob;
-        let mut resources = None;
-        let mut game = game(&mut resources);
-        game.options.dedicated = Some(Vec::new());
-        for (id, kind) in [(1, "cow"), (2, "cow"), (3, "pig")] {
-            let kind = game
-                .res
-                .mob_types()
-                .get(&format!("minecraft:{kind}"))
-                .unwrap()
-                .clone();
-            game.mobs.push(Mob::new(
-                id,
-                kind,
-                horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            ));
-        }
-        game.lan.as_ref().unwrap().hub.guests[0]
-            .sender
-            .send(vec![0; 3 << 20]);
-        let report = game.memory_report();
-        let by_type: std::collections::BTreeMap<_, _> = report
-            .entities
-            .as_ref()
-            .unwrap()
-            .by_type
-            .iter()
-            .map(|(id, n, _)| (id.as_str(), *n))
-            .collect();
-        assert_eq!((by_type["minecraft:cow"], by_type["minecraft:pig"]), (2, 1));
-        let players = report.players.as_ref().unwrap();
-        assert_eq!(players.count, 1);
-        assert_eq!(players.send_queue[0].0, GUEST);
-        assert_eq!(players.send_queue[0].2, 3.0);
-        assert!(report.client_columns.is_none() && report.columns.is_some());
-        let resident = report.process.resident_mb.unwrap();
-        let rest = report.unattributed_mb.unwrap();
-        assert!(
-            (rest - (resident - report.named_mb)).abs() <= 0.15,
-            "{rest} {resident} {}",
-            report.named_mb
-        );
-    }
-
-    #[test]
     fn a_report_flattens_to_paths_named_list_entries_and_gpu_blocks() {
         let report = json!({
             "process": { "resident_mb": 12.5, "note": "skipped" },

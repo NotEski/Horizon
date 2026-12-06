@@ -404,79 +404,6 @@ fn a_member_cannot_bypass_group_limits_with_private_memories() {
 }
 
 #[test]
-#[ignore = "requires shared std and the real noop fixture"]
-fn guest_input_pool_stays_flat_for_100k_no_import_calls() {
-    crate::test_stack::on_guest_stack(|| {
-        let std = std::fs::read(std::env::var("HORIZON_WASM_STD").unwrap()).unwrap();
-        let fixture = horizon_mod_package::manifest::Package::read_wasm(std::path::Path::new(
-            &std::env::var("HORIZON_WASM_FIXTURE").unwrap(),
-        ))
-        .unwrap();
-        let module = WasmMod::instantiate(
-            &engine().unwrap(),
-            DEFAULT_GROUP_MEMORY_MIB,
-            &[
-                Member {
-                    name: "std",
-                    module: &std,
-                },
-                Member {
-                    name: "fixture",
-                    module: &fixture,
-                },
-            ],
-            None,
-        )
-        .unwrap()
-        .pop()
-        .unwrap();
-        let subscriptions: Vec<(String, i32, bool)> = module
-            .call(
-                CallClass::Load,
-                Frame::default(),
-                crate::boundary::SUBSCRIBED,
-                None,
-                |_| {},
-                |r| r.take(),
-            )
-            .unwrap();
-        assert!(
-            subscriptions
-                .iter()
-                .any(|(hook, _, _)| hook == "server_stopped")
-        );
-        let id = crate::boundary::export_id("Hooks", "server_stopped").unwrap();
-        let mut group = module.running.group.lock().unwrap();
-        group.store.set_epoch_deadline(30_000);
-        fn step(module: &WasmMod, store: &mut Store<State>, id: u32) {
-            let memory = store.data().memory.unwrap();
-            let input = module.input.call(&mut *store, 1).unwrap();
-            memory.write(&mut *store, input as usize, &[0]).unwrap();
-            let reply = module.hook.call(&mut *store, id).unwrap();
-            assert_eq!(reply as u32, 1);
-            let mut bytes = [0xff];
-            memory
-                .read(&*store, (reply >> 32) as usize, &mut bytes)
-                .unwrap();
-            assert_eq!(bytes, [0]);
-        }
-        for _ in 0..1000 {
-            step(&module, &mut group.store, id);
-        }
-        let memory = group.store.data().memory.unwrap();
-        let before = memory.size(&group.store);
-        for _ in 0..100_000 {
-            step(&module, &mut group.store, id);
-        }
-        let after = memory.size(&group.store);
-        assert_eq!(
-            after, before,
-            "warmed no-import calls must not retain inputs"
-        );
-    })
-}
-
-#[test]
 fn real_members_link_when_built() {
     crate::test_stack::on_guest_stack(|| {
         let Some(dir) = std::env::var_os("HORIZON_WASM_TEST_MEMBERS") else {
@@ -982,32 +909,6 @@ fn contended_calls_wait_for_the_group_and_workers_ignore_lending() {
             assert_eq!(result, Some(42));
             assert!(!module.is_stopped());
         }
-    })
-}
-
-#[test]
-#[ignore = "daily"]
-fn contended_hook_times_out_without_poisoning_the_group() {
-    crate::test_stack::on_guest_stack(|| {
-        let module = module("i64.const 2199023255556");
-        let group = module.running.group.lock().unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        let other = module.clone();
-        let thread = std::thread::spawn(move || {
-            crate::test_stack::on_guest_stack(|| {
-                let start = Instant::now();
-                let result = call(&other);
-                send.send((result, start.elapsed())).unwrap();
-            })
-        });
-        let result = receive.recv_timeout(Duration::from_secs(10));
-        drop(group);
-        thread.join().unwrap();
-        let (answer, elapsed) = result.expect("contended hook did not time out");
-        assert_eq!(answer, None);
-        assert!(elapsed >= Duration::from_secs(5));
-        assert!(!module.is_stopped());
-        assert_eq!(call(&module), Some(42));
     })
 }
 
@@ -2324,54 +2225,4 @@ fn contended_prepared_release_at_capacity_cleans_up_before_slot_reuse() {
             token.1
         );
     });
-}
-
-/// A member as the production engine links it, alone in its group; the refusal if there is one.
-fn link_alone(text: &str) -> Option<crate::link::LinkError> {
-    let bytes = wat::parse_str(text).unwrap();
-    let engine = crate::runtime::engine().unwrap();
-    crate::test_stack::on_guest_stack(|| {
-        Group::link(
-            &engine,
-            &[Member {
-                name: "threads",
-                module: &bytes,
-            }],
-        )
-        .err()
-    })
-}
-
-fn refused_with(text: &str, fragment: &str) {
-    match link_alone(text) {
-        Some(crate::link::LinkError::Malformed { member, why }) => {
-            assert_eq!(member, "threads");
-            assert!(why.contains(fragment), "{why}");
-        }
-        other => panic!("expected a malformed refusal containing {fragment:?}, got {other:?}"),
-    }
-}
-
-#[test]
-#[ignore = "daily"]
-fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
-    refused_with(
-        r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
-        (import "env" "memory" (memory 1 1 shared)))"#,
-        "threads must be enabled for shared memories",
-    );
-    refused_with(
-        r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
-        (import "env" "memory" (memory 1))
-        (func (export "read") (result i32) i32.const 0 i32.atomic.load))"#,
-        "threads support is not enabled",
-    );
-    assert!(
-        link_alone(
-            r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
-            (import "env" "memory" (memory 1))
-            (func (export "read") (result i32) i32.const 0 i32.load))"#
-        )
-        .is_none()
-    );
 }

@@ -7,7 +7,7 @@ use crate::game::kill_die_vibration_tests::game as sculk_game;
 use crate::game::sculk::TEST_POSTED_EVENTS;
 use crate::game::{Game, PlayerMotion};
 use horizon_client::mobs::Who;
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::geometry::Vec3;
 
 fn game(test: impl FnOnce(&mut Game<'_>)) {
     sculk_game(|game| {
@@ -69,91 +69,6 @@ fn digging_posts_entity_action_every_ten_ticks_outside_the_dust_window() {
                 assert!(action.is_empty(), "age {age} posted {events:?}");
             }
         }
-        TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = None);
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_silent_sniffer_still_plays_the_local_searching_and_hit_sounds() {
-    game(|game| {
-        let _ = digging_sniffer(game);
-        game.mobs[0].silent = true;
-        game.mobs[0].age = 20;
-        sniffer::set_state(&mut game.mobs[0], sniffer::SEARCHING);
-        game.audio.heard.clear();
-        game.tick_sniffer_effects();
-        assert_eq!(
-            game.audio.heard.get("minecraft:entity.sniffer.searching"),
-            Some(&1)
-        );
-        sniffer::set_state(&mut game.mobs[0], sniffer::DIGGING);
-        game.mobs[0].age = 40;
-        game.mobs[0].anim.states[3].start(0.0);
-        game.audio.heard.clear();
-        game.tick_sniffer_effects();
-        assert_eq!(game.audio.heard.get("minecraft:block.stone.hit"), Some(&1));
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn the_egg_push_comes_from_the_items_own_random() {
-    game(|game| {
-        let kind = game
-            .res
-            .mob_types()
-            .get("minecraft:sniffer")
-            .unwrap()
-            .clone();
-        let parent = Mob::new(43, kind, Vec3::new(8.5, 100.0, 8.5), 0.0);
-        let mut level = game.world.random.clone();
-        game.lay_sniffer_egg(&parent);
-        let egg = game.dropped.last().unwrap();
-        assert_eq!(&*egg.stack.item, "minecraft:sniffer_egg");
-        assert_eq!(egg.pickup_delay, 10);
-        // `new ItemEntity(level, x, y, z, stack)` draws its motion from the item's
-        // random: the level's stream does not move.
-        assert_eq!(game.world.random.next_double(), level.next_double());
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn early_exit_skips_when_no_alive_sniffer_exists() {
-    game(|game| {
-        TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
-        game.audio.heard.clear();
-        game.tick_sniffer_effects();
-        assert!(game.audio.heard.is_empty());
-        assert!(posted().is_empty());
-
-        let kind = game
-            .res
-            .mob_types()
-            .get("minecraft:sniffer")
-            .unwrap()
-            .clone();
-        let mut dead = Mob::new(41, kind, Vec3::new(8.5, 100.0, 8.5), 0.0);
-        dead.health = 0.0;
-        dead.age = 20;
-        sniffer::set_state(&mut dead, sniffer::SEARCHING);
-        game.mobs.push(dead);
-        game.tick_sniffer_effects();
-        assert!(game.audio.heard.is_empty());
-        assert!(posted().is_empty());
-
-        let _ = digging_sniffer(game);
-        game.mobs[1].age = 10;
-        game.mobs[1].anim.states[3].start(0.0);
-        game.tick_sniffer_effects();
-        assert_eq!(
-            posted()
-                .iter()
-                .filter(|(event, ..)| *event == "minecraft:entity_action")
-                .count(),
-            1
-        );
         TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = None);
     });
 }

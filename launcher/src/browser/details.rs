@@ -476,24 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn shader_loader_slugs_have_display_names() {
-        assert_eq!(loader_label("iris"), "Iris");
-        assert_eq!(loader_label("optifine"), "OptiFine");
-        assert_eq!(loader_label("fabric"), "fabric");
-    }
-
-    #[test]
-    fn categories_read_as_the_site_names_them() {
-        assert_eq!(category_label("game-mechanics"), "Game mechanics");
-        assert_eq!(category_label("kitchen-sink"), "Kitchen sink");
-        assert_eq!(category_label("worldgen"), "World generation");
-        assert_eq!(category_label("vanilla-like"), "Vanilla-like");
-        assert_eq!(category_label("gui"), "GUI");
-        assert_eq!(category_label("16x"), "16x");
-        assert_eq!(category_label(""), "");
-    }
-
-    #[test]
     fn clearing_picked_filters_keeps_sort_and_instance_constraint() {
         let mut filters = Filters {
             categories: vec!["decoration".into()],

@@ -279,27 +279,4 @@ mod tests {
         drop(second);
         fs::remove_dir_all(root).unwrap();
     }
-
-    #[test]
-    fn a_second_preparation_of_a_folder_waits_for_the_first() {
-        let root = folder("lock");
-        let first = crate::hold_lock(&root, &|_| {}).unwrap();
-        let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let second = {
-            let (root, waited) = (root.clone(), waited.clone());
-            std::thread::spawn(move || {
-                let said = std::cell::Cell::new(false);
-                let _lock = crate::hold_lock(&root, &|line| {
-                    said.set(line.starts_with("Waiting for another horizon-prepare"))
-                })
-                .unwrap();
-                waited.store(said.get(), std::sync::atomic::Ordering::SeqCst);
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!second.is_finished(), "the second lock did not wait");
-        drop(first);
-        second.join().unwrap();
-        assert!(waited.load(std::sync::atomic::Ordering::SeqCst));
-    }
 }

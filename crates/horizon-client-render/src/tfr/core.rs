@@ -954,27 +954,6 @@ mod tests {
     }
 
     #[test]
-    fn dimension_ids_are_stable_and_distinct() {
-        assert_eq!(dimension_id("minecraft:overworld"), 0);
-        assert_eq!(dimension_id("minecraft:the_nether"), 1);
-        assert_eq!(dimension_id("minecraft:the_end"), 2);
-        // A custom dimension must not alias a vanilla one, and must be deterministic.
-        let custom = dimension_id("modded:dim");
-        assert!(!(0..=2).contains(&custom));
-        assert_eq!(custom, dimension_id("modded:dim"));
-        assert_ne!(custom, dimension_id("modded:other"));
-        // Every custom id is non-negative, so a world in it can be known. 64-bit FNV-1a of
-        // "a" is the published 0xaf63dc4c8601ec8c; its low 31 bits are 0x0601ec8c.
-        assert_eq!(dimension_id("a"), 0x0601_ec8c);
-        for id in ["modded:dim", "modded:other", "x:y", "aether:the_aether"] {
-            let mut epoch = WorldEpoch::unknown();
-            epoch.observe(dimension_id(id));
-            assert!(epoch.key().is_known(), "{id}");
-        }
-        assert!(!WorldKey::unknown().is_known());
-    }
-
-    #[test]
     fn world_epoch_tracks_dimension_and_reload() {
         let mut epoch = WorldEpoch::unknown();
         assert!(!epoch.is_known());

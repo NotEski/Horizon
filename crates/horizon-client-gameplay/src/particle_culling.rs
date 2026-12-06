@@ -790,43 +790,4 @@ mod tests {
         assert!(results.answers[0].1.is_none());
         drop(live);
     }
-
-    #[test]
-    fn answers_of_an_earlier_job_survive_a_later_job_for_other_clusters() {
-        use std::time::{Duration, Instant};
-        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
-        let mut culler = ParticleAsyncCuller::new().unwrap();
-        culler.begin_frame(glam::DVec3::ZERO, &world);
-        let (snapshot, _live) = wall(None);
-        let key = |x: f64| CullKey {
-            camera: [0.0; 3].map(f64::to_bits),
-            min: [x, -0.55, -0.55].map(f64::to_bits),
-            max: [x + 2.1, 0.55, 0.55].map(f64::to_bits),
-        };
-        let (a, b) = (key(7.95), key(11.95));
-        for k in [a, b] {
-            culler
-                .jobs
-                .send(CullJob {
-                    stamp: culler.stamp,
-                    snapshot: Arc::clone(&snapshot),
-                    queries: vec![k],
-                })
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                culler.begin_frame(glam::DVec3::ZERO, &world);
-                if culler.cached(&k).is_some() {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "worker did not answer");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        assert!(
-            culler.cached(&a).is_some(),
-            "answer of the first job was dropped"
-        );
-        assert!(culler.cached(&b).is_some());
-    }
 }

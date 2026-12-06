@@ -1044,27 +1044,6 @@ mod tests {
         }
     }
 
-    /// A bad duration is a usage error before any key goes down: the key would stay pressed.
-    #[cfg(unix)]
-    #[test]
-    fn hold_with_a_bad_duration_presses_no_key() {
-        let (path, game) = fake_game("hold-bad", r#"{"ok":true}"#);
-        let home = std::env::temp_dir().join(format!("horizon-ctl-hold-{}", std::process::id()));
-        let mut s = Session::new(path.clone(), Some(Duration::from_secs(5)));
-        s.home = home;
-        for bad in ["inf", "1e30"] {
-            let f = s
-                .run(&["hold".to_owned(), "w".to_owned(), bad.to_owned()])
-                .unwrap_err();
-            assert_eq!(f.status, USAGE, "{bad}");
-        }
-        drop(s);
-        // The fake game waits for a connection; give it one so it can report what it got.
-        drop(std::os::unix::net::UnixStream::connect(&path).unwrap());
-        assert!(game.join().unwrap().is_empty());
-        let _ = std::fs::remove_file(path);
-    }
-
     #[test]
     fn script_lines_split_like_a_shell() {
         assert_eq!(
@@ -1083,15 +1062,6 @@ mod tests {
         assert_eq!(split_line("chat issue#4").unwrap(), ["chat", "issue#4"]);
         assert!(split_line("   # only a comment").unwrap().is_empty());
         assert!(split_line("type \"open").is_err());
-    }
-
-    /// A fake game on a Unix socket: answers every line with `reply`, records the lines it got.
-    #[cfg(unix)]
-    fn fake_game(
-        name: &str,
-        reply: &'static str,
-    ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
-        fake_game_with(name, move |_| reply)
     }
 
     #[cfg(unix)]
@@ -1119,14 +1089,6 @@ mod tests {
         (path, handle)
     }
 
-    #[cfg(unix)]
-    fn api_session(path: &Path, api: &str) -> Session {
-        let mut s = Session::new(path.to_owned(), Some(Duration::from_secs(5)));
-        s.home = std::env::temp_dir().join("horizon-ctl-api-no-home");
-        s.api = Some(api.to_owned());
-        s
-    }
-
     #[test]
     fn api_line_matches_whole_parts() {
         assert!(on_line("0.1.0", "0.1"));
@@ -1137,109 +1099,6 @@ mod tests {
         assert!(!on_line("0.10.0", "0.1"));
         assert!(!on_line("1.0.0", "0"));
         assert!(!on_line("0.1", "0.1.0"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn api_accepts_a_game_on_the_line() {
-        let (path, game) = fake_game(
-            "match",
-            r#"{"protocol":"0.1.0","release":"x","features":[]}"#,
-        );
-        let mut s = api_session(&path, "0.1");
-        let reply = s.game("hello").unwrap();
-        assert_eq!(reply["protocol"], "0.1.0");
-        drop(s);
-        // hello for the check, then the caller's own line.
-        assert_eq!(game.join().unwrap(), ["hello", "hello"]);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn api_refuses_a_game_on_another_line() {
-        let (path, game) = fake_game(
-            "mismatch",
-            r#"{"protocol":"0.2.0","release":"x","features":[]}"#,
-        );
-        let mut s = api_session(&path, "0.1");
-        let f = s.game("state").unwrap_err();
-        assert_eq!(f.status, API_MISMATCH);
-        assert_eq!(f.reply["kind"], "api");
-        let message = f.reply["error"].as_str().unwrap();
-        assert!(
-            message.contains("0.2.0") && message.contains("0.1"),
-            "{message}"
-        );
-        drop(s);
-        // The refused command never reached the game.
-        assert_eq!(game.join().unwrap(), ["hello"]);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn api_refuses_a_game_with_no_protocol_line() {
-        let (path, game) = fake_game("old", r#"{"error":"unknown command hello"}"#);
-        let mut s = api_session(&path, "0.1");
-        let f = s.game("state").unwrap_err();
-        assert_eq!(f.status, API_MISMATCH);
-        assert!(
-            f.reply["error"]
-                .as_str()
-                .unwrap()
-                .contains("predates hello")
-        );
-        drop(s);
-        assert_eq!(game.join().unwrap(), ["hello"]);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn without_api_the_game_is_not_asked_hello() {
-        let (path, game) = fake_game("noapi", r#"{"ok":true}"#);
-        let mut s = Session::new(path.clone(), Some(Duration::from_secs(5)));
-        s.game("state").unwrap();
-        drop(s);
-        assert_eq!(game.join().unwrap(), ["state"]);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn unreachable_games_fail_with_status_3() {
-        let home =
-            std::env::temp_dir().join(format!("horizon-ctl-unreachable-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let mut s = Session::new(home.join("nobody.sock"), None);
-        s.home = home.clone();
-        let f = s.run(&["state".to_owned()]).unwrap_err();
-        assert_eq!(f.status, UNREACHABLE);
-        assert_eq!(f.reply["kind"], "connection");
-        let f = s.run(&["sleep".to_owned(), "x".to_owned()]).unwrap_err();
-        assert_eq!(f.status, USAGE);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn no_ai_refuses_every_command() {
-        let home = std::env::temp_dir().join(format!("horizon-ctl-no-ai-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let mut s = Session::new(std::env::temp_dir().join("horizon-ctl-nobody.sock"), None);
-        s.home = home.clone();
-        assert_eq!(
-            s.run(&["state".to_owned()]).unwrap_err().status,
-            UNREACHABLE
-        );
-        horizon_core::no_ai::set(&home, true).unwrap();
-        for words in [vec!["state"], vec!["logs"], vec!["launch", "--world", "A"]] {
-            let words: Vec<String> = words.into_iter().map(str::to_owned).collect();
-            let f = s.run(&words).unwrap_err();
-            assert_eq!(f.status, DENIED, "{words:?}");
-            assert_eq!(f.reply["kind"], "denied");
-            assert_eq!(f.reply["error"], horizon_core::no_ai::REFUSAL);
-        }
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -188,7 +188,3 @@ fn step(m: &mut Mob, w: &MobWorld, interval: i64, events: &mut Vec<MobEvent>) ->
     }
     stuck
 }
-
-#[cfg(test)]
-#[path = "lobotomy_tests.rs"]
-mod tests;

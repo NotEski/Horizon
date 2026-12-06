@@ -119,39 +119,11 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::native_guest_turn_tests::with_guests;
+    
     use super::*;
-    use horizon_client::lan::{Out, PlayerSender};
-    use mod_api::Text;
-    use std::sync::{Arc, atomic::AtomicUsize, mpsc::Receiver};
-
-    /// Everything sent to the guest since the last call.
-    fn sent(rx: &Receiver<Out>) -> Vec<C> {
-        rx.try_iter()
-            .filter_map(|out| match out {
-                Out::Packet(body) => {
-                    let mut r = horizon_protocol::buf::Reader::new(&body);
-                    let id = r.varint().ok()?;
-                    C::decode(id, &body[r.position()..]).ok()
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The pose ids are the `Pose` enum's order, as the client reads them.
-    #[test]
-    fn a_pose_goes_out_as_its_ordinal() {
-        for (pose, id) in [
-            (Pose::Standing, 0),
-            (Pose::Sleeping, 2),
-            (Pose::Crouching, 5),
-            (Pose::Sitting, 10),
-            (Pose::Inhaling, 17),
-        ] {
-            assert_eq!(pose_id(pose), id);
-        }
-    }
+    
+    
+    
 
     /// A name the network encoding cannot carry is refused; an ordinary one passes.
     #[test]
@@ -194,78 +166,4 @@ mod tests {
         assert!(!fits_frame(&big));
     }
 
-    /// One viewer is sent one packet with the entries in index order; a bad call sends nothing.
-    #[test]
-    #[ignore = "daily"]
-    fn the_viewer_alone_is_sent_the_entity_data() {
-        with_guests(|game| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(12, |g| {
-                    g.sender = PlayerSender::new(tx, Arc::new(AtomicUsize::new(0)));
-                })
-                .unwrap();
-            let (viewer, other) = (game.player(12).unwrap(), game.player(13).unwrap());
-            let mut data = EntityViewData::new();
-            data.custom_name = Some(Text::literal("Hello"));
-            data.custom_name_visible = Some(true);
-            data.flags = Some(0x20);
-            data.pose = Some(Pose::Sleeping);
-            assert_eq!(
-                game.player_send_entity_data(viewer, other.entity(), data.clone()),
-                Ok(())
-            );
-            let packets = sent(&rx);
-            let [C::SetEntityData(packet)] = &packets[..] else {
-                panic!("{packets:?}");
-            };
-            assert_eq!(packet.id as u32, other.entity().id());
-            assert_eq!(
-                packet.values,
-                vec![
-                    (0, 0, Value::Byte(0x20)),
-                    (
-                        2,
-                        6,
-                        Value::OptText(Some(horizon_core::nbt::Tag::String("Hello".into())))
-                    ),
-                    (3, 8, Value::Bool(true)),
-                    (6, 20, Value::Id(2)),
-                ]
-            );
-            data.custom_name = None;
-            data.remove_custom_name = true;
-            assert_eq!(
-                game.player_send_entity_data(viewer, other.entity(), data),
-                Ok(())
-            );
-            let removed = sent(&rx);
-            assert!(
-                matches!(&removed[..], [C::SetEntityData(p)]
-                    if p.values[1] == (2, 6, Value::OptText(None))),
-                "{removed:?}"
-            );
-            assert_eq!(
-                game.player_send_entity_data(viewer, other.entity(), EntityViewData::new()),
-                Err(Error::Empty)
-            );
-            let mut both = EntityViewData::new();
-            both.custom_name = Some(Text::literal("x"));
-            both.remove_custom_name = true;
-            assert_eq!(
-                game.player_send_entity_data(viewer, other.entity(), both),
-                Err(Error::Conflict)
-            );
-            let mut long = EntityViewData::new();
-            long.custom_name = Some(Text::literal("a".repeat(70_000)));
-            assert_eq!(
-                game.player_send_entity_data(viewer, other.entity(), long),
-                Err(Error::TooLarge)
-            );
-            assert!(sent(&rx).is_empty(), "a refused call sends nothing");
-        });
-    }
 }

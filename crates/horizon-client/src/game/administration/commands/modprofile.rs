@@ -1,8 +1,6 @@
 //! Server-side profiler controls. Export and durable filesystem work run only on stop.
 use super::{Game, R, err};
 use horizon_client::{save, text::Text};
-#[cfg(test)]
-use mod_platform::__private::profiler;
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},

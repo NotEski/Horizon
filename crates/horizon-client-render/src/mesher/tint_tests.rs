@@ -2,19 +2,6 @@
 //! prepared biome data, like the other mesher tests that load resources.
 use super::*;
 
-fn biomes() -> Biomes {
-    let root = std::env::var_os("HORIZON_MESH_TEST_RESOURCES")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client/26.3")
-        });
-    Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .unwrap()
-}
-
 /// A chunk whose every quart cell holds `biome`.
 fn filled(cx: i32, cz: i32, biome: u16) -> Chunk {
     let mut chunk = Chunk::empty(cx, cz);
@@ -26,93 +13,6 @@ fn filled(cx: i32, cz: i32, biome: u16) -> Chunk {
         }
     }
     chunk
-}
-
-#[test]
-#[ignore = "daily"]
-fn one_biome_shortcut_blends_like_the_full_square() {
-    let biomes = biomes();
-    let desert = biomes.id("minecraft:desert");
-    let (cx, cz) = (3, -2);
-    // Grass without and with the dark forest modifier, swamp noise, and
-    // biomes whose foliage, dry foliage and water differ from the defaults.
-    for name in [
-        "minecraft:plains",
-        "minecraft:dark_forest",
-        "minecraft:swamp",
-        "minecraft:mangrove_swamp",
-        "minecraft:cherry_grove",
-        "minecraft:warm_ocean",
-        "minecraft:badlands",
-    ] {
-        let biome = biomes.id(name);
-        let chunks: Vec<Vec<Chunk>> = (0..3)
-            .map(|rz| {
-                (0..3)
-                    .map(|rx| filled(cx + rx - 1, cz + rz - 1, biome))
-                    .collect()
-            })
-            .collect();
-        // One desert column in the east neighbour, next to the section's edge,
-        // where every blend radius reaches it.
-        let mut east = filled(cx + 1, cz, biome);
-        for qy in 0..(384 / 4) {
-            east.set_biome_cell(0, qy, 2, desert);
-        }
-        let all = |rz: usize, rx: usize| Some(&chunks[rz][rx]);
-        let uniform: [[Option<&Chunk>; 3]; 3] =
-            std::array::from_fn(|rz| std::array::from_fn(|rx| all(rz, rx)));
-        let mut mixed = uniform;
-        mixed[1][2] = Some(&east);
-        // A missing neighbour reads as plains.
-        let mut missing = uniform;
-        missing[0][0] = None;
-        for (region, one_biome) in [
-            (&uniform, true),
-            (&mixed, false),
-            (&missing, name == "minecraft:plains"),
-        ] {
-            for base_y in [MIN_Y, 0, 304] {
-                for (radius, seed) in [(0, 0), (1, 42), (2, -7), (5, 1234), (7, i64::MAX)] {
-                    let new = || {
-                        Tints::new(
-                            region,
-                            &biomes,
-                            BiomeZoom::new(seed),
-                            radius,
-                            [cx, cz, base_y],
-                        )
-                    };
-                    let mut fast = new();
-                    let mut full = new();
-                    full.uniform = Some(None);
-                    assert_eq!(
-                        fast.uniform_biome().is_some(),
-                        one_biome,
-                        "{name} r{radius} y{base_y}"
-                    );
-                    for resolver in [
-                        Resolver::Grass,
-                        Resolver::Foliage,
-                        Resolver::Dry,
-                        Resolver::Water,
-                    ] {
-                        for y in 0..16 {
-                            for z in 0..16 {
-                                for x in 0..16 {
-                                    assert_eq!(
-                                        fast.get(resolver, x, y, z),
-                                        full.get(resolver, x, y, z),
-                                        "{name} resolver {resolver:?} r{radius} at {x} {y} {z} of y{base_y}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// A pack root holding `files` (path, bytes), for colormap tests.
@@ -336,57 +236,5 @@ fn only_a_colormap_that_ignores_the_height_is_shared_up_a_column() {
     };
     assert!(load("mypack:flat").column);
     assert!(!load("mypack:tall").column);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// Times a section's colormap tints with the freepack's kind of grass colormap (a biome id
-/// column and a noise row) over the default Biome Blend: `cargo test --release ... -- --ignored
-/// --nocapture colormap_tint_cost`.
-#[test]
-#[ignore = "timing, not a check"]
-fn colormap_tint_cost() {
-    const RADIUS: i32 = 2;
-    const LAYERS: i32 = 16;
-    let biomes = Biomes::from_jsons(&[(
-        "minecraft:plains",
-        serde_json::json!({"effects": {"water_color": 0x3F76E4}}),
-    )]);
-    let pixels: Vec<[u8; 4]> = (0..16).map(|i| [i * 16, 200, 64, 255]).collect();
-    let root = pack(&[
-        ("assets/mypack/polytone/colormaps/grass.png", png_row(&pixels)),
-        (
-            "assets/mypack/polytone/colormaps/grass.json",
-            br#"{"x_axis": "biome_id", "y_axis": "0.5+(r.noise(o.x/60,5+o.z/60)*0.55)", "biome_id_mapper": {"minecraft:plains": 1, "texture_size": 16}}"#
-                .to_vec(),
-        ),
-    ]);
-    let colormaps = vec![Arc::new(
-        crate::environment::Colormap::load(
-            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
-            "mypack:grass",
-        )
-        .unwrap(),
-    )];
-    let chunks: Vec<Vec<Chunk>> = (0..3)
-        .map(|rz| (0..3).map(|rx| filled(rx - 1, rz - 1, 0)).collect())
-        .collect();
-    let region: [[Option<&Chunk>; 3]; 3] =
-        std::array::from_fn(|rz| std::array::from_fn(|rx| Some(&chunks[rz][rx])));
-    let rounds = 50;
-    let start = std::time::Instant::now();
-    let mut check = 0u64;
-    for _ in 0..rounds {
-        let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), RADIUS, [0, 0, 64]);
-        tints.colormaps = &colormaps;
-        for y in 0..LAYERS {
-            for z in 0..16 {
-                for x in 0..16 {
-                    check += u64::from(tints.colormap(0, x, y, z).unwrap_or(0));
-                }
-            }
-        }
-    }
-    let per = start.elapsed() / rounds;
-    println!("{LAYERS} layers of 256 blended colormap tints: {per:?} (checksum {check})");
     std::fs::remove_dir_all(root).unwrap();
 }

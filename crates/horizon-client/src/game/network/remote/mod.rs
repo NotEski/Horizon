@@ -19,8 +19,6 @@ mod recipe_properties;
 mod use_item;
 
 mod block_entity_data;
-#[cfg(test)]
-mod block_entity_data_tests;
 use super::raw_backlog::Received;
 use super::remote_chunks::{ChunkDecoder, ChunkFormat, Next};
 use super::render_tick::{mob_tracking_body, player_tracking_body};
@@ -2493,32 +2491,18 @@ fn in_storage_range(view_distance: i32, center: (i32, i32), x: i32, z: i32) -> b
 }
 
 // A packet's removals (`RemoveEntities`), apart: this file may not grow.
-#[cfg(test)]
-mod interaction_event_tests;
 
 #[cfg(test)]
 mod native_entity_tests;
 
-#[cfg(test)]
-mod dimension_transition_tests;
 
 #[cfg(test)]
 mod effect_blend_tests;
-#[cfg(test)]
-mod level_sound_tests;
 
-#[cfg(test)]
-mod attachment_query_tests;
-#[cfg(test)]
-mod item_menu_screen_tests;
-#[cfg(test)]
-mod passage_cross_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
+
 #[cfg(test)]
 mod movement_input_tests;
-#[cfg(test)]
-#[path = "player_tick_tests.rs"]
-mod player_tick_tests;

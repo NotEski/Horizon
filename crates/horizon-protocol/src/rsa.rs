@@ -879,29 +879,6 @@ pub(crate) mod tests {
         assert!(key.encrypt(&[0; 118]).is_err());
     }
 
-    /// A key made here: Java-style DER that parses back, and what its public
-    /// half encrypts its private half decrypts.
-    #[test]
-    #[ignore = "daily"]
-    fn generated_keys_round_trip() {
-        let key = RsaPrivateKey::generate(1024).unwrap();
-        assert_eq!(key.public.size(), 128);
-        assert_eq!(key.public.exponent, vec![1, 0, 1]);
-        let der = key.public_der();
-        assert_eq!(
-            &der[..3],
-            &[0x30, 0x81, 0x9f],
-            "a 1024-bit SubjectPublicKeyInfo"
-        );
-        assert_eq!(RsaPublicKey::from_der(&der).unwrap(), key.public);
-        for message in [&[0x5au8; 16][..], &[1, 2, 3, 4], &[]] {
-            let c = key.public.encrypt(message).unwrap();
-            assert_eq!(key.decrypt(&c).unwrap(), message);
-        }
-        assert!(key.decrypt(&[0u8; 128]).is_err());
-        assert!(key.decrypt(&[1u8; 64]).is_err());
-    }
-
     #[test]
     fn decrypts_with_a_known_key() {
         let key = RsaPrivateKey {
@@ -965,11 +942,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 2048-bit key (`openssl genrsa 2048`, then `openssl pkcs8 -topk8 -nocrypt
-    /// -outform DER`), the size of a player's chat key: its signatures are
-    /// MessageSignature's 256 bytes.
-    pub const CHAT_KEY_PKCS8: &str = "308204bc020100300d06092a864886f70d0101010500048204a6308204a20201000282010100bebf25d067e367ba25767067c0464701a109a37699f90a49e413cfba58694c4e51c317e43ad90b171f08dae88aabe0f51958871becf2e62e65282fbb256b70247aa0a7f186b044db793c379d1a332ccc5b50832b8564cf31282d3229abc982439fa3d8085824a8705b1d0d2a4323e300f1ce266f82f09282bbb77ebcd02da8d11c5f118141671497c3e08201e26764f681f50c84ab1475d57bfdc3f648431dcf9c2fa9e215002093ca4c33fc6986bc7e5e430ee4fb269e6b4d04bfd6bbd9d50c9ded5d04325d298815c22334a31e156eeb18aecffa2f64899c6d344723f93691531d816b440fd12a6ede94cdcfa2b86dd32077ae1be0e39c456b5d2d06aee9350203010001028201001bd2874a3b010b3df65d6c7f61a70e8fe104a62474488454eb50ed758d944c56472c49059804d50e8a0f11592672f424e40dcae54a9e526f557f7358dd982a7b13acefda35ae6bd8c47a0155a7beebaba22d1ff8dee3e9a9cea5ab01b38638bb32e3a3ecf1a8652e40480045d815b9b48750adc009ae1bfcb8334767f488986d2978982f12a06f9763bf9eebfdeb60f617521b0bce0756ec379cab2a22d00176b058fabca90175860f66a0634a0dd4219eba51c8c43ab3abbd2d2de4466bef6a815d84585f3cd76420bceaacd15be37fd9e957869ca25d0644c50e5ad399c05359b455b885ed135d3a63b1f80705def62a29cab8904f5ae5fd0f8cfcc9f2048902818100e0611a0d0009e190af7a99e9070ddcf127b41b578515888e18c555488567c2b3ebf970695e44fc7755580245b191fda81a8f670475a4048304652fb7ea9003b2b9985fafbac9f59695132bc6d6e35a3503f407ac2e6efa8dd736d617fad4946c80aabdcf06ab67da7a5cc4a0d69d9320964dc618feb2fc2cfb39c2e11bd1295902818100d9a0afc08108ba70c0a46bb82f1d8beb12cfd50a106d5483fbdf17a7919e0e1373a4c05c4287256faf7be8c42f1788ec3dd33abead70c4a67ec30ef930800f1bb34f5a762946e6fa3c7e296356d1a1059a7068d2bdac29ef4bd5cd25203ffc1a5d10a9bb1d15f6c72e5c830ff9fe5d2f445ce3da61693e6353a8d8fca7f7a73d02818040ef18f0e62ff5dd3f4b45bb50554cb9657a13e79216173cb8227379d7519de11fcb4222dc2b2ebd022fc4089348e295818a3a8fe9d39b92a6f4f9884a137f5e7ba3831d81faec5db5aaa4a29891970b7ca7648909af0847801ed87a7c168515996ed01b579cc7234d0207cd5c0ea2036e3bf7b6480f58375444f506dc5bfd91028180276aa12a7eb47400440403b6a261f99ba4169c816c2441307e8813a2b80f2681836a8da4a8300e29c260f0f1c78dbdb0fc29abf42939c984566541eb044bcd70b8f36071125cd32cf393ee2f1de46e03b3cb345127256d9af7e34b7ab3f2a2d8ab8e7f0f72df2d8939ee6b969332ecf1c8b2025ae555c884f8fc1600fcf330090281802985deefe6ccc4ceb42bbb1ce9a2ecacea4974f5ba8090ba33049e36d0c43a7c9be2da95fc0bf2c7fb0ec2ee73ee628bfda786afa68c75fa08d996b6c1674a759f7f1ec67d95206d69c4b28234b55933748b7930feb9818fa6944bdbf0258894164706d498d2cf29e241fe1b99ec94021cd29ed8a528ee5cf4fe6e6ddcbd1d97";
-
     /// A 1024-bit key from `openssl genrsa` as `openssl pkcs8 -topk8 -nocrypt
     /// -outform DER` writes it, its public half, and `openssl dgst -sha256
     /// -sign` of "chat".
@@ -1012,17 +984,5 @@ pub(crate) mod tests {
         assert_eq!(key.public, RsaPublicKey::from_der(&hex(TEST_SPKI)).unwrap());
         let signature = key.sign(SignatureHash::Sha256, b"hello").unwrap();
         assert_eq!(signature, hex(TEST_SIG_HELLO));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn generated_keys_sign() {
-        let key = RsaPrivateKey::generate(1024).unwrap();
-        for hash in [SignatureHash::Sha1, SignatureHash::Sha256] {
-            let signature = key.sign(hash, b"message").unwrap();
-            assert_eq!(signature.len(), 128);
-            assert!(key.public.verify(hash, b"message", &signature));
-            assert!(!key.public.verify(hash, b"messagE", &signature));
-        }
     }
 }

@@ -45,6 +45,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "native_cauldron_contents/tests.rs"]
-mod tests;

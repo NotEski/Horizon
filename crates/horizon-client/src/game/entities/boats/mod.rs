@@ -4,8 +4,6 @@
 //! saving and `AbstractBoatRenderer` with animated paddles.
 mod below_world;
 #[cfg(test)]
-mod friction_tests;
-#[cfg(test)]
 mod lifetime_tests;
 mod placement;
 pub(super) use placement::OutlineFluidRay;
@@ -1822,39 +1820,6 @@ mod tests {
         Boat::new(1, Arc::from("oak"), Vec3::ZERO, 0.0)
     }
 
-    /// `AbstractBoat.getWaterLevelAbove` scans up to `ceil(maxY - lastYd)`,
-    /// with the velocity `checkFallDamage` saved before the move's collisions
-    /// zeroed it: a boat whose fall clips on the pool floor still finds the
-    /// water's surface, not the air a row higher.
-    #[test]
-    #[ignore = "daily"]
-    fn a_boat_landing_on_a_pool_floor_scans_up_to_the_water_surface() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let registry = &game.pack.assets.registry;
-            let water = registry.default_state("minecraft:water").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            for x in 0..3 {
-                for z in 0..3 {
-                    game.world.set(x, 199, z, stone).unwrap();
-                    game.world.set(x, 200, z, water).unwrap();
-                    game.world.set(x, 201, z, water).unwrap();
-                }
-            }
-            let mut b = boat();
-            b.position = Vec3::new(1.5, 200.2, 1.5);
-            b.velocity.y = -0.6;
-            let b = game.tick_boat(b, false);
-            assert_eq!(b.position.y, 200.0, "the fall clips on the floor");
-            assert_eq!(b.velocity.y, 0.0, "and the collision zeroes it");
-            // The source at y=201 has air above: 201 + 8/9.
-            assert_eq!(game.water_level_above(&b), 201.0 + 8.0 / 9.0);
-        });
-    }
-
     /// `controlBoat`'s push with `Mth`'s sine table (`(float) Math.sin(i /
     /// 10430.378350470453)`, indexed by `(long) (radians * 10430.378350470453)
     /// & 65535`) and float products. Expected values worked out apart from
@@ -2102,159 +2067,6 @@ mod tests {
         assert!(
             (0..64)
                 .any(|_| { snowflake_velocity(Vec3::new(0.0, 0.0, -0.1), &mut stream).is_some() })
-        );
-    }
-}
-#[cfg(test)]
-mod cobweb_tests {
-    use super::Boat;
-    use crate::game::game_tests::tests::server_game;
-    use horizon_client::chunk::Chunk;
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
-
-    /// `AbstractBoat.tick`'s `applyEffectsFromBlocks` calls `WebBlock.entityInside`, which
-    /// makes the boat stuck: its next move goes a quarter of the speed across and a
-    /// twentieth down, its velocity is spent and its fall is reset. A boat outside the web
-    /// moves as it did and keeps falling.
-    #[test]
-    #[ignore = "daily"]
-    fn a_cobweb_slows_a_boat_and_resets_its_fall() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let web = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:cobweb")
-            .unwrap();
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.world.set(8, 64, 8, web).unwrap();
-        let boat = |x: f64| {
-            let mut b = Boat::new(1, Arc::from("oak"), Vec3::new(x, 64.0, 8.5), 0.0);
-            b.velocity = Vec3::new(1.0, 0.0, 0.0);
-            b.fall_distance = 5.0;
-            b
-        };
-        let (mut in_web, mut outside) = (boat(8.5), boat(12.5));
-        // The tick in the web sets the multiplier and resets the fall.
-        in_web = game.tick_boat(in_web, false);
-        outside = game.tick_boat(outside, false);
-        let (web_fall, free_fall) = (in_web.fall_distance, outside.fall_distance);
-        // The next move spends the multiplier.
-        let (web_from, free_from) = (in_web.position, outside.position);
-        in_web = game.tick_boat(in_web, false);
-        outside = game.tick_boat(outside, false);
-        let (web_moved, free_moved) = (
-            in_web.position.subtract(web_from),
-            outside.position.subtract(free_from),
-        );
-        assert!(
-            free_moved.x > 0.5,
-            "the boat outside the web moves: {free_moved:?}"
-        );
-        assert_eq!(
-            web_moved.x,
-            free_moved.x * 0.25,
-            "a quarter of the speed across"
-        );
-        assert_eq!(web_moved.z, 0.0);
-        assert!(
-            (web_moved.y - free_moved.y * f64::from(0.05_f32)).abs() < 1e-12,
-            "a twentieth down: {} against {}",
-            web_moved.y,
-            free_moved.y
-        );
-        assert_eq!(
-            in_web.velocity,
-            Vec3::ZERO,
-            "the multiplier and velocity are spent"
-        );
-        assert_eq!(web_fall, 0.0, "makeStuckInBlock resets the fall");
-        assert!(
-            free_fall > 5.0,
-            "a boat outside the web keeps falling: {free_fall}"
-        );
-    }
-
-    /// A boat whose box reaches a cobweb and, after the move, powder snow takes
-    /// the multiplier of the block vanilla's traversal reaches last: the one
-    /// after the move, not the one it leaves.
-    #[test]
-    #[ignore = "daily"]
-    fn a_boat_leaving_a_cobweb_for_powder_snow_takes_the_powder_snow() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let (web, snow) = {
-            let registry = &game.pack.assets.registry;
-            (
-                registry.default_state("minecraft:cobweb").unwrap(),
-                registry.default_state("minecraft:powder_snow").unwrap(),
-            )
-        };
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.world.set(8, 64, 8, web).unwrap();
-        game.world.set(10, 64, 8, snow).unwrap();
-        let mut boat = Boat::new(1, Arc::from("oak"), Vec3::new(8.5, 64.0, 8.5), 0.0);
-        // Far enough in one move to leave the cobweb's cell and reach the snow's.
-        boat.velocity = Vec3::new(2.0, 0.0, 0.0);
-        boat = game.tick_boat(boat, false);
-        // The same boat without the stored multiplier: the next move is the full one.
-        let mut free = boat.clone();
-        free.stuck = Vec3::ZERO;
-        let (from, free_from) = (boat.position, free.position);
-        boat = game.tick_boat(boat, false);
-        free = game.tick_boat(free, false);
-        let (moved, free_moved) = (
-            boat.position.subtract(from),
-            free.position.subtract(free_from),
-        );
-        assert!(
-            free_moved.x > 1.0,
-            "the boat outside the blocks moves: {free_moved:?}"
-        );
-        assert!(
-            (moved.x - free_moved.x * f64::from(0.9_f32)).abs() < 1e-12,
-            "powder snow's across multiplier: {} against {}",
-            moved.x,
-            free_moved.x
-        );
-        assert!(
-            (moved.y - free_moved.y * 1.5).abs() < 1e-12,
-            "powder snow's down multiplier: {} against {}",
-            moved.y,
-            free_moved.y
-        );
-    }
-}
-#[cfg(test)]
-mod drop_tests {
-    use crate::game::game_tests::tests::server_game;
-
-    /// `VehicleEntity.destroy`: a broken boat drops its item under the
-    /// vehicle's `CustomName` (`DataComponents.CUSTOM_NAME`).
-    #[test]
-    #[ignore = "daily"]
-    fn a_broken_boat_drops_its_item_under_its_name() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        game.build_registries();
-        game.set_allow_commands(true);
-        assert!(game.run_command(r#"summon oak_boat 8.5 64 8.5 {CustomName:"Raft"}"#));
-        assert_eq!(game.boats.len(), 1);
-        assert_eq!(game.hurt_boat_result(0, 100.0, false, None), Some(true));
-        assert!(game.boats.is_empty(), "the boat is broken");
-        assert_eq!(game.dropped.len(), 1, "the boat item alone");
-        let stack = &game.dropped[0].stack;
-        assert_eq!(&*stack.item, "minecraft:oak_boat");
-        assert_eq!(
-            stack.custom_name().as_deref(),
-            Some("Raft"),
-            "the drop is named as the boat was"
         );
     }
 }

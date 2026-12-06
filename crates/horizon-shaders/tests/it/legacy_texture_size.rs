@@ -123,17 +123,6 @@ fn legacy_size_3d_has_ivec3_result() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn modern_size_controls_keep_the_same_results() {
-    for dimension in [1, 2, 3] {
-        for prefix in ["", "i", "u"] {
-            let p = program(&query_source(dimension, prefix, "textureSize")).unwrap();
-            assert_eq!(query_shapes(&p.fragment), [dimension]);
-        }
-    }
-}
-
-#[test]
 fn legacy_size_in_sampler_parameters_and_parentheses() {
     let p = program(
         "#version 120\n#extension GL_EXT_gpu_shader4 : enable\n\

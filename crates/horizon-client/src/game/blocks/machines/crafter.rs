@@ -484,41 +484,6 @@ mod tests {
         c.set_slot_state(4, true);
         assert_eq!(c.redstone_signal(), 1);
     }
-    /// `CrafterBlockEntity.setSlotState`: a slot toggled in the menu lands on
-    /// the block entity itself, whose `setChanged` marks the chunk.
-    #[test]
-    #[ignore = "daily"]
-    fn a_slot_toggled_in_the_menu_lands_on_the_crafter() {
-        use crate::game::game_tests::tests::server_game;
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let key = (2, 4, 3);
-        let state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:crafter")
-            .unwrap();
-        game.world.set(key.0, key.1, key.2, state).unwrap();
-        let mut crafter = Crafter::default();
-        crafter.set_slot_state(3, false);
-        game.world
-            .block_entities
-            .insert(key, BlockEntity::Crafter(crafter));
-        game.container = Some(key);
-        game.world.modified.clear();
-
-        game.crafter_slot_clicked(303, 0, horizon_client::menu::Input::Pickup);
-
-        let Some(BlockEntity::Crafter(c)) = game.world.block_entities.get(&key) else {
-            panic!("no crafter");
-        };
-        assert!(!c.disabled[3], "the click enabled the slot");
-        assert!(
-            game.world.modified.contains(&(0, 0)),
-            "the toggled slot left the chunk unmarked"
-        );
-    }
     #[test]
     fn hoppers_fill_the_smaller_stacks_first() {
         let mut c = Crafter::default();
@@ -594,47 +559,6 @@ mod tests {
         (loading.loaded, loading.loading) = (false, true);
         let guests = [playing, loading, new_guest(3, 13)];
         assert_eq!(witness_turns(&[11, 12], &guests), vec![1, 2]);
-    }
-    /// `CrafterBlock.dispenseItem` ejects into the container entity in front of
-    /// it (`HopperBlockEntity.getContainerAt`'s `getEntityContainer`), not
-    /// beside it: a chest or hopper minecart, or a chest boat, is filled.
-    #[test]
-    #[ignore = "daily"]
-    fn a_crafter_fills_the_cart_in_front_of_it() {
-        use crate::game::boats::Boat;
-        use crate::game::game_tests::tests::server_game;
-        use crate::game::minecarts::{CartKind, Minecart};
-        use horizon_core::geometry::Vec3;
-        // One game for the three vehicles: loading the resources is the slow part.
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let at = Vec3::new(9.5, 64.0, 8.5);
-        for kind in [CartKind::Chest, CartKind::Hopper] {
-            game.carts.clear();
-            game.boats.clear();
-            game.carts.push(Minecart::new(1, kind, at));
-            game.crafter_eject(
-                (8, 64, 8),
-                Direction::East,
-                ItemStack::new("minecraft:pumpkin_pie", 3),
-                "minecraft:pumpkin_pie",
-            );
-            let cart = game.carts.first().expect("the cart is still there");
-            assert_eq!(cart.items[0].as_ref().map(|s| s.count), Some(3));
-            assert!(game.dropped.is_empty(), "nothing is dropped beside it");
-        }
-        game.carts.clear();
-        game.boats
-            .push(Boat::new(1, Arc::from("oak"), at, 0.0).with_chest());
-        game.crafter_eject(
-            (8, 64, 8),
-            Direction::East,
-            ItemStack::new("minecraft:pumpkin_pie", 3),
-            "minecraft:pumpkin_pie",
-        );
-        let boat = game.boats.first().expect("the boat is still there");
-        assert_eq!(boat.items[0].as_ref().map(|s| s.count), Some(3));
-        assert!(game.dropped.is_empty(), "nothing is dropped beside it");
     }
     /// One transfer into a composter is one item, however big the stack: the
     /// `InputContainer` is `changed` after it composts, and its

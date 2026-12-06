@@ -319,7 +319,6 @@ mod tests {
     use crate::{blocks::RenderShape, graphics::LeafCullingMode};
     use horizon_core::geometry::Direction;
     use horizon_world::fluid::FluidState;
-    use std::time::Instant;
 
     fn info(leaves: bool, opaque: bool) -> Info {
         Info {
@@ -641,36 +640,5 @@ mod tests {
         mask.prepare(LeafCullingMode::Hollow, &other, &states, &region(&chunk), 0);
         assert_eq!(mask.cell(8, 8, 8), Cell::Open);
         assert_eq!(mask.cell(11, 11, 11), Cell::Leaf);
-    }
-
-    #[test]
-    #[ignore = "microbenchmark; run with --ignored --nocapture"]
-    fn mask_build_benchmark() {
-        let states = states();
-        let mut pad = padded(|x, y, z| {
-            // Alternating leaf slabs make the search visit most of the volume.
-            if (x / 2 + y / 2 + z / 2) % 3 == 0 {
-                1
-            } else {
-                0
-            }
-        });
-        cube(&mut pad, 6, 10, 1);
-        let chunk = loaded();
-        let region = region(&chunk);
-        let iterations = 1000;
-        for mode in [LeafCullingMode::Solid, LeafCullingMode::SolidAggressive] {
-            let mut mask = LeafMask::default();
-            let started = Instant::now();
-            for _ in 0..iterations {
-                mask.prepare(mode, &pad, &states, &region, 0);
-            }
-            let per = started.elapsed() / iterations;
-            println!("leaf mask {mode:?}: {per:?} per section ({iterations} iterations)");
-            assert!(mask.active);
-            if mode == LeafCullingMode::SolidAggressive {
-                assert_ne!(mask.depth[pi(8, 8, 8)], UNVISITED);
-            }
-        }
     }
 }

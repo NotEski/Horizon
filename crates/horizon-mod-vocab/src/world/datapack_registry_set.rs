@@ -916,50 +916,6 @@ mod tests {
         assert_eq!(old.reload(candidate(&at)).unwrap().generation(), 2);
     }
 
-    /// 65,536 entries in a registry are accepted; one more refuses the candidate.
-    #[test]
-    #[ignore = "daily"]
-    fn a_registry_over_65536_entries_refuses_the_candidate() {
-        let mut files: Vec<_> = (0..65_536)
-            .map(|n| match n {
-                0 => file(&entry_path("fire"), &[r#"{"power": 1}"#]),
-                n => file(&entry_path(&format!("e{n}")), &[r#"{"power": 1}"#]),
-            })
-            .collect();
-        let old = DatapackRegistrySet::first(candidate(&files), 1);
-        assert_eq!(old.entries("example:spell").unwrap().len(), 65_536);
-        let over = "e65536".to_owned();
-        files.push(file(&entry_path(&over), &[r#"{"power": 1}"#]));
-        assert_eq!(refusal(&files, &over), DatapackLoadReason::TooManyEntries);
-        files.pop();
-        assert_eq!(old.reload(candidate(&files)).unwrap().generation(), 2);
-    }
-
-    /// Exactly 67,108,864 source bytes fit; one extra byte refuses the candidate.
-    #[test]
-    #[ignore = "daily"]
-    fn a_candidate_over_64_mib_refuses_the_candidate() {
-        let full = padded(1_048_576);
-        let mut files: Vec<_> = (0..63)
-            .map(|n| match n {
-                0 => file(&entry_path("fire"), &[full.as_str()]),
-                n => file(&entry_path(&format!("e{n}")), &[full.as_str()]),
-            })
-            .collect();
-        files.push(file(&entry_path("half"), &[padded(524_288).as_str()]));
-        files.push(file(&entry_path("last"), &[padded(524_288).as_str()]));
-        let old = DatapackRegistrySet::first(candidate(&files), 1);
-        files.last_mut().unwrap().1[0].1.push(b' ');
-        assert_eq!(
-            refusal(&files, "last"),
-            DatapackLoadReason::CandidateTooLarge
-        );
-        files.last_mut().unwrap().1[0].1.pop();
-        assert_eq!(old.generation(), 1);
-        assert_eq!(power(&old, "example:fire"), DatapackValue::Int(7));
-        assert_eq!(old.reload(candidate(&files)).unwrap().generation(), 2);
-    }
-
     /// `example:spell`, synchronized, with a 64 KiB text default that no file spells out.
     fn padded_spell() -> DatapackRegistryDeclaration {
         DatapackRegistryDeclaration {

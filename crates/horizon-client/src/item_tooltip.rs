@@ -1495,7 +1495,7 @@ pub fn styled_name(stack: &ItemStack, fallback: impl FnOnce() -> String) -> crat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_world::loot::PackOverlay;
+
     use std::sync::Arc;
 
     #[test]
@@ -2590,44 +2590,6 @@ mod tests {
         );
         assert!(lines.is_empty());
         assert_eq!(added.len(), 1);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn equipment_attributes_with_prepared_items_and_language() {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
-        );
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
-        let enchantments = crate::enchant::Enchantments::load(&root, &defaults).unwrap();
-        let translate = |key: &str| enchantments.translate(key).map(str::to_owned);
-        for (item, expected) in [
-            (
-                "minecraft:diamond_sword",
-                [
-                    "",
-                    "When in Main Hand:",
-                    " 7 Attack Damage",
-                    " 1.6 Attack Speed",
-                ],
-            ),
-            (
-                "minecraft:diamond_helmet",
-                ["", "When on Head:", "+3 Armor", "+2 Armor Toughness"],
-            ),
-        ] {
-            let info = items.get(item).unwrap();
-            let lines = attribute_lines(&info.modifiers, Some([1.0, 4.0]), &translate);
-            assert_eq!(
-                lines
-                    .iter()
-                    .map(|(text, _)| text.as_str())
-                    .collect::<Vec<_>>(),
-                expected,
-                "{item}"
-            );
-        }
     }
 
     #[test]

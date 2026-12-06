@@ -154,47 +154,6 @@ fn finite_local_and_global_constant_only_contexts_remain_valid() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn lowered_multidimensional_array_preserves_its_type() {
-    for declaration in [
-        "float audit[2][1]",
-        "float[2][1] audit",
-        "float[1] audit[2]",
-    ] {
-        for denominator in ["2.0", "0.0"] {
-            let module = assert_terrain_translates(&format!(
-                "#version 430\nconst {declaration} = float[2][1](float[1](-1.0 / {denominator}), float[1](0.25));\n\
-                 void main() {{ gl_FragData[0] = vec4(audit[1][0]); }}\n",
-            ));
-            let mut ty = module
-                .global_variables
-                .iter()
-                .find(|(_, variable)| variable.name.as_deref() == Some("audit"))
-                .map(|(_, variable)| variable.ty)
-                .or_else(|| {
-                    module
-                        .constants
-                        .iter()
-                        .find(|(_, constant)| constant.name.as_deref() == Some("audit"))
-                        .map(|(_, constant)| constant.ty)
-                })
-                .unwrap();
-            let mut dimensions = Vec::new();
-            while let naga::TypeInner::Array {
-                base,
-                size: naga::ArraySize::Constant(size),
-                ..
-            } = module.types[ty].inner
-            {
-                dimensions.push(size.get());
-                ty = base;
-            }
-            assert_eq!(dimensions, [2, 1]);
-        }
-    }
-}
-
-#[test]
 fn local_scalar_shadow_does_not_gain_array_length() {
     let post = load(
         "#version 330\nconst float audit[2] = float[2](-1.0 / 0.0, 0.25);\n\

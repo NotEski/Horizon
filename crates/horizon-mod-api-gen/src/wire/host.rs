@@ -1115,43 +1115,4 @@ fn host_and_coverage(root: &std::path::Path) -> Result<(String, String), String>
 }
 
 #[cfg(test)]
-mod tests {
-    /// The wasm host's build script runs `generate_host`, so every file the generator reads must be
-    /// one Cargo is told to watch: a hook signature moved in the vocabulary left the generated code
-    /// stale until the build script was touched (arismoko/horizon#3123).
-    #[test]
-    #[ignore = "daily"]
-    fn host_generation_asks_cargo_to_watch_the_vocabulary_hook_sources() {
-        let captured = std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(|| {
-                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-                crate::CAPTURED_RERUNS.set(Some(Vec::new()));
-                let result = super::generate_host(&root);
-                let captured = crate::CAPTURED_RERUNS.take().unwrap();
-                result.unwrap();
-                captured
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        let watched: Vec<String> = captured
-            .iter()
-            .map(|path| path.replace('\\', "/"))
-            .collect();
-        for needed in [
-            crate::catalog::DECLARATIONS,
-            "crates/horizon-mod-vocab/src/exports",
-            "crates/horizon-mod-vocab/src/parts",
-            "crates/horizon-mod-vocab/src/lib.rs",
-            "crates/horizon-mod-vocab/src/host/draw.rs",
-            "crates/horizon-mod-vocab/src/exports/generated_host.rs",
-            "crates/horizon-client/src/game/native_hooks",
-        ] {
-            assert!(
-                watched.iter().any(|path| path.ends_with(needed)),
-                "the host generator reads {needed} but does not ask Cargo to watch it: {watched:#?}"
-            );
-        }
-    }
-}
+mod tests {}

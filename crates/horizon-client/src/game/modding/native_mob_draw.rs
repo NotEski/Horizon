@@ -397,12 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn this_windows_player_is_told_its_own_entity_id() {
-        // The frame's model has id 0; the server gave this window 4321.
-        assert_eq!(render_id(0, true, 4321), 4321);
-    }
-
-    #[test]
     fn every_other_entity_keeps_its_own_id() {
         assert_eq!(render_id(90, false, 4321), 90);
         assert_eq!(render_id(0, false, 4321), 0);

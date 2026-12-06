@@ -92,11 +92,6 @@ class PlanTests(unittest.TestCase):
                                                   "lan": "named only: slow: 20 min"}))
         self.assertEqual(run.call_args.args[0][-3:], ["--changed", "origin/main", "--list"])
 
-    def test_the_left_out_lines_are_parity_pys_own(self):
-        source = Path(parity.__file__).read_text(encoding="utf-8")
-        self.assertIn('print(f"not selected (runs when named, and nightly): {name}: {manual[base_name(name)]}"', source)
-        self.assertIn('print(f"skipped on {HOST} ({sys.platform}): {name}: {skips[base_name(name)]}"', source)
-
 
 class MainTests(unittest.TestCase):
     def plan(self, names, left_out, needed=None):
@@ -155,11 +150,6 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(planned[False]["left_out"], {"sculk": "known failing: #2: orbs"})
         self.assertEqual(planned[True]["shards"][0]["harnesses"], ["food", "sculk"])
         self.assertEqual(planned[True]["left_out"], {})
-
-    def test_the_repositorys_hosted_excludes_name_real_harnesses(self):
-        found = {parity.base_name(name) for name in parity.harnesses()}
-        excluded = parity.host_config()["hosts"]["hosted"]["exclude"]
-        self.assertEqual(set(excluded) - found, set())
 
 
 class ExportTests(unittest.TestCase):

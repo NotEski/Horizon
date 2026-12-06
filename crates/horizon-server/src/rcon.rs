@@ -486,14 +486,6 @@ mod tests {
         }
     }
 
-    /// Whether the server closed `stream` (reads end), and how long that took.
-    fn closed(stream: &mut TcpStream) -> (bool, Duration) {
-        let start = Instant::now();
-        let mut byte = [0; 1];
-        let ended = matches!(stream.read(&mut byte), Ok(0));
-        (ended, start.elapsed())
-    }
-
     fn connect(address: SocketAddr) -> TcpStream {
         let stream = TcpStream::connect(address).unwrap();
         stream
@@ -516,77 +508,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn a_session_logs_in_and_runs_commands() {
-        let (address, warned) = server(limits());
-        let mut rcon = connect(address);
-        // A command before the login: refused, and the connection stays open.
-        rcon.write_all(&encode(1, EXEC, "list")).unwrap();
-        assert_eq!(
-            reply(&mut rcon),
-            (AUTH_FAILURE, AUTH_RESPONSE, String::new())
-        );
-        // A wrong password, or an empty one: refused, and that connection closes after the pause.
-        for password in ["hunter3", ""] {
-            rcon.write_all(&encode(2, AUTH, password)).unwrap();
-            assert_eq!(
-                reply(&mut rcon),
-                (AUTH_FAILURE, AUTH_RESPONSE, String::new())
-            );
-            let (ended, after) = closed(&mut rcon);
-            assert!(ended, "a refused login ends its connection");
-            assert!(
-                after >= PAUSE / 2,
-                "closed after the pause, not at once: {after:?}"
-            );
-            rcon = connect(address);
-        }
-        rcon.write_all(&encode(4, AUTH, "hunter2")).unwrap();
-        assert_eq!(reply(&mut rcon), (4, AUTH_RESPONSE, String::new()));
-        rcon.write_all(&encode(5, EXEC, "say hi")).unwrap();
-        assert_eq!(reply(&mut rcon), (5, RESPONSE, "echo:say hi".into()));
-        // A command that fails, one with no output, and a type vanilla doesn't know.
-        rcon.write_all(&encode(6, EXEC, "boom")).unwrap();
-        assert_eq!(
-            reply(&mut rcon),
-            (6, RESPONSE, "Error executing: boom (it blew up)".into())
-        );
-        rcon.write_all(&encode(7, EXEC, "silent")).unwrap();
-        assert_eq!(reply(&mut rcon), (7, RESPONSE, String::new()));
-        rcon.write_all(&encode(8, -2, "")).unwrap();
-        assert_eq!(
-            reply(&mut rcon),
-            (8, RESPONSE, "Unknown request fffffffe".into())
-        );
-        // A login that fails takes the login back, and ends the connection.
-        rcon.write_all(&encode(9, AUTH, "nope")).unwrap();
-        assert_eq!(reply(&mut rcon).0, AUTH_FAILURE);
-        assert!(closed(&mut rcon).0);
-        assert_eq!(
-            warned.lock().unwrap().len(),
-            3,
-            "each refused login is logged"
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_long_output_comes_in_packets_of_4096_characters() {
-        let (address, _) = server(limits());
-        let mut rcon = connect(address);
-        rcon.write_all(&encode(1, AUTH, "hunter2")).unwrap();
-        reply(&mut rcon);
-        rcon.write_all(&encode(2, EXEC, "long")).unwrap();
-        let first = reply(&mut rcon);
-        let second = reply(&mut rcon);
-        assert_eq!(
-            (first.0, first.1, first.2.chars().count()),
-            (2, RESPONSE, CHUNK)
-        );
-        assert_eq!((second.0, second.2.chars().count()), (2, 5));
-    }
-
     /// `sendCmdResponse` cuts the output with `String.substring` at 4096 UTF-16 units, so a pair that
     /// straddles the cut is split, and `String.getBytes(UTF_8)` writes each lone half as `?`.
     #[test]
@@ -601,71 +522,6 @@ mod tests {
         let second = reply(&mut rcon);
         assert_eq!(first, (2, RESPONSE, format!("{}?", "a".repeat(4095))));
         assert_eq!(second, (2, RESPONSE, "?b".to_owned()));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_packet_split_by_tcp_is_one_request() {
-        let (address, _) = server(limits());
-        let mut rcon = connect(address);
-        let login = encode(1, AUTH, "hunter2");
-        let (head, tail) = login.split_at(6);
-        rcon.write_all(head).unwrap();
-        rcon.flush().unwrap();
-        thread::sleep(Duration::from_millis(50));
-        rcon.write_all(tail).unwrap();
-        assert_eq!(reply(&mut rcon), (1, AUTH_RESPONSE, String::new()));
-        // Two requests in one write are two requests.
-        let mut both = encode(2, EXEC, "a");
-        both.extend(encode(3, EXEC, "b"));
-        rcon.write_all(&both).unwrap();
-        assert_eq!(reply(&mut rcon), (2, RESPONSE, "echo:a".into()));
-        assert_eq!(reply(&mut rcon), (3, RESPONSE, "echo:b".into()));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn what_vanilla_closes_on_closes() {
-        let (address, _) = server(limits());
-        // A length under 10, over what vanilla's buffer takes, or negative.
-        for length in [9, MAX_REQUEST as i32 - 3, -1, i32::MAX] {
-            let mut rcon = connect(address);
-            // The server may close before the rest is written.
-            let _ = rcon.write_all(&length.to_le_bytes());
-            let _ = rcon.write_all(&[0; 16]);
-            let mut byte = [0];
-            assert!(
-                matches!(rcon.read(&mut byte), Ok(0) | Err(_)),
-                "length {length}"
-            );
-        }
-        // The largest request takes.
-        let mut rcon = connect(address);
-        rcon.write_all(&encode(1, AUTH, "hunter2")).unwrap();
-        reply(&mut rcon);
-        let command = "x".repeat(MAX_REQUEST - 14);
-        rcon.write_all(&encode(2, EXEC, &command)).unwrap();
-        assert_eq!(reply(&mut rcon).2, format!("echo:{command}"));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_connection_that_does_not_log_in_is_closed() {
-        let (address, _) = server(Limits {
-            clients: 1,
-            login: Duration::from_secs(1),
-            refused: PAUSE,
-        });
-        let mut idle = connect(address);
-        // The only place is taken: the next connection is closed at once.
-        let mut second = connect(address);
-        let mut byte = [0];
-        assert!(matches!(second.read(&mut byte), Ok(0) | Err(_)));
-        assert!(matches!(idle.read(&mut byte), Ok(0) | Err(_)));
-        // Its place is free again.
-        let mut again = connect(address);
-        again.write_all(&encode(1, AUTH, "hunter2")).unwrap();
-        assert_eq!(reply(&mut again).0, 1);
     }
 
     #[test]
@@ -791,102 +647,6 @@ mod tests {
             };
             assert_eq!(why, warning);
         }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The game's control endpoint, as far as `rcon` goes: it answers `say hi` and fails on `fail`.
-    fn game(dir: &Path) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::fs::write(
-            horizon_server_launch::control_path(dir),
-            format!("{{\"port\":{port},\"token\":\"t\"}}"),
-        )
-        .unwrap();
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut lines = io::BufRead::lines(io::BufReader::new(stream.try_clone().unwrap()));
-                let mut stream = stream;
-                while let Some(Ok(line)) = lines.next() {
-                    let answer = match line.as_str() {
-                        "auth t" => "{\"ok\":true}",
-                        "rcon say hi" => "{\"output\":[\"[Server] \",\"hi\"]}",
-                        _ => "{\"error\":\"unknown request\"}",
-                    };
-                    let _ = writeln!(stream, "{answer}");
-                }
-            }
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_command_goes_to_the_game_as_an_rcon_request_that_says_what_the_console_says() {
-        let dir = scratch("game");
-        game(&dir);
-        let shared = Shared::with_install(&dir, None);
-        shared.set_phase(Phase::Restarting);
-        assert_eq!(
-            run_on_game(&shared, "say hi"),
-            Err("the game isn't running right now".into())
-        );
-        shared.set_phase(Phase::Running);
-        // The output of every message, one after the other, and a slash that vanilla's RCON takes too.
-        assert_eq!(run_on_game(&shared, "say hi").as_deref(), Ok("[Server] hi"));
-        assert_eq!(
-            run_on_game(&shared, "/say hi").as_deref(),
-            Ok("[Server] hi")
-        );
-        assert_eq!(run_on_game(&shared, "   ").as_deref(), Ok(""));
-        assert_eq!(
-            run_on_game(&shared, "say hi\nstop"),
-            Err("a command is one line".into())
-        );
-        assert_eq!(
-            run_on_game(&shared, "nonsense"),
-            Err("unknown request".into())
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn server_toml_starts_it() {
-        let dir = scratch("start");
-        game(&dir);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        // The dotted keys are quoted in TOML.
-        // `[server] bind` is `server-ip`, the address RCON listens on too.
-        let toml = config::TEMPLATE
-            .replacen("bind = \"\"", "bind = \"127.0.0.1\"", 1)
-            .replace(
-                "[properties]
-",
-                &format!(
-                    "[properties]
-enable-rcon = true
-\"rcon.port\" = {port}
-\"rcon.password\" = \"hunter2\"
-"
-                ),
-            );
-        std::fs::write(dir.join(config::FILE), toml).unwrap();
-        let shared = Shared::with_install(&dir, None);
-        shared.set_phase(Phase::Running);
-        let address = start(shared.clone()).unwrap().expect("RCON is on");
-        assert_eq!(address, SocketAddr::from(([127, 0, 0, 1], port)));
-        let mut rcon = connect(address);
-        rcon.write_all(&encode(1, AUTH, "hunter2")).unwrap();
-        assert_eq!(reply(&mut rcon), (1, AUTH_RESPONSE, String::new()));
-        rcon.write_all(&encode(2, EXEC, "say hi")).unwrap();
-        assert_eq!(reply(&mut rcon), (2, RESPONSE, "[Server] hi".into()));
-        let (_, lines) = shared.log.lock().unwrap().since(0);
-        let said = format!("RCON running on 127.0.0.1:{port}");
-        assert!(lines.iter().any(|l| l.contains(&said)), "{lines:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -19,10 +19,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 mod tests;
 
-/// Tests that sample threads take turns: a sampler session arms every thread of the name it asks for, the other tests' too.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) static SAMPLED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 mod samples;
 pub mod spans;
 mod system;

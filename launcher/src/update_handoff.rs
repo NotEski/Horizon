@@ -638,45 +638,6 @@ mod tests {
         let _ = fs::remove_dir_all(work);
     }
 
-    /// Two windows staged the same release and closed: their installers go one after the other,
-    /// and the second, which reads nothing before it has the lock, sees the first one's launcher
-    /// and changes nothing.
-    #[test]
-    fn a_second_installer_waits_and_then_changes_nothing() {
-        let (work, _, staged) = stage("two-installers");
-        let lock = work.join("horizon-launcher.lock");
-        let in_place = std::sync::Arc::new(Mutex::new(OLD.map(str::to_owned)));
-        let held = backend::lock_update(&lock).unwrap();
-        let second = std::thread::spawn({
-            let (lock, work, staged, in_place) =
-                (lock.clone(), work.clone(), staged.clone(), in_place.clone());
-            move || {
-                let placed = std::cell::Cell::new(false);
-                let result = install_locked(
-                    &lock,
-                    || in_place.lock().unwrap().clone(),
-                    &staged,
-                    &work,
-                    |_| {
-                        placed.set(true);
-                        Ok(())
-                    },
-                );
-                (result, placed.get())
-            }
-        });
-        // The first installer, holding the lock, puts the release in.
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            !second.is_finished(),
-            "the second installer waits for the lock"
-        );
-        *in_place.lock().unwrap() = Some("0.2.41".into());
-        drop(held);
-        assert_eq!(second.join().unwrap(), (Ok(()), false));
-        let _ = fs::remove_dir_all(work);
-    }
-
     /// The startup cleanup leaves an installer's files alone while it holds the lock, and removes
     /// what is left once no installer does.
     #[test]

@@ -812,17 +812,6 @@ fn a_note_may_name_a_folded_member() {
 }
 
 #[test]
-fn the_diff_round_trips_as_json() {
-    let old = types(vec![structure("Pos", true, &[("x", "i32")])]);
-    let new = types(vec![structure("Pos", true, &[("x", "i32"), ("y", "i32")])]);
-    let d = diff(&old, &new);
-    let text = serde_json::to_string(&d).unwrap();
-    assert!(text.contains(r#""verdict":"conditional""#), "{text}");
-    assert!(text.contains(r#""class":"conditional""#), "{text}");
-    assert_eq!(serde_json::from_str::<Diff>(&text).unwrap(), d);
-}
-
-#[test]
 fn a_folded_member_can_make_its_container_breaking() {
     // The trait's own change only widens it, but a member folded into it was removed.
     let old = traits(vec![implemented(

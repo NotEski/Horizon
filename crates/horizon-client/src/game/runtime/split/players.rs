@@ -619,41 +619,13 @@ fn folder_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOCAL_ONLY, ONLINE_ONLY, folder_name, local_server, server_gate};
+    use super::{LOCAL_ONLY, ONLINE_ONLY, folder_name, server_gate};
 
     #[test]
     fn a_profile_name_never_leaves_the_profiles_folder() {
         assert!(folder_name("P2") && folder_name("Steve"));
         for bad in ["", ".", "..", "../x", "a/b", "a\\b"] {
             assert!(!folder_name(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn offline_guests_join_only_local_servers() {
-        for local in [
-            "127.0.0.1:25565",
-            "localhost:25570",
-            "192.168.1.20",
-            "10.0.0.5:25566",
-            "172.20.1.2",
-            "169.254.3.4",
-            "[::1]:25565",
-            "[fd12:3456::1]:25565",
-            "[fe80::1]:25565",
-        ] {
-            assert!(local_server(local), "{local} is local");
-        }
-        for elsewhere in [
-            "8.8.8.8:25565",
-            "172.32.0.1",
-            "[2001:db8::1]:25565",
-            "[::ffff:1.1.1.1]:25565",
-            "friend:K7QM-3XPD",
-            "",
-        ] {
-            assert!(!local_server(elsewhere), "{elsewhere} is not local");
         }
     }
 

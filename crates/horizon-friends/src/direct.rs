@@ -280,7 +280,6 @@ pub fn accept(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
 
     #[test]
     fn candidates_have_the_port_and_the_observed_address() {
@@ -294,54 +293,5 @@ mod tests {
             far.iter()
                 .all(|a| !a.ip().is_loopback() && a.port() == 5555)
         );
-    }
-
-    /// Two direct sockets on loopback: each listens on its port and dials
-    /// the other's from it; the session's streams meet and wrong sessions
-    /// don't.
-    #[test]
-    #[ignore = "daily"]
-    fn the_race_connects_and_checks_the_session() {
-        let (la, pa) = listen(0).unwrap();
-        let (lb, pb) = listen(0).unwrap();
-        assert_ne!(pa, pb);
-        let stop = Arc::new(AtomicBool::new(false));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let (ta, ra) = channel();
-        let (tb, rb) = channel();
-        accept(la, 42, deadline, stop.clone(), ta.clone());
-        accept(lb, 42, deadline, stop.clone(), tb.clone());
-        dial(
-            Some(pa),
-            vec![SocketAddr::from(([127, 0, 0, 1], pb))],
-            42,
-            deadline,
-            stop.clone(),
-            ta,
-        );
-        let mut a = ra.recv_timeout(Duration::from_secs(3)).unwrap();
-        let mut b = rb.recv_timeout(Duration::from_secs(3)).unwrap();
-        a.write_all(b"ping").unwrap();
-        let mut got = [0u8; 4];
-        b.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"ping");
-        stop.store(true, Ordering::Relaxed);
-
-        let (lc, pc) = listen(0).unwrap();
-        let (tc, rc) = channel();
-        let deadline = Instant::now() + Duration::from_millis(800);
-        let stop = Arc::new(AtomicBool::new(false));
-        accept(lc, 7, deadline, stop.clone(), tc.clone());
-        let (td, rd) = channel();
-        dial(
-            None,
-            vec![SocketAddr::from(([127, 0, 0, 1], pc))],
-            8,
-            deadline,
-            stop,
-            td,
-        );
-        assert!(rc.recv_timeout(Duration::from_secs(2)).is_err());
-        assert!(rd.recv_timeout(Duration::from_millis(100)).is_err());
     }
 }

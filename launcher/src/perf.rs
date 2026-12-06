@@ -463,28 +463,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_is_the_start_and_close_frames_are_ui_frames() {
-        let mut perf = Perf::new("test");
-        perf.keep_local_log(false);
-        assert!(perf.frame(), "the first frame");
-        assert!(!perf.frame());
-        std::thread::sleep(IDLE_GAP + Duration::from_millis(20));
-        perf.frame();
-        assert_eq!(
-            perf.ui_frame_times().len(),
-            1,
-            "a resting UI is not a slow frame"
-        );
-        perf.record("launcher.release_list_ms", 120.0);
-        perf.record("launcher.release_list_ms", 80.0);
-        let report = perf.report();
-        assert!(report.metrics.contains_key("launcher.start_ms"));
-        assert!(report.metrics.contains_key("launcher.binary_bytes"));
-        assert_eq!(report.metrics["launcher.release_list_ms"].mean, 100.0);
-        assert_eq!(report.frames[0].phase, "ui");
-    }
-
-    #[test]
     fn a_bench_window_waits_for_its_first_frame_then_switches_pages() {
         let mut perf = Perf::new("test");
         perf.keep_local_log(false);

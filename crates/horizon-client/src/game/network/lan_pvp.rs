@@ -86,25 +86,6 @@ const PVP_SOURCE: HurtSource<'static> = HurtSource {
 
 #[cfg(test)]
 impl Strike {
-    /// A plain blow by guest `attacker`, for the tests that land one.
-    pub(super) fn test_blow(attacker: u32) -> Self {
-        Self {
-            attacker: Some(attacker),
-            creative: false,
-            amount: 1.0,
-            scale: 1.0,
-            crit: false,
-            magic: false,
-            from: [3.0, 64.0, 5.0],
-            disable_blocking: 0.0,
-            sweep: None,
-            knockback: (0.5, 1.0, 0.0),
-            knockback_attack: false,
-            team: None,
-            item: None,
-            ignite: 0.0,
-        }
-    }
 }
 
 /// The attacker's pre-hit inputs retained until a sweep's actual victim is in place.

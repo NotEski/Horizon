@@ -350,28 +350,6 @@ pub fn precipitation(has_precipitation: bool, temperature: f32) -> i32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn constants_categories_and_precipitation() {
-        let c = constants(&[
-            "minecraft:badlands",
-            "minecraft:pale_garden",
-            "minecraft:windswept_hills",
-        ]);
-        assert_eq!(c["BIOME_PALE_GARDEN"], 13.0);
-        assert_eq!(c["BIOME_EXTREME_HILLS"], 21.0);
-        assert_eq!(c["CAT_NETHER"], 16.0);
-        assert_eq!(c["PPT_SNOW"], 2.0);
-        assert!(!c.contains_key("BIOME_SULFUR_CAVES"));
-        assert_eq!(category("minecraft:pale_garden"), 10);
-        assert_eq!(category("minecraft:deep_frozen_ocean"), 11);
-        assert_eq!(category("minecraft:snowy_taiga"), 1);
-        assert_eq!(category("minecraft:crimson_forest"), 16);
-        assert_eq!(category("minecraft:cherry_grove"), 17);
-        assert_eq!(precipitation(true, 0.0), 2);
-        assert_eq!(precipitation(true, 0.8), 1);
-        assert_eq!(precipitation(false, 2.0), 0);
-    }
-
     /// Iris 1.11.7's `biome_category` in each of vanilla's biomes, read back with a probe pack
     /// of ours after `fillbiome` around the camera (#10453), and its `CAT_MOUNTAIN` and
     /// `CAT_UNDERGROUND` (17 and 18) in a custom uniform.

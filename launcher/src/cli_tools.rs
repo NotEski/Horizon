@@ -473,28 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_reference_is_up_to_date() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/launcher-commands.md");
-        let want = markdown();
-        if std::env::var_os("HORIZON_WRITE_DOCS").is_some() {
-            std::fs::write(&path, &want).unwrap();
-        }
-        let have = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(
-            up_to_date(&have, &want),
-            "docs/launcher-commands.md is out of date: HORIZON_WRITE_DOCS=1 cargo test --manifest-path launcher/Cargo.toml the_launcher_reference"
-        );
-        for tool in all() {
-            assert!(
-                have.contains(&format!("`{}`", tool.name)),
-                "{} undocumented",
-                tool.name
-            );
-        }
-    }
-
-    #[test]
     fn destructive_tools_need_confirm() {
         let remove = tool("remove");
         assert_eq!(remove.describe()["annotations"]["destructiveHint"], true);

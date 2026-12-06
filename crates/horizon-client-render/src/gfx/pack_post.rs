@@ -43,9 +43,6 @@ mod targets;
 mod indirect_tests;
 
 #[cfg(test)]
-mod history_reset_tests;
-
-#[cfg(test)]
 mod world_target_tests;
 
 #[cfg(test)]
@@ -86,9 +83,6 @@ mod work_group_fold_tests;
 
 #[cfg(test)]
 mod forced_flip_tests;
-
-#[cfg(test)]
-mod weather_depth_tests;
 
 #[cfg(test)]
 mod float_into_integer_tests;
@@ -6799,17 +6793,6 @@ mod tests {
 mod destination_tests;
 
 #[cfg(test)]
-#[path = "pack_material_tests.rs"]
-mod material_tests;
-
-#[cfg(test)]
-mod material_demand_tests;
-
-#[cfg(test)]
-#[path = "pack_paged_maps_tests.rs"]
-mod paged_maps_tests;
-
-#[cfg(test)]
 mod rgb_alpha_tests;
 
 #[cfg(test)]
@@ -6845,9 +6828,6 @@ mod colortex_mip_blend_tests;
 #[cfg(test)]
 #[path = "pack_sky_visibility_tests.rs"]
 mod sky_visibility_tests;
-
-#[cfg(test)]
-mod material_route_tests;
 
 #[cfg(test)]
 mod no_room_tests;

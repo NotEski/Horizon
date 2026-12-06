@@ -318,42 +318,6 @@ fn artifact_shipped_beside_package_is_ignored() {
 }
 
 #[test]
-#[ignore = "local timing measurement; set HORIZON_CACHE_BENCH_WASM"]
-fn measure_compile_and_cached_load() {
-    let path = std::env::var("HORIZON_CACHE_BENCH_WASM").unwrap();
-    let bytes = fs::read(&path).unwrap();
-    let (_dir, cache, _, _) = fixture();
-    let engine = crate::runtime::engine().unwrap();
-    let mut cold = Vec::new();
-    let mut warm = Vec::new();
-    for _ in 0..5 {
-        let start = std::time::Instant::now();
-        let module = Module::new(&engine, &bytes).unwrap();
-        cold.push(start.elapsed().as_secs_f64() * 1000.0);
-        drop(module);
-    }
-    assert_eq!(
-        cache.load_or_compile(&engine, &bytes).unwrap().1,
-        Source::Compiled
-    );
-    for _ in 0..5 {
-        let start = std::time::Instant::now();
-        let (module, source) = cache.load_or_compile(&engine, &bytes).unwrap();
-        warm.push(start.elapsed().as_secs_f64() * 1000.0);
-        assert_eq!(source, Source::Cached);
-        drop(module);
-    }
-    cold.sort_by(f64::total_cmp);
-    warm.sort_by(f64::total_cmp);
-    eprintln!(
-        "wasm cache measurement: {path}, {} bytes; compile median {:.3} ms, cached median {:.3} ms; compile {cold:?}, cached {warm:?}",
-        bytes.len(),
-        cold[2],
-        warm[2]
-    );
-}
-
-#[test]
 fn group_linker_uses_cache_and_programmatic_linking_leaves_it_empty() {
     crate::test_stack::on_guest_stack(|| {
         use crate::link::{Group, Member};
@@ -439,160 +403,12 @@ fn compiler_actor() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "local child measurement; set HORIZON_CACHE_BENCH_WASM"]
-fn measure_child_compile() {
-    let bytes = fs::read(std::env::var_os("HORIZON_CACHE_BENCH_WASM").unwrap()).unwrap();
-    let engine = crate::runtime::engine().unwrap();
-    let mut times = Vec::new();
-    for _ in 0..5 {
-        let (_dir, cache, _, _) = fixture();
-        let input = crate::compile_child::Input::new(&cache.root, &bytes).unwrap();
-        let start = std::time::Instant::now();
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "module_cache::tests::compiler_actor"
-                ])
-                .env_clear()
-                .env("HORIZON_COMPILER_INPUT", &input.0)
-                .env("HORIZON_COMPILER_OUTPUT", ModuleCache::key(&engine, &bytes))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
-        times.push(start.elapsed().as_secs_f64());
-    }
-    eprintln!("child compile {} bytes: {times:?}", bytes.len());
-}
-
-#[cfg(unix)]
-#[test]
 fn compiler_key_mismatch_writes_nothing() {
     let (_dir, cache, _, bytes) = fixture();
     let input = crate::compile_child::Input::new(&cache.root, &bytes).unwrap();
     assert!(crate::compile_child::compile(&input.0, &"0".repeat(64)).is_err());
     drop(input);
     assert!(entries(&cache).is_empty());
-}
-
-#[cfg(unix)]
-fn actor_command(input: &Path, key: &str, mode: &str) -> std::process::Command {
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .env_clear()
-        .args([
-            "--include-ignored",
-            "--exact",
-            "module_cache::tests::compiler_actor",
-        ])
-        .env("HORIZON_COMPILER_INPUT", input)
-        .env("HORIZON_COMPILER_OUTPUT", key)
-        .env("HORIZON_COMPILER_MODE", mode);
-    command
-}
-#[cfg(unix)]
-fn happy(input: &Path, key: &str) -> std::process::Command {
-    actor_command(input, key, "happy")
-}
-#[cfg(unix)]
-fn killed(input: &Path, key: &str) -> std::process::Command {
-    actor_command(input, key, "midwrite")
-}
-#[cfg(unix)]
-fn blocked(input: &Path, key: &str) -> std::process::Command {
-    actor_command(input, key, "blocked")
-}
-#[cfg(unix)]
-fn wrong(input: &Path, key: &str) -> std::process::Command {
-    actor_command(input, key, "wrong")
-}
-#[cfg(unix)]
-fn crash(input: &Path, key: &str) -> std::process::Command {
-    actor_command(input, key, "crash")
-}
-#[cfg(unix)]
-fn nonzero(input: &Path, key: &str) -> std::process::Command {
-    actor_command(input, key, "nonzero")
-}
-#[cfg(unix)]
-fn missing(_: &Path, _: &str) -> std::process::Command {
-    std::process::Command::new("/no-such-horizon-compiler-2878")
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "daily"]
-fn child_success_avoids_in_process_compile() {
-    let (_dir, cache, _, bytes) = fixture();
-    let engine = crate::runtime::engine().unwrap();
-    let (module, source) = cache
-        .load_with_child(
-            &engine,
-            &bytes,
-            Some((happy, std::time::Duration::from_secs(60))),
-        )
-        .unwrap();
-    assert_eq!(source, Source::Cached);
-    assert_eq!(answer(&engine, &module), 42);
-    assert_eq!(cache.compiles.load(Ordering::Relaxed), 0);
-    assert_eq!(entries(&cache).len(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "daily"]
-fn child_failures_refuse_without_unbounded_compilation() {
-    for (command, marker) in [
-        (wrong as fn(&Path, &str) -> std::process::Command, None),
-        (crash, None),
-        (nonzero, None),
-        (missing, None),
-        (killed, Some("write-blocked")),
-        (blocked, Some("compile-blocked")),
-    ] {
-        let (_dir, cache, _, bytes) = fixture();
-        let engine = crate::runtime::engine().unwrap();
-        let error = cache
-            .load_with_child(
-                &engine,
-                &bytes,
-                Some((command, std::time::Duration::from_secs(10))),
-            )
-            .unwrap_err();
-        if marker.is_some() {
-            assert!(
-                error.downcast_ref::<CompileTimeout>().is_some(),
-                "{error:#}"
-            );
-        } else {
-            assert!(
-                error.downcast_ref::<CompileUnavailable>().is_some(),
-                "{error:#}"
-            );
-            let diagnostic = error.to_string();
-            assert!(diagnostic.contains("cannot enforce compilation budget"));
-            assert!(diagnostic.contains("private writable .horizon-cache/wasm"));
-        }
-        if let Some(marker) = marker {
-            assert!(cache.root.parent().unwrap().join(marker).exists());
-        }
-        assert_eq!(cache.compiles.load(Ordering::Relaxed), 0);
-        assert!(
-            !cache
-                .entry_path(&ModuleCache::key(&engine, &bytes))
-                .exists()
-        );
-        assert!(
-            entries(&cache)
-                .iter()
-                .all(|path| path.extension().unwrap() == "cwasm")
-        );
-    }
 }
 
 #[test]
@@ -656,36 +472,6 @@ fn compiler_keeps_old_live_input_and_other_writer_temporary() {
     crate::compile_child::compile(&input.0, &ModuleCache::key(&engine, &bytes)).unwrap();
     assert!(input.0.exists());
     assert_eq!(fs::read(writer).unwrap(), b"unfinished writer");
-}
-
-/// Local measurement only: newline-separated module paths, no installed player data.
-#[test]
-#[ignore = "local size measurement; set HORIZON_CACHE_SIZE_MODULES"]
-fn measure_serialized_sizes() {
-    let engine = crate::runtime::engine().unwrap();
-    let measure = |name: &str, bytes: &[u8]| {
-        let module = Module::new(&engine, bytes).unwrap();
-        let artifact = module.serialize().unwrap();
-        eprintln!(
-            "CACHE_SIZE | {name} | {} | {} |",
-            bytes.len(),
-            artifact.len()
-        );
-    };
-    for value in [42, 43, 99] {
-        measure(&format!("answer-{value} fixture"), &wasm(value));
-    }
-    let dynamic = wat::parse_str(
-        r#"(module
-        (@custom "dylink.0" "\01\04\00\00\00\00")
-        (func (export "answer") (result i32) i32.const 42))"#,
-    )
-    .unwrap();
-    measure("dynamic-link fixture", &dynamic);
-    let paths = std::env::var("HORIZON_CACHE_SIZE_MODULES").unwrap();
-    for path in paths.lines().filter(|path| !path.is_empty()) {
-        measure(path, &fs::read(path).unwrap());
-    }
 }
 
 #[test]

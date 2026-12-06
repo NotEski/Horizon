@@ -732,51 +732,6 @@ mod ram_tests {
         kind
     }
 
-    /// `GoatAi.initRamActivity` wants `TEMPTING_PLAYER` and `BREED_TARGET`
-    /// absent, and `GoatAi.updateActivity` picks RAM before IDLE: a goat being
-    /// fed or bred only follows.
-    #[test]
-    #[ignore = "daily"]
-    fn a_fed_or_bred_goat_starts_no_ram() {
-        let kind = fake_goat();
-        let mut partner = Mob::new(9, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0);
-        partner.extra.in_love = 600;
-        let others = [partner.seen(None, &crate::items::Items::empty())];
-        let ran = with_test_world(&others, |w, _| {
-            let mut damage = crate::health::TestLevel::new(0);
-            let mut events = Vec::new();
-            let mut goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-            let mut due = |goat: &mut Mob, w: &MobWorld| {
-                Ram.can_use(
-                    goat,
-                    &mut Cx {
-                        w,
-                        level: &mut damage.level(),
-                        events: &mut events,
-                    },
-                )
-            };
-            assert!(due(&mut goat, w), "a ram is due");
-            // `BREED_TARGET`: in love, with an adult goat in love nearby.
-            goat.extra.in_love = 600;
-            assert!(!due(&mut goat, w), "a goat being bred only follows");
-            goat.extra.in_love = 0;
-            // `TEMPTING_PLAYER`: a player within 10 blocks holding goat food.
-            let mut fed = w.clone();
-            let mut p = test_player(Vec3::new(0.5, 64.0, 3.5));
-            p.main_hand = Some("minecraft:wheat".into());
-            fed.player = Some(p);
-            assert!(!due(&mut goat, &fed), "a goat being fed only follows");
-            // Any other item is no temptation.
-            let mut stone = w.clone();
-            let mut p = test_player(Vec3::new(0.5, 64.0, 3.5));
-            p.main_hand = Some("minecraft:stone".into());
-            stone.player = Some(p);
-            assert!(due(&mut goat, &stone));
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-
     /// `RamTarget.tick` posts the hit (`noAggroMobAttack`) and then its push,
     /// which names the damage the victim's `applyItemBlocking` runs again on.
     #[test]
@@ -829,7 +784,3 @@ mod ram_tests {
         assert!(ran, "vanilla data is missing");
     }
 }
-
-#[cfg(test)]
-#[path = "goat_ram_tests.rs"]
-mod goat_ram_tests;

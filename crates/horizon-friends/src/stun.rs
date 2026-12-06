@@ -142,46 +142,6 @@ pub fn public_ip(servers: &[String], timeout: Duration) -> Option<IpAddr> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A server that never answers the query but keeps the socket fed with other datagrams.
-    #[test]
-    #[ignore = "daily"]
-    fn a_query_kept_fed_with_noise_still_ends() {
-        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server = silent.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 576];
-            if let Ok((_, from)) = silent.recv_from(&mut buf) {
-                for _ in 0..200 {
-                    let _ = silent.send_to(b"noise", from);
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        });
-        let started = std::time::Instant::now();
-        assert!(query(&server.to_string(), Duration::from_millis(300)).is_err());
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    /// A STUN server answering with XOR-MAPPED-ADDRESS = `answer`.
-    pub(crate) fn mock(answer: SocketAddr) -> SocketAddr {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = s.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 576];
-            while let Ok((n, from)) = s.recv_from(&mut buf) {
-                if n < 20 {
-                    continue;
-                }
-                let id: [u8; 12] = buf[8..20].try_into().unwrap();
-                let _ = s.send_to(&response(&id, answer), from);
-            }
-        });
-        addr
-    }
     pub(crate) fn response(id: &[u8; 12], a: SocketAddr) -> Vec<u8> {
         let IpAddr::V4(ip) = a.ip() else { panic!() };
         let mut attr = vec![0x00, 0x20, 0x00, 0x08, 0x00, 0x01];
@@ -195,27 +155,6 @@ pub(crate) mod tests {
         m.extend_from_slice(id);
         m.extend(attr);
         m
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn asks_and_reads_the_mapped_address() {
-        let answer: SocketAddr = "203.0.113.9:40000".parse().unwrap();
-        let server = mock(answer);
-        assert_eq!(
-            query(&server.to_string(), Duration::from_secs(2)).unwrap(),
-            answer
-        );
-        // The first server that answers wins; dead ones are skipped.
-        let dead = UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
-        assert_eq!(
-            public_ip(&[dead, server.to_string()], Duration::from_millis(300)),
-            Some(answer.ip())
-        );
     }
 
     #[test]

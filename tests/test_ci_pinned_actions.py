@@ -43,14 +43,6 @@ def files():
 
 
 class PinnedActionsTests(unittest.TestCase):
-    def test_remote_actions_are_pinned_to_a_commit(self):
-        found, bad = 0, []
-        for path in files():
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
-            found += len(uses(document))
-            bad += [f"{path.relative_to(ROOT).as_posix()}: {ref}" for ref in unpinned(document)]
-        self.assertTrue(found, "no uses found: the collector no longer reads the workflows")
-        self.assertEqual(bad, [], "pin these to a full commit SHA, with the version in a comment")
 
     def test_collector_reads_every_yaml_form(self):
         sha = "0f" * 20

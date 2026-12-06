@@ -511,6 +511,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/phantom_bite_tests.rs"]
-mod phantom_bite_tests;

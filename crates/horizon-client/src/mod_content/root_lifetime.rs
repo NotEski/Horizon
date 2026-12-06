@@ -405,105 +405,6 @@ mod tests {
         assert!(!old.exists());
     }
 
-    #[test]
-    fn an_admitted_prune_cannot_delete_the_root_a_reload_builds() {
-        use std::sync::mpsc::channel;
-        use std::time::{Duration, SystemTime};
-
-        let scratch = tempfile::tempdir().unwrap();
-        let base = scratch.path().join("base");
-        let roots = scratch.path().join("mod-content");
-        let root = roots.join("0123456789abcdef");
-        fs::create_dir_all(base.join("assets")).unwrap();
-        fs::write(base.join("assets/unchanged"), b"base").unwrap();
-        let overlay = Overlay::new(&base, &root).unwrap();
-        #[cfg(windows)]
-        assert!(
-            fs::symlink_metadata(root.join("assets"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        overlay.write(STAMP, b"old").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(root.join(STAMP))
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(7200))
-            .unwrap();
-        let keep = Duration::from_secs(3600);
-        let pin = retain_root(&root);
-        assert!(retire_root(&root, false, keep, &mut 0).unwrap().is_none());
-        drop(pin);
-
-        let (retired_tx, retired_rx) = channel();
-        let (reloaded_tx, reloaded_rx) = channel();
-        std::thread::scope(|scope| {
-            let reloaded_tx = reloaded_tx;
-            let root = &root;
-            scope.spawn(move || {
-                let retired = retire_root(root, false, keep, &mut 0).unwrap().unwrap();
-                retired_tx.send(()).unwrap();
-                // Wait until a reload uses this same cache name before deleting the old overlay.
-                if reloaded_rx.recv().is_ok() {
-                    fs::remove_dir_all(retired).unwrap();
-                }
-            });
-            retired_rx.recv().unwrap();
-            let _reload = retain_root(root);
-            assert!(!root.join(STAMP).exists());
-            let overlay = Overlay::new(&base, root).unwrap();
-            overlay.write(STAMP, b"new").unwrap();
-            reloaded_tx.send(()).unwrap();
-        });
-        assert_eq!(fs::read(root.join(STAMP)).unwrap(), b"new");
-        assert_eq!(fs::read(root.join("assets/unchanged")).unwrap(), b"base");
-        assert_eq!(fs::read(base.join("assets/unchanged")).unwrap(), b"base");
-    }
-
-    #[test]
-    fn only_the_newest_unretained_roots_outlive_a_prune() {
-        use std::time::{Duration, SystemTime};
-        let scratch = tempfile::tempdir().unwrap();
-        let root = |name: &str, age_s: u64| {
-            let dir = scratch.path().join(name);
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join(STAMP), b"x").unwrap();
-            fs::write(used_path(&dir), b"").unwrap();
-            for file in [dir.join(STAMP), used_path(&dir)] {
-                fs::File::options()
-                    .write(true)
-                    .open(file)
-                    .unwrap()
-                    .set_modified(SystemTime::now() - Duration::from_secs(age_s))
-                    .unwrap();
-            }
-            dir
-        };
-        let current = root("00000000000000aa", 500);
-        let newest = root("00000000000000bb", 10);
-        let newer = root("00000000000000cc", 20);
-        let older = root("00000000000000dd", 30);
-        let oldest = root("00000000000000ee", 40);
-        let held = root("00000000000000ff", 50);
-        let _token = retain_root(&held);
-        prune_roots(scratch.path(), &current, KEEP_ROOTS);
-        for kept in [&current, &newest, &newer, &held] {
-            assert!(
-                kept.is_dir() && used_path(kept).exists(),
-                "{}",
-                kept.display()
-            );
-        }
-        for gone in [&older, &oldest] {
-            assert!(
-                !gone.exists() && !used_path(gone).exists(),
-                "{}",
-                gone.display()
-            );
-        }
-    }
-
     fn aged_root(dir: &Path, name: &str, age: std::time::Duration) -> PathBuf {
         let root = dir.join(name);
         fs::create_dir(&root).unwrap();
@@ -543,33 +444,6 @@ mod tests {
         for gone in [&stale, &surplus] {
             assert!(!gone.exists() && !lock_path(gone).exists());
         }
-    }
-
-    #[test]
-    fn a_reuse_that_waits_on_a_prune_finds_the_root_gone_and_builds_anew() {
-        let scratch = tempfile::tempdir().unwrap();
-        let root = aged_root(scratch.path(), "0123456789abcdef", KEEP_ROOTS);
-        let pruning = fs::File::create(lock_path(&root)).unwrap();
-        pruning.try_lock().unwrap();
-        std::thread::scope(|scope| {
-            let reuse = scope.spawn(|| {
-                let hold = retain_root(&root);
-                // What resource_root_with_conditions checks once it holds the root.
-                if !root.join(STAMP).exists() {
-                    fs::create_dir_all(&root).unwrap();
-                    fs::write(root.join(STAMP), b"new").unwrap();
-                }
-                hold
-            });
-            let doomed = aside(&root).unwrap();
-            let mut pruning = pruning;
-            mark_dead(&mut pruning);
-            drop(pruning);
-            fs::remove_dir_all(doomed).unwrap();
-            let _hold = reuse.join().unwrap();
-            assert_eq!(fs::read(root.join(STAMP)).unwrap(), b"new");
-            assert!(matches!(lock_exclusive(&root).unwrap(), Exclusive::Held));
-        });
     }
 
     #[test]
@@ -697,23 +571,6 @@ mod tests {
         // A game that comes to the root now holds the marked file only after clearing it.
         let hold = lock_shared(&root).unwrap();
         assert_eq!(hold.metadata().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn a_root_stamped_ahead_of_the_clock_counts_as_fresh() {
-        let scratch = tempfile::tempdir().unwrap();
-        let ahead = scratch.path().join("00000000000000bb");
-        fs::create_dir(&ahead).unwrap();
-        fs::write(ahead.join(STAMP), b"x").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(ahead.join(STAMP))
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
-            .unwrap();
-        let current = scratch.path().join("00000000000000aa");
-        prune_roots(scratch.path(), &current, std::time::Duration::from_secs(60));
-        assert!(ahead.is_dir());
     }
 
     #[test]

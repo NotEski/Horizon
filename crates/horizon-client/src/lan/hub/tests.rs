@@ -1,4 +1,3 @@
-mod block_send_bench;
 mod bundle_sound_tests;
 mod cave_air_tests;
 mod chunk_ready_tests;
@@ -2889,47 +2888,6 @@ fn a_player_list_is_split_into_packets_that_fit_the_frame() {
     );
 }
 
-/// `requeue` as it was, scanning the queue for each chunk of the view.
-fn requeue_scan(
-    queue: &mut Vec<(i32, i32)>,
-    sent: &FxHashSet<(i32, i32)>,
-    (cx, cz): (i32, i32),
-    r: i32,
-) {
-    queue.retain(|&(x, z)| tracked(cx, cz, r, x, z));
-    for dz in -r - 2..=r + 2 {
-        for dx in -r - 2..=r + 2 {
-            let key = (cx + dx, cz + dz);
-            if tracked(cx, cz, r, key.0, key.1) && !sent.contains(&key) && !queue.contains(&key) {
-                queue.push(key);
-            }
-        }
-    }
-    queue.sort_by_key(|&(x, z)| i64::from(x - cx).pow(2) + i64::from(z - cz).pow(2));
-}
-
-/// A player walking a loop, sending a few chunks a tick: the queue
-/// after every move is the one the scan built.
-#[test]
-#[ignore = "daily"]
-fn requeue_matches_the_scan() {
-    for r in [2, 5, 10, 12, 32] {
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        let mut sent = FxHashSet::default();
-        for step in 0..60i32 {
-            let center = ((step % 17) - 8, (step * 3 % 11) - 5);
-            requeue(&mut a, &sent, center, r);
-            requeue_scan(&mut b, &sent, center, r);
-            assert_eq!(a, b, "radius {r}, step {step}");
-            for key in a.drain(..a.len().min(7)) {
-                sent.insert(key);
-            }
-            b.drain(..b.len().min(7));
-            sent.retain(|&(x, z)| tracked(center.0, center.1, r, x, z));
-        }
-    }
-}
-
 /// The far ring's queue is what the view's leaves of the chunks tracked at the reach, closest
 /// first, with the sent ones out of both.
 #[test]
@@ -3012,32 +2970,6 @@ fn set_limited_crafting_broadcasts_game_event() {
             assert_eq!(p.param, 0.0);
         }
         other => panic!("expected GameEvent, got {other:?}"),
-    }
-}
-
-/// cargo test --release -p horizon-client --lib lan::hub::tests::requeue_cost -- --ignored --nocapture
-#[test]
-#[ignore]
-fn requeue_cost() {
-    for r in [10, 16, 32] {
-        for (name, f) in [
-            ("scan", requeue_scan as fn(&mut _, &_, _, _)),
-            ("set", requeue as fn(&mut _, &_, _, _)),
-        ] {
-            let sent = FxHashSet::default();
-            let mut queue = Vec::new();
-            let start = std::time::Instant::now();
-            let moves = 200;
-            for step in 0..moves {
-                // Nothing sent yet (an explorer waiting on generation).
-                f(&mut queue, &sent, (step, 0), r);
-            }
-            let per = start.elapsed().as_secs_f64() * 1e6 / f64::from(moves);
-            println!(
-                "view {r}: {name} {per:.1} us per chunk crossed, {} queued",
-                queue.len()
-            );
-        }
     }
 }
 

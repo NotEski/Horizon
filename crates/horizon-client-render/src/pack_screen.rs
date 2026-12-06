@@ -2150,48 +2150,6 @@ mod click_sound_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn the_browsers_search_button_submits_what_was_typed() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-            ),
-        )
-        .unwrap();
-        let m = Measure(&atlas.font);
-        let mut screen = PackScreen::new(
-            &m,
-            tr("resourcePack.title"),
-            480,
-            320,
-            false,
-            Vec::new(),
-            &[],
-        );
-        screen.browsing_allowed = true;
-        // The Add button opens the browser.
-        let (ax, ay) = screen.add_button(&m);
-        screen.click(&m, f64::from(ax) + 2.0, f64::from(ay) + 2.0);
-        assert!(screen.browser.is_some(), "the Add button opens the browser");
-        // Typing reaches the browser's own box, not the pack filter.
-        screen.type_text(&m, "blue");
-        assert_eq!(screen.browser_search.value, "blue");
-        assert_eq!(screen.search.value, "", "the pack filter is left alone");
-        // The Search button sends it to the browser.
-        let (sx, sy) = screen.browser_search_button();
-        screen.click(&m, f64::from(sx) + 2.0, f64::from(sy) + 2.0);
-        assert_eq!(
-            screen.browser.as_ref().map(|b| b.query.as_str()),
-            Some("blue"),
-            "the Search button submits the box's text"
-        );
-        // The box and the button must not overlap, or one eats the other's
-        // clicks.
-        let (qx, _) = screen.browser_search_box();
-        assert!(sx >= qx + BROWSER_SEARCH_W, "{sx} overlaps the box at {qx}");
-    }
-
-    #[test]
     fn only_footer_and_confirmation_buttons_request_a_click_sound() {
         let atlas = crate::hud::HudAtlas::build(
             &horizon_assets::resource_source::ResourceSource::directory(
@@ -2249,7 +2207,6 @@ mod click_sound_tests {
 #[cfg(test)]
 mod footer_label_tests {
     use super::*;
-    use crate::lang::{self, Language};
 
     /// The footer drawn with these labels (no global language involved) and
     /// the footer buttons' positions.
@@ -2321,62 +2278,6 @@ mod footer_label_tests {
         // Both too wide: both scroll.
         let (draws, buttons) = footer(&atlas, &wide, &wide, 0);
         assert_eq!(assert_labels_stay_in_their_buttons(&draws, &buttons), 2);
-    }
-
-    /// The real language files: the Resource Packs footer in each of the 143
-    /// languages draws without a panic, and in the ones whose "Open Pack
-    /// Folder" is wider than the button (Afrikaans and Macedonian among them,
-    /// the crash of #6129) it scrolls. A local `Language` per file: the global
-    /// language stays as it was.
-    #[test]
-    #[ignore = "daily"]
-    fn the_footer_draws_in_every_language_file() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.local/horizon-client/26.3")
-            });
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let m = Measure(&atlas.font);
-        let before = lang::code();
-        let mut codes: Vec<String> = std::fs::read_dir(root.join("assets/minecraft/lang"))
-            .unwrap()
-            .filter_map(|e| {
-                let name = e.ok()?.file_name().into_string().ok()?;
-                name.strip_suffix(".json").map(str::to_owned)
-            })
-            .collect();
-        codes.sort();
-        assert!(codes.len() >= 143, "{}", codes.len());
-        let mut scrolling = Vec::new();
-        for code in &codes {
-            let language = Language::load(&[&root], code);
-            let label = |key| Text::literal(language.get(key).unwrap_or(key));
-            let (open_folder, done) = (label("pack.openFolder"), label("gui.done"));
-            for now_ms in [0, 700, 1300, 5000] {
-                let (draws, buttons) = footer(&atlas, &open_folder, &done, now_ms);
-                let n = assert_labels_stay_in_their_buttons(&draws, &buttons);
-                assert_eq!(
-                    n,
-                    [&open_folder, &done]
-                        .iter()
-                        .filter(|t| m.width(t) > 146)
-                        .count(),
-                    "{code}"
-                );
-                if now_ms == 0 && n > 0 {
-                    scrolling.push(code.as_str());
-                }
-            }
-        }
-        for code in ["af_za", "mk_mk"] {
-            assert!(scrolling.contains(&code), "{code} not in {scrolling:?}");
-        }
-        assert_eq!(lang::code(), before, "the global language was left alone");
     }
 }
 

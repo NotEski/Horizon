@@ -275,49 +275,6 @@ fn launch_from(cwd: &Path, socket: &Path, args: &[String]) -> Result<Value, Valu
 mod tests {
     use super::*;
 
-    /// Refused up front: a usage error, with no game started and no log beside the socket.
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn launch_refuses_a_socket_path_too_long() {
-        let dir = temp("long-socket");
-        let socket = dir.join(format!("{}.sock", "x".repeat(150)));
-        let reply = launch(&socket, &[]).unwrap_err();
-        assert_eq!(reply["kind"], "usage", "{reply}");
-        assert!(reply["error"].as_str().unwrap().contains("too long"));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    }
-
-    /// The game starts in another directory than the caller's, yet gets the socket the ctl polls.
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn launch_gives_the_game_a_relative_socket_as_an_absolute_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let caller = temp("relative-socket");
-        let game = temp("relative-socket-game").join(CLIENT);
-        let seen = game.with_file_name("args");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
-            seen.display()
-        );
-        std::fs::write(&game, script).unwrap();
-        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let args = ["--game".to_owned(), game.display().to_string()];
-        let reply = launch_from(&caller, Path::new("ctl.sock"), &args).unwrap_err();
-        assert_eq!(reply["kind"], "launch", "{reply}");
-        let seen = std::fs::read_to_string(&seen).unwrap();
-        let given = seen.lines().skip_while(|a| *a != "--control-socket").nth(1);
-        assert_eq!(
-            given,
-            Some(caller.join("ctl.sock").to_str().unwrap()),
-            "{seen}"
-        );
-        assert!(caller.join("ctl.log").is_file(), "{reply}");
-        let _ = std::fs::remove_dir_all(caller);
-        let _ = std::fs::remove_dir_all(game.parent().unwrap());
-    }
-
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("horizon-ctl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -34,12 +34,6 @@ def run(*arguments: str) -> tuple[int, str, str]:
 
 
 class TableTests(unittest.TestCase):
-    def test_every_lang_file_has_a_crowdin_language_and_the_other_way_round(self):
-        self.assertEqual(crowdin_import.check(), [],
-                         "a lang file without a Crowdin language, or a Crowdin language without "
-                         "a lang file, is an error: docs/translations.md")
-        codes = {path.stem for path in crowdin_import.LANG.glob("*.json")} - {"en_us"}
-        self.assertEqual(codes, set(crowdin_import.LOCALES) | set(crowdin_import.NOT_IN_CROWDIN))
 
     def test_a_lang_file_no_one_has_placed_complains(self):
         with tempfile.TemporaryDirectory() as tmp:

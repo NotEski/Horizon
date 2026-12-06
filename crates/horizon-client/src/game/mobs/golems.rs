@@ -9,9 +9,6 @@ use horizon_client::block_pattern::{
     SNOW_GOLEM_BASE, SNOW_GOLEM_FULL,
 };
 
-#[cfg(test)]
-#[path = "tests/copper_golem_tests.rs"]
-mod copper_golem_tests;
 
 impl Game<'_> {
     fn golem_block(&self, p: [i32; 3]) -> &str {

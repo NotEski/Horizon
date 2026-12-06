@@ -233,31 +233,6 @@ fn reviewer_capture_follows_external_symlink() {
 }
 
 #[test]
-#[ignore = "daily"]
-#[cfg(unix)]
-fn fifo_and_directory_do_not_block_or_become_settings() {
-    let root = root("fifo");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(root.join("reader/pipe"))
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::create_dir(root.join("reader/directory")).unwrap();
-    let (send, receive) = std::sync::mpsc::channel();
-    let input = root.clone();
-    let worker =
-        std::thread::spawn(move || send.send(capture_settings(&input, ["reader"])).unwrap());
-    let captured = receive
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("snapshot blocked on FIFO");
-    assert!(captured["reader"].is_empty());
-    worker.join().unwrap();
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn admission_is_sorted_and_enumeration_is_bounded() {
     let root = root("ordered");
     fs::create_dir(root.join("second")).unwrap();
@@ -280,42 +255,6 @@ fn admission_is_sorted_and_enumeration_is_bounded() {
             .len(),
         4096
     );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-#[ignore = "daily"]
-#[cfg(unix)]
-fn validates_open_handle_after_entry_replacement() {
-    use std::io::Read;
-    let root = root("replaced");
-    let path = root.join("reader/value");
-    fs::write(&path, "opened value").unwrap();
-    let entries = snapshot_files_with_hook(&root, "reader", |_| {
-        fs::remove_file(&path).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-    })
-    .unwrap();
-    let (_, file) = entries.into_iter().next().unwrap();
-    let mut file = file.unwrap();
-    let mut value = String::new();
-    file.read_to_string(&mut value).unwrap();
-    assert_eq!(value, "opened value");
-
-    // Now open the FIFO, then replace its path with a regular file. Path
-    // metadata would wrongly accept it, but descriptor metadata must refuse.
-    let entries = snapshot_files_with_hook(&root, "reader", |_| {
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, "replacement").unwrap();
-    })
-    .unwrap();
-    assert!(entries.into_iter().next().unwrap().1.is_err());
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -519,33 +519,6 @@ fn downloads_refused_before_any_byte() {
     assert_eq!(download::refuse(&file), None);
 }
 
-/// Against the real Modrinth: `cargo test --lib browser::tests::live -- --ignored`.
-#[test]
-#[ignore = "needs the network"]
-fn live_modrinth_search_pick_and_download() {
-    let source = modrinth::Modrinth;
-    for kind in Kind::ALL {
-        let found = source.search(&Query::new("", kind)).unwrap();
-        assert!(!found.is_empty(), "{kind:?}");
-        assert!(found
-            .iter()
-            .all(|p| p.kind == kind && p.support().installable()));
-    }
-    let packs = source
-        .search(&Query::new("fresh animations", Kind::ResourcePack))
-        .unwrap();
-    let p = packs.iter().find(|p| p.slug == "fresh-animations").unwrap();
-    assert_eq!(p.support(), Support::Works);
-    let versions = source.versions(p).unwrap();
-    let chosen = pick(p.kind, &versions, false).unwrap();
-    assert!(chosen.game_versions.iter().any(|g| g == GAME));
-    let dir = scratch("live");
-    let path = download::fetch(chosen.file().unwrap(), &dir, &|_| {}).unwrap();
-    assert!(path.is_file());
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(source.project(&p.id).unwrap().slug, p.slug);
-}
-
 #[test]
 fn curseforge_is_coming_soon_and_never_searched() {
     let ids: Vec<SourceId> = sources().iter().map(|s| s.id()).collect();

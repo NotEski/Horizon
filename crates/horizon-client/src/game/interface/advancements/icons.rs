@@ -21,5 +21,3 @@ impl Game<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests;

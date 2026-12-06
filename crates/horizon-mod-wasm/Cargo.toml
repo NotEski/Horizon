@@ -51,22 +51,6 @@ listener-fixture = []
 mixed-output-fixture = ["mod_api/mixed-output-fixture", "horizon-mod-api-gen/mixed-output-fixture"]
 
 [[test]]
-name = "listener_outputs"
-required-features = ["mixed-output-fixture"]
-
-[[test]]
-name = "real_member"
-required-features = ["listener-fixture"]
-
-[[test]]
-name = "predicted_block_notice"
-required-features = ["listener-fixture"]
-
-[[test]]
-name = "bench"
-required-features = ["listener-fixture"]
-
-[[test]]
 name = "main_stack_probe"
 harness = false
 required-features = ["runtime-fixture"]

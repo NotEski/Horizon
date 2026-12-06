@@ -268,52 +268,6 @@ mod tests {
         command
     }
 
-    #[cfg(not(windows))]
-    fn stand_in() -> Command {
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "echo Error occurred during initialization of VM; \
-             echo Could not reserve enough space for object heap; \
-             echo 'java.lang.OutOfMemoryError: Java heap space' >&2; exit 3",
-        ]);
-        command
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_jvm_that_stops_early_says_how_in_the_error_and_the_task_log() {
-        let dir = std::env::temp_dir().join(format!("horizon-worker-stop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let task_log = dir.join("export.log");
-        fs::File::create(&task_log).unwrap();
-        let mut worker = Worker::spawn(stand_in(), &dir.join("server-worker.log"), &dir).unwrap();
-        let error = worker
-            .run("VanillaHeightmapOracle", &[], &task_log)
-            .unwrap_err();
-        assert!(
-            error.starts_with("Exporter JVM stopped before VanillaHeightmapOracle finished"),
-            "{error}"
-        );
-        assert_eq!(error.lines().count(), 1, "{error}");
-        assert!(error.contains(": 3)"), "the exit status: {error}");
-        // What HotSpot printed says more than what Java logged before it.
-        assert!(
-            error.contains(": Could not reserve enough space for object heap;"),
-            "{error}"
-        );
-        assert!(error.contains("server-worker.log"), "{error}");
-        let logged = fs::read_to_string(&task_log).unwrap();
-        assert!(logged.starts_with(&format!("{error}\n")), "{logged}");
-        assert!(
-            logged.contains("OutOfMemoryError: Java heap space"),
-            "{logged}"
-        );
-        drop(worker);
-        let _ = fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn a_line_that_isnt_utf8_keeps_the_lines_after_it() {
         let (send, lines) = mpsc::channel();

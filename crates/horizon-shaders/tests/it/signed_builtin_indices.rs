@@ -36,35 +36,6 @@ fn translate(code: &str, path: &str) -> Program {
     result.unwrap_or_else(|errors| panic!("{path}: {errors:?}\n{code}"))
 }
 
-#[test]
-#[ignore = "daily"]
-fn signed_ids_accept_signed_expressions_in_each_draw_path() {
-    for path in ["composite", "gbuffers", "shadow"] {
-        for id in ["gl_VertexID", "gl_InstanceID"] {
-            for expression in [
-                id.to_owned(),
-                format!("{id} - 9"),
-                format!("({id} - 9) / 2"),
-                format!("({id} - 9) % 3"),
-                format!("{id} >> 1"),
-                format!("({id} & 3) - 4"),
-                format!("{id} == 0 ? -1 : {id}"),
-                format!("choose_type({id})"),
-            ] {
-                translate(
-                    &format!(
-                        "int signed_only(int x) {{ return x; }}\n\
-                         int choose_type(int x) {{ return x; }}\n\
-                         uint choose_type(uint x) {{ return x; }}\n\
-                         void main() {{ gl_Position = vec4(float(signed_only({expression}))); }}"
-                    ),
-                    path,
-                );
-            }
-        }
-    }
-}
-
 fn check_arithmetic(program: &Program, name: &str, expected: Scalar) {
     let module = &program.vertex;
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())

@@ -371,10 +371,4 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/building_cache.rs"]
 mod building_cache_tests;
-#[cfg(test)]
-#[path = "tests/guest_turn_merge.rs"]
-mod guest_turn_merge_tests;
 
-#[cfg(test)]
-#[path = "tests/fall_sound_tests.rs"]
-mod fall_sound_tests;

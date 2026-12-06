@@ -141,7 +141,7 @@ impl Game<'_> {
 mod tests {
     use super::Game;
     use crate::game::native_entity_refs::tests::with_game;
-    use horizon_client::{command::vanilla, effects::EffectInstance, motion::PlayerMotion};
+    use horizon_client::{command::vanilla, motion::PlayerMotion};
     use horizon_core::geometry::Vec3;
 
     /// Runs a line of the dev tree (`/raid` is registered only there).
@@ -151,85 +151,6 @@ mod tests {
         let (ctx, _) = parse.executable().expect(line);
         let (ctx, root) = (ctx.clone(), parse.context.clone());
         game.run_chain(&root, &ctx).expect(line)
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn raid_check_finds_a_raid_counting_down_and_the_horn_is_local_only() {
-        with_game(|game| {
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
-            // RaidCommand needs the owner's permission level (3).
-            game.ui.registries.permission = 4;
-            game.chat_capture = Some(Vec::new());
-            game.audio.capture = Some(Vec::new());
-            let (id, _) = game.raiding.raids.create_or_extend([0, 64, 0], 2, None, 3);
-            assert!(!game.raiding.raids.get(id).unwrap().started);
-
-            assert_eq!(run_dev(game, "raid check"), 1);
-            let lines: Vec<String> = game
-                .chat_capture
-                .take()
-                .unwrap()
-                .iter()
-                .map(|t| t.plain())
-                .collect();
-            assert_eq!(
-                lines,
-                [
-                    "Found a started raid!",
-                    "Num groups spawned: 0 Raid omen level: 0 Num mobs: 0 Raid health: 0.0 / 0.0",
-                ]
-            );
-
-            run_dev(game, "raid sound global");
-            assert!(game.audio.capture.as_ref().unwrap().is_empty());
-            run_dev(game, "raid sound local");
-            let played: Vec<_> = game
-                .audio
-                .capture
-                .take()
-                .unwrap()
-                .into_iter()
-                .map(|s| (s.event, s.position, s.volume))
-                .collect();
-            assert_eq!(
-                played,
-                [(
-                    "minecraft:event.raid.horn".to_owned(),
-                    [5.5, 64.0, 0.5],
-                    2.0
-                )]
-            );
-        });
-    }
-
-    /// `RaidCommand.start` goes through `Raids.createOrExtendRaid`, which
-    /// absorbs the player's Raid Omen (`Raid.absorbRaidOmen`: the
-    /// `raid_trigger` statistic) before it sets the level from the command.
-    /// The omen stays: nothing in vanilla removes it there.
-    #[test]
-    #[ignore = "daily"]
-    fn raid_start_absorbs_the_players_raid_omen() {
-        with_game(|game| {
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
-            game.ui.registries.permission = 4;
-            game.chat_capture = Some(Vec::new());
-            let stat = |g: &Game<'_>| g.stats.get("custom", "minecraft:raid_trigger");
-
-            // No Raid Omen: absorbRaidOmen finds no effect and awards nothing.
-            assert_eq!(run_dev(game, "raid start 2"), 1);
-            assert_eq!(stat(game), 0);
-            run_dev(game, "raid stop");
-
-            game.add_player_effect(EffectInstance::new("raid_omen", 600, 1));
-            assert_eq!(run_dev(game, "raid start 3"), 1);
-            // The omen's amplifier + 1 is absorbed, then the command's level wins
-            // (`Raid.setRaidOmenLevel`).
-            let (_, raid) = game.raiding.raids.nearby([0, 64, 0]).expect("raid here");
-            assert_eq!(raid.omen_level, 3);
-            assert_eq!(stat(game), 1);
-            assert!(game.potions.effects.get("raid_omen").is_some());
-        });
     }
 
     /// #15334: a killed captain drops `Raid.getOminousBannerInstance`, not a

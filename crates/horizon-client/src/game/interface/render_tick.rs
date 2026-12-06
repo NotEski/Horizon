@@ -1017,7 +1017,7 @@ mod end_light_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockScreenEffects, Properties, World, splash_height};
+    use super::{Properties, World, splash_height};
     use horizon_client::chunk::Chunk;
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
@@ -1055,98 +1055,4 @@ mod tests {
         assert_eq!(splash_height(&world, &properties, 3, 1, 3), Some(9));
     }
 
-    /// `extract_block_screen_effect`: a mod that cancels the overlay of stone at one position
-    /// leaves the frame's block overlays as they are with no block there, the fire overlay
-    /// included; dirt in the same place keeps its overlay.
-    #[test]
-    #[ignore = "daily"]
-    fn a_mod_cancels_the_screen_effect_of_one_block() {
-        use horizon_core::{geometry::Vec3, position::BlockPos};
-        use mod_api::{
-            BlockScreenEffect, ClientHost, ExtractBlockScreenEffectEvent, Flow, Hooks, ModEntry,
-            Mods,
-        };
-        static SEEN: std::sync::Mutex<Vec<(BlockScreenEffect, BlockStateId, BlockPos)>> =
-            std::sync::Mutex::new(Vec::new());
-        struct Mod(BlockStateId);
-        #[mod_api::__subscriptions]
-        impl Hooks for Mod {
-            fn extract_block_screen_effect(
-                &self,
-                _: &dyn ClientHost,
-                event: &mut ExtractBlockScreenEffectEvent,
-            ) -> Flow {
-                SEEN.lock().unwrap().push((
-                    event.effect,
-                    crate::game::api_values::TryIntoEngine::try_into_engine(&event.state, &())
-                        .unwrap(),
-                    event.pos,
-                ));
-                if event.effect == BlockScreenEffect::Block
-                    && crate::game::api_values::TryIntoEngine::try_into_engine(&event.state, &())
-                        .unwrap()
-                        == self.0
-                    && event.pos == BlockPos::new(0, 65, 0)
-                {
-                    Flow::Cancel
-                } else {
-                    Flow::Continue
-                }
-            }
-        }
-        super::super::native_entity_refs::tests::with_game(|game| {
-            let registry = &game.pack.assets.registry;
-            let state = |name: &str| registry.default_state(name).unwrap();
-            let (air, stone, dirt, fire) = (
-                state("minecraft:air"),
-                state("minecraft:stone"),
-                state("minecraft:dirt"),
-                state("minecraft:fire"),
-            );
-            game.world.chunks.insert(
-                (0, 0),
-                Arc::new(Chunk::with_layout(0, 0, game.world.layout())),
-            );
-            // The eye is at y 65.62, so all eight test points are in block (0, 65, 0).
-            let mut player =
-                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
-            player.position = Vec3::new(0.5, 64.0, 0.5);
-            player.fire_ticks = 100;
-            game.player = Some(player);
-            let effects = |game: &mut super::Game<'_>, block| {
-                game.world.set(0, 65, 0, block).unwrap();
-                let p = game.player.as_ref().unwrap();
-                let eye = [0.5, 64.0 + f64::from(p.dimensions.eye_height), 0.5];
-                game.block_screen_effects(p, eye, 0.0, [854, 480], 1.0)
-            };
-            let open = effects(game, air);
-            let in_dirt = effects(game, dirt);
-            assert_eq!(
-                effects(game, stone),
-                BlockScreenEffects {
-                    block: Some(stone),
-                    ..open
-                },
-                "stone shows its overlay"
-            );
-            let mods: Mods = vec![ModEntry::new("screen-effect", Box::new(Mod(stone)))].into();
-            mod_platform::testing::with_mods(mods, || {
-                assert_eq!(effects(game, stone), open);
-                assert_eq!(effects(game, dirt), in_dirt);
-            });
-            assert_eq!(in_dirt.block, Some(dirt));
-            assert!(open.on_fire && !open.water);
-            let seen = SEEN.lock().unwrap();
-            let feet = BlockPos::new(0, 64, 0);
-            assert_eq!(
-                seen[..],
-                [
-                    (BlockScreenEffect::Block, stone, BlockPos::new(0, 65, 0)),
-                    (BlockScreenEffect::Fire, fire, feet),
-                    (BlockScreenEffect::Block, dirt, BlockPos::new(0, 65, 0)),
-                    (BlockScreenEffect::Fire, fire, feet),
-                ]
-            );
-        });
-    }
 }

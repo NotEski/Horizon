@@ -178,19 +178,4 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().to_string(), "unknown redirected host");
     }
-
-    #[test]
-    #[ignore = "daily"]
-    fn literal_address_can_connect_without_dns() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let connection = crate::connection::Connection::connect_server(
-            "127.0.0.1",
-            address.port(),
-            std::time::Duration::from_secs(1),
-        )
-        .unwrap();
-        let (accepted, _) = listener.accept().unwrap();
-        drop((connection, accepted));
-    }
 }

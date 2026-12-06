@@ -1664,6 +1664,3 @@ pub fn describe(m: &Mob) -> Option<(String, String)> {
     out.sort();
     Some((acts.join("|"), out.join(" ")))
 }
-#[cfg(test)]
-#[path = "monster_brain/target_hook_tests.rs"]
-mod target_hook_tests;

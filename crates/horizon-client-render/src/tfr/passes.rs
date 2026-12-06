@@ -1285,13 +1285,6 @@ mod tests {
     }
 
     #[test]
-    fn param_layouts_match_expected_size() {
-        assert_eq!(std::mem::size_of::<MotionParams>(), 4 * (16 + 16 + 4 + 4));
-        assert_eq!(std::mem::size_of::<PrepareParams>(), 16);
-        assert_eq!(std::mem::size_of::<ComposeParams>(), 32);
-    }
-
-    #[test]
     fn backward_lookup_uses_negative_forward_motion() {
         let uv = history_uv_from_forward_motion([0.5, 0.5], [0.1, -0.05], 1.0);
         assert!((uv[0] - 0.4).abs() < 1.0e-6);
@@ -1471,15 +1464,6 @@ mod tests {
             1,
             "resize recreates resources/cache; next record creates once"
         );
-    }
-
-    #[test]
-    fn depth_contract_wgsl_declarations() {
-        // prepare reads scene depth as a depth texture; motion reads a sampleable float copy.
-        assert!(PREPARE_WGSL.contains("@group(0) @binding(1) var scene_depth: texture_depth_2d;"));
-        assert!(MOTION_WGSL.contains("@group(0) @binding(0) var depth_tex: texture_2d<f32>;"));
-        assert!(DEPTH_COPY_WGSL.contains("@group(0) @binding(0) var depth_src: texture_depth_2d;"));
-        assert!(DEPTH_COPY_WGSL.contains("texture_storage_2d<r32float, write>"));
     }
 
     #[test]

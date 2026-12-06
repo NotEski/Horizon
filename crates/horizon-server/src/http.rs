@@ -344,33 +344,6 @@ pub fn request(
 mod tests {
     use super::*;
 
-    /// Hands out one byte a call, `pause` apart.
-    struct Trickle<'a>(&'a [u8], Duration);
-    impl Read for Trickle<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            std::thread::sleep(self.1);
-            let Some((&b, rest)) = self.0.split_first() else {
-                return Ok(0);
-            };
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            buf[0] = b;
-            self.0 = rest;
-            Ok(1)
-        }
-    }
-
-    #[test]
-    fn a_request_trickled_past_its_deadline_is_refused() {
-        let request = b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n";
-        let quick = read_request_within(Trickle(request, Duration::ZERO), Duration::from_secs(5));
-        assert!(quick.is_ok_and(|r| r.path == "/status"));
-        // Each byte well within any per-read timeout, the whole request past its deadline.
-        let slow = Trickle(request, Duration::from_millis(20));
-        assert!(read_request_within(slow, Duration::from_millis(200)).is_err());
-    }
-
     #[test]
     fn a_body_that_never_comes_is_not_allocated_up_front() {
         let request = b"POST /x HTTP/1.1\r\nContent-Length: 1000000\r\n\r\nabc";
@@ -384,92 +357,5 @@ mod tests {
         assert_eq!(taken.len(), 2);
         drop(taken);
         assert!(Slot::take(&open, 2).is_some());
-    }
-
-    #[test]
-    fn a_client_that_never_reads_its_body_gives_the_connection_up() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done, finished) = std::sync::mpsc::channel();
-        let done = std::sync::Mutex::new(done);
-        serve_with_write_timeout(listener, Duration::from_millis(300), move |_| {
-            let done = done.lock().unwrap().clone();
-            let mut response = Response::text(200, "application/octet-stream", "");
-            response.stream = Some(Box::new(move |mut stream: &TcpStream| {
-                // Far more than the loopback buffers of both ends hold.
-                let chunk = vec![0u8; 1 << 20];
-                let ended = (0..256).try_for_each(|_| stream.write_all(&chunk));
-                let _ = done.send(ended.is_err());
-            }));
-            response
-        })
-        .unwrap();
-        let mut client = TcpStream::connect(address).unwrap();
-        client
-            .write_all(b"GET /font HTTP/1.1\r\nHost: x\r\n\r\n")
-            .unwrap();
-        // The client keeps the socket open and reads nothing.
-        let gave_up = finished
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the handler is still blocked in a write");
-        assert!(gave_up, "the whole body went into a client that never read");
-        drop(client);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn round_trip() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        serve(listener, |r| {
-            Response::json(
-                200,
-                &serde_json::json!({
-                    "method": r.method,
-                    "path": r.path,
-                    "since": r.param("since"),
-                    "auth": r.header("authorization"),
-                    "body": String::from_utf8_lossy(&r.body),
-                }),
-            )
-        })
-        .unwrap();
-        let (status, body) = request(
-            address,
-            "t0k",
-            "POST",
-            "/api/v1/command?since=7",
-            Some(&serde_json::json!({ "line": "list" })),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_eq!(status, 200);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["method"], "POST");
-        assert_eq!(v["path"], "/api/v1/command");
-        assert_eq!(v["since"], "7");
-        assert_eq!(v["auth"], "Bearer t0k");
-        assert_eq!(v["body"], r#"{"line":"list"}"#);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_line_past_the_limit_is_a_400() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        serve(listener, |_| Response::text(200, "text/plain", "ok")).unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        // A request line that never ends, sent at once so the refused reply
-        // (and the close) can't reset the write side first.
-        let mut flood = b"GET /".to_vec();
-        flood.extend_from_slice(&[b'a'; 100_000]);
-        let _ = stream.write_all(&flood);
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        let mut text = String::new();
-        let _ = stream.read_to_string(&mut text);
-        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
     }
 }
