@@ -743,6 +743,12 @@ pub(crate) fn frozen_copy(url: &str) -> Result<Option<Vec<u8>>, String> {
     if let Some(bytes) = crate::mirror_catalog::object_copy(url)? {
         return Ok(Some(bytes));
     }
+    frozen_copy_built_in(url)
+}
+
+/// [`frozen_copy_with`] for this launcher's [`FROZEN`] objects alone, its mirror and the gate now:
+/// never a signed catalog's object.
+pub(crate) fn frozen_copy_built_in(url: &str) -> Result<Option<Vec<u8>>, String> {
     frozen_copy_with(FROZEN, url, base().as_deref(), gate_open, |at| {
         Ok(get(at)?.map(|r| Box::new(r.into_reader()) as Box<dyn Read + Send>))
     })
