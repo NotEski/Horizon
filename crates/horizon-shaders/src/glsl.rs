@@ -14,7 +14,7 @@ pub const GLSL_NESTING_LIMIT: u16 = 64;
 
 /// The stack `on_glsl_stack` runs on. Measured on Windows at `GLSL_NESTING_LIMIT`, a debug build
 /// takes up to about 2.9 MiB to parse (45 KiB a step) and 3 MiB to validate the module (nested
-/// `if`s and loops); an optimized one 120 KiB and 256 KiB. This leaves five times the debug
+/// `if`s and loops); an optimized one 160 KiB and 256 KiB. This leaves five times the debug
 /// figure. It is reserved, not committed, until the work reaches it.
 pub const GLSL_PARSE_STACK: usize = 16 << 20;
 
