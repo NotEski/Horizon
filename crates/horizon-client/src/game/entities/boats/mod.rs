@@ -2300,6 +2300,10 @@ mod small_move_tests {
         );
         assert!(creeping.on_ground, "it stays on the ground");
         let moving = game.tick_boat(boat(0.05), false);
-        assert!(moving.position.x > 8.5, "a real step goes: {:?}", moving.position);
+        assert!(
+            moving.position.x > 8.5,
+            "a real step goes: {:?}",
+            moving.position
+        );
     }
 }
