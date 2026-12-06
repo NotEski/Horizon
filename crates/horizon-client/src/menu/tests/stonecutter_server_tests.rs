@@ -24,6 +24,7 @@ fn cut(input: &str, result: &str) -> Stonecutting {
         id: String::new(),
         input: Ingredient::of(vec![format!("minecraft:{input}")]),
         result: stack(result, 1).unwrap(),
+        waiting: false,
     }
 }
 
@@ -55,7 +56,7 @@ fn a_servers_stonecutter_list_is_the_one_listed() {
         category: &|_| None,
         tag: &|_| Vec::new(),
     }
-    .stonecutting(&properties.stonecutter, &|sent| {
+    .stonecutting(&properties.stonecutter, true, &|sent| {
         item(sent.item).map(|n| ItemStack::new(&n, sent.count as u32))
     })
     .into();
@@ -262,6 +263,7 @@ fn damaged_sword_only() -> Stonecutting {
         )
         .unwrap(),
         result: stack("diamond", 1).unwrap(),
+        waiting: false,
     }
 }
 
@@ -379,7 +381,7 @@ fn a_remote_players_list_on_the_host_is_the_clients() {
         category: &|_| None,
         tag: &tag,
     }
-    .stonecutting(&packet.stonecutter, &|sent| {
+    .stonecutting(&packet.stonecutter, true, &|sent| {
         Some(crate::item_sync::from_network(
             sent,
             &sync.builtin,
@@ -478,59 +480,148 @@ fn the_integrated_owners_button_makes_what_the_window_shows() {
     });
 }
 
-/// The server's recipes arrive before its tags while an input waits in the
-/// stonecutter: the table counts only once the tags are there too, and the
-/// open list then lists again, the tag's recipes with it (#21322).
-#[test]
-fn tags_after_the_recipes_list_the_tags_recipes() {
-    let mut properties = ServerRecipeProperties::default();
-    properties.replace(UpdateRecipes {
-        properties: Vec::new(),
-        stonecutter: vec![(
-            HolderSet::Tag("minecraft:logs".into()),
-            SlotDisplay::Item(3),
-        )],
-    });
+/// The table the game makes on each recipe or tag packet
+/// (`refresh_server_stonecutting`): from the recipes and the tags the
+/// connection received, a tag's items as the server sent them.
+fn table_after(
+    properties: &ServerRecipeProperties,
+    received: &horizon_protocol::registry::Dynamic,
+) -> Option<Arc<[Stonecutting]>> {
     let item = |id: i32| {
         ITEMS
             .get(usize::try_from(id).ok()?)
             .map(|n| (*n).to_owned())
     };
-    let decode = |_: &horizon_protocol::item::Stack| None;
-    let names = |tag: &dyn Fn(&str) -> Vec<String>| -> Option<Arc<[Stonecutting]>> {
-        let names = PacketNames {
-            item: &item,
-            category: &|_| None,
-            tag,
-        };
-        // Whether the tags arrived is whether the tag lookup knows any.
-        let arrived = !tag("minecraft:logs").is_empty();
-        properties.stonecutting_table(arrived, &names, &decode)
-    };
-    let before_tags = names(&|_| Vec::new());
-    let with_tags = names(&|tag| match tag {
-        "minecraft:logs" => vec!["minecraft:oak_log".to_owned()],
-        _ => Vec::new(),
-    });
-    bare_env(|env| {
-        let before = Env {
-            stonecutting: before_tags.as_ref(),
-            ..*env
-        };
-        let mut stone = Stonecutter::listed(&before, stack("oak_log", 1).as_ref());
-        let after = Env {
-            stonecutting: with_tags.as_ref(),
-            ..*env
-        };
-        if stone.relists(&after) {
-            stone = Stonecutter::listed(&after, stack("oak_log", 1).as_ref());
-        }
-        let listed: Vec<_> = stone
-            .recipes
+    let tag = |name: &str| {
+        received
+            .tag("minecraft:item", name)
+            .unwrap_or_default()
             .iter()
-            .map(|r| r.result.item.to_string())
-            .collect();
-        assert_eq!(listed, ["minecraft:oak_fence"]);
-        assert!(!stone.relists(&after), "complete: no relist after");
+            .filter_map(|&id| item(id))
+            .collect()
+    };
+    let names = PacketNames {
+        item: &item,
+        category: &|_| None,
+        tag: &tag,
+    };
+    properties.stonecutting_table(received, &names, &|_| None)
+}
+
+fn tags(
+    registry: &str,
+    entries: &[(&str, &[i32])],
+) -> horizon_protocol::packets::configuration::UpdateTags {
+    use horizon_protocol::packets::configuration::{RegistryTags, TagEntry, UpdateTags};
+    UpdateTags {
+        registries: vec![RegistryTags {
+            registry: registry.into(),
+            tags: entries
+                .iter()
+                .map(|(name, ids)| TagEntry {
+                    name: (*name).into(),
+                    ids: ids.to_vec(),
+                })
+                .collect(),
+        }],
+    }
+}
+
+fn recipes(stonecutter: Vec<(HolderSet, SlotDisplay)>) -> ServerRecipeProperties {
+    let mut properties = ServerRecipeProperties::default();
+    properties.replace(UpdateRecipes {
+        properties: Vec::new(),
+        stonecutter,
+    });
+    properties
+}
+
+fn listed(stone: &Stonecutter) -> Vec<String> {
+    stone
+        .recipes
+        .iter()
+        .map(|r| r.result.item.to_string())
+        .collect()
+}
+
+/// An empty `UpdateTags`, then recipes whose inputs are item ids: they need
+/// no tag, so the stonecutter lists the server's choices, not this game's
+/// (#21322).
+#[test]
+fn item_id_inputs_list_after_an_empty_tag_update() {
+    let mut received = horizon_protocol::registry::Dynamic::default();
+    received.add_tags(&horizon_protocol::packets::configuration::UpdateTags {
+        registries: Vec::new(),
+    });
+    let properties = recipes(vec![(HolderSet::Items(vec![2]), SlotDisplay::Item(3))]);
+    let table = table_after(&properties, &received);
+    let mut own = StationRecipes::default();
+    own.stonecutting.push(cut("oak_log", "oak_slab"));
+    bare_env(|env| {
+        let env = Env {
+            station_recipes: &own,
+            stonecutting: table.as_ref(),
+            ..*env
+        };
+        let stone = Stonecutter::listed(&env, stack("oak_log", 1).as_ref());
+        assert_eq!(listed(&stone), ["minecraft:oak_fence"]);
+    });
+}
+
+/// A recipe packet with no stonecutter choices, before any tags: the open
+/// stonecutter lists nothing, not this game's recipes (#21322).
+#[test]
+fn an_empty_server_list_before_any_tags_lists_nothing() {
+    let received = horizon_protocol::registry::Dynamic::default();
+    let table = table_after(&recipes(Vec::new()), &received);
+    let mut own = StationRecipes::default();
+    own.stonecutting.push(cut("oak_log", "oak_slab"));
+    bare_env(|env| {
+        let env = Env {
+            station_recipes: &own,
+            stonecutting: table.as_ref(),
+            ..*env
+        };
+        let stone = Stonecutter::listed(&env, stack("oak_log", 1).as_ref());
+        assert!(listed(&stone).is_empty());
+    });
+}
+
+/// Block tags, then recipes with a `#logs` input, then item tags (#21322):
+/// the choice waits until the item tags come, the open stonecutter lists it
+/// then, and lists again only that once.
+#[test]
+fn a_tag_input_waits_for_the_item_tags() {
+    let mut received = horizon_protocol::registry::Dynamic::default();
+    received.add_tags(&tags("minecraft:block", &[("minecraft:logs", &[9])]));
+    let properties = recipes(vec![(
+        HolderSet::Tag("minecraft:logs".into()),
+        SlotDisplay::Item(3),
+    )]);
+    let waiting = table_after(&properties, &received);
+    assert!(waiting.as_ref().is_some_and(|t| t[0].waiting));
+    received.add_tags(&tags("minecraft:item", &[("minecraft:logs", &[2])]));
+    let complete = table_after(&properties, &received);
+    received.add_tags(&tags("minecraft:block", &[]));
+    let later = table_after(&properties, &received);
+    bare_env(|env| {
+        fn with<'a>(env: &Env<'a>, table: &'a Option<Arc<[Stonecutting]>>) -> Env<'a> {
+            Env {
+                stonecutting: table.as_ref(),
+                ..*env
+            }
+        }
+        let log = stack("oak_log", 1);
+        let mut stone = Stonecutter::listed(&with(env, &waiting), log.as_ref());
+        assert!(listed(&stone).is_empty());
+        let mut relisted = 0;
+        for table in [&complete, &later] {
+            if stone.relists(&with(env, table)) {
+                relisted += 1;
+                stone = Stonecutter::listed(&with(env, table), log.as_ref());
+            }
+        }
+        assert_eq!(listed(&stone), ["minecraft:oak_fence"]);
+        assert_eq!(relisted, 1);
     });
 }

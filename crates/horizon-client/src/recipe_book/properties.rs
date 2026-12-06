@@ -29,18 +29,29 @@ impl ServerRecipeProperties {
         ));
         self.stonecutter = packet.stonecutter.into();
     }
-    /// The stonecutter's table from `stonecutter` (`PacketNames::stonecutting`),
-    /// once the server's tags have arrived as well (`tags_arrived`): a tag the
-    /// choices name has its items only then. None before either.
+    /// The stonecutter's table from `stonecutter` (`PacketNames::stonecutting`)
+    /// once the packet came, an empty list being an answer too. A choice
+    /// naming an item tag waits until the connection received the server's
+    /// item tags (`received`, see [`item_tags_received`]); the rest list now.
     pub fn stonecutting_table(
         &self,
-        tags_arrived: bool,
+        received: &horizon_protocol::registry::Dynamic,
         names: &super::PacketNames,
         stack: &dyn Fn(&horizon_protocol::item::Stack) -> Option<crate::items::ItemStack>,
     ) -> Option<Arc<[crate::stations::Stonecutting]>> {
-        (self.sets.is_some() && tags_arrived)
-            .then(|| names.stonecutting(&self.stonecutter, stack).into())
+        self.sets.is_some().then(|| {
+            names
+                .stonecutting(&self.stonecutter, item_tags_received(received), stack)
+                .into()
+        })
     }
+}
+
+/// Whether the connection received the server's item tags, from
+/// `ClientboundUpdateTagsPacket` in configuration or play: an item registry
+/// it named counts even with no tags, another registry's tags don't.
+pub fn item_tags_received(received: &horizon_protocol::registry::Dynamic) -> bool {
+    received.tags.contains_key("minecraft:item")
 }
 
 #[cfg(test)]

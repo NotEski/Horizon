@@ -1086,7 +1086,7 @@ fn a_servers_stonecutter_choices_keep_their_order_and_results() {
     let stack = |sent: &horizon_protocol::item::Stack| {
         item_name(sent.item).map(|n| ItemStack::new(&n, sent.count as u32))
     };
-    let table = names(&tags).stonecutting(&choices, &stack);
+    let table = names(&tags).stonecutting(&choices, true, &stack);
     let shown: Vec<_> = table
         .iter()
         .map(|r| {
@@ -1124,7 +1124,7 @@ fn a_bare_stonecutter_tag_name_is_minecrafts() {
         _ => Vec::new(),
     };
     let choices = [(HolderSet::Tag("explosives".into()), SlotDisplay::Item(1))];
-    let table = names(&tags).stonecutting(&choices, &|_| None);
+    let table = names(&tags).stonecutting(&choices, true, &|_| None);
     assert_eq!(table[0].input.order, ["minecraft:tnt"]);
 }
 
@@ -1143,7 +1143,7 @@ fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
         stack.damage = 5;
         Some(stack)
     };
-    let table = names(&tags).stonecutting(&choices, &decoded);
+    let table = names(&tags).stonecutting(&choices, true, &decoded);
     assert_eq!(
         (&*table[0].result.item, table[0].result.damage),
         ("minecraft:stick", 5)
@@ -1160,7 +1160,7 @@ fn an_undecodable_stonecutter_result_shows_its_item() {
         HolderSet::Items(vec![3]),
         SlotDisplay::ItemStack(Stack::new(2, 3)),
     )];
-    let table = names(&tags).stonecutting(&choices, &|_| None);
+    let table = names(&tags).stonecutting(&choices, true, &|_| None);
     assert_eq!(
         (&*table[0].result.item, table[0].result.count),
         ("minecraft:stick", 3)

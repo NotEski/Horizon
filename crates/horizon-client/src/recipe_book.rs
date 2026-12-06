@@ -776,10 +776,12 @@ impl PacketNames<'_> {
     /// stonecutter's table: one entry per choice, in the server's order, so a
     /// recipe button's index is the one the server expects. A result no name
     /// resolves stays, as air. `stack` decodes a result sent as a whole stack,
-    /// its components with it; one it cannot shows its item and count.
+    /// its components with it; one it cannot shows its item and count. Before
+    /// the server's item tags came (`item_tags`), a choice naming a tag waits.
     pub fn stonecutting(
         &self,
         choices: &[(HolderSet, SlotDisplay)],
+        item_tags: bool,
         stack: &dyn Fn(&horizon_protocol::item::Stack) -> Option<ItemStack>,
     ) -> Vec<crate::stations::Stonecutting> {
         choices
@@ -793,9 +795,15 @@ impl PacketNames<'_> {
                 if stacks.is_empty() {
                     self.stacks(result, &mut stacks);
                 }
+                let waiting = !item_tags && matches!(input, HolderSet::Tag(_));
                 crate::stations::Stonecutting {
                     id: String::new(),
-                    input: Ingredient::of(self.holder_set(input)),
+                    waiting,
+                    input: Ingredient::of(if waiting {
+                        Vec::new()
+                    } else {
+                        self.holder_set(input)
+                    }),
                     result: stacks
                         .into_iter()
                         .next()

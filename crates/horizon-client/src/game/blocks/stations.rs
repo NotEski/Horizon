@@ -3174,6 +3174,7 @@ mod tests {
             id: String::new(),
             input: horizon_client::crafting::Ingredient::of(Vec::new()),
             result: ItemStack::new("minecraft:stone", 1),
+            waiting: false,
         };
         s.stone.recipes = std::iter::repeat_n(cut.clone(), 26).collect();
         assert!(s.stonecutter_scrolls());
@@ -3208,6 +3209,7 @@ mod tests {
             id: String::new(),
             input: horizon_client::crafting::Ingredient::of(vec!["minecraft:stone".into()]),
             result: ItemStack::new("minecraft:stone_bricks", 1),
+            waiting: false,
         }]
         .into();
         let context = load.loop_context(horizon_world::native_load_context::LoopSide::Client, []);

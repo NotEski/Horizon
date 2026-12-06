@@ -356,7 +356,7 @@ pub fn remote_stonecutting(
         .filter(|s| s.count > 0 && &*s.item != "minecraft:air")
     };
     names
-        .stonecutting(&sent, &decode)
+        .stonecutting(&sent, true, &decode)
         .into_iter()
         .zip(choices)
         .map(|(mut entry, (id, ..))| {

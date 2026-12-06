@@ -488,10 +488,10 @@ pub struct Stonecutter {
     pub input: Option<Arc<str>>,
     /// `ResultContainer.recipeUsed`: the button.
     pub used: Option<usize>,
-    /// Whether the list came from a server's table (`Env::stonecutting`),
-    /// which a client only has once both the server's recipes and its tags
-    /// arrived.
+    /// Whether the list came from a server's table (`Env::stonecutting`).
     pub from_server: bool,
+    /// Whether that table had a choice waiting for the server's item tags.
+    pub waiting: bool,
 }
 impl Stonecutter {
     /// `setupRecipeList`: `input`'s recipes from `env`'s table, none used.
@@ -524,20 +524,27 @@ impl Stonecutter {
             input: input.map(|s| s.item.clone()),
             used: None,
             from_server: env.stonecutting.is_some(),
+            waiting: env.stonecutting.is_some_and(|t| waits(t)),
         }
     }
-    /// A list made before the server's table was complete lists again once
-    /// it is, and only then: one made from it keeps its list.
+    /// A list made before the server's table came lists again from it, and
+    /// one made while a choice waited for the item tags lists again once none
+    /// does; any other list stays until its input changes.
     pub fn relists(&self, env: &Env) -> bool {
-        env.stonecutting.is_some() && !self.from_server
+        env.stonecutting
+            .is_some_and(|t| !self.from_server || (self.waiting && !waits(t)))
     }
 }
 impl PartialEq for Stonecutter {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.recipes, &other.recipes)
-            && (&self.input, self.used, self.from_server)
-                == (&other.input, other.used, other.from_server)
+            && (&self.input, self.used, self.from_server, self.waiting)
+                == (&other.input, other.used, other.from_server, other.waiting)
     }
+}
+
+fn waits(table: &[crate::stations::Stonecutting]) -> bool {
+    table.iter().any(|r| r.waiting)
 }
 
 fn same_item(a: &ItemStack, b: &ItemStack) -> bool {

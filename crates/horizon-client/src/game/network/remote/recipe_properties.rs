@@ -52,7 +52,7 @@ impl Game<'_> {
                     tag: &tag,
                 };
                 let stack = |sent: &horizon_protocol::item::Stack| self.to_stack(&Some(sent.clone()));
-                properties.stonecutting_table(!r.registries.tags.is_empty(), &names, &stack)
+                properties.stonecutting_table(&r.registries, &names, &stack)
             }
             _ => None,
         };
