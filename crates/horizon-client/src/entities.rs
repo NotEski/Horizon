@@ -1307,7 +1307,16 @@ impl ExperienceOrb {
         if moved.y != wanted.y {
             self.velocity.y = 0.0;
         }
-        // ExperienceOrb.tick applies block effects after moving, before drag.
+        // ExperienceOrb.tick applies block effects after moving, before drag: a bubble
+        // column lifts or drags the orb.
+        crate::motion::bubble_column_push_fluids(
+            world,
+            fluids,
+            facts,
+            collision,
+            self.bounds(),
+            &mut self.velocity,
+        );
         let discarded = server
             && !burnt_out
             && self.apply_lava_contact_damage_inner(
