@@ -330,7 +330,8 @@ The GitHub workflows stay in `.github/`, turned off ([ci-runners.md](ci-runners.
    - Mac mini: for each folder in `~/.actions-runners/`: `cd ~/.actions-runners/<name> && ./svc.sh stop`.
    - playhorizon: `systemctl --user disable --now 'horizon-*'`. Keep `~/.actions-runners/horizon/.env`, `.path` and
      `display`: `tools/remote.sh` still reads them.
-   - CI VPS: `sudo systemctl disable --now 'actions.runner.*'`.
+   - CI VPS: its runners are system services of the user `gha`: `sudo systemctl disable --now 'gha-runner-*'`
+     (`systemctl list-units 'gha-runner-*' 'actions.runner.*'` lists them first).
 3. Leave GitHub's secrets, variables and environments where they are.
 
 ## 12. Optional: mirror to GitHub
