@@ -490,16 +490,21 @@ impl Game<'_> {
             })
             .collect();
         drop(teams);
-        let guest_carts = self.guest_vehicles();
         for (_, met) in met {
+            // A mod's hooks (mount, unleash) have `&mut self` and may have moved the boat
+            // in its list: find it again before each contact.
+            let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
+                return;
+            };
+            i = bi;
             let (mob, touched, pushes) = match met {
                 Met::Mob(mob, touched, pushes) => (mob, touched, pushes),
                 Met::Boat(other) => {
-                    self.boat_push_boat(i, other, count);
+                    self.boat_push_boat(i, other, count, area, bb);
                     continue;
                 }
                 Met::Cart(cart) => {
-                    self.boat_push_cart(i, cart, count, &guest_carts);
+                    self.boat_push_cart(i, cart, count, area, bb);
                     continue;
                 }
             };
@@ -524,18 +529,18 @@ impl Game<'_> {
                     // is under water, or when a mod cancels it
                     // (EntityMountEvent).
                     let ready = m.extra.boarding_cooldown <= 0 && species_can_ride(m.species());
-                    if room && ready && self.native_mob_may_ride(mob, id, true) {
-                        // The hook had `&mut self`: find the boat and the mob
-                        // again by id and check the boarding still holds.
+                    if room && ready {
+                        let allowed = self.native_mob_may_ride(mob, id, true);
+                        // The hook had `&mut self`, allowed or not: find the boat and
+                        // count its passengers again, and check the boarding still holds.
                         let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
                             return;
                         };
                         i = bi;
-                        let fresh = self.boat_passengers(id);
-                        if fresh >= max {
+                        count = self.boat_passengers(id);
+                        if !allowed || count >= max {
                             continue;
                         }
-                        count = fresh;
                         let Some(m) = self
                             .mobs
                             .iter_mut()
@@ -551,6 +556,8 @@ impl Game<'_> {
                         self.seat_mob(mob);
                         // Mob.startRiding drops its lead.
                         self.break_leash(mob, true, false);
+                        // An unleash hook has `&mut self` too.
+                        count = self.boat_passengers(id);
                         self.note_started_riding(id);
                         self.vehicle_picked_up();
                     }
@@ -562,6 +569,10 @@ impl Game<'_> {
                 self.boat_push_mob(i, j, count);
             }
         }
+        let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
+            return;
+        };
+        i = bi;
         for (pb, own, touched, pushes) in players {
             let Some(v) = push_impulse(self.boats[i].position, pb.center())
                 .filter(|_| boat_pushes(bb, pb, false))
@@ -580,11 +591,16 @@ impl Game<'_> {
         }
     }
     /// `AbstractBoat.push(boat)` from boat `i`, which has `count` passengers, against the
-    /// boat with id `other` (gone when a mod's mount hook removed it).
-    fn boat_push_boat(&mut self, i: usize, other: u32, count: usize) {
+    /// boat with id `other`, if it is still there and still touches `area` (a mod's hook
+    /// may have removed or moved it since the pass began).
+    fn boat_push_boat(&mut self, i: usize, other: u32, count: usize, area: Aabb, bb: Aabb) {
         let Some(k) = self.boats.iter().position(|b| b.id == other) else {
             return;
         };
+        let ob = self.boats[k].bounds();
+        if !ob.intersects(area) || !boat_pushes(bb, ob, true) {
+            return;
+        }
         let Some(v) = push_impulse(self.boats[i].position, self.boats[k].position) else {
             return;
         };
@@ -598,11 +614,16 @@ impl Game<'_> {
         }
     }
     /// `Entity.push` from boat `i`, which has `count` passengers, against the minecart
-    /// with id `cart`; a ridden cart is not moved.
-    fn boat_push_cart(&mut self, i: usize, cart: u32, count: usize, guest_carts: &[u32]) {
+    /// with id `cart`, if it is still there and still touches `area`; a ridden cart is not
+    /// moved.
+    fn boat_push_cart(&mut self, i: usize, cart: u32, count: usize, area: Aabb, bb: Aabb) {
         let Some(c) = self.carts.iter().position(|c| c.id == cart) else {
             return;
         };
+        let cb = self.carts[c].bounds();
+        if !cb.intersects(area) || !boat_pushes(bb, cb, false) {
+            return;
+        }
         let Some(v) = push_impulse(self.boats[i].position, self.carts[c].position) else {
             return;
         };
@@ -611,7 +632,7 @@ impl Game<'_> {
                 .update(i, |b| b.velocity = b.velocity.subtract(v));
         }
         let ridden = self.riding == Some(cart)
-            || guest_carts.contains(&cart)
+            || self.guest_vehicles().contains(&cart)
             || self.mobs.iter().any(|m| m.extra.mount == Some(cart));
         if !ridden {
             self.carts
