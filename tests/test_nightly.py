@@ -262,6 +262,12 @@ class PruneBuildsTests(unittest.TestCase):
         self.assertEqual(nightly.stale_builds(branches, set(), self.TODAY, 7), [])
 
 
+    def test_only_ended_dry_runs_lose_their_branch(self):
+        ended = {11}.__contains__
+        branches = ["nightly/dry-run-11-5", "nightly/dry-run-12-6", "nightly/dry-run-x-1", "nightly/build-2026-10-01-1"]
+        self.assertEqual(nightly.stale_dry_runs(branches, ended), ["nightly/dry-run-11-5"])
+
+
 class SdkPairTests(unittest.TestCase):
     def test_only_complete_published_exact_pair_is_eligible(self):
         # Written out, not taken from the module: the release a Nightly needs, signed index and sums included.

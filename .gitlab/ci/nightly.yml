@@ -296,7 +296,8 @@ nightly-publish-dry:
   script:
     - bash tools/ci/gitlab/nightly.sh publish
 
-# A dry run's own nightly/dry-run-<pipeline>-<job> branch goes when the pipeline ends, failed or cancelled too.
+# A dry run's own nightly/dry-run-<pipeline>-<job> branch goes when the pipeline ends, failed too. Cancelling a pipeline
+# cancels this job as well: the next real run's nightly-pick deletes such a leftover (nightly.py prune-builds).
 nightly-dry-run-cleanup:
   extends: .mac-release
   stage: after

@@ -6,7 +6,8 @@
     nightly.py rotate              renames the current `nightly` pre-release to nightly-<its date>, frees the tag
     nightly.py prune [--days 7]    deletes the nightly-<date> pre-releases and tags older than that, nothing else
     nightly.py prune-builds [--days 7]   deletes this project's nightly/build-<date>-<n> branches older than that, but
-                                   the newest and any a published nightly points to (Ludovic, 2026-10-27)
+                                   the newest and any a published nightly points to (Ludovic, 2026-10-27), and the
+                                   dry-run branches of pipelines that ended without their cleanup job
     nightly.py keep-source <sha> <date>  pushes the nightly's commit to GitHub as nightly-source/<date>-<short>, for
                                    good: the release's target, and what native mods pin
     nightly.py push-tag <sha> <tag>  pushes an SDK's (sdk-<sha>), a launcher's or cargo-horizon-mod's commit to GitHub as the
@@ -557,8 +558,28 @@ def remote_refs(pattern: str, remote: str = "origin") -> dict[str, str]:
     return refs
 
 
+DRY_RUN_BRANCH = re.compile(r"^nightly/dry-run-(\d+)-\d+$")
+
+
+def stale_dry_runs(branches: list[str], finished) -> list[str]:
+    """The nightly/dry-run-<pipeline>-<job> branches whose pipeline has ended: its own cleanup job didn't run (a
+    cancelled pipeline cancels its `when: always` jobs too). `finished(pipeline id)` says whether it ended."""
+    return sorted(name for name in branches if (m := DRY_RUN_BRANCH.match(name)) and finished(int(m.group(1))))
+
+
+def pipeline_finished(pipeline: int) -> bool:
+    """Whether the pipeline has ended; one GitLab no longer knows (deleted) has."""
+    try:
+        return gitlab_api.get(f"pipelines/{pipeline}").get("status") not in gitlab_api.ACTIVE
+    except gitlab_api.Error as error:
+        if "HTTP 404" in str(error):
+            return True
+        raise
+
+
 def prune_builds(days: int) -> None:
-    """Deletes this project's old nightly/build-* branches through the API (GITLAB_TOKEN), one line per deletion."""
+    """Deletes this project's old nightly/build-* branches through the API (GITLAB_TOKEN), one line per deletion,
+    and the dry-run branches of pipelines that have ended."""
     branches = remote_refs("refs/heads/nightly/build-*")
     tags = {name: sha for name, sha in remote_refs("refs/tags/nightly*", RELEASE_REMOTE).items()
             if name == "nightly" or DATED.match(name)}
@@ -569,6 +590,9 @@ def prune_builds(days: int) -> None:
         print(f"- deleted `{name}` ({branches[name][:7]})")
     print(f"{len(doomed)} of {len(branches)} nightly/build-* branches deleted (kept: the newest, the published "
           f"nightlies' and the last {days} days')")
+    for name in stale_dry_runs(list(remote_refs("refs/heads/nightly/dry-run-*")), pipeline_finished):
+        gitlab_api.delete(f"repository/branches/{quote(name, safe='')}")
+        print(f"- deleted `{name}`: its dry run ended without its cleanup job")
 
 
 def keep_source(sha: str, today: str) -> None:

@@ -46,7 +46,7 @@ verify-lint:
       when: never
     - !reference [.rules-checks, rules]
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_RUST || exit 0
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
     - '[ "$TESTED" = true ] || cargo +stable fmt --all -- --check'
     - cargo +stable clippy --workspace --all-targets --locked -- -D warnings
@@ -70,7 +70,7 @@ native-clippy-windows:
   variables:
     GIT_CLEAN_FLAGS: -ffdx -e target/
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_RUST; if ($LASTEXITCODE -ne 0) { exit 0 }
+    - bash tools/ci/gitlab/part.sh VERIFY_RUST; if ($LASTEXITCODE -eq 10) { exit 0 } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     - rustup toolchain install stable --profile minimal --component clippy
     - cargo +stable clippy --all-targets --locked --no-default-features -p horizon-client -p horizon-threads -p horizon-perf-format -p horizon-perf-share -p horizon-server -- -D warnings
 
@@ -84,7 +84,7 @@ native-clippy-macos:
   variables:
     GIT_CLEAN_FLAGS: -ffdx -e target/
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_RUST || exit 0
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - rustup toolchain install stable --profile minimal --component clippy
     - >-
       bash tools/ci/compile-lock.sh build -- cargo +stable clippy --all-targets --locked --no-default-features
@@ -103,7 +103,7 @@ verify-server:
       when: never
     - !reference [.rules-checks, rules]
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_RUST || exit 0
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - cargo +stable clippy -p horizon-client --lib --bins --locked --no-default-features -- -D warnings
 
 # The launcher's own workspace (launcher/Cargo.toml): a merge request that changes it or a crate it builds, and main's
@@ -118,7 +118,7 @@ verify-launcher:
       when: never
     - !reference [.rules-checks, rules]
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_LAUNCHER || exit 0
+    - 'bash tools/ci/gitlab/part.sh VERIFY_LAUNCHER || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
     - cd launcher
     - '[ "$TESTED" = true ] || cargo +stable fmt --check'
@@ -137,7 +137,7 @@ verify-test:
     WGPU_BACKEND: dx12
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_RUST || exit 0
+    - 'bash tools/ci/gitlab/part.sh VERIFY_RUST || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - export TESTED=$(bash tools/ci/gitlab/merge-train-tested.sh)
     - bash tools/ci/gitlab/verify-test.sh
     - mkdir -p cargo-timings && cp "$CARGO_TARGET_DIR"/cargo-timings/cargo-timing-*.html cargo-timings/ 2>/dev/null || true
@@ -155,7 +155,7 @@ verify-mod-api:
   variables:
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_MOD_API || exit 0
+    - 'bash tools/ci/gitlab/part.sh VERIFY_MOD_API || { s=$?; [ "$s" = 10 ] && exit 0; exit "$s"; }'
     - bash tools/ci/gitlab/verify-mod-api.sh
 
 # The Wasm module cache uses Windows file handles and ACLs: its native tests, on merge requests that can reach it.
@@ -167,7 +167,7 @@ verify-windows-wasm-cache:
   variables:
     GIT_CLEAN_FLAGS: -ffdx -e target/
   script:
-    - bash tools/ci/gitlab/part.sh VERIFY_WINDOWS_WASM_CACHE; if ($LASTEXITCODE -ne 0) { exit 0 }
+    - bash tools/ci/gitlab/part.sh VERIFY_WINDOWS_WASM_CACHE; if ($LASTEXITCODE -eq 10) { exit 0 } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     - $toolchain = "$(Get-Content tools/ci/rust-version)-x86_64-pc-windows-msvc"
     - rustup toolchain install $toolchain --profile minimal
     - cargo "+$toolchain" test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache
