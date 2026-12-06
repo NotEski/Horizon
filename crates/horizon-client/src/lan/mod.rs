@@ -17,6 +17,7 @@ mod biome_resend;
 mod body;
 pub mod border;
 pub mod chunk_watch;
+pub mod brake;
 pub mod chunks;
 pub mod code_of_conduct;
 mod command_order;
@@ -466,6 +467,9 @@ pub struct Shared {
     sync: Mutex<Arc<data::SyncData>>,
     pub events: crate::net::ingress::Producer<NetEvent>,
     pub config: NetConfig,
+    /// Far terrain (`lod_net`): what a Horizon player's connection asks, when the server
+    /// serves it.
+    pub far: Option<crate::lod_net::Front>,
     motd: Mutex<String>,
     max_players: AtomicUsize,
     hide_online_players: AtomicBool,
@@ -879,6 +883,15 @@ impl Lan {
     }
     /// ServerConnectionListener.startTcpServerListener with a configuration.
     pub fn start_with(sync: Arc<data::SyncData>, config: NetConfig) -> io::Result<Self> {
+        Self::start_far(sync, config, None)
+    }
+    /// [`Self::start_with`] for a server whose Horizon players ask `far` for far terrain
+    /// (`lod_net`): their requests are answered on their connections' threads.
+    pub fn start_far(
+        sync: Arc<data::SyncData>,
+        config: NetConfig,
+        far: Option<crate::lod_net::Front>,
+    ) -> io::Result<Self> {
         let (tx, events) = event_channel();
         let (listen, port, announce) = (config.listen, config.port, config.announce);
         let hide_online_players = config.hide_online_players;
@@ -907,6 +920,7 @@ impl Lan {
             status_asks: Mutex::new(std::collections::VecDeque::new()),
             handshake: handshake_gate::Gate::default(),
             random: Mutex::new(horizon_java_properties::now_millis() as u64 | 1),
+            far,
             config,
         });
         let mut lan = Self {

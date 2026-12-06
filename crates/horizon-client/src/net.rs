@@ -422,7 +422,7 @@ impl Session {
             .cloned()
             .unwrap_or_else(|_| crate::raw_payloads::Transport::empty());
         let thread_payloads = payloads.clone();
-        let writer = Arc::new(Mutex::new(None));
+        let writer: Arc<Mutex<Option<QueuedWriter>>> = Arc::new(Mutex::new(None));
         let configuring = Arc::new(AtomicBool::new(true));
         let counters = Arc::new(Mutex::new(None));
         // Connection.initiateServerboundPlayConnection: a transfer's
@@ -433,6 +433,34 @@ impl Session {
             (writer.clone(), counters.clone(), cookies.clone());
         let thread_configuring = configuring.clone();
         let far = Arc::new(crate::lod_net::Inbox::default());
+        // The samplers' requests go out from their own threads, as `Session::send` does.
+        far.attach({
+            let (writer, configuring) = (writer.clone(), configuring.clone());
+            Arc::new(move |data: &[u8]| {
+                let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
+                    channel: crate::lod_net::CHANNEL.into(),
+                    data: data.to_vec(),
+                });
+                let Ok(body) = packet.try_encode() else {
+                    return true;
+                };
+                let mut writer = writer.lock().unwrap();
+                // Not while the server has the connection back in configuration (a proxy's
+                // next server): the game thread's `send_far_terrain` finds it there.
+                if configuring.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match writer.as_mut() {
+                    Some(w) => {
+                        if w.send(&body).is_err() {
+                            w.shutdown();
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            })
+        });
         let thread_far = far.clone();
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();

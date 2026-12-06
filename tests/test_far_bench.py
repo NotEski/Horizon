@@ -69,7 +69,7 @@ class FarTimingTests(unittest.TestCase):
             '| refused: 2 slots full, 0 other; 0 ignored; 1 held for backlog\n'
             '[far] 10s: sent 100 (100 cached, 10.0/s) | queue ms avg 30.0 max 60.0 | sample ms - '
             '| worker busy 10% | tick wait ms avg 40.0 max 55.0 | queued to sent ms avg 70.0 max 90.0 '
-            '| refused: 0 slots full, 3 other; 0 ignored; 0 held for backlog | 3 workers\n'
+            '| refused: 0 slots full, 3 other; 0 ignored; 0 held for backlog | 3 workers, 1 allowed\n'
             'unrelated line\n')
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / 'server.log'
@@ -83,7 +83,7 @@ class FarTimingTests(unittest.TestCase):
         self.assertEqual(got['sample_ms'], {'avg': 4.0, 'max': 9.0})
         self.assertEqual(got['tick_wait_ms'], {'avg': 25.0, 'max': 55.0})
         self.assertEqual(got['worker_busy_percent'], 30)
-        self.assertEqual(got['workers'], 3)
+        self.assertEqual((got['workers'], got['allowed_min']), (3, 1))
         self.assertEqual((got['refused_slots_full'], got['refused_other'], got['held_for_backlog']), (2, 3, 1))
 
 

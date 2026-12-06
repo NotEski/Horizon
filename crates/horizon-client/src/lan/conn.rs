@@ -315,6 +315,8 @@ pub struct PlayerSender {
     /// The host and port the client typed in its handshake ([`typed_address`]), None for a
     /// connection that sent none.
     pub connect: Option<(Arc<str>, u16)>,
+    /// The player's far terrain seat (`lod_net`), once its connection made one.
+    far: Arc<std::sync::OnceLock<std::sync::Weak<crate::lod_net::Seat>>>,
 }
 #[derive(Clone)]
 enum To {
@@ -326,6 +328,22 @@ enum To {
     Pool(Arc<io_pool::Outbox>, Arc<KeepAliveWatch>),
 }
 impl PlayerSender {
+    /// This player's far terrain seat, made when its connection entered play.
+    pub fn far_seat(&self) -> Option<Arc<crate::lod_net::Seat>> {
+        self.far.get()?.upgrade()
+    }
+    /// This player's far terrain seat is `seat`, from now on, for every clone of the sender.
+    pub(crate) fn set_far_seat(&self, seat: &Arc<crate::lod_net::Seat>) {
+        let _ = self.far.set(Arc::downgrade(seat));
+    }
+    /// The player is about to be told of another level (a `Respawn` or a `Login`):
+    /// far terrain judges nothing of it until the tick has settled it there
+    /// (`lod_net::Seat::unsettle`). Call it before queueing the packet.
+    pub fn level_changing(&self) {
+        if let Some(seat) = self.far_seat() {
+            seat.unsettle();
+        }
+    }
     #[cfg(any(test, feature = "test-payload-probe"))]
     pub(crate) fn payload_diagnostic_observer(&self) -> Box<dyn Fn() -> String + Send + Sync> {
         let pending = Arc::downgrade(&self.pending);
@@ -390,6 +408,7 @@ impl PlayerSender {
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
             connect: None,
+            far: Arc::default(),
         }
     }
     #[cfg(test)]
@@ -431,6 +450,7 @@ impl PlayerSender {
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
             connect: None,
+            far: Arc::default(),
         };
         (sender, move || inspect.queued_contents())
     }
@@ -451,6 +471,7 @@ impl PlayerSender {
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
             connect: None,
+            far: Arc::default(),
         }
     }
     /// The bytes received from and sent to the client on the wire so far.
@@ -2041,6 +2062,19 @@ fn undrained_exceeded(shared: &Shared, name: &str) -> (horizon_core::nbt::Tag, S
     (reason, text)
 }
 
+/// A Horizon client that asked for far terrain past its limits, or in a form it never
+/// sends (`lod_net::STRIKES`): the disconnect the tick used to give (`invalid_packet`).
+fn far_terrain_exceeded(shared: &Shared, name: &str) -> (horizon_core::nbt::Tag, String) {
+    let reason = translatable("multiplayer.disconnect.invalid_packet", &[]);
+    let Some(log) = &shared.config.log else {
+        return (reason, String::new());
+    };
+    let line = format!("{name} broke the far terrain limits");
+    (log.write)("Server thread", "WARN", &line);
+    let text = horizon_protocol::text::plain(&reason, &log.lang);
+    (reason, text)
+}
+
 fn rate_exceeded(shared: &Shared, average: f32) -> (horizon_core::nbt::Tag, String) {
     let reason = translatable("disconnect.exceeded_packet_rate", &[]);
     let Some(log) = &shared.config.log else {
@@ -2294,12 +2328,23 @@ fn play(
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
         packet_counts: packet_counts.clone(),
         connect: typed,
+        far: Arc::default(),
     };
     let required_pack = shared
         .config
         .resource_pack
         .as_ref()
         .is_some_and(|p| p.required);
+    // A Horizon client that heard the far terrain offer asks for it from here, on
+    // this thread (`lod_net`).
+    let far = (parts.brand == "horizon")
+        .then_some(shared.far.as_ref())
+        .flatten()
+        .map(|front| {
+            let seat = front.seat(conn, Arc::new(sender.clone()));
+            sender.set_far_seat(&seat);
+            seat
+        });
     let session = PlayConn {
         payload_sender: sender.clone(),
         payload_transport: parts.payload_transport,
@@ -2317,6 +2362,7 @@ fn play(
         undrained,
         packet_counts,
         deferred: None,
+        far,
     };
     // The ServerPlayer is made with the configuration's client information (updateOptions).
     shared.set_listed(parts.uuid, parts.info.allows_listing);
@@ -2370,6 +2416,8 @@ struct PlayConn {
     packet_counts: Arc<super::packet_counts::PacketCounts>,
     /// Already-decoded play event awaiting ingress budget after `Refusal::Pressure`.
     deferred: Option<NetEvent>,
+    /// Its far terrain requests are answered on this thread, not by the tick.
+    far: Option<Arc<crate::lod_net::Seat>>,
 }
 /// The id an inbound play packet is counted under: its own when the protocol has it, else -1.
 fn counted_id(id: i32) -> i32 {
@@ -2517,6 +2565,20 @@ impl io_pool::Session for PlayConn {
                                 }
                                 return Verdict::Go;
                             }
+                            // Far terrain: checked and queued here, never reaching the tick.
+                            Ok(crate::raw_payloads::Classified::Other(payload))
+                                if payload.channel == crate::lod_net::CHANNEL =>
+                            {
+                                let kicked = self.far.as_ref().is_some_and(|seat| {
+                                    seat.request(&payload.data, now)
+                                        == crate::lod_net::Handled::Kick
+                                });
+                                return if kicked {
+                                    kick(far_terrain_exceeded(&self.shared, &self.name))
+                                } else {
+                                    Verdict::Go
+                                };
+                            }
                             Ok(crate::raw_payloads::Classified::Other(payload))
                                 if self
                                     .payload_sender
@@ -2575,6 +2637,9 @@ impl io_pool::Session for PlayConn {
         Some(body)
     }
     fn left(&mut self, reason: String) {
+        if let Some(seat) = &self.far {
+            seat.close();
+        }
         if let Some(NetEvent::Packet(_, _, bytes)) = self.deferred.take() {
             self.undrained.taken(bytes);
         }
@@ -4161,6 +4226,7 @@ mod tests {
             undrained: Arc::default(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         // The bodies after the packets' one-byte VarInt ids.
         let packets = |sequence: i32| {
@@ -4210,6 +4276,94 @@ mod tests {
             }
         }
         assert_eq!(forwarded(&lan), 4);
+    }
+
+    /// A Horizon client's far terrain requests are answered on its connection's thread: they
+    /// never reach the hub, and past the limits they disconnect the player.
+    #[test]
+    fn far_terrain_requests_are_answered_on_the_connection_not_the_tick() {
+        use super::io_pool::Verdict;
+        use horizon_protocol::ids::play::serverbound::CUSTOM_PAYLOAD;
+        #[derive(Default)]
+        struct Tap(Mutex<Vec<Vec<u8>>>);
+        impl crate::lod_net::Wire for Tap {
+            fn send(&self, data: Vec<u8>) {
+                self.0.lock().unwrap().push(data);
+            }
+            fn backlog(&self) -> usize {
+                0
+            }
+        }
+        let config = crate::lan::NetConfig {
+            announce: false,
+            listen: false,
+            ..crate::lan::NetConfig::loopback(0, "Far".into(), 8)
+        };
+        let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
+        let service = crate::lod_net::Service::with_workers(64, Vec::new(), 1);
+        let tap = Arc::new(Tap::default());
+        let seat = service.front().seat(1, tap.clone());
+        // A level with no far terrain, so that a request is refused on the spot.
+        seat.settle([0.0; 3], "minecraft:overworld", None);
+        let mut c = PlayConn {
+            payload_sender: PlayerSender::disabled(),
+            payload_transport: Transport::empty(),
+            conn: 1,
+            shared: lan.shared.clone(),
+            uuid: 2,
+            name: "p".to_owned(),
+            required_pack: false,
+            rate: None,
+            watch: Arc::new(KeepAliveWatch {
+                start: Instant::now(),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: Instant::now(),
+            counted: None,
+            undrained: Arc::default(),
+            packet_counts: Arc::default(),
+            deferred: None,
+            far: Some(seat),
+        };
+        let lod = |data: Vec<u8>| {
+            let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
+                channel: crate::lod_net::CHANNEL.into(),
+                data,
+            })
+            .encode();
+            // The body after the packet's one-byte VarInt id.
+            assert_eq!(packet[0] as i32, CUSTOM_PAYLOAD);
+            packet[1..].to_vec()
+        };
+        let ask = crate::lod_net::Request {
+            id: 41,
+            x: 0,
+            z: 0,
+            stride: 1,
+            approximate: false,
+        };
+        assert!(matches!(
+            c.packet(CUSTOM_PAYLOAD, lod(ask.encode())),
+            Verdict::Go
+        ));
+        assert_eq!(*tap.0.lock().unwrap(), [crate::lod_net::refusal(41)]);
+        assert_eq!(
+            lan.poll()
+                .into_iter()
+                .map(|receipt| receipt.into_parts().0)
+                .filter(|e| matches!(e, crate::lan::NetEvent::Packet(..)))
+                .count(),
+            0,
+            "a far terrain request reached the hub"
+        );
+        // Requests it never sends, over and over: disconnected.
+        let verdicts: Vec<bool> = (0..crate::lod_net::STRIKES)
+            .map(|_| matches!(c.packet(CUSTOM_PAYLOAD, lod(b"junk".to_vec())), Verdict::Kick(..)))
+            .collect();
+        assert_eq!(verdicts.iter().filter(|kicked| **kicked).count(), 1);
+        assert!(verdicts[crate::lod_net::STRIKES as usize - 1]);
     }
 
     /// A client that answers no keep-alive is timed out 30 s after the last
@@ -4301,6 +4455,7 @@ mod tests {
             undrained: Arc::default(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         let answer = |c: &mut PlayConn, id: i64| c.packet(KEEP_ALIVE, id.to_be_bytes().to_vec());
         // The pending one: accepted.
@@ -4356,6 +4511,7 @@ mod tests {
             undrained: Arc::default(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         // The body after the packet's one-byte VarInt id.
         let response = play::Serverbound::CookieResponse(cfg::CookieResponse {
@@ -4441,6 +4597,7 @@ mod outgoing_budget_tests {
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
             connect: None,
+            far: Arc::default(),
         }
     }
     #[test]
@@ -4688,6 +4845,7 @@ mod handshake_hook_tests {
             undrained: undrained.clone(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         let encoded = play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
             id: 42,
@@ -4746,6 +4904,7 @@ mod handshake_hook_tests {
             undrained: undrained.clone(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         let encoded = play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
             id: 1,
