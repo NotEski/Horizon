@@ -43,8 +43,8 @@ claim.
 
 ### Hook points the SMP needs
 
-Each is added in its own pull request, documented in [modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md), and free when no mod hooks it
-(an empty function). Where a contributor's pull request already adds one (block breaking and placing, item use:
+Each is added in its own merge request, documented in [modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md), and free when no mod hooks it
+(an empty function). Where a contributor's merge request already adds one (block breaking and placing, item use:
 horizon-rust/horizon#4483, horizon-rust/horizon#4302), the SMP uses theirs.
 
 | Phase | Hook points and helpers |
@@ -165,7 +165,7 @@ made only when a player acts on a block. Each phase measures a server tick with 
 
 ## Phases
 
-Each is pull requests under ~500 lines, each tested: the hook points here (unit tests, a game test that hooks
+Each is merge requests under ~500 lines, each tested: the hook points here (unit tests, a game test that hooks
 them), the mod in horizon-mods (its crate's tests, and a proof: a dedicated server built with the bundle and real
 clients driven by `horizon-ctl`, in fresh folders).
 

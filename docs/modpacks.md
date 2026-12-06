@@ -816,7 +816,7 @@ Two cases the oracle fills in:
     structure set, so where the set now picks it, it takes the place of a statue or a house:
     1 fountain at seed 1234 and 3 at seed 2 in chunks -64..63, one with a child piece.
 
-  With every structure PR above, the same square (seed 1234, chunks -64..63) holds 362
+  With every structure MR above, the same square (seed 1234, chunks -64..63) holds 362
   overworld starts with 22,026 pieces. CTOV has 7, Better Dungeons 72 and Better Ocean
   Monuments 3, and vanilla's monuments are gone as YUNG's mod has them. In the Nether there
   are 512 starts, up from 322: Moog's Nether Structures 147, Repurposed's Nether structures

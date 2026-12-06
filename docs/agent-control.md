@@ -530,6 +530,6 @@ These are tracked in FEATURES.md (LATER):
   `options-get` and `options-set`.
 - Adding and removing saved servers by command.
 - `subscribe`: events as a stream on one connection.
-- Launcher window screenshots in this page's PRs.
+- Launcher window screenshots in this page's MRs.
 - No AI changed in the launcher while a game is open: the game rewrites its extras when it saves.
 - A confirmation question in the launcher CLI for destructive commands.

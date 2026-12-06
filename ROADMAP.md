@@ -20,7 +20,7 @@ Horizon is Minecraft: Java Edition 26.3 rewritten from scratch in Rust, so it ru
 
 **How to help**: Play it and tell us what differs from vanilla (Discord or GitLab), run the benchmark on your computer, vote for what you want next, or pick one of the Help wanted items.
 
-**Developers**: Read CONTRIBUTING.md, pick a Help wanted item or a To do card, check vanilla's code for the behaviour, and paste the block `python3 tools/pr_ready.py` prints in your pull request.
+**Developers**: Read CONTRIBUTING.md, pick a Help wanted item or a To do card, check vanilla's code for the behaviour, and paste the block `python3 tools/pr_ready.py` prints in your merge request.
 
 ## Now
 
@@ -192,7 +192,7 @@ Speeding up the code that reads and writes the blocks of the world, which almost
 
 <details><summary>Technical</summary>
 
-`PalettedContainer` and `PackedStorage` find an entry's word by multiply and shift instead of an integer division ([!1790](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1790), [!1794](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1794)); meshing looks up baked models by index, not by name ([!1747](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1747)). Each change keeps the paletted storage harnesses identical and shows its microbenchmark in its pull request.
+`PalettedContainer` and `PackedStorage` find an entry's word by multiply and shift instead of an integer division ([!1790](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1790), [!1794](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1794)); meshing looks up baked models by index, not by name ([!1747](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1747)). Each change keeps the paletted storage harnesses identical and shows its microbenchmark in its merge request.
 
 </details>
 
@@ -278,7 +278,7 @@ Owner: [ludovic111](https://github.com/ludovic111)
 
 <details><summary>Technical</summary>
 
-Based on the site concept by the Team (Bricolage Grotesque, a night sky and an animated pixel sunset). Screens and flows are designed first, then small PRs; tokens in [crates/horizon-theme](crates/horizon-theme) and rules in [docs/design-system.md](docs/design-system.md), the game's vanilla look unchanged. Measured before and after: startup, frame time and idle CPU/GPU, reduced motion honoured. Mods screens separate Horizon native mods from Java mods; a running instance can be stopped from the launcher.
+Based on the site concept by the Team (Bricolage Grotesque, a night sky and an animated pixel sunset). Screens and flows are designed first, then small MRs; tokens in [crates/horizon-theme](crates/horizon-theme) and rules in [docs/design-system.md](docs/design-system.md), the game's vanilla look unchanged. Measured before and after: startup, frame time and idle CPU/GPU, reduced motion honoured. Mods screens separate Horizon native mods from Java mods; a running instance can be stopped from the launcher.
 
 More: [!3635](https://gitlab.com/horizon-rust/horizon/-/merge_requests/3635) · [!3636](https://gitlab.com/horizon-rust/horizon/-/merge_requests/3636) · [!3637](https://gitlab.com/horizon-rust/horizon/-/merge_requests/3637)
 
@@ -436,7 +436,7 @@ Set up Horizon, a server first, without Java on your computer: published tables 
 
 <details><summary>Technical</summary>
 
-Today `horizon-prepare` runs Mojang's exporters with Java. Issue [#1750](https://gitlab.com/horizon-rust/horizon/-/issues/1750) proposes publishing the computed version tables once from CI and assembling the rest locally from the player's own jar and assets, provided the tables hold no Mojang content; a contributor offered a pull request, and it would help phones too. A server-only prepare from `server.jar` alone is the first step ([docs/server.md](docs/server.md)).
+Today `horizon-prepare` runs Mojang's exporters with Java. Issue [#1750](https://gitlab.com/horizon-rust/horizon/-/issues/1750) proposes publishing the computed version tables once from CI and assembling the rest locally from the player's own jar and assets, provided the tables hold no Mojang content; a contributor offered a merge request, and it would help phones too. A server-only prepare from `server.jar` alone is the first step ([docs/server.md](docs/server.md)).
 
 </details>
 
@@ -796,7 +796,7 @@ An optional AI teammate you can talk to by voice. It plays beside you, helps or 
 
 <details><summary>Technical</summary>
 
-Draft pull requests: the companion ([!1068](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1068)), its safety modes and their evaluation ([!1069](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1069)) and a route that finishes the game ([!1070](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1070)). In the drafts: a companion that follows, fights, mines, crafts, sleeps and respawns; chat and push-to-talk voice, with speech recognition and a choice of voices; presets (very strong, helper, beat the game); a guard model with Clean, Kid and Salty modes; perception levels from Fair to All-knowing; hardware detection with a simple mode and an Advanced tab; local models first, cloud keys optional. The No AI switch is already in the game. Left: the speedrun route doesn't finish the game reliably yet, voices for more languages, and the safety evaluation, which must pass before it ships.
+Draft merge requests: the companion ([!1068](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1068)), its safety modes and their evaluation ([!1069](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1069)) and a route that finishes the game ([!1070](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1070)). In the drafts: a companion that follows, fights, mines, crafts, sleeps and respawns; chat and push-to-talk voice, with speech recognition and a choice of voices; presets (very strong, helper, beat the game); a guard model with Clean, Kid and Salty modes; perception levels from Fair to All-knowing; hardware detection with a simple mode and an Advanced tab; local models first, cloud keys optional. The No AI switch is already in the game. Left: the speedrun route doesn't finish the game reliably yet, voices for more languages, and the safety evaluation, which must pass before it ships.
 
 </details>
 
@@ -848,13 +848,13 @@ Kira already posts the roadmap items marked `announce = true` when they ship, an
 
 ### Code and tools
 
-#### Pipeline protection and a GitHub App for agents
+#### Pipeline protection and a GitLab bot account for agents
 
 Safer releases: changes to the release machinery need the owner's review, and AI agents use a smaller identity of their own instead of a personal account.
 
 <details><summary>Technical</summary>
 
-`.github/CODEOWNERS` lists the workflows, the release and signing tools, the update-checking code and the installers ([!1015](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1015)); the branch protection that makes it count waits for the `horizon-agent` GitHub App, which reads and writes code, pull requests and issues but can't change settings, workflows, secrets or members, and whose tokens last an hour. It needs the owner to create the App and switch the protection on ([docs/security.md](docs/security.md)).
+`.github/CODEOWNERS` lists the workflows, the release and signing tools, the update-checking code and the installers ([!1015](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1015)); the branch protection that makes it count waits for the `horizon-agent` GitLab bot account (a project access token), which reads and writes code, merge requests and issues but can't change settings, workflows, secrets or members, and whose tokens last an hour. It needs the owner to create the App and switch the protection on ([docs/security.md](docs/security.md)).
 
 </details>
 
@@ -864,7 +864,7 @@ Every download Horizon makes is checked against the project's signature, includi
 
 <details><summary>Technical</summary>
 
-Releases carry signed checksums, and the launcher and `horizon-server update` refuse anything unsigned ([!1011](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1011), [!1014](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1014)). Left: the first install through `install.sh` and `install.ps1` still trusts only the checksum GitHub publishes, because verifying Ed25519 signatures needs OpenSSL 3, which macOS doesn't ship ([docs/security.md](docs/security.md)).
+Releases carry signed checksums, and the launcher and `horizon-server update` refuse anything unsigned ([!1011](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1011), [!1014](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1014)). Left: the first install through `install.sh` and `install.ps1` still trusts only the checksum GitLab publishes, because verifying Ed25519 signatures needs OpenSSL 3, which macOS doesn't ship ([docs/security.md](docs/security.md)).
 
 More: [#10354](https://gitlab.com/horizon-rust/horizon/-/issues/10354)
 

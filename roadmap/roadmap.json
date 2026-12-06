@@ -6,7 +6,7 @@
   "today_plain": "Horizon is Minecraft: Java Edition 26.3 rewritten from scratch in Rust, so it runs faster on the same computer. Single player, LAN, servers, resource packs and Horizon's own mods work today, on your own copy of the game.",
   "today_dev": "A native Rust and wgpu reimplementation of Java 26.3: the same saves, rules and terrain, checked against the real game by more than 300 differential harnesses (a Java oracle and a Rust probe on the same inputs). Single player runs on its own server thread, like vanilla's integrated server.",
   "help_plain": "Play it and tell us what differs from vanilla (Discord or GitLab), run the benchmark on your computer, vote for what you want next, or pick one of the Help wanted items.",
-  "help_dev": "Read CONTRIBUTING.md, pick a Help wanted item or a To do card, check vanilla's code for the behaviour, and paste the block `python3 tools/pr_ready.py` prints in your pull request."
+  "help_dev": "Read CONTRIBUTING.md, pick a Help wanted item or a To do card, check vanilla's code for the behaviour, and paste the block `python3 tools/pr_ready.py` prints in your merge request."
  },
  "statuses": [
   {
@@ -358,7 +358,7 @@
    "status": "shipped",
    "area": "servers",
    "plain": "A /pregen command that builds an area of the world ahead of time, so players don't wait for new terrain when they explore.",
-   "dev": "Generates, lights and saves an area before anyone walks there (!1805, a contributor's pull request, in review). Useful on servers, and it moves the generation cost away from the first visit; the generation speed-ups are under 'Steady frames at long render distances'.",
+   "dev": "Generates, lights and saves an area before anyone walks there (!1805, a contributor's merge request, in review). Useful on servers, and it moves the generation cost away from the first visit; the generation speed-ups are under 'Steady frames at long render distances'.",
    "links": [
     "!1805"
    ],
@@ -545,7 +545,7 @@
    "status": "next",
    "area": "performance",
    "plain": "Speeding up the code that reads and writes the blocks of the world, which almost everything in the game goes through: generation, lighting, meshing and ticking.",
-   "dev": "`PalettedContainer` and `PackedStorage` find an entry's word by multiply and shift instead of an integer division (!1790, !1794); meshing looks up baked models by index, not by name (!1747). Each change keeps the paletted storage harnesses identical and shows its microbenchmark in its pull request.",
+   "dev": "`PalettedContainer` and `PackedStorage` find an entry's word by multiply and shift instead of an integer division (!1790, !1794); meshing looks up baked models by index, not by name (!1747). Each change keeps the paletted storage harnesses identical and shows its microbenchmark in its merge request.",
    "links": [
     "!1790",
     "!1794",
@@ -601,7 +601,7 @@
    "status": "next",
    "area": "launcher",
    "plain": "A redesigned launcher: every button where you expect it, the fewest clicks to play, add an instance or add mods, smooth animations, and instant startup.",
-   "dev": "Based on the site concept by the Team (Bricolage Grotesque, a night sky and an animated pixel sunset). Screens and flows are designed first, then small PRs; tokens in crates/horizon-theme and rules in docs/design-system.md, the game's vanilla look unchanged. Measured before and after: startup, frame time and idle CPU/GPU, reduced motion honoured. Mods screens separate Horizon native mods from Java mods; a running instance can be stopped from the launcher.",
+   "dev": "Based on the site concept by the Team (Bricolage Grotesque, a night sky and an animated pixel sunset). Screens and flows are designed first, then small MRs; tokens in crates/horizon-theme and rules in docs/design-system.md, the game's vanilla look unchanged. Measured before and after: startup, frame time and idle CPU/GPU, reduced motion honoured. Mods screens separate Horizon native mods from Java mods; a running instance can be stopped from the launcher.",
    "links": [
     "!3635",
     "!3636",
@@ -635,7 +635,7 @@
    "status": "later",
    "area": "ai",
    "plain": "An optional AI teammate you can talk to by voice. It plays beside you, helps or finishes the game with you, runs on your computer first, and exists only if you turn it on. The No AI switch hides it.",
-   "dev": "Draft pull requests: the companion (!1068), its safety modes and their evaluation (!1069) and a route that finishes the game (!1070). In the drafts: a companion that follows, fights, mines, crafts, sleeps and respawns; chat and push-to-talk voice, with speech recognition and a choice of voices; presets (very strong, helper, beat the game); a guard model with Clean, Kid and Salty modes; perception levels from Fair to All-knowing; hardware detection with a simple mode and an Advanced tab; local models first, cloud keys optional. The No AI switch is already in the game. Left: the speedrun route doesn't finish the game reliably yet, voices for more languages, and the safety evaluation, which must pass before it ships.",
+   "dev": "Draft merge requests: the companion (!1068), its safety modes and their evaluation (!1069) and a route that finishes the game (!1070). In the drafts: a companion that follows, fights, mines, crafts, sleeps and respawns; chat and push-to-talk voice, with speech recognition and a choice of voices; presets (very strong, helper, beat the game); a guard model with Clean, Kid and Salty modes; perception levels from Fair to All-knowing; hardware detection with a simple mode and an Advanced tab; local models first, cloud keys optional. The No AI switch is already in the game. Left: the speedrun route doesn't finish the game reliably yet, voices for more languages, and the safety evaluation, which must pass before it ships.",
    "links": [
     "!1068",
     "!1069",
@@ -1053,7 +1053,7 @@
    "status": "later",
    "area": "servers",
    "plain": "Set up Horizon, a server first, without Java on your computer: published tables are combined with your own copy of the game.",
-   "dev": "Today `horizon-prepare` runs Mojang's exporters with Java. Issue #1750 proposes publishing the computed version tables once from CI and assembling the rest locally from the player's own jar and assets, provided the tables hold no Mojang content; a contributor offered a pull request, and it would help phones too. A server-only prepare from `server.jar` alone is the first step (docs/server.md).",
+   "dev": "Today `horizon-prepare` runs Mojang's exporters with Java. Issue #1750 proposes publishing the computed version tables once from CI and assembling the rest locally from the player's own jar and assets, provided the tables hold no Mojang content; a contributor offered a merge request, and it would help phones too. A server-only prepare from `server.jar` alone is the first step (docs/server.md).",
    "links": [
     "#1750",
     "docs/server.md"
@@ -1179,11 +1179,11 @@
   },
   {
    "id": "agents-app",
-   "title": "Pipeline protection and a GitHub App for agents",
+   "title": "Pipeline protection and a GitLab bot account for agents",
    "status": "later",
    "area": "project",
    "plain": "Safer releases: changes to the release machinery need the owner's review, and AI agents use a smaller identity of their own instead of a personal account.",
-   "dev": "`.github/CODEOWNERS` lists the workflows, the release and signing tools, the update-checking code and the installers (!1015); the branch protection that makes it count waits for the `horizon-agent` GitHub App, which reads and writes code, pull requests and issues but can't change settings, workflows, secrets or members, and whose tokens last an hour. It needs the owner to create the App and switch the protection on (docs/security.md).",
+   "dev": "`.github/CODEOWNERS` lists the workflows, the release and signing tools, the update-checking code and the installers (!1015); the branch protection that makes it count waits for the `horizon-agent` GitLab bot account (a project access token), which reads and writes code, merge requests and issues but can't change settings, workflows, secrets or members, and whose tokens last an hour. It needs the owner to create the App and switch the protection on (docs/security.md).",
    "links": [
     "docs/security.md"
    ]
@@ -1194,7 +1194,7 @@
    "status": "later",
    "area": "project",
    "plain": "Every download Horizon makes is checked against the project's signature, including the first install with install.sh and install.ps1.",
-   "dev": "Releases carry signed checksums, and the launcher and `horizon-server update` refuse anything unsigned (!1011, !1014). Left: the first install through `install.sh` and `install.ps1` still trusts only the checksum GitHub publishes, because verifying Ed25519 signatures needs OpenSSL 3, which macOS doesn't ship (docs/security.md).",
+   "dev": "Releases carry signed checksums, and the launcher and `horizon-server update` refuse anything unsigned (!1011, !1014). Left: the first install through `install.sh` and `install.ps1` still trusts only the checksum GitLab publishes, because verifying Ed25519 signatures needs OpenSSL 3, which macOS doesn't ship (docs/security.md).",
    "links": [
     "docs/security.md",
     "#10354"
@@ -1380,7 +1380,7 @@
    "date": "2026-10-19",
    "title": "Single player becomes a server, servers send their packs",
    "plain": "Single player now runs on its own server thread, as vanilla does, and a run of fixes made shields, tridents, elytra, maps, fishing, signs and books work there and for every server player. Servers can send you their resource packs, the launcher got its blocky new look, and the first pieces of Horizon's mod registry landed. Shader packs were taken out, to come back written from scratch.",
-   "dev": "The server thread became the default (#1514), after guests and server-thread players reached parity: totems (#1463), death drops (#1464), signs and books (#1465, #1466), shields, tridents, crossbows and spyglasses (#1476), elytra (#1475), maps (#1510), fishing (#1509), wind charges (#1508), strikes and mob effects (#1512), the cursor stack on close (#1513). Server resource packs: the dedicated server offers them (#1562) and the client downloads, asks and applies them (#1569, #1570). Mod registry: index schema 1 and `.hpack` (#1634), `cargo horizon-mod check` (#1642), the submission service (#1659). Shader packs were removed (#1561) and the clean-room rewrite started from the format's documentation (#1584 onward). Releases now ship in batches of five pull requests, or six hours after the oldest (#1554)."
+   "dev": "The server thread became the default (#1514), after guests and server-thread players reached parity: totems (#1463), death drops (#1464), signs and books (#1465, #1466), shields, tridents, crossbows and spyglasses (#1476), elytra (#1475), maps (#1510), fishing (#1509), wind charges (#1508), strikes and mob effects (#1512), the cursor stack on close (#1513). Server resource packs: the dedicated server offers them (#1562) and the client downloads, asks and applies them (#1569, #1570). Mod registry: index schema 1 and `.hpack` (#1634), `cargo horizon-mod check` (#1642), the submission service (#1659). Shader packs were removed (#1561) and the clean-room rewrite started from the format's documentation (#1584 onward). Releases now ship in batches of five merge requests, or six hours after the oldest (#1554)."
   }
  ]
 }

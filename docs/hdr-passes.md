@@ -95,4 +95,4 @@ curve, the HUD's layer and the last pass as the real one does.
 - **The `-hdr.png` beside an HDR screenshot** (F2, or `horizon-ctl screenshot`) keeps the whole picture, and its
   `cLLI` chunk gives its brightest pixel in nits. With the sun in view offscreen it is near the peak, 1000 nits; a
   pass that clips brings it down to paper white, 203.
-- **Mention #12989 in the pull request**, so HDR's side gets reviewed.
+- **Mention #12989 in the merge request**, so HDR's side gets reviewed.

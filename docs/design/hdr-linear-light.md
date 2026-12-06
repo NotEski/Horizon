@@ -168,7 +168,7 @@ Each shader that marks the frame today writes the light instead:
   below), so it needs no mark.
 
 The target look for HDR on without a pack is today's, at Auto (203 and 1000 nits), with two kinds of difference
-allowed, shown in each pull request's screenshots:
+allowed, shown in each merge request's screenshots:
 
 - **Rounding**: half floats and 8-bit steps round apart. Nothing is tuned to match them.
 - **Light behaving as light** wherever something is drawn over it, as the sun under clouds already does (see Why gamma
@@ -178,7 +178,7 @@ allowed, shown in each pull request's screenshots:
 
 Artifacts are not allowed: light showing through the HUD or a menu, light lost or lifted twice where a marked draw
 meets written light, anti-aliasing or TAA history smearing or sparkling around it. Any other change of look is a
-separate pull request, with screenshots.
+separate merge request, with screenshots.
 
 Under a 0.2 pack Horizon lifts nothing: the pack gets vanilla's picture in linear light whatever the display, reads
 `emission` in its material stage, and writes what shines. (Telling post stages which pixels are light sources is a
@@ -301,10 +301,10 @@ windows, gains and peaks need no route: they are the look's constants.
 **Fog.** Light sources lift before fog on both paths. Today the lift multiplies the fogged pixel, with
 the fog factor inside it; a stage runs before fog and can't. Lifting first takes fog out of the look, so the pack
 and the default path agree. It changes how a light source looks in fog: step 11 of #16126, after the pack covers
-the sky and the light sources' overlays (its steps 9 and 10), a pull request of its own, with captures.
+the sky and the light sources' overlays (its steps 9 and 10), a merge request of its own, with captures.
 
 **The lift's 8-bit steps** (`hdr_quantized_mark`) stay until step 11 of #16126, so every step until then is
-byte-identical, and then go in the same pull request as the fog change, with captures: a change of rounding too.
+byte-identical, and then go in the same merge request as the fog change, with captures: a change of rounding too.
 
 **A pack owns the look.** A player's 0.2 pack and Horizon's lift don't compose: under a pack Horizon lifts
 nothing, as above, and a pack that wants Horizon's light copies it from `packs/horizon_hdr`.
@@ -346,7 +346,7 @@ The rules such a pass keeps now are in [hdr-passes.md](../hdr-passes.md).
 3. **HDR on, the Vanilla look, against SDR**: the offscreen HDR capture ([#8947](https://gitlab.com/horizon-rust/horizon/-/merge_requests/8947)),
    within one 8-bit step outside the spots vanilla clips.
 4. **HDR look against today**: the same captures within a tolerance, with the differences allowed above (Light above
-   white without marks) shown, and screenshots in the pull request,
+   white without marks) shown, and screenshots in the merge request,
    including the vignette and the world border's red warning over bright light, the crosshair, chat over a torch,
    a blurred menu, and translucent black and coloured HUD at UI Brightness 50% and 100%. Once light is written, also
    blended draws over lit terrain (a particle, glass, water, a held torch in front of it), and a short sequence of
@@ -357,7 +357,7 @@ The rules such a pass keeps now are in [hdr-passes.md](../hdr-passes.md).
 
 ## Steps
 
-Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
+Behind `HORIZON_HDR_FRAME=float` until step 5, each a small merge request:
 
 1. This note.
 2. Shader API 0.2 in `horizon-shader-api`: the rule, the `Frame` fields, `[tonemap]`, `[frame] blend`, both lines
@@ -374,10 +374,10 @@ Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
    marks the frame writes its light instead on the default path (one function, shared with the display pass, turns
    each mark into light), alpha 1 where opaque and coverage where blended, without the passes that only write marks,
    and with anti-aliasing and TAA taking light above white; then Improved Transparency (OIT) and the visibility
-   buffer, a pull request each. Then no float frame holds marks, a 0.2 pack's included, and the pass from step 3
+   buffer, a merge request each. Then no float frame holds marks, a 0.2 pack's included, and the pass from step 3
    goes. Without the HUD's layer, HDR without a pack keeps the compatibility frame, and its marks, until step 5.
 5. On by default and the switch removed, and 0.1 no longer served (see 0.1 packs). The shim goes with it: the
-   pipeline variants that write marks and the HDR pass's lift from them, in a pull request of its own.
+   pipeline variants that write marks and the HDR pass's lift from them, in a merge request of its own.
    - 5a (done): the float frame is HDR's frame with no pack or a 0.2 one, and 0.2 packs are drawn, without the
      switch, which is gone. HDR is offered only on devices that draw the float frame and keep the HUD on a layer of
      its own: the compatibility frame no longer stands in for it there. It stays, with its marks, for HDR under a
@@ -419,7 +419,7 @@ Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
      made for a world lifted up to 3 times and now only darkened: white came out at 230 of 255. A knee just below
      white (0.9) keeps no more of a light source's shape in captures, and still darkens a noon sky.
 
-7. Horizon's look as a look file and a 0.2 pack (see Horizon's look). Each pull request keeps HDR off
+7. Horizon's look as a look file and a 0.2 pack (see Horizon's look). Each merge request keeps HDR off
    byte-identical and, unless it says otherwise, the HDR picture too:
    - 7a: the Look row in place of HDR Lighting, and `hdrLook`.
    - 7b (done): the lift's numbers and maths in `hdr_look.wgsl`, which the renderer's own shaders start with. The
@@ -441,7 +441,7 @@ Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
      shaders, and the frame identity harness's sessions to the default path's picture. The gate widens as inputs
      arrive: terrain and entities first, items and particles with the entity stage's later steps, the sky with
      `[environment]`.
-   - 7e and 7g, in one pull request: light sources lift before fog on both paths, and the lift's 8-bit steps go.
+   - 7e and 7g, in one merge request: light sources lift before fog on both paths, and the lift's 8-bit steps go.
      A change of look and of rounding, with captures. It is step 11 of #16126, after the pack steps 9 and 10.
    - 7b and 7c put the look in `hdr_look.wgsl`, compiled into the engine as preparation; that copy goes at the flip
      (step 16 of #16126), when the pack runs by default.
@@ -450,7 +450,7 @@ The HUD's layer and the tone curve come before light is written: once a shader w
 frame, nothing at the end can take it back out from under the HUD (`shows_world` only skips lifting a mark), and
 without the tone curve it would clip at the peak instead of easing into it.
 
-Later, each its own note or pull request: values for `shaders/` packs. (The `[environment]` stage and running
+Later, each its own note or merge request: values for `shaders/` packs. (The `[environment]` stage and running
 `packs/horizon_hdr` by default are steps 9 and 16 of #16126, approved.) Additions to 0.2 that break no pack, so
 they can wait: telling post stages which
 pixels are light sources, and a full-screen peak for displays that dim large bright areas below `peak` (Windows

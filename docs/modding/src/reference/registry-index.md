@@ -2,7 +2,7 @@
 
 Use the registry to distribute content, WebAssembly and native mods (`.hmod`), modpacks (`.hpack`),
 resource packs, data packs, shaders-folder packs and Horizon shader packs (`.hshader`).
-Submit your project page and version file in a pull request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
+Submit your project page and version file in a merge request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
 Versions are pinned by SHA-256. The launcher and website read schema 1 of `index.json`.
 The format is defined by `horizon_mod_package::index` and `horizon_mod_package::modpack`.
 
@@ -119,7 +119,7 @@ them into the profile's game folder.
 
 ## Submitting a project
 
-Submit a pull request on [horizon-rust/horizon-mods](https://gitlab.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
+Submit a merge request on [horizon-rust/horizon-mods](https://gitlab.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
 submission form can't take `.hmod` files made with this SDK yet. Your page needs:
 
 - A description of 50–10,000 characters after trimming.
@@ -129,7 +129,7 @@ submission form can't take `.hmod` files made with this SDK yet. Your page needs
 
 The generated index supplies HTTPS URLs for images. Unknown entry keys are refused.
 A project’s kind cannot change. If you set a minisign key, sign every version with it.
-For a repository-linked project, the submission service directs you to publish a GitHub
+For a repository-linked project, the submission service directs you to publish a GitLab
 release in that repository instead of accepting a file update.
 
 Check your package before submitting it:
