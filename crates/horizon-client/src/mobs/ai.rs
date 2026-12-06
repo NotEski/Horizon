@@ -1213,10 +1213,12 @@ fn ai_and_finish_tick(
             super::equine::tail_tick(m);
         }
         // LivingEntity.aiStep: without AI there is no serverAiStep and no
-        // travel, but the motion below 0.003 is still dropped and
-        // pushEntities still runs, so a NoAI mob pushes what it overlaps
-        // (and is pushed back by its own push).
+        // travel, but the motion below 0.003 is still dropped, the blocks'
+        // effects still apply (a bubble column's lift, kept for the next
+        // tick's move) and pushEntities still runs, so a NoAI mob pushes what
+        // it overlaps (and is pushed back by its own push).
         drop_tiny_motion(m);
+        m.apply_effects_from_blocks(w, events);
         push_entities(m, w, level, events);
         ageable_step(m, w, level, events);
         animal_step(m, events);
