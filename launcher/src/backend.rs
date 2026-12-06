@@ -1393,12 +1393,13 @@ pub(crate) fn fetch_small(url: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(body))
 }
 
-/// The SHA-256 the release's signed checksums give for `asset`, or why it must not be installed.
+/// The SHA-256 the release's signed checksums give for `asset`, signed by a key that may sign `tag`
+/// (`signed::KeyLists::for_tag`), or why it must not be installed.
 fn signed_digest(tag: &str, asset: &str) -> Result<String, String> {
-    crate::signed::digest(
+    crate::signed::digest_by(
         tag,
         asset,
-        &horizon_release_sign::trusted_keys_for(REPO),
+        &crate::signed::KeyLists::built_in(),
         fetch_small,
     )
 }
@@ -4659,7 +4660,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
         return Ok(None);
     }
     let asset = launcher_asset().unwrap_or_default();
-    // A mirror launcher is checked against the mirror launcher keys only, never the release keys.
+    // A mirror launcher is checked against the mirror launcher keys only, never the release keys;
+    // an official one against the keys listed for launcher updates, not every release key.
     let mirrored = crate::mirror_update::is_mirror_class(&release.tag);
     let sha256 = match mirrored {
         true => crate::mirror_update::digest(&release.tag, asset)?,

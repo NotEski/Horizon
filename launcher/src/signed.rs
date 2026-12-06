@@ -45,6 +45,48 @@ pub fn digest(
     horizon_release_sign::signed_digest(tag, asset, sums.as_deref(), signature.as_deref(), keys)
 }
 
+/// The release keys built in, in the two lists a tag's signature is checked against ([`KeyLists::for_tag`]).
+pub struct KeyLists {
+    pub release: Vec<PublicKey>,
+    pub launcher_update: Vec<PublicKey>,
+}
+
+impl KeyLists {
+    /// The lists built in for Horizon's repository.
+    pub fn built_in() -> Self {
+        Self {
+            release: horizon_release_sign::trusted_keys_for(REPO),
+            launcher_update: horizon_release_sign::launcher_update_keys_for(REPO),
+        }
+    }
+
+    /// The keys that may sign `tag`. A game release may be signed by any release key; an official
+    /// launcher update (`launcher@X.Y.Z`, or the old `launcher-vX.Y.Z`) only by a key listed for
+    /// launcher updates (`launcher-update-keys.txt`): a launcher installs its own update unasked,
+    /// also for players who never install a new game build. By the tag alone, so no caller can
+    /// check a launcher update against the wider list.
+    pub fn for_tag(&self, tag: &str) -> &[PublicKey] {
+        let prefixes = [
+            crate::backend::LAUNCHER_TAG_PREFIX,
+            crate::backend::OLD_LAUNCHER_TAG_PREFIX,
+        ];
+        match prefixes.iter().any(|p| tag.starts_with(p)) {
+            true => &self.launcher_update,
+            false => &self.release,
+        }
+    }
+}
+
+/// [`digest`] with the keys that may sign `tag`, from `lists` ([`KeyLists::for_tag`]).
+pub fn digest_by(
+    tag: &str,
+    asset: &str,
+    lists: &KeyLists,
+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+) -> Result<String, String> {
+    digest(tag, asset, lists.for_tag(tag), fetch)
+}
+
 /// The version the title of the build published under `tag` names, on `tag`'s channel only
 /// ([`build_digest`]): a snapshot's title under a Nightly's tag is None, and the reverse.
 pub fn title_version(tag: &str, title: &str) -> Option<String> {
@@ -129,6 +171,53 @@ mod tests {
         assert_eq!(
             digest("v2026.10.12", "horizon-linux-x86_64.tar.gz", &[], tampered),
             Ok("81fba8b54900ddc1c56f7cb5d235b67f4f762647d68be02d26068e98bd7ad4e0".to_owned())
+        );
+    }
+
+    /// A release key that isn't listed for launcher updates (GitLab CI's, December 2026) signs game
+    /// releases, never an official launcher update; a key listed for both signs both.
+    #[test]
+    fn a_release_key_not_listed_for_launcher_updates_signs_game_releases_only() {
+        let (first, _) = SigningKey::generate().unwrap();
+        let (second, _) = SigningKey::generate().unwrap();
+        let lists = KeyLists {
+            release: vec![first.public(), second.public()],
+            launcher_update: vec![first.public()],
+        };
+        let sums = sums_file(&[("archive.zip".into(), sha256_hex(b"bytes"))]);
+        let served = |signature: String| {
+            let sums = sums.clone();
+            move |url: &str| -> Result<Option<Vec<u8>>, String> {
+                Ok(Some(
+                    if url.ends_with(".sig") {
+                        signature.clone()
+                    } else {
+                        sums.clone()
+                    }
+                    .into_bytes(),
+                ))
+            }
+        };
+        let tag = "launcher@0.2.200";
+        let by_second = served(second.sign(tag, sums.as_bytes()));
+        let by_first = served(first.sign(tag, sums.as_bytes()));
+        assert!(digest_by(tag, "archive.zip", &lists, &by_second).is_err());
+        let old = "launcher-v0.2.200";
+        let old_by_second = served(second.sign(old, sums.as_bytes()));
+        assert!(digest_by(old, "archive.zip", &lists, &old_by_second).is_err());
+        assert_eq!(
+            digest_by(tag, "archive.zip", &lists, &by_first),
+            Ok(sha256_hex(b"bytes"))
+        );
+        let game = "v2099.01.01";
+        assert_eq!(
+            digest_by(
+                game,
+                "archive.zip",
+                &lists,
+                served(second.sign(game, sums.as_bytes()))
+            ),
+            Ok(sha256_hex(b"bytes"))
         );
     }
 

@@ -154,6 +154,19 @@ fn the_built_in_keys_file_parses() {
     assert!(parse_keys(KEYS).is_ok());
 }
 
+/// Official launcher updates trust the October 2026 release key alone (docs/security.md): a
+/// release key added for game releases (GitLab CI's, December 2026) doesn't reach the launcher's
+/// own updates by being a release key.
+#[test]
+fn official_launcher_updates_trust_the_first_release_key_alone() {
+    let listed = parse_keys(LAUNCHER_UPDATE_KEYS).unwrap();
+    let october = parse_keys("MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw=").unwrap();
+    assert_eq!(listed, october);
+    assert_eq!(launcher_update_keys_for("horizon-rust/horizon"), october);
+    assert!(listed.iter().all(|key| trusted_keys().contains(key)));
+    assert!(launcher_update_keys_for("someone/fork").is_empty());
+}
+
 #[test]
 fn releases_from_before_signing_keep_their_pinned_digests() {
     let mut seen = std::collections::HashSet::new();
