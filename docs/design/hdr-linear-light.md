@@ -1,8 +1,8 @@
 # Linear light for HDR and shader packs (shader API 0.2)
 
 A design note, before any code: what a colour means to a shader pack from API 0.2 on, how the frame stores the
-picture, and how HDR output stops reading light from the frame's alpha. Part of [#3125](https://github.com/horizon-rust/horizon/issues/3125)
-and [#1441](https://github.com/horizon-rust/horizon/issues/1441). The shader API was experimental when this was written, which needs a
+picture, and how HDR output stops reading light from the frame's alpha. Part of [#3125](https://gitlab.com/horizon-rust/horizon/-/issues/3125)
+and [#1441](https://gitlab.com/horizon-rust/horizon/-/issues/1441). The shader API was experimental when this was written, which needs a
 design note for a new line ([api/stability.md](../api/stability.md)); this is that note.
 
 ## Why
@@ -258,7 +258,7 @@ step 7 makes it one a pack could have written: its numbers and its maths in one 
 API 0.2's public inputs.
 
 **Not yet a pack that runs by default.** The goal, approved in
-[#16126](https://github.com/horizon-rust/horizon/issues/16126), is that the look becomes a bundled pack that runs by
+[#16126](https://gitlab.com/horizon-rust/horizon/-/issues/16126), is that the look becomes a bundled pack that runs by
 default and the engine carries none of it. Today a 0.2 pack, whatever its stages, turns off what the default path
 has and its own doesn't yet: the compact solid terrain layout (the world is meshed again), TAA, FXAA, upscaling and
 sharpening (`world_post`), frame generation, Improved Transparency and GPU posing of entities. Its bytes can't be
@@ -327,7 +327,7 @@ clipped before a later blend (Why gamma storage); it stays as the one flag the e
 
 They read the frame as it is stored and have no marks to keep, which fixes the alpha problems
 above. Native upscaling
-([#1403](https://github.com/horizon-rust/horizon/issues/1403)) should take the float frame. Horizon's TAA
+([#1403](https://gitlab.com/horizon-rust/horizon/-/issues/1403)) should take the float frame. Horizon's TAA
 blends the gamma-stored frame as it is; a tone-weighted resolve is for passes that accumulate linear light (a 0.2
 pack's post chain, or the frame under linear storage), where bright pixels would otherwise sparkle. Frame generation
 interpolates the float frame's light before the tone curve, and the made frame goes through the tone curve, the HUD's
@@ -340,10 +340,10 @@ The rules such a pass keeps now are in [hdr-passes.md](../hdr-passes.md).
    `frame_format` and the pipelines' targets). A screenshot test pins the picture: pictures of the game hold
    Minecraft's textures and can't be committed, so it is differential. A runner with a copy of Minecraft and Mesa's
    software Vulkan builds main and the change, captures fixed scenes offscreen with `HORIZON_STILL=1` (repeatable
-   frames, [#9398](https://github.com/horizon-rust/horizon/pull/9398), in review), and requires identical PNGs, also
+   frames, [#9398](https://gitlab.com/horizon-rust/horizon/-/merge_requests/9398), in review), and requires identical PNGs, also
    after turning HDR on and off, and picking and dropping a 0.2 pack.
 2. **Golden Hour against main**: the same capture in SDR, and the offscreen HDR capture in HDR, identical.
-3. **HDR on, the Vanilla look, against SDR**: the offscreen HDR capture ([#8947](https://github.com/horizon-rust/horizon/pull/8947)),
+3. **HDR on, the Vanilla look, against SDR**: the offscreen HDR capture ([#8947](https://gitlab.com/horizon-rust/horizon/-/merge_requests/8947)),
    within one 8-bit step outside the spots vanilla clips.
 4. **HDR look against today**: the same captures within a tolerance, with the differences allowed above (Light above
    white without marks) shown, and screenshots in the pull request,

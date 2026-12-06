@@ -1,7 +1,7 @@
 # The release
 
 Every SDK is the release `sdk-<build id>` of this repository, at
-`https://github.com/horizon-rust/horizon/releases/download/sdk-<build id>/<file>`. Its files:
+`https://gitlab.com/horizon-rust/horizon/-/releases/sdk-<build id>/downloads/<file>`. Its files:
 
 {{#sdk-assets}}
 

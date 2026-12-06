@@ -7,10 +7,10 @@
 
 This work is the **vanilla account Friends overlay**: account friends, incoming/outgoing
 requests, presence and notifications. **Play with Friends** is Horizon's separate invite-code
-host/share feature. Its approved migration spec [#14167](https://github.com/horizon-rust/horizon/issues/14167)
+host/share feature. Its approved migration spec [#14167](https://gitlab.com/horizon-rust/horizon/-/issues/14167)
 is not approval for this overlay.
 
-PR [#14224](https://github.com/horizon-rust/horizon/pull/14224) contains the old combined
+PR [#14224](https://gitlab.com/horizon-rust/horizon/-/merge_requests/14224) contains the old combined
 implementation (about 4,090 insertions across 21 files). Keep it intact as historical work, not
 as the base for new implementation PRs. This proposal does not close, rewrite or supersede that
 PR by itself. Do not copy its 2,215-line overlay module into one new PR.

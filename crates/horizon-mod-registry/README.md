@@ -3,7 +3,7 @@
 The service behind the registry's submission form (`playhorizon.dev/mods/submit`). A creator signs in with GitHub and
 **lists a project by its GitHub repository and a page** (`repo` plus name, summary, licence...): the service checks that the
 repository is public and opens a pull request adding `mods/<id>.toml` to
-[horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods), where a reviewer reads the repository once.
+[horizon-rust/horizon-mods](https://gitlab.com/horizon-rust/horizon-mods), where a reviewer reads the repository once.
 **It takes no versions for such a project**: they are the repository's GitHub releases, read and checked by that
 repository's CI with no pull request ("publish a GitHub release in <repo>", a 409). Projects listed before that
 (no `repo`) can still be sent as a file: the service runs the file's own checks

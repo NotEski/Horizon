@@ -93,7 +93,7 @@ get in and where a single wrong string is still reported.
    language. The untranslated strings, and the ones a machine wrote, are the work list; the ones you approve are
    what the next pull request records as reviewed.
 2. **Report a wrong string**: post the language, where you saw it (screen, setting, launcher page), the current text
-   and the better text. Anyone can do this; you don't need GitHub.
+   and the better text. Anyone can do this; you don't need GitLab.
 3. **A report can also land as a pull request**: a maintainer or agent changes the lang file with your wording and
    records the checked entries as reviewed. **The same wording has to be entered in Crowdin as well** (as a
    translation, approved by a proofreader): the sync writes the game's text from the project, so a change that only

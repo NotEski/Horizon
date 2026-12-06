@@ -1,13 +1,13 @@
 # The shader API 0.2 frame: phases, coverage and room to grow
 
-Design for [#16126](https://github.com/horizon-rust/horizon/issues/16126), after approval from the HDR lead.
+Design for [#16126](https://gitlab.com/horizon-rust/horizon/-/issues/16126), after approval from the HDR lead.
 Shader API 0.2 is experimental. Change its two defaults now, with no new API line or compatibility route.
 This note specifies the intended contract. It does not claim that the executor already implements it.
 
 **Status: proposed.** Written against main plus the open HDR work (the entity stage #15942 and the
 `horizon_hdr` pack #16113). The tracing extensions are proposals in
-[#15624](https://github.com/horizon-rust/horizon/issues/15624) and
-[#16011](https://github.com/horizon-rust/horizon/issues/16011).
+[#15624](https://gitlab.com/horizon-rust/horizon/-/issues/15624) and
+[#16011](https://gitlab.com/horizon-rust/horizon/-/issues/16011).
 
 ## The frame's order (in now)
 

@@ -94,7 +94,7 @@ exact random calls. It has to work together with normal Minecraft:
   repository.
 - **The JVM bridge** (running Java mods) is only ever a separate, optional download, never installed or on by
   default. The game may offer to turn it on when it finds a Java mod; the player decides. It is promoted out of beta
-  only after MSPT and RAM benchmarks against the Java client with the same mods ([#13914](https://github.com/horizon-rust/horizon/issues/13914)).
+  only after MSPT and RAM benchmarks against the Java client with the same mods ([#13914](https://gitlab.com/horizon-rust/horizon/-/issues/13914)).
 
 ## Licence
 
@@ -137,7 +137,7 @@ and #translations on Horizon's Discord. Never mark machine-written text as revie
 
 ## Claim before you start
 
-Work is tracked in GitHub issues, and an issue that is assigned is taken (so is one with the `in progress` label:
+Work is tracked in GitLab issues, and an issue that is assigned is taken (so is one with the `in progress` label:
 claimed on Discord with Kira's `/claim`): pick another, or ask its holder in the thread. Before you start, comment
 **`/claim`** on the issue; you are assigned at once, no role needed. No issue for your work yet? Open one (a line is
 enough), then claim it. `/unclaim` gives it back. Issues labelled `tracker`, `proposal` or `not claimable` aren't
@@ -230,7 +230,7 @@ new pushes, we add it again.
 
 ## Talk to us
 
-[Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://github.com/horizon-rust/horizon/issues)
+[Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://gitlab.com/horizon-rust/horizon/-/issues)
 for bugs. To take something on, `/claim` its issue ([above](#claim-before-you-start)).
 
 How Horizon is run, and how people join the Team or lead a group: [GOVERNANCE.md](GOVERNANCE.md).

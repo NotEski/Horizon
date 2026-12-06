@@ -107,4 +107,4 @@ The `cargo horizon-mod` pinned by horizon-mods (`HORIZON_REV`) refuses unknown e
 
 Progress: `agent-state/registry-v2.md` in the orchestration repo.
 
-[MOD-POLICY.md]: https://github.com/horizon-rust/horizon-mods/blob/main/MOD-POLICY.md
+[MOD-POLICY.md]: https://gitlab.com/horizon-rust/horizon-mods/-/blob/main/MOD-POLICY.md
