@@ -1317,14 +1317,18 @@ impl ExperienceOrb {
         // after the move counted it (the caller's `OrbMove::reset_fall`).
         let mut reset_fall = false;
         let mut velocity = self.velocity;
-        orb_inside_blocks(self.previous, self.position, wanted, |p, _, _| {
-            // A bubble column's inside shape is the whole block: reaching it is inside it.
+        orb_inside_blocks(self.previous, self.position, wanted, |p, _, _, precise| {
+            // A bubble column's inside shape is the whole block: reaching it is inside it
+            // (and counts it), but `BubbleColumnBlock.entityInside` pushes only on a precise
+            // visit.
             let Some(column) =
                 crate::motion::bubble_column_at_fluids(&**world, fluids, facts, collision, p)
             else {
                 return false;
             };
-            reset_fall |= column.push(&mut velocity);
+            if precise {
+                reset_fall |= column.push(&mut velocity);
+            }
             true
         });
         self.velocity = velocity;
@@ -5712,7 +5716,7 @@ fn orb_lava_contacts(
     wanted: Vec3,
     mut lava_height: impl FnMut(BlockPos) -> Option<f64>,
 ) -> usize {
-    orb_inside_blocks(from, to, wanted, |p, start, end| {
+    orb_inside_blocks(from, to, wanted, |p, start, end, _| {
         let Some(height) = lava_height(p) else {
             return false;
         };
@@ -5725,14 +5729,16 @@ fn orb_lava_contacts(
 /// `Entity.checkInsideBlocks` over an orb's move as vanilla walks it: the blocks the box
 /// sweeps along Entity.move's axis-ordered path (`Direction.axisStepOrder` of `wanted`, the
 /// uncollided movement), sixteen iterations in all, and the final box once more when they
-/// run out. `inside(block, leg start, leg end)` is asked for each block the walk reaches that
-/// is not counted yet; a block it answers true for is counted once. Returns the count. The
-/// lava contact and the bubble-column push both walk it, so they reach the same blocks.
+/// run out. `inside(block, leg start, leg end, precise)` is asked for each block the walk
+/// reaches that is not counted yet; a block it answers true for is counted once. `precise` is
+/// vanilla's `isPrecise`: the leg's final box meets the block, or the leg is a block long or
+/// more. Returns the count. The lava contact and the bubble-column push both walk it, so they
+/// reach the same blocks.
 fn orb_inside_blocks(
     from: Vec3,
     to: Vec3,
     wanted: Vec3,
-    mut inside: impl FnMut(BlockPos, Vec3, Vec3) -> bool,
+    mut inside: impl FnMut(BlockPos, Vec3, Vec3, bool) -> bool,
 ) -> usize {
     let delta = to.subtract(from);
     let mut visited = std::collections::HashSet::new();
@@ -5742,6 +5748,9 @@ fn orb_inside_blocks(
         let mut iterations = 0;
         let epsilon = f64::from(1.0e-5_f32);
         let target = ExperienceOrb::box_at(end).deflate(Vec3::new(epsilon, epsilon, epsilon));
+        // Mth.square(0.9999900000002526): a long leg makes every block it crosses precise.
+        let far = 0.999_990_000_000_252_6_f64;
+        let moved_far = start.distance_squared(end) > far * far;
         let _ = horizon_core::geometry::sweep_intersected_blocks(
             start,
             end,
@@ -5755,7 +5764,8 @@ fn orb_inside_blocks(
                 if visited.contains(&p) {
                     return true;
                 }
-                if inside(p, start, end) {
+                let precise = moved_far || target.intersects(Aabb::block(p));
+                if inside(p, start, end, precise) {
                     visited.insert(p);
                     contacts += 1;
                 }
