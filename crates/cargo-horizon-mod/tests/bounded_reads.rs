@@ -94,40 +94,22 @@ fn bounded_special_manifests() {
 #[test]
 #[ignore = "daily"]
 fn bounded_catalog_commands() {
-    // Only the pinned build's internals.json is read since `inject` went (#19625): no command reads
-    // points.json or another build's catalog.
-    {
-        let f = Fixture::new("internals");
-        let commands = COMMANDS;
-        f.manifest();
-        let entry = f.0.join(".horizon/cache").join("a".repeat(40));
-        fs::create_dir_all(&entry).unwrap();
-        let current = kept_sdk::keep_index(&entry, &"a".repeat(40));
-        let header = r#""schema":1,"build":{"commit":"c"}"#;
-        fs::write(
-            current.join("internals.json"),
-            format!(r#"{{{header},"internals":[]}}"#),
-        )
-        .unwrap();
-        fs::write(
-            current.join("points.json"),
-            format!(r#"{{{header},"sites":[]}}"#),
-        )
-        .unwrap();
-        let path = current.join("internals.json");
-        large(&path, 256 << 20);
-        let before = fs::read(f.0.join("horizon-mod.toml")).unwrap();
-        for args in commands {
-            let error = f.run(args);
-            assert!(
-                error.contains(path.file_name().unwrap().to_str().unwrap())
-                    && error.contains("268435456"),
-                "{error}"
-            );
-            assert_eq!(fs::metadata(&path).unwrap().len(), (256 << 20) + 1);
-            assert_eq!(fs::read(f.0.join("horizon-mod.toml")).unwrap(), before);
-        }
-    }
+    // Since `inject` went (#19625) only `internals add` reads a catalog before anything else runs:
+    // the pinned build's internals.json (`internals sync` asks the launcher first).
+    let f = Fixture::new("internals");
+    f.manifest();
+    let entry = f.0.join(".horizon/cache").join("a".repeat(40));
+    fs::create_dir_all(&entry).unwrap();
+    let path = kept_sdk::keep_index(&entry, &"a".repeat(40)).join("internals.json");
+    large(&path, 256 << 20);
+    let before = fs::read(f.0.join("horizon-mod.toml")).unwrap();
+    let error = f.run(COMMANDS[0]);
+    assert!(
+        error.contains("internals.json") && error.contains("268435456"),
+        "{error}"
+    );
+    assert_eq!(fs::metadata(&path).unwrap().len(), (256 << 20) + 1);
+    assert_eq!(fs::read(f.0.join("horizon-mod.toml")).unwrap(), before);
 }
 
 #[cfg(unix)]
