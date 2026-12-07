@@ -954,3 +954,40 @@ fn a_listed_version_names_its_build_at_the_lists_pin() {
     };
     assert_eq!(build_of_in(&kept, version, &base).unwrap(), COMMIT);
 }
+
+/// A wrong copy of an SDK's index or slice on one list base gives way to the next base.
+#[test]
+fn a_wrong_sdk_copy_falls_over_to_the_next_base() {
+    let fixture = Fixture::new();
+    fixture.sdk(&[]).unwrap();
+    let tag = tag(COMMIT);
+    let folder = fixture.scratch.path().join("base").join(&tag);
+    let files = |wrong: bool| {
+        let file = |entry: fs::DirEntry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = match wrong {
+                true => b"wrong".to_vec(),
+                false => fs::read(entry.path()).unwrap(),
+            };
+            (format!("{tag}/{name}"), bytes)
+        };
+        fs::read_dir(&folder).unwrap().flatten().map(file).collect()
+    };
+    let bases = [false, true].map(|right| crate::dist::tests::serve(files(!right)));
+    let base = Base {
+        from: Source::Listed(bases.to_vec()),
+        ..fixture.base()
+    };
+    let sdk = index_in(&fixture.scratch.path().join("again"), &base, COMMIT).unwrap();
+    slices_in(
+        &fixture.scratch.path().join("prebuilt"),
+        &sdk,
+        &base,
+        Route::Api,
+        TRIPLE,
+        Side::Client,
+        &|_| {},
+        &|| Ok(()),
+    )
+    .unwrap();
+}
