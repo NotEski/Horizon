@@ -176,6 +176,8 @@ impl Outputs {
         &self,
         providers: &[super::registry_inventory::Provider],
         target: &Path,
+        _built: &[PathBuf],
+        _game: &[PathBuf],
     ) -> Result<(), String> {
         let roots = managed_roots(target)?;
         for provider in providers {
@@ -318,7 +320,7 @@ mod tests {
                 libraries: vec![],
                 errors: vec![],
             }
-            .system_providers(std::slice::from_ref(&provider), &target)
+            .system_providers(std::slice::from_ref(&provider), &target, &[], &[])
         };
         // pkg-config's `-lasound`, from a system folder or none.
         check(&["asound"], &[]).unwrap();
@@ -341,8 +343,115 @@ mod tests {
             errors: vec![],
         };
         assert!(none
-            .system_providers(&[provider], &target)
+            .system_providers(&[provider], &target, &[], &[])
             .unwrap_err()
             .contains("no build script output"));
+    }
+
+    /// Real ELF fixtures: `libfake` as a shared library (soname `libfake.so.1`) in one folder and
+    /// as an archive in another, and libraries linked against each, as a provider's `-lfake` does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_sdk_provider_copy_must_need_the_shared_library_the_game_needs() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("target");
+        for folder in ["target", "shared", "static"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::write(
+            root.join("fake.c"),
+            "int fake(void) { return 1; }
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user.c"),
+            "int fake(void);
+int user(void) { return fake(); }
+",
+        )
+        .unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let status = Command::new(program)
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{program} {args:?}");
+        };
+        run(
+            "cc",
+            &[
+                "-shared",
+                "-fPIC",
+                "-Wl,-soname,libfake.so.1",
+                "-o",
+                "shared/libfake.so",
+                "fake.c",
+            ],
+        );
+        run("cc", &["-c", "-fPIC", "-o", "fake.o", "fake.c"]);
+        run("ar", &["rcs", "static/libfake.a", "fake.o"]);
+        let library = |name: &str, search: &str, extra: &[&str]| {
+            let file = format!("lib{name}.so");
+            let mut args = vec![
+                "-shared",
+                "-fPIC",
+                "-o",
+                &file,
+                "user.c",
+                "-Wl,--no-as-needed",
+            ];
+            args.extend(["-L", search, "-lfake"]);
+            args.extend(extra);
+            run("cc", &args);
+            root.join(file)
+        };
+        let rpath = format!("-Wl,-rpath,{}", root.join("shared").display());
+        let (mod_shared, mod_static, mod_rpath, game_shared, game_static) = (
+            library("mod_shared", "shared", &[]),
+            library("mod_static", "static", &[]),
+            library("mod_rpath", "shared", &[&rpath]),
+            library("game_shared", "shared", &[]),
+            library("game_static", "static", &[]),
+        );
+        let provider = super::super::registry_inventory::Provider {
+            id: "fake-sys".into(),
+            label: "Native library fake: mod package fake-sys 1.0.0".into(),
+        };
+        let check = |libraries: &[&str], search: &str, built: &Path, game: &Path| {
+            Outputs {
+                scripts: vec![(
+                    "fake-sys".into(),
+                    libraries.iter().map(|&library| library.into()).collect(),
+                    vec![format!("native={}", root.join(search).display())],
+                )],
+                libraries: vec![],
+                errors: vec![],
+            }
+            .system_providers(
+                std::slice::from_ref(&provider),
+                &target,
+                &[built.to_path_buf()],
+                &[game.to_path_buf()],
+            )
+        };
+        // Both need the one shared libfake.so.1, from no search path of the mod's own.
+        check(&["fake"], "shared", &mod_shared, &game_shared).unwrap();
+        // A record naming no library (rayon-core's `links`) has nothing to share.
+        check(&[], "static", &mod_static, &game_static).unwrap();
+        for error in [
+            // The same bare `-lfake` record, but the linker took the archive: no DT_NEEDED.
+            check(&["fake"], "static", &mod_static, &game_shared),
+            // The game's own copy is static (hidapi's static backend): nothing to share.
+            check(&["fake"], "shared", &mod_shared, &game_static),
+            // The mod would load its provider's library, not the game's.
+            check(&["fake"], "shared", &mod_rpath, &game_shared),
+        ] {
+            let error = error.unwrap_err();
+            assert!(error.contains("mod package fake-sys 1.0.0"), "{error}");
+        }
     }
 }

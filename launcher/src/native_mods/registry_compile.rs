@@ -632,7 +632,6 @@ pub(super) fn compile(
         }
         return Err(error);
     }
-    outputs.system_providers(&providers, target_dir)?;
     let binary = game.join("bin").join(if cfg!(windows) {
         "horizon-client.exe"
     } else {
@@ -640,6 +639,9 @@ pub(super) fn compile(
     });
     let release = target_dir.join(rust.host.target).join("release");
     let mut runtime = prebuilt::runtime_libraries(rust, &sdk, game)?;
+    // The prebuilt game's own libraries and executable, before this build's are added.
+    let game_libraries = [runtime.as_slice(), std::slice::from_ref(&binary)].concat();
+    let sdk_libraries = runtime.len();
     for &index in &resolution.order {
         let project = &projects[index];
         let library = release.join(prebuilt::dylib_name(&project.crate_name()));
@@ -663,6 +665,12 @@ pub(super) fn compile(
     super::library_record::validate_exports(&library, "horizon_patch")?;
     super::library_record::stamp(&library, sdk.commit(), "horizon_patch", "0", true)?;
     runtime.push(library);
+    outputs.system_providers(
+        &providers,
+        target_dir,
+        &runtime[sdk_libraries..],
+        &game_libraries,
+    )?;
     for library in outputs.runtime(&metadata.runtime_packages()?, target_dir)? {
         if let Some(existing) = runtime
             .iter()
