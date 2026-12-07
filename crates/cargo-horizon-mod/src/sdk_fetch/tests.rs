@@ -53,7 +53,7 @@ fn release_in(base: &Path, build: &str, nightly: Option<&str>) -> PublicKey {
 /// SDKs checked by their signatures, against `key` alone.
 fn trusting(key: PublicKey) -> Trust {
     Trust {
-        keys: vec![key.clone()],
+        keys: vec![key],
         kept_keys: vec![key],
         list: None,
     }
