@@ -573,9 +573,6 @@ impl Tag {
 
 /// `bytes` as a `kind` list under `roles`, without comparing it to a record.
 pub fn check_list(kind: Kind, bytes: &[u8], roles: &Roles) -> Result<List, String> {
-    if kind == Kind::Roles {
-        return Err("roles are not a list".into());
-    }
     let envelope = Envelope::parse(bytes)?;
     let payload = envelope.payload()?;
     if envelope.signers(kind, &payload, roles.keys(kind)) == 0 {

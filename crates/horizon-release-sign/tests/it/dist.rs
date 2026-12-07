@@ -172,6 +172,30 @@ fn roles_take_the_next_epoch_only_with_the_root_threshold_of_distinct_keys() {
 }
 
 #[test]
+fn roles_of_another_format_or_role_are_refused_however_signed() {
+    let world = World::new();
+    let refs = world.root_refs();
+    let payload = roles_payload(1, &world.spec(&refs, (0, 0)));
+    for (field, value) in [("format", json!(1)), ("role", json!("releases"))] {
+        let mut changed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        changed[field] = value;
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let mut envelope = Envelope::new(&bytes);
+        let message = Kind::Roles.message(&bytes);
+        let json = serde_json::to_value(&envelope).unwrap();
+        envelope = serde_json::from_value(json!({
+            "payload": json["payload"],
+            "signatures": [refs[0].sign_bytes(&message), refs[1].sign_bytes(&message)],
+        }))
+        .unwrap();
+        assert!(
+            world.genesis().next(&envelope.to_bytes()).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn a_root_rotation_needs_both_the_old_and_the_new_threshold() {
     let world = World::new();
     let one = world.epoch_one();
@@ -337,6 +361,19 @@ fn a_list_needs_its_roles_key_its_kind_the_current_epoch_and_the_floor() {
     }))
     .unwrap();
     assert!(dist::check_list(Kind::Registry, &as_registry.to_bytes(), &roles).is_err());
+    // A payload that reads as both kinds, signed by the registry key for a registry list, but
+    // saying it is the releases list.
+    let mut both: serde_json::Value = serde_json::from_slice(&at_floor).unwrap();
+    both["index"] = json!({"sha256": "ab".repeat(32), "size": 1});
+    let both = serde_json::to_vec(&both).unwrap();
+    let message = Kind::Registry.message(&both);
+    let json = serde_json::to_value(Envelope::new(&both)).unwrap();
+    let mislabelled: Envelope = serde_json::from_value(json!({
+        "payload": json["payload"],
+        "signatures": [world.registry.sign_bytes(&message)],
+    }))
+    .unwrap();
+    assert!(dist::check_list(Kind::Registry, &mislabelled.to_bytes(), &roles).is_err());
     // Roles are never a list.
     assert!(dist::check_list(Kind::Roles, &roles.bytes, &roles).is_err());
 }
@@ -453,6 +490,10 @@ fn a_stored_record_reads_back_current_superseded_or_damaged() {
         dist::read_record(Kind::Releases, &bytes, &two),
         Record::Superseded { epoch: 1 }
     );
+    assert!(matches!(
+        dist::read_record(Kind::Registry, &bytes, &two),
+        Record::Damaged(_)
+    ));
 }
 
 #[test]
