@@ -1646,8 +1646,12 @@ mod tests {
         let folder = install.root.join("downloads");
         std::fs::create_dir_all(&folder).unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
-        let (old, young) = (format!(".1-0-{}", ASSETS[0]), format!(".2-0-{}", ASSETS[0]));
-        let unnumbered = format!(".1-x-{}", ASSETS[0]);
+        // A computer no release archive is built for keeps no staging files.
+        let Some(asset) = ASSETS.first() else {
+            return;
+        };
+        let (old, young) = (format!(".1-0-{asset}"), format!(".2-0-{asset}"));
+        let unnumbered = format!(".1-x-{asset}");
         for (name, age) in [
             (old.as_str(), 2 * day),
             (young.as_str(), day / 2),
