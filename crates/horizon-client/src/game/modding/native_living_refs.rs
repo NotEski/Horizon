@@ -3147,4 +3147,3 @@ mod set_tamed_tests {
         });
     }
 }
-

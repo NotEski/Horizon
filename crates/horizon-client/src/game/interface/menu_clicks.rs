@@ -4,7 +4,11 @@
 use super::*;
 
 /// `ArmorSlot.mayPlace`: the stack's own `equippable` slot is the slot's.
-fn armor_slot_accepts(items: &horizon_client::items::Items, stack: &ItemStack, slot: usize) -> bool {
+fn armor_slot_accepts(
+    items: &horizon_client::items::Items,
+    stack: &ItemStack,
+    slot: usize,
+) -> bool {
     let wanted = ["head", "chest", "legs", "feet"][slot - 500];
     horizon_client::item_sync::equippable_slot(stack, items).as_deref() == Some(wanted)
 }
@@ -309,13 +313,13 @@ impl Game<'_> {
                 BlockEntity::Mod(_) => Kind::Mod(horizon_client::containers::mod_menu_type(
                     self.remote_menu_type()?,
                 )?),
-                BlockEntity::Furnace(f) => {
-                    Kind::Furnace(match f.kind.recipe_type().trim_start_matches("minecraft:") {
+                BlockEntity::Furnace(f) => Kind::Furnace(
+                    match f.kind.recipe_type().trim_start_matches("minecraft:") {
                         "blasting" => "blasting",
                         "smoking" => "smoking",
                         _ => "smelting",
-                    })
-                }
+                    },
+                ),
                 _ => return None,
             },
             None if !self.mount_active() && self.craft_size == 3 => Kind::Crafting,
@@ -587,8 +591,7 @@ impl Game<'_> {
             && let Some((selected, state)) = stone
         {
             // The same: the list and selection between clicks, then the result.
-            menu.data[0] = selected;
-            menu.stone = state;
+            menu.stone_restore(&env, selected, state);
             menu.set_slot(&env, 1, before[1].clone());
         }
         if anvil_open && let Some(s) = self.station.as_ref() {
@@ -701,7 +704,8 @@ impl Game<'_> {
                 && let (Some(pos), Some(p)) = (self.container, self.player.as_ref())
             {
                 let at = [p.position.x, p.position.y, p.position.z];
-                self.award_furnace_recipes(pos, at);
+                let recipes = self.award_furnace_recipes(pos, at);
+                self.award_furnace_used_recipes(pos, &recipes);
             }
         } else if self.screen == Screen::Creative {
             // A THROW in the creative screen with an empty hand: on an item tab's hotbar
@@ -1056,9 +1060,10 @@ mod stack_component_click_tests {
             .data_mut()
             .set_other("minecraft:max_stack_size", Some(Tag::Int(16)));
         assert_eq!(merge_max(&items, &stone), 16);
-        stone
-            .data_mut()
-            .set_other("!minecraft:max_stack_size", Some(Tag::compound(Vec::<(&str, Tag)>::new())));
+        stone.data_mut().set_other(
+            "!minecraft:max_stack_size",
+            Some(Tag::compound(Vec::<(&str, Tag)>::new())),
+        );
         assert_eq!(merge_max(&items, &stone), 1);
     }
 }

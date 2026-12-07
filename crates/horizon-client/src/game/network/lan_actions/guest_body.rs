@@ -327,8 +327,9 @@ impl Game<'_> {
             // LivingEntity.baseTick: a new block position runs the worn
             // enchantments' location_changed effects (frost walker).
             game.location_changed_effects([start.x, start.y, start.z], from_ground);
-            // LivingEntity.baseTick: outside the world border, then tickEffects.
-            game.border_damage();
+            // LivingEntity.baseTick: outside the world border (the `else` of
+            // the in-wall hurt above), then tickEffects.
+            game.border_damage(in_wall);
             game.tick_mob_effects();
             // Soul Speed's effects (LivingEntity.baseTick's location_changed
             // and tick effects); its particle goes to the players around.
@@ -364,6 +365,8 @@ impl Game<'_> {
             // down, so a wind charge spares the moved-wrongly check and the
             // impulse reset for 40 ticks, not for good.
             player.impulse.tick_grace_time();
+            // LivingEntity.aiStep's pushEntities, after travel: the cramming damage (#20869).
+            game.player_cramming();
             // Player.aiStep's entity contacts run with the player's body,
             // even when the level and its mobs are frozen. Flush their damage
             // events and marked velocity through the existing guest path.

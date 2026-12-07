@@ -121,6 +121,7 @@ impl TryIntoEngine<()> for mod_api::Block {
             }),
             id: self.id.clone(),
             template: self.template.clone(),
+            growing_plant: None,
             pick_item: self.pick_item.clone(),
             properties: self.properties.try_into_engine(&())?,
             shapes: self
@@ -179,6 +180,7 @@ impl TryIntoEngine<()> for mod_api::Block {
             sign_text_color: self.sign_text_color.clone(),
             sign_text_glow: self.sign_text_glow,
             base_block: self.base_block.clone(),
+            scaffolding_collision: self.scaffolding_collision,
         })
     }
 }
