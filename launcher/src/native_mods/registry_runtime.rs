@@ -626,6 +626,14 @@ mod tests {
         };
         // Both need the one shared libfake.so.1, from no search path of the mod's own.
         check(&["fake"], "shared", &[(&mod_shared, true)], &game_shared).unwrap();
+        // A library this build linked without the provider (horizon_patch) need not need it.
+        check(
+            &["fake"],
+            "shared",
+            &[(&mod_shared, true), (&mod_static, false)],
+            &game_shared,
+        )
+        .unwrap();
         // A record naming no library (rayon-core's `links`) has nothing to share.
         check(&[], "static", &[(&mod_static, true)], &game_static).unwrap();
         for error in [
@@ -661,10 +669,11 @@ mod tests {
             file
         };
         // The game needs libfake.so.1, which the SDK doesn't ship: a system library.
-        shadows(&[mod_library.clone()], &[game.clone()]).unwrap();
+        let game_alone = std::slice::from_ref(&game);
+        shadows(std::slice::from_ref(&mod_library), game_alone).unwrap();
         // Another dependency's bundled copy, by its file name or by its soname.
         for file in [staged("libfake.so.1"), staged("libbundled.so")] {
-            let error = shadows(&[mod_library.clone(), file.clone()], &[game.clone()]).unwrap_err();
+            let error = shadows(&[mod_library.clone(), file], game_alone).unwrap_err();
             assert!(error.contains("libfake.so.1"), "{error}");
         }
         // The SDK ships that file itself: the game loads it from beside the executable anyway.
