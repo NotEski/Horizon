@@ -47,8 +47,12 @@ payload() {  # tag:file ...
   printf '{\n  "archived": [\n    {\n      "files": [\n        {\n          "name": "%s",\n' "$SERVER"
   printf '          "sha256": "%064d",\n          "size": 1\n        }\n      ],\n      "tag": "nightly-2099-01-01-0000000"\n    }\n  ],\n' 0
   printf '  "bases": [\n    "https://one.test/{tag}/{file}",\n    "https://two.test/{tag}/{file}"\n  ],\n'
-  printf '  "epoch": 1,\n  "format": 2,\n  "issued_at": "2026-12-07",\n  "links": {\n    "tags": {\n      "tag": "x"\n    }\n  },\n'
-  printf '  "objects": {},\n  "role": "releases",\n  "seq": 3,\n  "tags": [\n'
+  printf '  "epoch": 1,\n  "format": %s,\n  "issued_at": "2026-12-07",\n' "${FORMAT:-2}"
+  printf '  "links": {\n    "tags": {\n      "tag": "x"\n    }\n  },\n'
+  printf '  "objects": {},\n  "role": "%s",\n  "seq": 3,\n  "tags": [\n' "${ROLE:-releases}"
+  # A newer Nightly whose only file for this computer is in another array than "files": never offered.
+  printf '    {\n      "extras": [\n        {\n          "name": "%s",\n          "sha256": "%064d",\n' "$SERVER" 0
+  printf '          "size": 1\n        }\n      ],\n      "files": [],\n      "tag": "nightly-2099-02-02-1111111"\n    },\n'
   for entry in "$@"; do
     tag=${entry%%:*}; file=${entry#*:}; path=$W/hosts/one.test/$tag/$file
     [ "$first" = yes ] || printf '    },\n'; first=no
@@ -137,6 +141,12 @@ run listed "$P" --version $OLD; verdict listed "a listed older Nightly installs 
 [ "$(installed listed)" = "$OLD" ] || { echo "FAIL $OLD not installed"; fails=$((fails+1)); }
 run unlisted "$P" --version nightly-2026-11-01-1111111; verdict unlisted "an unlisted tag is refused" 1 "isn't in Horizon's releases list"
 run url "$P" --version 'v1/../x'; verdict url "a version that isn't a tag is refused" 1 "isn't a release tag"
+run dots "$P" --version ..; verdict dots "a version starting with a dot is refused" 1 "isn't a release tag"
+
+# 2b. The wrappers run the release however odd the install folder's name.
+odd="$W/case/odd/it's \$HOME \`x\`"
+run quoted "$P" --dir "$odd"; verdict quoted "an install folder with quotes and \$ installs" 0 "Downloading Horizon $LATER "
+[ "$("$W/case/quoted/bin/horizon-server")" = "$LATER" ] || { echo "FAIL the wrapper didn't run the release in $odd"; fails=$((fails+1)); }
 
 # 3. The same list with its fields in another order reads the same.
 REVERSED=yes publish $OLD:$SERVER $LATER:$SERVER
@@ -160,14 +170,24 @@ envelope "$W/payload" "$W/hosts/one.test/dist/releases.json" registry good
 run prefix "$P"; verdict prefix "a signature for another kind of list is refused" 1 "isn't signed by a Horizon release key"
 envelope "$W/payload" "$W/hosts/one.test/dist/releases.json" releases other good
 run twosigs "$P"; verdict twosigs "one trusted signature among others is enough" 0 "Downloading Horizon $OLD "
-for c in tampered wrongkey prefix; do
+# The signed header must say what the list is: format 2, for releases.
+FORMAT=1 publish $OLD:$SERVER
+run format "$P"; verdict format "a signed list of another format is refused" 1 "isn't a format 2 releases list"
+ROLE=registry publish $OLD:$SERVER
+run role "$P"; verdict role "a signed list for another role is refused" 1 "isn't a format 2 releases list"
+# A list past 4 MiB is cut off by the file-size limit, whatever curl's own limit does.
+publish $OLD:$SERVER
+head -c 4300000 /dev/zero | tr '\0' ' ' >> "$W/hosts/one.test/dist/releases.json"
+run huge "$P"; verdict huge "a list larger than 4 MiB is refused" 1 "larger than 4 MiB"
+for c in tampered wrongkey prefix format role huge; do
   [ -z "$(installed $c)" ] || { echo "FAIL $c installed something"; fails=$((fails+1)); }
 done
 
 # 6. The archive: a wrong copy on the first host is passed over for the second's; wrong everywhere is refused.
 publish $NEW:$SERVER
 mkdir -p "$W/hosts/two.test/$NEW"; cp "$W/hosts/one.test/$NEW/$SERVER" "$W/hosts/two.test/$NEW/"
-printf 'x' >> "$W/hosts/one.test/$NEW/$SERVER"
+# The same size as the pinned archive, so only its SHA-256 tells it apart.
+printf 'x' | dd of="$W/hosts/one.test/$NEW/$SERVER" bs=1 conv=notrunc 2>/dev/null
 run fallback "$P"; verdict fallback "a wrong copy is passed over for the next host's" 0 "Downloading Horizon $NEW "
 [ "$(installed fallback)" = "$NEW" ] || { echo "FAIL the second host's copy wasn't installed"; fails=$((fails+1)); }
 printf 'x' >> "$W/hosts/two.test/$NEW/$SERVER"

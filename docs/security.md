@@ -74,7 +74,8 @@ and some are waiting for Ludovic:
 - **Native build queue.** Before dispatching a new build, the public registry requires GitLab to confirm that
   the exact requested game commit is `horizon-rust/horizon`'s `main` tip or one of its ancestors. Older releases
   on `main` can still build. This admission check is separate from the signature check on downloaded artifacts.
-- **A test SDK key, developer builds only.** An SDK is checked against the release keys like a release is. The
+- **A test SDK key, developer builds only.** `cargo horizon-mod` checks an SDK the releases list offers against the
+  list's pins, and any other against the current roles' release keys (its `SHA256SUMS.sig`). The
   function-replacement check (`tools/ci/fn_replace_check.sh`), run by hand as `docs/release-flow.md` describes since
   the daily run is gone, can check an unpublished SDK signed with a throwaway key made for the dry run that built
   it; the debug launcher it uses takes that public key in `HORIZON_SDK_TRUSTED_KEY` (one base64 Ed25519 key, `ephemeral.pub` from
@@ -204,8 +205,15 @@ For version-pinned records of what a source review actually covered, see
   GitLab main over TLS on each use, they pin the release keys directly rather than walking the roles, and check the
   list's signature against them with OpenSSL 3. `install.ps1` looks for OpenSSL on the PATH and in Git for Windows,
   which ships it. Without OpenSSL 3 (macOS ships LibreSSL: `brew install openssl@3`) nothing is installed. A
-  rotation of the release keys must also update the scripts' copies (`tests/test_release_key_copies.py`).
-- **`horizon-server update`** refreshes the roles and the releases list into `<install>/.horizon/dist/` and
+  rotation of the release keys must also update the scripts' copies (`tests/test_release_key_copies.py`). They
+  check that the signed list is a format 2 releases list, but keep no record, so they have no rollback floor: a
+  host can serve a fresh install an older list still signed by a pinned key, and with it an older Nightly. The
+  server's own `update` then moves forward from its stored records.
+- **`--archive FILE --version NAME`** (both `install.sh` and `horizon-server update`) is outside this contract: it
+  installs an archive you already have, unverified, and says so.
+- **`horizon-server update`** refreshes the roles and the releases list into `<install>/.horizon/dist/` (on Unix
+  made private to the server's account, as `cargo horizon-mod` does its records folder; one another account could
+  write is refused) and
   installs the newest listed build, from the list's bases, checked against its pinned SHA-256. A tag the list
   doesn't offer installs only by name: its `SHA256SUMS` must be signed for exactly that tag (a dated Nightly's
   `SHA256SUMS.v2.sig`) by the current roles' release keys, and its archive is capped at 4 GiB.

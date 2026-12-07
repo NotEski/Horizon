@@ -46,13 +46,17 @@ public static class FakeEnvironment {
 }
 "@
 
-# The fake: https://<host>/<tag>/<file> is hosts\<host>\<tag>\<file>.
-function Invoke-WebRequest {
-    param($Uri, $OutFile, [switch]$UseBasicParsing)
+# The fake transport under install.ps1's Save-Capped: https://<host>/<tag>/<file> is hosts\<host>\<tag>\<file>. A
+# host named in $global:Downgraded answers its archives from an http address, as a redirect off https would.
+function Open-Response([string]$Uri) {
     $Source = Join-Path (Join-Path $W "hosts") ($Uri -replace '^https://', '' -replace '/', '\')
     $global:Asked++
     if (-not (Test-Path -LiteralPath $Source)) { throw "404 $Uri" }
-    Copy-Item -LiteralPath $Source -Destination $OutFile
+    $Final = $Uri
+    if ($global:Downgraded -and $Uri.StartsWith("https://$($global:Downgraded)/") -and $Uri -notmatch '/dist/') {
+        $Final = $Uri -replace '^https:', 'http:'
+    }
+    @{ Stream = [IO.File]::OpenRead($Source); Uri = [Uri]$Final }
 }
 
 function Write-Ascii([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, [Text.Encoding]::ASCII) }
@@ -79,7 +83,7 @@ function New-Archive([string]$HostName, [string]$Tag) {
 
 # The releases list offering Tags (each with this computer's archive, pinned from the primary host), signed with the
 # keys named for Kind, onto the primary host.
-function Publish([string[]]$Tags, [string[]]$Signers = @("good"), [string]$Kind = "releases") {
+function Publish([string[]]$Tags, [string[]]$Signers = @("good"), [string]$Kind = "releases", [int]$Format = 2, [string]$Role = "releases") {
     $Entries = foreach ($Tag in $Tags) {
         $Path = Join-Path (Get-Host "one.test") "$Tag\$Asset"
         $File = [ordered]@{ name = $Asset; sha256 = (Get-Sha $Path); size = (Get-Item -LiteralPath $Path).Length }
@@ -88,7 +92,7 @@ function Publish([string[]]$Tags, [string[]]$Signers = @("good"), [string]$Kind 
     # The newest-dated Nightly has no archive for this computer, so it is never the newest one installed.
     $Linux = [ordered]@{ name = "horizon-server-linux-x86_64.tar.gz"; sha256 = ("0" * 64); size = 1 }
     $Entries = @($Entries) + [ordered]@{ tag = "nightly-2099-01-01-0000000"; title = "x"; sums = ("0" * 64); files = @($Linux) }
-    $Payload = [ordered]@{ format = 2; role = "releases"; epoch = 1; seq = 1; issued_at = "2026-12-07"
+    $Payload = [ordered]@{ format = $Format; role = $Role; epoch = 1; seq = 1; issued_at = "2026-12-07"
         tags = @($Entries); objects = @{}; bases = @("https://one.test/{tag}/{file}", "https://two.test/{tag}/{file}") }
     $Bytes = [Text.Encoding]::UTF8.GetBytes(($Payload | ConvertTo-Json -Depth 8))
     $Message = Join-Path $W "message"
@@ -106,8 +110,8 @@ function Publish([string[]]$Tags, [string[]]$Signers = @("good"), [string]$Kind 
 # install.ps1 with the throwaway public key in place of the release key, the test host, and the fake environment.
 function Set-Installer([string]$Key) {
     $Text = [IO.File]::ReadAllText($Installer)
-    $Patched = $Text -replace '(?m)^\$ReleaseKeys = .*$', "`$ReleaseKeys = @(`"$Key`")" -replace '(?m)^\$Dist = .*$', '$Dist = "https://one.test/{tag}/{file}"' -replace '\[Environment\]::', '[FakeEnvironment]::'
-    if (-not $Patched.Contains($Key) -or -not $Patched.Contains("one.test") -or $Patched.Contains("[Environment]::")) { throw "could not patch install.ps1" }
+    $Patched = $Text -replace '(?m)^\$ReleaseKeys = .*$', "`$ReleaseKeys = @(`"$Key`")" -replace '(?m)^\$Dist = .*$', '$Dist = "https://one.test/{tag}/{file}"' -replace '\[Environment\]::', '[FakeEnvironment]::' -replace '(?m)^function Open-Response\b', 'function Unused-Response'
+    if (-not $Patched.Contains($Key) -or -not $Patched.Contains("one.test") -or $Patched.Contains("[Environment]::") -or -not $Patched.Contains("function Unused-Response")) { throw "could not patch install.ps1" }
     Write-Ascii (Join-Path $W "install.ps1") $Patched
 }
 
@@ -163,6 +167,7 @@ try {
     Test-That "$Old not installed" ((Get-Installed $r) -eq $Old)
     $r = Invoke-Case "unlisted" $P @{ Version = "nightly-2026-11-01-1111111" }; Test-Case "an unlisted tag is refused" $false "isn't in Horizon's releases list" $r
     $r = Invoke-Case "url" $P @{ Version = "v1/../x" }; Test-Case "a version that isn't a tag is refused" $false "isn't a release tag" $r
+    $r = Invoke-Case "dots" $P @{ Version = ".." }; Test-Case "a version starting with a dot is refused" $false "isn't a release tag" $r
 
     # 3. Tampering: a payload changed after signing, a key install.ps1 doesn't trust, another kind's prefix.
     $ListFile = Join-Path (Get-Host "one.test") "dist\releases.json"
@@ -177,6 +182,23 @@ try {
     $r = Invoke-Case "prefix" $P; Test-Case "a signature for another kind of list is refused" $false "isn't signed by a Horizon release key" $r
     Publish @($Old) @("other", "good")
     $r = Invoke-Case "twosigs" $P; Test-Case "one trusted signature among others is enough" $true "Downloading Horizon $Old " $r
+    # The signed header must say what the list is: format 2, for releases.
+    Publish @($Old) -Format 1
+    $r = Invoke-Case "format" $P; Test-Case "a signed list of another format is refused" $false "isn't a format 2 releases list" $r
+    Publish @($Old) -Role "registry"
+    $r = Invoke-Case "role" $P; Test-Case "a signed list for another role is refused" $false "isn't a format 2 releases list" $r
+    # A list past 4 MiB is refused as it streams in.
+    Publish @($Old)
+    [IO.File]::AppendAllText($ListFile, (" " * 4300000))
+    $r = Invoke-Case "huge" $P; Test-Case "a list larger than 4 MiB is refused" $false "is larger than" $r
+    # An archive that a redirect took off https is refused, however right its bytes.
+    Publish @($Old)
+    $global:Downgraded = "one.test"
+    $r = Invoke-Case "downgraded" $P; Test-Case "an archive from an http address is refused" $false "doesn't match its SHA-256" $r
+    $global:Downgraded = $null
+    foreach ($Case in "format", "role", "huge", "downgraded") {
+        Test-That "the $Case case installed something" (-not (Get-Installed @{ Dir = (Join-Path $W "case\$Case") }))
+    }
 
     # 4. The archive: a wrong copy on the first host is passed over for the second's; wrong everywhere is refused.
     Publish @($New)

@@ -30,7 +30,33 @@ switch ($Architecture) {
     "ARM64" { $Assets = @("horizon-windows-arm64.zip", "horizon-windows-x64.zip") }
     default { throw "No Horizon release for Windows on $Architecture yet: build it from source (docs/server.md)" }
 }
-if ($Version -cnotmatch '^[A-Za-z0-9._@+-]+$') { throw "$Version isn't a release tag" }
+if ($Version -cnotmatch '^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$') { throw "$Version isn't a release tag" }
+
+# The response for $Uri: its body stream and the address it finally came from.
+function Open-Response([string]$Uri) {
+    $Request = [Net.HttpWebRequest]::Create($Uri)
+    $Request.UserAgent = "horizon-install"
+    $Response = $Request.GetResponse()
+    @{ Stream = $Response.GetResponseStream(); Uri = $Response.ResponseUri }
+}
+
+# $Uri into the file $Out, refused when a redirect left https or past $Max bytes, before more is written.
+function Save-Capped([string]$Uri, [string]$Out, [long]$Max) {
+    $Response = Open-Response $Uri
+    try {
+        if ($Response.Uri.Scheme -cne "https") { throw "$Uri was redirected to $($Response.Uri), which isn't https" }
+        $File = [IO.File]::Create($Out)
+        try {
+            $Buffer = New-Object byte[] 65536
+            $Total = 0
+            while (($Read = $Response.Stream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+                $Total += $Read
+                if ($Total -gt $Max) { throw "$Uri is larger than $Max bytes" }
+                $File.Write($Buffer, 0, $Read)
+            }
+        } finally { $File.Dispose() }
+    } finally { $Response.Stream.Dispose() }
+}
 
 # The first OpenSSL 3 on the PATH or in Git for Windows (its usr\bin and mingw64\bin), else what was found instead.
 function Find-OpenSsl {
@@ -72,8 +98,7 @@ try {
     # The list is one envelope: a base64 payload and base64 Ed25519 signatures, each over
     # "horizon dist v2 releases\n" + the payload, as horizon-release-sign make-list and sign-list write them.
     $ListFile = Join-Path $Tmp "releases.json"
-    Invoke-WebRequest -UseBasicParsing -Uri $Dist.Replace("{tag}", "dist").Replace("{file}", "releases.json") -OutFile $ListFile
-    if ((Get-Item -LiteralPath $ListFile).Length -gt 4MB) { throw "Horizon's releases list is larger than 4 MiB: not installed" }
+    Save-Capped $Dist.Replace("{tag}", "dist").Replace("{file}", "releases.json") $ListFile 4MB
     $Envelope = [IO.File]::ReadAllText($ListFile) | ConvertFrom-Json
     $Payload = [Convert]::FromBase64String($Envelope.payload)
     $Message = Join-Path $Tmp "message"
@@ -97,6 +122,7 @@ try {
         throw "Horizon's releases list isn't signed by a Horizon release key: not installed. The download may have been tampered with; please report it on Discord or GitLab."
     }
     $List = [Text.Encoding]::UTF8.GetString($Payload) | ConvertFrom-Json
+    if ($List.format -ne 2 -or $List.role -cne "releases") { throw "Horizon's releases list isn't a format 2 releases list: not installed" }
     $Pick = { param($Entry) foreach ($Name in $Assets) { $Found = @($Entry.files) | Where-Object { $_.name -ceq $Name } | Select-Object -First 1; if ($Found) { return $Found } } }
     $Entry = $null
     if ($Version -eq "latest" -or $Version -eq "nightly") {
@@ -116,7 +142,7 @@ try {
     if (-not $Item) { throw "$Version isn't in Horizon's releases list for this computer: only listed builds install" }
     $Tag = $Entry.tag
     $Asset = $Item.name
-    if ("$Tag$Asset" -cnotmatch '^[A-Za-z0-9._@+-]+$') { throw "the list names a tag or file that isn't one: $Tag $Asset" }
+    if ("$Tag" -cnotmatch '^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$' -or "$Asset" -cnotmatch '^[A-Za-z0-9._@+-]+$') { throw "the list names a tag or file that isn't one: $Tag $Asset" }
     if ($Asset -ne $Assets[0]) { Write-Host "Release $Tag has no $($Assets[0]): installing $Asset (x64, under emulation)" }
     Write-Host "Release list signature OK (Horizon release key)."
 
@@ -125,7 +151,8 @@ try {
     $Got = $null
     foreach ($Base in @($List.bases)) {
         if (-not "$Base".StartsWith("https://")) { continue }
-        try { Invoke-WebRequest -UseBasicParsing -Uri "$Base".Replace("{tag}", $Tag).Replace("{file}", $Asset) -OutFile $Zip } catch { continue }
+        try { Save-Capped "$Base".Replace("{tag}", $Tag).Replace("{file}", $Asset) $Zip $Item.size } catch { continue }
+        if ((Get-Item -LiteralPath $Zip).Length -ne $Item.size) { continue }
         $Got = (Get-FileHash -Algorithm SHA256 $Zip).Hash.ToLowerInvariant()
         if ($Got -eq $Item.sha256) { break }
     }

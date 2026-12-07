@@ -66,12 +66,14 @@ else
   elif command -v shasum >/dev/null; then SHA="shasum -a 256"
   else die "sha256sum or shasum is needed"; fi
   openssl version 2>/dev/null | grep -Eq '^OpenSSL ([3-9]|[1-9][0-9])\.' || die "OpenSSL 3 is needed to check Horizon's signature, and nothing installs unchecked. On macOS: brew install openssl@3, then run this with PATH=\"\$(brew --prefix openssl@3)/bin:\$PATH\""
-  case "$VERSION" in *[!A-Za-z0-9._@+-]*) die "$VERSION isn't a release tag" ;; esac
+  case "$VERSION" in .*|*[!A-Za-z0-9._@+-]*) die "$VERSION isn't a release tag" ;; esac
 
   # The list is one envelope: a base64 payload and base64 Ed25519 signatures, each over
   # "horizon dist v2 releases\n" + the payload, as horizon-release-sign make-list and sign-list write them.
-  curl -fsSL --proto =https --proto-redir =https --max-filesize 4194304 -o "$TMP/list" \
-    "$(printf '%s' "$DIST" | sed 's/{tag}/dist/; s/{file}/releases.json/')" || die "could not download Horizon's releases list"
+  # Each download runs under a file-size limit (in 512-byte blocks), which stops it whatever curl's version.
+  ( ulimit -f $((4194304 / 512 + 1)); exec curl -fsSL --proto =https --proto-redir =https --max-filesize 4194304 \
+    -o "$TMP/list" "$(printf '%s' "$DIST" | sed 's/{tag}/dist/; s/{file}/releases.json/')" ) 2>/dev/null \
+    || die "could not download Horizon's releases list (or it is larger than 4 MiB)"
   sed -n 's/^  "payload": "\([A-Za-z0-9+/=]*\)",*$/\1/p' "$TMP/list" | openssl base64 -d -A > "$TMP/payload" 2>/dev/null || true
   { printf 'horizon dist v2 releases\n'; cat "$TMP/payload"; } > "$TMP/message"
   SIGNED=
@@ -84,20 +86,25 @@ else
     done
   done
   [ -n "$SIGNED" ] || die "Horizon's releases list isn't signed by a Horizon release key: not installed. The download may have been tampered with; please report it on Discord or GitLab."
+  grep -Eq '^  "format": 2,?$' "$TMP/payload" && grep -Eq '^  "role": "releases",?$' "$TMP/payload" \
+    || die "Horizon's releases list isn't a format 2 releases list: not installed"
 
   # The payload's offered files, one "<tag> <file> <sha256> <size>" line each, read from the pretty-printed JSON by
-  # indentation, so the order of the fields doesn't matter.
+  # indentation, so the order of the fields doesn't matter. Only what a tag's "files" hold is offered.
   awk 'function val(l) { sub(/^[^:]*: "/, "", l); sub(/".*/, "", l); return l }
     /^  "/ { top = $0; sub(/^  "/, "", top); sub(/".*/, "", top) }
     top != "tags" { next }
-    /^    {/ { tag = ""; n = 0 }
+    /^    {/ { tag = ""; n = 0; files = 0 }
     /^      "tag": "/ { tag = val($0) }
+    /^      "files": \[$/ { files = 1 }
+    /^      \]/ { files = 0 }
+    /^    }/ { for (i = 1; i <= n; i++) print tag, f[i] }
+    !files { next }
     /^        {/ { name = ""; sha = ""; size = "" }
     /^          "name": "/ { name = val($0) }
     /^          "sha256": "/ { sha = val($0) }
     /^          "size": / { size = $2; sub(/,$/, "", size) }
-    /^        }/ { f[++n] = name " " sha " " size }
-    /^    }/ { for (i = 1; i <= n; i++) print tag, f[i] }' "$TMP/payload" > "$TMP/files"
+    /^        }/ { f[++n] = name " " sha " " size }' "$TMP/payload" > "$TMP/files"
   BASES=$(sed -n '/^  "bases": \[/,/^  \]/s/^    "\(https:[^"]*\)",*$/\1/p' "$TMP/payload")
   # The newest Nightly with an archive for this computer (of one day's, the later listed); the moving `nightly`
   # tag is never listed.
@@ -106,7 +113,7 @@ else
     *) TAG=$VERSION ;;
   esac
   [ -n "$TAG" ] || die "Horizon's releases list offers no Nightly for this computer"
-  case "$TAG" in *[!A-Za-z0-9._@+-]*) die "the list names a tag that isn't one: $TAG" ;; esac
+  case "$TAG" in .*|*[!A-Za-z0-9._@+-]*) die "the list names a tag that isn't one: $TAG" ;; esac
   EXPECT=
   for ASSET in $ASSETS; do
     LINE=$(awk -v t="$TAG" -v a="$ASSET" '$1 == t && $2 == a { print $3, $4; exit }' "$TMP/files")
@@ -120,7 +127,9 @@ else
   GOT=
   for BASE in $BASES; do
     URL=$(printf '%s' "$BASE" | sed "s|{tag}|$TAG|; s|{file}|$ASSET|")
-    curl -fL --proto =https --proto-redir =https --max-filesize "$SIZE" --progress-bar -o "$TMP/$ASSET" "$URL" || continue
+    ( ulimit -f $((SIZE / 512 + 1)); exec curl -fL --proto =https --proto-redir =https --max-filesize "$SIZE" \
+      --progress-bar -o "$TMP/$ASSET" "$URL" ) || continue
+    [ "$(wc -c < "$TMP/$ASSET" | tr -d ' ')" = "$SIZE" ] || continue
     GOT=$($SHA "$TMP/$ASSET" | cut -d' ' -f1)
     [ "$GOT" != "$EXPECT" ] || break
   done
@@ -143,9 +152,11 @@ mv "$SOURCE" "$RELEASE"
 mkdir -p "$RELEASE/.local"
 ln -sfn "$DIR/game-files/horizon-client" "$RELEASE/.local/horizon-client"
 ln -sfn "$RELEASE" "$DIR/current"
-# Small launchers rather than links: the programs find their release folder from where they run.
+# Small launchers rather than links: the programs find their release folder from where they run. The folder is
+# written single-quoted, so nothing in its name is expanded when they run.
+QUOTED=$(printf '%s' "$DIR" | sed "s/'/'\\\\''/g")
 for tool in horizon-server horizon-prepare; do
-  printf '#!/bin/sh\nexec "%s/current/%s" "$@"\n' "$DIR" "$tool" > "$BIN/$tool"
+  printf '#!/bin/sh\nexec %s "$@"\n' "'$QUOTED/current/$tool'" > "$BIN/$tool"
   chmod +x "$BIN/$tool"
 done
 
