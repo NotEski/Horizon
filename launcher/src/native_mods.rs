@@ -2928,21 +2928,6 @@ mod installation;
 mod library_record;
 use installation::install;
 
-#[cfg(test)]
-thread_local! {
-    /// What a test runs on its thread after each entry [`copy_base`] copies.
-    static AFTER_COPIED_ENTRY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn after_copied_entry() {
-    AFTER_COPIED_ENTRY.with(|h| {
-        if let Some(hook) = h.borrow_mut().as_mut() {
-            hook();
-        }
-    });
-}
-
 /// Copies version folder `from` into `to` but for what a new build of `target` makes its own
 /// ([`carried_over`]), cloned where the disk can. Also an imported build's start (`build_import`).
 pub(crate) fn copy_base(
@@ -2965,8 +2950,7 @@ pub(crate) fn copy_base(
                 .and_then(|()| fs::set_permissions(&to, entry.metadata()?.permissions()))
         };
         copied.map_err(|e| format!("Could not copy {}: {e}", entry.path().display()))?;
-        #[cfg(test)]
-        after_copied_entry();
+        backend::installation::step("copied")?;
     }
     Ok(())
 }
@@ -3235,62 +3219,67 @@ mod tests {
         installed
     }
 
-    /// A reinstall of a build's base waits while the build copies the base's folder, so the copy
-    /// is one install whole: the build is paused after its first copied file while the same tag
-    /// is installed again with other files, and every file it copied is the first install's.
-    #[test]
-    fn a_reinstall_of_the_base_waits_for_a_build_copying_it() {
-        if !in_own_home("native_mods::tests::a_reinstall_of_the_base_waits_for_a_build_copying_it")
-        {
-            return;
-        }
-        let base = "v2026.12.01";
+    /// Sets this thread's [`backend::installation::STEP`] hook.
+    fn on_step(hook: impl FnMut(&str) -> Result<(), String> + 'static) {
+        backend::installation::STEP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// The files of `target` that a build copies from its base, in the build's folder `built`.
+    fn carried(built: &Path, target: Target) -> Vec<PathBuf> {
+        FILES
+            .iter()
+            .filter(|n| carried_over(std::ffi::OsStr::new(n), target))
+            .map(|n| built.join(n))
+            .collect()
+    }
+
+    /// `copy` (a build of `base`, returning the files it copied) paused after its first copied
+    /// entry while `base` is installed again with other files: the reinstall reaches the version
+    /// lock and waits there until the copy is done. Every copied file is the first install's, and
+    /// the base is the second's afterwards.
+    fn reinstall_waits_for(
+        base: &'static str,
+        copy: impl FnOnce() -> Result<Vec<PathBuf>, String> + Send + 'static,
+    ) {
         install_release(base, "first").unwrap();
-        let binary = dir("copy-lock").join("built");
-        fs::write(&binary, b"native game").unwrap();
         let (copying, paused) = std::sync::mpsc::channel();
         let (resume, resumed) = std::sync::mpsc::channel::<()>();
-        let native = "native-copy-lock";
         let build = std::thread::spawn(move || {
             let mut first = true;
-            AFTER_COPIED_ENTRY.with(|h| {
-                *h.borrow_mut() = Some(Box::new(move || {
-                    if std::mem::take(&mut first) {
-                        copying.send(()).unwrap();
-                        resumed.recv().unwrap();
-                    }
-                }))
+            on_step(move |step| {
+                if step == "copied" && std::mem::take(&mut first) {
+                    copying.send(()).unwrap();
+                    resumed.recv().unwrap();
+                }
+                Ok(())
             });
-            install(
-                base,
-                native,
-                Target::Server,
-                &binary,
-                &[],
-                &serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"}),
-                &[],
-            )
+            copy()
         });
         paused.recv().unwrap();
-        let reinstall = std::thread::spawn(move || install_release(base, "second"));
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        let waited = !reinstall.is_finished();
-        resume.send(()).unwrap();
-        build.join().unwrap().unwrap();
-        reinstall.join().unwrap().unwrap();
-        assert!(
-            waited,
-            "the reinstall replaced the base while the build copied it"
+        let (steps, reached) = std::sync::mpsc::channel();
+        let reinstall = std::thread::spawn(move || {
+            on_step(move |step| {
+                let _ = steps.send(step.to_owned());
+                Ok(())
+            });
+            install_release(base, "second")
+        });
+        while reached.recv().unwrap() != "lock" {}
+        assert_eq!(
+            reached.recv_timeout(std::time::Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the reinstall took the version lock while the build copied the base"
         );
-        let built = Target::Server.directory(native);
-        for name in FILES
-            .iter()
-            .filter(|n| carried_over(std::ffi::OsStr::new(n), Target::Server))
-        {
+        resume.send(()).unwrap();
+        let copied = build.join().unwrap().unwrap();
+        reinstall.join().unwrap().unwrap();
+        assert!(!copied.is_empty());
+        for file in copied {
             assert_eq!(
-                fs::read_to_string(built.join(name)).unwrap(),
+                fs::read_to_string(&file).unwrap(),
                 "first",
-                "{name}"
+                "{}",
+                file.display()
             );
         }
         assert_eq!(
@@ -3299,9 +3288,107 @@ mod tests {
         );
     }
 
+    /// A reinstall of a native build's base waits at the version lock while the build copies it.
+    #[test]
+    fn a_reinstall_of_the_base_waits_for_a_build_copying_it() {
+        if !in_own_home("native_mods::tests::a_reinstall_of_the_base_waits_for_a_build_copying_it")
+        {
+            return;
+        }
+        let binary = dir("copy-lock").join("built");
+        fs::write(&binary, b"native game").unwrap();
+        let base = "v2026.12.01";
+        reinstall_waits_for(base, move || {
+            let native = "native-copy-lock";
+            let about =
+                serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"});
+            install(base, native, Target::Server, &binary, &[], &about, &[])?;
+            Ok(carried(&Target::Server.directory(native), Target::Server))
+        });
+    }
+
+    /// The same for an imported build (`build_import`), which copies its base too.
+    #[test]
+    fn a_reinstall_of_the_base_waits_for_an_import_copying_it() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_of_the_base_waits_for_an_import_copying_it",
+        ) {
+            return;
+        }
+        let base = "v2026.12.05";
+        reinstall_waits_for(base, move || {
+            let versions = backend::version_dir(base).parent().unwrap().to_path_buf();
+            let tag =
+                crate::build_import::install_in(&versions, base, b"game", "game", "2026-12-07")?;
+            Ok(carried(&versions.join(tag), Target::Client))
+        });
+    }
+
+    /// A reinstall whose new folder can't be moved in leaves the old one whole and complete, and a
+    /// build waiting at the version lock meanwhile copies it.
+    #[test]
+    fn a_reinstall_that_cant_move_in_keeps_the_old_version() {
+        if !in_own_home("native_mods::tests::a_reinstall_that_cant_move_in_keeps_the_old_version") {
+            return;
+        }
+        let base = "v2026.12.04";
+        install_release(base, "first").unwrap();
+        let (moving, paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let reinstall = std::thread::spawn(move || {
+            on_step(move |step| match step {
+                "rename" => {
+                    moving.send(()).unwrap();
+                    resumed.recv().unwrap();
+                    Err("could not move in".into())
+                }
+                _ => Ok(()),
+            });
+            install_release(base, "second")
+        });
+        paused.recv().unwrap();
+        let binary = dir("move-in").join("built");
+        fs::write(&binary, b"native game").unwrap();
+        let (waiting, at_lock) = std::sync::mpsc::channel();
+        let native = "native-move-in";
+        let build = std::thread::spawn(move || {
+            on_step(move |step| {
+                if step == "lock" {
+                    let _ = waiting.send(());
+                }
+                Ok(())
+            });
+            let about =
+                serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"});
+            install(base, native, Target::Server, &binary, &[], &about, &[])
+        });
+        at_lock.recv().unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(reinstall.join().unwrap(), Err("could not move in".into()));
+        build.join().unwrap().unwrap();
+        let installed = backend::version_dir(base);
+        assert!(installed.join(backend::COMPLETE).is_file());
+        for file in carried(&installed, Target::Client) {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
+        for file in carried(&Target::Server.directory(native), Target::Server) {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
+    }
+
     /// An install stages in a folder made new, never in one that is there already: another
-    /// install's folder under the name every install once shared is left as it is, and the
-    /// install still succeeds.
+    /// install's folder, under the name every install once shared or under its own name with its
+    /// lock held, is left as it is. A killed install's folder (its lock free) is removed.
     #[test]
     fn an_install_never_stages_in_a_folder_already_there() {
         if !in_own_home("native_mods::tests::an_install_never_stages_in_a_folder_already_there") {
@@ -3309,18 +3396,75 @@ mod tests {
         }
         let tag = "v2026.12.03";
         let root = backend::version_dir(tag).parent().unwrap().to_path_buf();
-        let other = root.join(format!(".{tag}.partial"));
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("download"), b"another install's").unwrap();
+        let [shared, live, killed] =
+            ["", "-live", "-killed"].map(|end| root.join(format!(".{tag}.partial{end}")));
+        for folder in [&shared, &live, &killed] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("download"), b"another install's").unwrap();
+            fs::write(folder.join(".lock"), b"").unwrap();
+        }
+        let held = fs::File::open(live.join(".lock")).unwrap();
+        held.lock().unwrap();
         install_release(tag, "first").unwrap();
+        drop(held);
         assert_eq!(
             fs::read_to_string(backend::version_dir(tag).join("horizon-ctl")).unwrap(),
             "first"
         );
-        assert_eq!(
-            fs::read(other.join("download")).unwrap(),
-            b"another install's"
-        );
+        for kept in [&shared, &live] {
+            assert_eq!(
+                fs::read(kept.join("download")).unwrap(),
+                b"another install's"
+            );
+        }
+        assert!(!killed.exists(), "a killed install's folder stays");
+    }
+
+    /// Two builds of one version each stage in a folder of their own: a build paused in its copy
+    /// while another build of the version runs whole still installs.
+    #[test]
+    fn two_builds_of_a_version_each_stage_their_own() {
+        if !in_own_home("native_mods::tests::two_builds_of_a_version_each_stage_their_own") {
+            return;
+        }
+        let base = "v2026.12.06";
+        install_release(base, "first").unwrap();
+        let binary = dir("two-builds").join("built");
+        fs::write(&binary, b"native game").unwrap();
+        let native = "native-two-builds";
+        let build = move || {
+            let about =
+                serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"});
+            install(base, native, Target::Server, &binary, &[], &about, &[])
+        };
+        let (copying, paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let build = build.clone();
+            move || {
+                let mut once = true;
+                on_step(move |step| {
+                    if step == "copied" && std::mem::take(&mut once) {
+                        copying.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    }
+                    Ok(())
+                });
+                build()
+            }
+        });
+        paused.recv().unwrap();
+        build().unwrap();
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        for file in carried(&Target::Server.directory(native), Target::Server) {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
     }
 
     /// Two installs of one tag each unpack the download they checked: the first is paused once its
@@ -3337,11 +3481,12 @@ mod tests {
             let (checked, paused) = std::sync::mpsc::channel();
             let (resume, resumed) = std::sync::mpsc::channel::<()>();
             let installing = std::thread::spawn(move || {
-                backend::installation::AFTER_DOWNLOAD.with(|h| {
-                    *h.borrow_mut() = Some(Box::new(move || {
+                on_step(move |step| {
+                    if step == "downloaded" {
                         checked.send(()).unwrap();
                         resumed.recv().unwrap();
-                    }))
+                    }
+                    Ok(())
                 });
                 install_release(tag, install)
             });

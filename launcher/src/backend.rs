@@ -1834,6 +1834,10 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
         if !resources_compatible(&source, &target, &manifest) {
             continue;
         }
+        // Copied while no install swaps `other`'s folder (`version_lock`); skipped while one does.
+        let Some(_copying) = installation::try_version_lock_in(versions, &other) else {
+            continue;
+        };
         // Copied beside it and renamed when complete: an interrupted copy is never "prepared".
         // The name is this call's own, as the window's start and an install can both copy.
         static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -7403,6 +7407,10 @@ pub fn {f}("
             "written for v2026.10.13",
         );
         release("v2026.10.13.1", "26.3");
+        // Not while an install swaps the folder it would copy from.
+        let swapping = version_lock_in(&versions, "v2026.10.13", true).unwrap();
+        assert_eq!(reuse_prepared(&versions, "v2026.10.13.1"), None);
+        drop(swapping);
         assert_eq!(
             reuse_prepared(&versions, "v2026.10.13.1"),
             Some("v2026.10.13".into())
