@@ -4,7 +4,7 @@
 # checked against the release's signed SHA256SUMS when OpenSSL 3 is installed (docs/release-flow.md, "Signed
 # checksums"), else against the SHA-256 GitHub publishes for it. On Linux that is the server build (horizon-server-linux-x86_64.tar.gz), which needs neither ALSA nor udev.
 #
-#   curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh
+#   curl -fsSL https://gitlab.com/horizon-rust/horizon/-/raw/main/packaging/server/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --version v0.5.0 --dir /opt/horizon --bin /usr/local/bin
 #   sh install.sh --archive horizon-server-linux-x86_64.tar.gz --version mybuild   (an archive you have)
 #
@@ -22,7 +22,7 @@ BIN="$HOME/.local/bin"
 ARCHIVE=
 # Horizon's release public keys, base64, space-separated: copy of crates/horizon-release-sign/release-keys.txt
 # (rotation adds a key there first; keep the two in step).
-RELEASE_KEYS="MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw="
+RELEASE_KEYS="MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw= m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw="
 
 die() { echo "horizon install: $*" >&2; exit 1; }
 

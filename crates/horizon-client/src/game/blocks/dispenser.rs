@@ -1139,7 +1139,9 @@ impl Game<'_> {
             Target::Mob(i) => {
                 let m = &mut self.mobs[i];
                 mob_set_slot(m, slot, one);
-                // setGuaranteedDrop / setPersistenceRequired.
+                // `Mob.setGuaranteedDrop` (the slot's chance becomes 2.0: it always drops, intact,
+                // whatever kills the mob), then `setPersistenceRequired`.
+                horizon_client::mobs::finalize::set_drop_chance(m, slot as usize, 2.0);
                 m.persistent = true;
                 let silent = m.silent;
                 let at = m.position;
@@ -1235,7 +1237,10 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Dispensed> {
-        let (kind, _) = horizon_client::block_entity_item::spawn_egg_on_spawner(&stack, false);
+        // `SpawnEggItem.getType` null (`[!entity_data]`): the stack stays.
+        let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
+            return Ok((Some(stack), CLICK));
+        };
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
             return Ok((Some(stack), CLICK));
@@ -1326,6 +1331,11 @@ impl Game<'_> {
                 shot.shoot(own, dir, power, uncertainty);
                 shot.velocity
             });
+            return;
+        }
+        // `TridentItem.asProjectile`: a thrown trident, not a snowball.
+        if item == "minecraft:trident" {
+            self.shoot_trident_item(at, dir, stack, power, uncertainty, None);
             return;
         }
         // Projectile.shoot spreads the shot with the projectile's own random.
@@ -2192,13 +2202,8 @@ impl Game<'_> {
                     .play("minecraft:entity.sulfur_cube.eject", sound_at, 1.0, 1.0);
             }
             Species::Sheep if !m.extra.sheared && !m.is_baby() => {
-                let color =
-                    horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
-                self.play_bound_sound(
-                    shear_sound("minecraft:entity.sheep.shear"),
-                    entity_id,
-                    None,
-                );
+                let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
+                self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
                 let drops = self.sequence_loot(
                     "minecraft:shearing/sheep",
                     &format!("minecraft:shearing/sheep/{color}"),
@@ -2900,6 +2905,33 @@ mod tests {
             assert_eq!(
                 dressed(game, 4, helmet_with(Some(vec![slot("head"), kept]))),
                 (false, None, false)
+            );
+        });
+    }
+
+    /// `EquipmentDispenseItemBehavior.dispenseEquipment` calls `Mob.setGuaranteedDrop`: the
+    /// helmet a dispenser puts on a zombie gets the chance 2.0 (saved as `drop_chances`
+    /// `{head: 2.0f}`), so it drops with no player kill, at full durability.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_helmet_is_a_guaranteed_drop() {
+        use horizon_client::mobs::drops;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let (done, worn, _, _) = dress(game, 0, ItemStack::new("minecraft:iron_helmet", 1));
+            assert_eq!((done, worn), (true, Some(Slot::Head)));
+            let zombie = game.mobs.iter_mut().find(|m| m.id == 10).unwrap();
+            assert!(zombie.persistent);
+            assert_eq!(drops::drop_chance(zombie, "head"), 2.0);
+            assert_eq!(
+                drops::drop_chance(zombie, "mainhand"),
+                drops::DEFAULT_DROP_CHANCE
+            );
+            let kept = drops::drop_preserved_equipment(zombie);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                (kept[0].item.as_ref(), kept[0].damage),
+                ("minecraft:iron_helmet", 0)
             );
         });
     }
