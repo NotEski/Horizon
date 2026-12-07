@@ -1140,7 +1140,55 @@ fn atomic_replace(from: &Path, to: &Path) -> Result<()> {
 #[cfg(windows)]
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain([0]).collect()
+    verbatim(&path.as_os_str().encode_wide().collect::<Vec<_>>())
+}
+
+/// `path`, NUL-terminated, in the form raw Win32 calls take past MAX_PATH (260), as Rust's own
+/// file calls do (#19798): `C:\…` as `\\?\C:\…`, `\\server\share\…` as `\\?\UNC\server\share\…`.
+/// Windows uses such a path as written, so `/` become `\` and `.` and `..` are resolved here.
+/// A verbatim or device path, and any relative one, is kept as it is.
+#[cfg(any(windows, test))]
+fn verbatim(path: &[u16]) -> Vec<u16> {
+    let unit = |c: char| c as u16;
+    let sep = |c: &u16| *c == unit('\\') || *c == unit('/');
+    let drive = path.get(1) == Some(&unit(':'))
+        && path.get(2).is_some_and(sep)
+        && char::from_u32(path[0].into()).is_some_and(|c| c.is_ascii_alphabetic());
+    let share = path.len() > 2
+        && sep(&path[0])
+        && sep(&path[1])
+        && !sep(&path[2])
+        && path[2] != unit('?')
+        && path[2] != unit('.');
+    if !drive && !share {
+        return path.iter().copied().chain([0]).collect();
+    }
+    // The drive, or server and share, that `..` never climbs above.
+    let (mut out, root): (Vec<u16>, _) = if share {
+        (r"\\?\UNC".encode_utf16().collect(), 2)
+    } else {
+        (r"\\?".encode_utf16().collect(), 1)
+    };
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in path.split(sep) {
+        if part == [unit('.'), unit('.')] {
+            if parts.len() > root {
+                parts.pop();
+            }
+        } else if !part.is_empty() && part != [unit('.')] {
+            parts.push(part);
+        }
+    }
+    for part in &parts {
+        out.push(unit('\\'));
+        out.extend_from_slice(part);
+    }
+    // `\\?\C:` names the volume, not its root folder.
+    if parts.len() == root {
+        out.push(unit('\\'));
+    }
+    out.push(0);
+    out
 }
 
 #[cfg(windows)]

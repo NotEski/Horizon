@@ -196,6 +196,62 @@ fn full_move_preserves_source_and_commits_separate_build() {
     f.migrated(&roots);
 }
 
+/// Raw Win32 calls take a path past MAX_PATH (260) only in its verbatim form (#19798).
+#[cfg(windows)]
+#[test]
+fn a_move_keeps_permissions_and_replaces_files_past_max_path() {
+    let mut f = Fixture::new("build");
+    let target = f.target();
+    let mut deep = PathBuf::from("deep");
+    // Long at its final place, so longer still in the stage the copy writes to.
+    while target.join("game").join(&deep).as_os_str().len() < 270 {
+        deep.push("a".repeat(40));
+    }
+    deep.push("base_3d_noise.json");
+    let source = f.source.game.join(&deep);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"{}").unwrap();
+    f.original = snapshot(&f.temp.0.join("source"));
+    let roots = migrate(&f.source, &target, &f.bootstrap, |_| {}).unwrap();
+    f.migrated(&roots);
+    let file = roots.game.join(&deep);
+    assert!(file.as_os_str().len() > 260, "{}", file.display());
+    let next = file.with_file_name("next.json");
+    fs::write(&next, b"[]").unwrap();
+    atomic_replace(&next, &file).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"[]");
+    assert!(!next.exists());
+}
+
+#[test]
+fn raw_windows_calls_get_verbatim_paths() {
+    let convert = |path: &[u16]| {
+        let wide = verbatim(path);
+        assert_eq!(wide.last(), Some(&0));
+        wide[..wide.len() - 1].to_vec()
+    };
+    for (path, expected) in [
+        (r"C:\Users\a\b.json", r"\\?\C:\Users\a\b.json"),
+        ("d:/Horizon/./launcher/../game/", r"\\?\d:\Horizon\game"),
+        (r"C:\", r"\\?\C:\"),
+        (r"C:\..\a", r"\\?\C:\a"),
+        (r"\\server\share\a\b", r"\\?\UNC\server\share\a\b"),
+        ("//server/share/../../a", r"\\?\UNC\server\share\a"),
+        (r"\\?\C:\a\..\b", r"\\?\C:\a\..\b"),
+        (r"\\?\UNC\server\share\a", r"\\?\UNC\server\share\a"),
+        (r"\\.\pipe\name", r"\\.\pipe\name"),
+        (r"relative\a", r"relative\a"),
+        ("C:relative", "C:relative"),
+    ] {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(convert(&wide(path)), wide(expected), "{path}");
+    }
+    // A name Windows allows but UTF-8 can't hold: an unpaired surrogate.
+    let odd: Vec<u16> = "C:/a".encode_utf16().chain([0xd800]).collect();
+    let expected: Vec<u16> = r"\\?\C:\a".encode_utf16().chain([0xd800]).collect();
+    assert_eq!(convert(&odd), expected);
+}
+
 #[test]
 fn full_move_preserves_aliased_and_nested_build_layouts() {
     for build in ["launcher", "launcher/native-build"] {
