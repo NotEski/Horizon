@@ -24,7 +24,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZWGBLK\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const FILE_NAME: &str = "worldgen-blocks-v1.bin";
 /// The files the tables are read from, under the bundle's `blocks/`.
 const SOURCES: [&str; 3] = [
@@ -59,6 +59,7 @@ struct Collision {
     canonical_identities: bool,
     contexts: Vec<(u32, [Option<u32>; 9])>,
     outline_edges: Vec<(u32, Vec<[f64; 6]>)>,
+    scaffolding_collision: Vec<u32>,
 }
 
 /// A table's shape, with the identity `CachedCollisionRegistry::from_table` gave
@@ -171,6 +172,9 @@ impl Collision {
             .map(|(id, edges)| (*id as u32, edges.clone()))
             .collect();
         outline_edges.sort_unstable_by_key(|(id, _)| *id);
+        let mut scaffolding_collision: Vec<u32> =
+            table.scaffolding_collision.iter().map(|state| state.0).collect();
+        scaffolding_collision.sort_unstable();
         Self {
             shapes,
             state_shapes: table.state_shapes.clone(),
@@ -178,6 +182,7 @@ impl Collision {
             canonical_identities: table.canonical_identities,
             contexts,
             outline_edges,
+            scaffolding_collision,
         }
     }
 
@@ -222,6 +227,13 @@ impl Collision {
             }
             outline_edges.insert(id as usize, edges);
         }
+        let mut scaffolding_collision = std::collections::HashSet::new();
+        for state in self.scaffolding_collision {
+            if state as usize >= registry.len() {
+                return Err(invalid("scaffolding_collision state outside registry"));
+            }
+            scaffolding_collision.insert(BlockStateId(state));
+        }
         Ok(CachedCollisionRegistry {
             registry,
             shapes,
@@ -230,6 +242,7 @@ impl Collision {
             canonical_identities: self.canonical_identities,
             contexts,
             outline_edges,
+            scaffolding_collision,
         })
     }
 }

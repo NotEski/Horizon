@@ -647,6 +647,11 @@ impl VanillaTerrain {
     pub fn density_debug_line(&self, feet: [i32; 3]) -> Option<String> {
         self.generator.debug_density_line(feet)
     }
+    /// `BiomeSource.addDebugInfo`: F3's `Biome builder` line at the feet,
+    /// for a multi-noise biome source; nothing for the others.
+    pub fn climate_debug_line(&self, feet: [i32; 3]) -> Option<String> {
+        self.generator.debug_climate_line(feet)
+    }
     /// `ChunkGenerator.findNearestMapStructure` for an exploration map: with
     /// `skip_known` (`skip_existing_chunks`) the nearest start no map pointed
     /// at yet, which then counts as pointed at (`StructureStart.addReference`,
@@ -971,6 +976,9 @@ impl ChunkGenerator for VanillaTerrain {
     }
     fn all_idle(&self) {
         self.generator.release_caches();
+    }
+    fn forget_kept_starts(&self) {
+        self.generator.forget_structure_starts();
     }
     fn lod_surface(
         &self,
