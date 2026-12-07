@@ -22,10 +22,9 @@ DIST="https://dl.playhorizon.dev/{tag}/{file}"
 DIR="${XDG_DATA_HOME:-$HOME/.local/share}/horizon"
 BIN="$HOME/.local/bin"
 ARCHIVE=
-# Horizon's release public keys, base64, space-separated, which sign the releases list: copy of
-# crates/horizon-release-sign/release-keys.txt and the roles' release keys (rotation adds a key there first; keep
-# them in step).
-RELEASE_KEYS="MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw= m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw="
+# The keys that sign Horizon's releases list, base64, space-separated: copy of
+# packaging/server/releases-list-keys.txt, the roles' `releases` keys (keep them in step).
+RELEASE_KEYS="m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw="
 
 die() { echo "horizon install: $*" >&2; exit 1; }
 

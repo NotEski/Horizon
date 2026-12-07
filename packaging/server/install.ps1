@@ -18,10 +18,9 @@ $ProgressPreference = "SilentlyContinue"
 
 # Where the releases list is fetched: copy of horizon_addresses::DIST_BASES[0].
 $Dist = "https://dl.playhorizon.dev/{tag}/{file}"
-# Horizon's release public keys, base64, which sign the releases list: copy of
-# crates/horizon-release-sign/release-keys.txt and the roles' release keys (rotation adds a key there first; keep
-# them in step, and install.sh's RELEASE_KEYS too).
-$ReleaseKeys = @("MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw=", "m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw=")
+# The keys that sign Horizon's releases list, base64: copy of packaging/server/releases-list-keys.txt, the roles'
+# `releases` keys (keep them in step, and install.sh's RELEASE_KEYS too).
+$ReleaseKeys = @("m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw=")
 $Architecture = $env:PROCESSOR_ARCHITEW6432
 if (-not $Architecture) { $Architecture = $env:PROCESSOR_ARCHITECTURE }
 switch ($Architecture) {

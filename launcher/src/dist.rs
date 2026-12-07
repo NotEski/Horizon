@@ -151,22 +151,44 @@ pub fn starting_roles() -> Result<dist::Roles, String> {
 /// stays.
 pub fn refresh() -> Result<(), String> {
     let built_in = built_in_bases()?;
-    dist_store::refresh(&store()?, &Anchor::built_in(), &built_in, |url, cap| {
+    let refreshed = dist_store::refresh(&store()?, &Anchor::built_in(), &built_in, |url, cap| {
         let response = open(url)?.ok_or_else(|| format!("{url} answered 404"))?;
         let mut body = Vec::new();
         AtMost::new(response.into_reader(), cap as u64, url)
             .read_to_end(&mut body)
             .map_err(|e| format!("Download interrupted: {e}"))?;
         Ok(body)
-    })
-    .map(drop)
+    });
+    remember(refreshed.as_ref().ok().map(|r| &r.snapshot));
+    refreshed.map(drop)
+}
+
+/// What the last refresh refused, by state folder: the records are read again after it
+/// ([`snapshot`]), and a list that arrived and was refused must not read as no host answering.
+static REFUSED: std::sync::Mutex<Option<(PathBuf, Vec<(dist::Kind, String)>)>> =
+    std::sync::Mutex::new(None);
+
+/// Keeps what `refreshed` refused for the snapshots read after it; a failed refresh forgets it.
+fn remember(refreshed: Option<&Snapshot>) {
+    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) =
+        refreshed.map(|s| (s.dir.clone(), s.refused.clone()));
+}
+
+/// `snapshot` with what the last refresh of its folder refused.
+fn recall(mut snapshot: Snapshot) -> Snapshot {
+    if let Some((dir, refused)) = &*REFUSED.lock().unwrap_or_else(|e| e.into_inner()) {
+        if *dir == snapshot.dir {
+            snapshot.refused = refused.clone();
+        }
+    }
+    snapshot
 }
 
 /// The records as they are now, for one operation. With an invalid [`DIST_VAR`] there are none:
 /// nothing is downloaded from a saved list's bases instead.
 pub fn snapshot() -> Result<Snapshot, String> {
     built_in_bases()?;
-    snapshot_in(&record_dir())
+    snapshot_in(&record_dir()).map(recall)
 }
 
 /// [`snapshot`], with `then` run on it under the records' shared lock
