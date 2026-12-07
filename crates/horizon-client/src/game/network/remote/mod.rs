@@ -513,6 +513,12 @@ pub(super) struct Remote {
     /// pack's), from their synced data; `None` when the server has none.
     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
     pub(super) joined: bool,
+    /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
+    /// `TransferState`): a failed join is titled `connect.failed.transfer`.
+    pub(super) transferred: bool,
+    /// Quick play opened the connection (`QuickPlay.joinMultiplayerWorld`): one that never
+    /// opens is titled `quickplay.error.title`.
+    pub(super) quick_play: bool,
     /// `ServerReconfigScreen` is up since this tick.
     pub(super) reconfiguring: Option<u64>,
     /// `handleLogin` ran: vanilla's `Minecraft.player` exists from then on,
@@ -888,6 +894,9 @@ impl Game<'_> {
     pub(super) fn connect_server(&mut self, address: &str, name: &str) -> Result<()> {
         self.connect_server_body(address, name)
     }
+    pub(super) fn connect_quick_play(&mut self, address: &str, name: &str) -> Result<()> {
+        self.connect_quick_play_body(address, name)
+    }
     pub(super) fn connect_server_with_cookies(
         &mut self,
         address: &str,
@@ -940,7 +949,7 @@ impl Game<'_> {
     fn send_action(&self, action: i32) {
         self.send_action_body(action)
     }
-    fn remote_shift_down(&self) -> bool {
+    pub(in crate::game) fn remote_shift_down(&self) -> bool {
         self.remote_shift_down_body()
     }
     fn next_sequence(&mut self) -> i32 {
@@ -2338,6 +2347,13 @@ impl Remote {
         let uuid = *self.level_players.get(&(id as i32))?;
         (uuid != self.profile).then_some(uuid)
     }
+    /// `AbstractClientPlayer.isSpectator` for the player of `uuid`: its
+    /// player-info entry is in spectator mode (no entry: not a spectator).
+    pub(super) fn player_is_spectator(&self, uuid: u128) -> bool {
+        self.tab_players
+            .get(&uuid)
+            .is_some_and(|t| t.game_mode == SPECTATOR)
+    }
     /// The entity id of a player in the level, by profile UUID.
     pub(super) fn player_entity(&self, uuid: u128) -> Option<u32> {
         self.level_players
@@ -2510,6 +2526,8 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod movement_input_tests;
+#[cfg(test)]
+mod spawner_player_tests;
 #[cfg(test)]
 #[path = "player_tick_tests.rs"]
 mod player_tick_tests;
