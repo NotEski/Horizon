@@ -3,17 +3,12 @@
 //! and kept in the game folder by that digest (`index::record`), where the game reads it too.
 use horizon_platform::mod_package::index::record::{self, Pin, Record};
 use horizon_release_sign::dist::{self, Body, Kind, List};
-use horizon_release_sign::dist_store::{self, Anchor};
+use horizon_release_sign::dist_store::Snapshot;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-/// The launcher's dist records.
-fn records() -> PathBuf {
-    crate::backend::data_dir().join("dist")
-}
 
 /// A registry list as verified at the start of one operation: what the index must be, and where the files it lists
 /// may come from. An operation keeps it to the end, whatever a refresh meanwhile verifies.
@@ -76,10 +71,14 @@ fn prefix(base: &str) -> Option<&str> {
     head.rfind('/').map(|end| &head[..=end])
 }
 
-/// The registry list in the snapshot, verified without the network. When there is none (never fetched, superseded,
-/// damaged), `home`'s copy is cleared too, so the game stops reading the last one.
-pub(super) fn verified(records: &Path, anchor: &Anchor, home: &Path) -> Result<Verified, String> {
-    let list = dist_store::snapshot(records, anchor)
+/// The registry list in `snapshot` (the launcher's: [`crate::dist::snapshot`]), verified without the network. When
+/// there is none (never fetched, superseded, damaged), `home`'s copy is cleared too, so the game stops reading the
+/// last one.
+pub(super) fn verified(
+    snapshot: Result<Snapshot, String>,
+    home: &Path,
+) -> Result<Verified, String> {
+    let list = snapshot
         .and_then(|s| s.list(Kind::Registry).cloned())
         .and_then(|list| Verified::of(&list));
     if list.is_err() {
@@ -105,28 +104,20 @@ static REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The registry list for an operation on `home`: the records are refreshed from the network when the last refresh
 /// is ten minutes old, and the local snapshot is read every time.
 pub fn current(home: &Path) -> Result<Verified, String> {
-    let built_in: Vec<String> = horizon_addresses::DIST_BASES
-        .iter()
-        .map(|b| b.to_string())
-        .collect();
     current_in(
-        &records(),
-        &Anchor::built_in(),
-        &built_in,
+        &crate::dist::refresh,
+        &crate::dist::snapshot,
         home,
-        &get,
         super::FRESH,
     )
 }
 
-/// [`current`] from these records, trust anchor, built-in bases and fetch, refreshing when the last refresh is
-/// `fresh` old. Offline or refused, the list already verified stays.
+/// [`current`] by these `refresh` and `snapshot`, refreshing when the last refresh is `fresh` old. Offline or
+/// refused, the list already verified stays.
 pub(super) fn current_in(
-    records: &Path,
-    anchor: &Anchor,
-    built_in: &[String],
+    refresh: &dyn Fn() -> Result<(), String>,
+    snapshot: &dyn Fn() -> Result<Snapshot, String>,
     home: &Path,
-    get: &Get<'_>,
     fresh: Duration,
 ) -> Result<Verified, String> {
     let due = {
@@ -137,9 +128,8 @@ pub(super) fn current_in(
         }
         due
     };
-    let refreshed = !due
-        || dist_store::refresh(records, anchor, built_in, |url, cap| get(url, cap as u64)).is_ok();
-    let list = verified(records, anchor, home);
+    let refreshed = !due || refresh().is_ok();
+    let list = verified(snapshot(), home);
     // Offline with nothing verified yet: the next operation tries the network again.
     if !refreshed && list.is_err() {
         *REFRESHED.lock().unwrap() = None;
@@ -219,9 +209,8 @@ fn follow(home: &Path, list: &Verified, text: &str, kept: bool) {
 /// from the launcher's game folder. A pin whose file went (another launcher moved on and pruned it) is tried once
 /// more on a fresh snapshot. When the pinned index isn't on this computer, `home`'s copy is cleared.
 pub fn sync(home: &Path) -> Result<(Verified, String), String> {
-    let (records, anchor) = (records(), Anchor::built_in());
     sync_in(
-        &|| verified(&records, &anchor, home),
+        &|| verified(crate::dist::snapshot(), home),
         &crate::backend::game_home(),
         home,
     )
@@ -252,31 +241,12 @@ pub(super) fn sync_in(
     }
 }
 
-/// `url`'s body, at most `max` bytes, over https only (redirects included).
+/// `url`'s body, at most `max` bytes, as the launcher's other signed downloads are fetched ([`crate::dist::open`]).
 pub(super) fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
-    let spec = crate::proxy::spec_for(url);
-    let agent = horizon_port_pack::net::keep("dist", spec.as_deref(), |proxy| {
-        let builder = ureq::AgentBuilder::new()
-            .https_only(true)
-            .timeout_connect(std::time::Duration::from_secs(15))
-            .timeout_read(std::time::Duration::from_secs(60));
-        match proxy {
-            Some(proxy) => builder.proxy(proxy).build(),
-            None => builder.build(),
-        }
-    });
-    let response = agent.get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("{url} answered {code}"),
-        ureq::Error::Transport(t) => format!("{url} can't be reached: {t}"),
-    })?;
+    let response = crate::dist::open(url)?.ok_or_else(|| format!("{url} answered 404"))?;
     let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(max + 1)
+    crate::dist::AtMost::new(response.into_reader(), max, url)
         .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
-    if body.len() as u64 > max {
-        return Err(format!("{url} is larger than the registry list says"));
-    }
+        .map_err(|e| format!("Download interrupted: {e}"))?;
     Ok(body)
 }

@@ -1581,8 +1581,14 @@ fn index_in(
     get: &list::Get<'_>,
 ) -> Result<String, String> {
     let fresh = std::time::Duration::ZERO;
-    list::current_in(records, anchor, built_in, home, get, fresh)
-        .and_then(|v| list::text(home, &v, get))
+    let refresh = || {
+        horizon_release_sign::dist_store::refresh(records, anchor, built_in, |url, cap| {
+            get(url, cap as u64)
+        })
+        .map(drop)
+    };
+    let snapshot = || horizon_release_sign::dist_store::snapshot(records, anchor);
+    list::current_in(&refresh, &snapshot, home, fresh).and_then(|v| list::text(home, &v, get))
 }
 
 /// What `before_play` reads for `home`, without the network.
@@ -1591,7 +1597,17 @@ fn kept_in(
     anchor: &horizon_release_sign::dist_store::Anchor,
     home: &Path,
 ) -> Result<String, String> {
-    list::sync_in(&|| list::verified(records, anchor, home), home, home).map(|(_, text)| text)
+    list::sync_in(
+        &|| {
+            list::verified(
+                horizon_release_sign::dist_store::snapshot(records, anchor),
+                home,
+            )
+        },
+        home,
+        home,
+    )
+    .map(|(_, text)| text)
 }
 
 fn object_url(base: &str, text: &str) -> String {
@@ -1941,9 +1957,14 @@ fn a_warm_index_follows_the_store_at_the_next_operation() {
     let objects = Mutex::new(0);
     let slot = Mutex::new(None);
     let operation = |s: &Served| {
-        from_list(&slot, list::verified(records, &s.anchor, home), |l| {
-            list::text(home, l, &s.get(&objects))
-        })
+        from_list(
+            &slot,
+            list::verified(
+                horizon_release_sign::dist_store::snapshot(records, &s.anchor),
+                home,
+            ),
+            |l| list::text(home, l, &s.get(&objects)),
+        )
     };
     let refresh = |s: &Served| {
         horizon_release_sign::dist_store::refresh(records, &s.anchor, &built_in(), |url, cap| {
@@ -2001,7 +2022,12 @@ fn every_game_folder_gets_the_verified_copy() {
     };
     index::record::store(old.path(), &copy, before.as_bytes()).unwrap();
     for home in [fresh.path(), old.path()] {
-        let verify = || list::verified(records.path(), &s.anchor, home);
+        let verify = || {
+            list::verified(
+                horizon_release_sign::dist_store::snapshot(records.path(), &s.anchor),
+                home,
+            )
+        };
         let (_, got) = list::sync_in(&verify, main.path(), home).unwrap();
         assert_eq!(got, text);
         assert_eq!(index::record::read(home, None).unwrap(), text);
