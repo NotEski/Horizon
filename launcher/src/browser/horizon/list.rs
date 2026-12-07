@@ -160,14 +160,16 @@ pub(super) fn text(home: &Path, list: &Verified, get: &Get<'_>) -> Result<String
             record::MAX_INDEX
         ));
     }
-    let text = match record::read(home, Some(pin)).or_else(|_| fetch(list, get)) {
+    let own = record::read(home, Some(pin));
+    let kept = own.is_ok();
+    let text = match own.or_else(|_| fetch(list, get)) {
         Ok(text) => text,
         Err(e) => {
             withdraw(home);
             return Err(e);
         }
     };
-    follow(home, list, &text);
+    follow(home, list, &text, kept);
     Ok(text)
 }
 
@@ -196,11 +198,12 @@ fn fetch(list: &Verified, get: &Get<'_>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "The registry index isn't text.".to_string())
 }
 
-/// Makes `home`'s copy `list`'s when it names another record. A failure is logged, not returned: the verified bytes
-/// are in hand, and the game reads no copy rather than a wrong one.
-fn follow(home: &Path, list: &Verified, text: &str) {
+/// Makes `home`'s copy `list`'s, unless `kept` (`text` is `home`'s own file) and its record names this list
+/// already. A failure is logged, not returned: the verified bytes are in hand, and the game reads no copy rather
+/// than a wrong one.
+fn follow(home: &Path, list: &Verified, text: &str, kept: bool) {
     let record = list.record();
-    if record::stored(home).ok().flatten() == Some(record.clone()) {
+    if kept && record::stored(home).ok().flatten() == Some(record.clone()) {
         return;
     }
     match record::store(home, &record, text.as_bytes()) {
@@ -233,10 +236,11 @@ pub(super) fn sync_in(
     let mut retried = false;
     loop {
         let list = verify()?;
-        let read = record::read(home, Some(&list.pin));
-        match read.or_else(|_| record::read(main, Some(&list.pin))) {
+        let own = record::read(home, Some(&list.pin));
+        let kept = own.is_ok();
+        match own.or_else(|_| record::read(main, Some(&list.pin))) {
             Ok(text) => {
-                follow(home, &list, &text);
+                follow(home, &list, &text, kept);
                 return Ok((list, text));
             }
             Err(e) if retried => {

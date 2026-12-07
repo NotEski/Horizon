@@ -1620,6 +1620,11 @@ fn the_index_comes_by_the_lists_pin_and_is_kept_by_digest() {
     // The game's read, and the old path written for older games.
     assert_eq!(index::record::read(home.path(), None).unwrap(), text);
     assert_eq!(fs::read_to_string(home.path().join(CACHE)).unwrap(), text);
+    // A copy whose index file went is written again, not only read past.
+    let sha = horizon_release_sign::sha256_hex(text.as_bytes());
+    fs::remove_file(index::record::index_path(home.path(), &sha)).unwrap();
+    assert_eq!(index_from(home.path(), &list, &get).unwrap(), text);
+    assert_eq!(index::record::read(home.path(), None).unwrap(), text);
     // Kept: no second fetch.
     let offline = |_: &str, _: u64| -> Result<Vec<u8>, String> { panic!("fetched again") };
     assert_eq!(index_from(home.path(), &list, &offline).unwrap(), text);
