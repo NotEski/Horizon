@@ -1016,7 +1016,7 @@ impl Goal for PufferfishPuff {
         });
         // An armor stand is a LivingEntity outside `#not_scary_for_pufferfish`: its
         // `canBeSeenByAnyone` (visible, not a marker) is all the conditions ask of it.
-        let stand = || cx.w.armor_stands.iter().any(|b| area.intersects(*b));
+        let stand = || cx.w.armor_stands.iter().any(|(_, s)| area.intersects(s.bounds));
         player || mob || stand()
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -1780,7 +1780,21 @@ mod pufferfish_sting_tests {
                 let boxes: Vec<_> = [stand]
                     .iter()
                     .filter(|s| s.can_be_seen_by_anyone())
-                    .map(|s| s.bounds())
+                    .map(|s| {
+                        let bounds = s.bounds();
+                        let target = crate::mobs::TargetInfo {
+                            position: s.position,
+                            eye_y: s.position.y + 1.7775,
+                            bounds,
+                            hitbox: bounds,
+                            alive: true,
+                            can_be_seen_as_enemy: true,
+                            is_player: false,
+                            creative: false,
+                            passenger: false,
+                        };
+                        (s.id, target)
+                    })
                     .collect();
                 let world = MobWorld {
                     player: None,
