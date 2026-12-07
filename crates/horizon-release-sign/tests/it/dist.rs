@@ -666,6 +666,7 @@ fn ok(out: Output) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "daily"]
 fn the_tool_makes_signs_and_verifies_a_dist_folder() {
     let dir = folder("cli");
     // k0-k2 are the root, k3 the releases key: test keys, as `keygen` prints them.
