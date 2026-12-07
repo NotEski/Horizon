@@ -323,9 +323,17 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("Horizon: "))
             .unwrap_or_else(|| panic!("{stderr}"));
+        // The registry it read, and the fix for the usual cause: a launcher too old to
+        // register the folder it starts the game from (#21353).
+        let read = shown(&data.canonicalize().unwrap().join("run-leases"));
+        assert!(
+            line.contains(&format!(" isn't registered in {read}. ")),
+            "{stderr}"
+        );
         assert!(
             line.ends_with(
-                " isn't registered by the launcher. Start Horizon with the launcher's Play button."
+                "Your launcher is probably too old: install the newest from \
+                 https://playhorizon.dev/download, then start Horizon with its Play button."
             ),
             "{stderr}"
         );

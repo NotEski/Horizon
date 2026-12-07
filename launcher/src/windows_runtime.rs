@@ -358,6 +358,35 @@ mod tests {
     }
 
     #[test]
+    fn a_version_folder_never_carries_a_lease_registry_into_the_slot() {
+        // The game reads leases from the nearest folder above it with a `run-leases`, its own
+        // first: a copied registry would hide the launcher's, which registered the slot (#21353).
+        let root = std::env::temp_dir().join(format!("horizon-slot-leases-{}", std::process::id()));
+        let source = root.join("version");
+        fs::create_dir_all(source.join("run-leases")).unwrap();
+        fs::create_dir_all(source.join("run-records/record")).unwrap();
+        fs::write(source.join("run-leases/gate"), "").unwrap();
+        fs::write(source.join(crate::backend::CLIENT), "game").unwrap();
+        fs::write(source.join("runtime.dll"), "runtime").unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let mut cmd = Command::new(source.join(crate::backend::CLIENT));
+        cmd.current_dir(&home).env("HORIZON_HOME", &home);
+        crate::run_leases::mark(&mut cmd, &source);
+        let cmd = redirect_in(cmd, &root.join("run"));
+        let guard = prepare_in(&cmd, &root.join("run")).unwrap().unwrap();
+        let game = Path::new(cmd.get_program()).parent().unwrap();
+        let staged = game.join("runtime.dll").is_file();
+        let leases = game.join("run-leases").exists();
+        let records = game.join("run-records").exists();
+        drop(guard);
+        fs::remove_dir_all(root).unwrap();
+        assert!(staged, "the version's other files are staged");
+        assert!(!leases, "run-leases was copied into the slot");
+        assert!(!records, "run-records was copied into the slot");
+    }
+
+    #[test]
     fn versions_reuse_a_slot_keep_native_files_and_cannot_replace_a_running_game() {
         let root = std::env::temp_dir().join(format!("horizon-runtime-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
