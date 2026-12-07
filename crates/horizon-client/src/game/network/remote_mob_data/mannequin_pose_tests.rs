@@ -67,15 +67,35 @@ fn assert_drawn(m: &Mob, pose: Pose, body: f32, case: &str) {
                 180 => 4,
                 _ => panic!("{case}: no bed faces {body}"),
             };
+            // The same mannequin in that bed lies the same way round, only
+            // `submit` moves it (head - 0.1 = the standing eye height less 0.1,
+            // unscaled) back toward the pillow, opposite the bed's step.
             let mut in_bed = m.clone();
             in_bed.extra.ints[1] = code;
-            let axes = |m: &Mob| {
-                let t =
-                    horizon_client::mobs::render::base_transform_at(m, 1.0, glam::Mat4::IDENTITY);
-                [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z].map(|v| t.transform_vector3(v))
+            let step = match code {
+                1 => glam::Vec3::new(0.0, 0.0, -1.0),
+                2 => glam::Vec3::new(0.0, 0.0, 1.0),
+                3 => glam::Vec3::new(-1.0, 0.0, 0.0),
+                _ => glam::Vec3::new(1.0, 0.0, 0.0),
             };
-            for (got, want) in axes(m).into_iter().zip(axes(&in_bed)) {
-                assert!((got - want).length() < 1.0e-4, "{case}: {got} != {want}");
+            let head = m.kind.eye_height as f32 * m.model_scale() - 0.1;
+            let draw = |m: &Mob| {
+                horizon_client::mobs::render::base_transform_at(m, 1.0, glam::Mat4::IDENTITY)
+            };
+            let want = glam::Mat4::from_translation(step * head) * draw(&in_bed);
+            let got = draw(m);
+            // Points of the model (its origin, the head end, a side) land
+            // where the bed's would without the pillow move.
+            for point in [
+                glam::Vec3::ZERO,
+                glam::Vec3::new(0.0, 1.5, 0.0),
+                glam::Vec3::X,
+            ] {
+                let (got, want) = (got.transform_point3(point), want.transform_point3(point));
+                assert!(
+                    (got - want).length() < 1.0e-4,
+                    "{case}: {point}: {got} != {want}"
+                );
             }
         }
         _ => assert!(up.y.abs() < 1.0e-4, "{case}: lying forward, {up}"),
@@ -136,4 +156,113 @@ fn a_servers_mannequin_pose_reaches_its_drawn_state() {
     let values = [(0, serializer::BYTE, Value::Byte(-128))];
     apply(&mut m, &values, &Builtin::default(), 99);
     assert!(m.extra.fall_flying, "Entity.isFallFlying from flag 7");
+}
+
+/// The real mannequin model, as a client spawns it (None without the
+/// prepared resources).
+fn modelled() -> Option<Mob> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/horizon-client")
+        .join(horizon_core::VANILLA_VERSION);
+    let types = horizon_client::mobs::MobTypes::load(&root).ok()?;
+    let kind = std::sync::Arc::new(types.types.get("minecraft:mannequin")?.clone());
+    let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
+    super::client_defaults(&mut m);
+    Some(m)
+}
+
+/// A crouching mannequin's torso bends: HumanoidModel's crouch tips the body
+/// 0.5 radians forward.
+#[test]
+fn a_crouching_mannequins_torso_bends() {
+    use horizon_client::mobs::anim;
+    let Some(mut m) = modelled() else {
+        return;
+    };
+    let body_x_rot = |m: &Mob| {
+        let mut poses = anim::Poses::new(&m.kind.model);
+        anim::setup(m, &anim::state(m, 1.0), &mut poses, &Default::default());
+        poses.pose_of("body").expect("a mannequin has a body")[3]
+    };
+    assert_eq!(body_x_rot(&m), 0.0, "standing");
+    let values = [(6, serializer::POSE, Value::Id(Pose::Crouching.id()))];
+    apply(&mut m, &values, &Builtin::default(), 99);
+    assert_eq!(body_x_rot(&m), 0.5, "crouched");
+}
+
+/// A dying sleeping mannequin with no bed only rolls over as any dying mob
+/// does (the death roll comes before the lay-down), not lying and rolling.
+#[test]
+fn a_dying_sleeping_mannequin_only_rolls() {
+    let draw = |pose: Pose| {
+        let mut m = client(90.0);
+        m.extra.avatar_pose = pose;
+        m.death_time = 10;
+        horizon_client::mobs::render::base_transform_at(&m, 1.0, glam::Mat4::IDENTITY)
+    };
+    let (got, want) = (draw(Pose::Sleeping), draw(Pose::Standing));
+    assert!(got.abs_diff_eq(want, 1.0e-5), "{got} != {want}");
+}
+
+/// A mannequin gliding on the server glides on its clients: the tracker sends
+/// shared flag 7, and its end sends the flags back to 0.
+#[test]
+fn a_mannequins_glide_reaches_its_clients() {
+    use horizon_client::lan::entity::{Entities, EntityState, Riding, Tracker, Viewer};
+    use horizon_protocol::{buf::Reader, packets::play::Clientbound};
+    let mut server = fixture_mob("minecraft:mannequin");
+    let mut client = client(0.0);
+    let sync = SyncData::empty();
+    let mut level = Entities::default();
+    let mut tracker = Tracker::default();
+    let chunks = [(0, 0)].into_iter().collect();
+    let mut state = EntityState {
+        id: 1,
+        uuid: 1,
+        kind: "minecraft:mannequin".into(),
+        needs_sync: true,
+        ..Default::default()
+    };
+    for gliding in [true, false, true] {
+        server.extra.fall_flying = gliding;
+        state.meta.clear();
+        state.defaults.clear();
+        lan::mob_meta_sync(
+            &server,
+            &sync,
+            Vec::new(),
+            None,
+            0,
+            &mut state.meta,
+            &mut state.defaults,
+        );
+        let mut packets = Vec::new();
+        level.tick(
+            &[&state],
+            &Riding::default(),
+            &mut [Viewer {
+                entity_id: 99,
+                spectator: false,
+                permission: 0,
+                horizon: true,
+                moved: true,
+                position: [0.0; 3],
+                view_distance: 10,
+                chunks: &chunks,
+                sources: None,
+                tracker: &mut tracker,
+                out: &mut packets,
+                gone: None,
+            }],
+            |_| Some(100),
+        );
+        for body in packets {
+            let mut reader = Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let Ok(Clientbound::SetEntityData(data)) = Clientbound::decode(id, reader.rest()) {
+                apply(&mut client, &data.values, &Builtin::default(), 99);
+            }
+        }
+        assert_eq!(client.extra.fall_flying, gliding, "gliding {gliding}");
+    }
 }

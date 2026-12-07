@@ -1216,9 +1216,11 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         .flatten()
         // setupRotations with no bed orientation: a sleeping mannequin lies
         // the way its body faces, and `submit` moves it toward no pillow.
+        // The death roll comes first: a dying one is not laid down too.
         .or_else(|| {
             (m.species() == Species::Mannequin
-                && m.extra.avatar_pose == crate::pose::Pose::Sleeping)
+                && m.extra.avatar_pose == crate::pose::Pose::Sleeping
+                && m.death_time == 0)
                 .then_some((body, [0.0, 0.0]))
         });
     // `LivingEntityRenderer.submit` moves a sleeper toward the pillow before
