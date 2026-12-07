@@ -379,6 +379,32 @@ fn a_list_needs_its_roles_key_its_kind_the_current_epoch_and_the_floor() {
 }
 
 #[test]
+fn a_registry_list_needs_the_registry_key_and_its_own_floor() {
+    let world = World::new();
+    let roles = world.epoch_one();
+    let payload = |seq| {
+        let body = json!({"index": {"sha256": "ef".repeat(32), "size": 42},
+                          "bases": ["https://dl.example.com/{tag}/{file}"]});
+        dist::make_payload(Kind::Registry, 1, seq, "t", body.to_string().as_bytes()).unwrap()
+    };
+    let list = dist::check_list(
+        Kind::Registry,
+        &signed(Kind::Registry, &payload(1), &[&world.registry]),
+        &roles,
+    )
+    .unwrap();
+    let Body::Registry(body) = list.body else {
+        panic!("a registry body")
+    };
+    assert_eq!((body.index.sha256, body.index.size), ("ef".repeat(32), 42));
+    // The releases floor (5) is not the registry's (1); 0 is below it.
+    let below = signed(Kind::Registry, &payload(0), &[&world.registry]);
+    assert!(dist::check_list(Kind::Registry, &below, &roles).is_err());
+    let by_releases = signed(Kind::Registry, &payload(1), &[&world.releases]);
+    assert!(dist::check_list(Kind::Registry, &by_releases, &roles).is_err());
+}
+
+#[test]
 fn a_list_of_another_format_is_refused() {
     let world = World::new();
     let roles = world.epoch_one();
