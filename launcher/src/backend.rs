@@ -15,9 +15,9 @@ pub const REPO: &str = "horizon-rust/horizon";
 
 /// Where a crash is reported.
 pub fn issues_url() -> String {
-    format!("https://github.com/{REPO}/issues")
+    horizon_addresses::ISSUES.to_owned()
 }
-pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
+pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
 /// The players' page on connecting an AI agent (the website's docs/agents.md).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
@@ -55,6 +55,7 @@ pub struct Release {
     pub nightly: Option<String>,
 }
 
+pub mod api_fallback;
 mod look_settings;
 mod play_log;
 mod release_assets;
@@ -903,7 +904,15 @@ impl Links {
                 ("official_server", &mut links.official_server),
             ] {
                 if let Some(url) = map.get(key).and_then(|v| v.as_str()) {
-                    *slot = url.trim().to_string();
+                    let url = url.trim();
+                    // The links are opened by the OS: only https (or empty, to hide) is taken.
+                    // The official server is a host address, not a link.
+                    if key == "official_server"
+                        || url.is_empty()
+                        || crate::browser::details::https(url).is_some()
+                    {
+                        *slot = url.to_string();
+                    }
                 }
             }
             links.min_launcher = min_launcher_in(map.get("min_launcher"));
@@ -2948,18 +2957,33 @@ pub fn native_crash_exit(status: std::process::ExitStatus) -> bool {
 
 /// Switches the crashed run's home from Auto to `api`, and only when it was on Auto the game home
 /// too: the GPU is the same for every profile, while an instance that chose its own API keeps
-/// every home as it is. True when the run's home changed.
+/// every home as it is. True when the run's home changed. Each home that changed to DirectX 12
+/// records the switch and the game version `build` that crashed (`api_fallback`), so its
+/// instance can show it and offer the way back; a record that can't be written changes nothing
+/// else.
 pub fn switch_after_start_crash(
     run_home: &Path,
     game_home: &Path,
     api: &str,
+    build: &str,
 ) -> Result<bool, String> {
     if !switch_from_auto(run_home, api)? {
         return Ok(false);
     }
+    let record = |home: &Path| {
+        if api != "dx12" {
+            return;
+        }
+        if let Err(e) = api_fallback::record_switch(home, "auto", api, build) {
+            eprintln!("Horizon launcher: could not record the switch to {api}: {e}");
+        }
+    };
+    record(run_home);
     if game_home != run_home {
-        if let Err(e) = switch_from_auto(game_home, api) {
-            eprintln!("Horizon launcher: could not switch the game home to {api}: {e}");
+        match switch_from_auto(game_home, api) {
+            Ok(true) => record(game_home),
+            Ok(false) => {}
+            Err(e) => eprintln!("Horizon launcher: could not switch the game home to {api}: {e}"),
         }
     }
     Ok(true)
@@ -2969,14 +2993,15 @@ pub fn switch_after_start_crash(
 /// (`preferredGraphicsBackend:"opengl"` or `"vulkan"`), which the game runs when `graphicsApi` is
 /// unset or `auto` (the game's `settings.rs`).
 fn options_choose_api(home: &Path) -> bool {
-    fs::read_to_string(home.join("options.txt")).is_ok_and(|text| {
-        text.lines().any(|line| {
-            line.split_once(':').is_some_and(|(key, value)| {
-                key.trim() == "preferredGraphicsBackend"
-                    && matches!(value.trim().trim_matches('"'), "opengl" | "vulkan")
+    crate::instances::read_text_capped(&home.join("options.txt"), crate::instances::MAX_TEXT_FILE)
+        .is_ok_and(|text| {
+            text.lines().any(|line| {
+                line.split_once(':').is_some_and(|(key, value)| {
+                    key.trim() == "preferredGraphicsBackend"
+                        && matches!(value.trim().trim_matches('"'), "opengl" | "vulkan")
+                })
             })
         })
-    })
 }
 
 /// Sets `graphicsApi:<api>` in `home`'s graphics settings when it is unset or `auto` and options.txt
@@ -2986,7 +3011,7 @@ pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let path = home.join(GRAPHICS_FILE);
-    let text = match fs::read_to_string(&path) {
+    let text = match crate::instances::read_text_capped(&path, crate::instances::MAX_TEXT_FILE) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -4686,7 +4711,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): a client from before the
+    /// [#18393](https://gitlab.com/horizon-rust/horizon/-/issues/18393): a client from before the
     /// capability marker takes no runtime lease and never can, so nothing but the process check
     /// can prove its folder unused — and a shared cache, which any installed build reads without
     /// a lease, stays refused.
@@ -4741,7 +4766,7 @@ mod tests {
         assert_eq!(installed_in(&versions), ["v0.2.0"]);
     }
 
-    /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): the proof is the check that
+    /// [#18393](https://gitlab.com/horizon-rust/horizon/-/issues/18393): the proof is the check that
     /// nothing runs from the version, so a version somebody still runs is refused whole — the
     /// completion marker stays and the folder stays listed — and the same call removes it once
     /// that program is gone.
@@ -4800,7 +4825,7 @@ mod tests {
         assert_eq!(installed_in(&versions), ["v0.2.0"]);
     }
 
-    /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): the dependency veto belongs
+    /// [#18393](https://gitlab.com/horizon-rust/horizon/-/issues/18393): the dependency veto belongs
     /// to the one removal path, so an automatic cleanup stops at a base an installed native build
     /// takes its resources from as well — not only a removal a player asks for.
     #[test]
@@ -4880,7 +4905,7 @@ mod tests {
         );
     }
 
-    /// [#5189](https://github.com/horizon-rust/horizon/issues/5189): MinGW-w64's tools can't
+    /// [#5189](https://gitlab.com/horizon-rust/horizon/-/issues/5189): MinGW-w64's tools can't
     /// read a non-ASCII path, so the build root is the data folder's resolved ASCII spelling —
     /// which a link's target or a short (8.3) name already is.
     #[test]
@@ -4911,7 +4936,7 @@ mod tests {
         }
     }
 
-    /// [#6009](https://github.com/horizon-rust/horizon/issues/6009): with a Cyrillic user name the
+    /// [#6009](https://gitlab.com/horizon-rust/horizon/-/issues/6009): with a Cyrillic user name the
     /// build folder is a real ASCII folder of ProgramData's (not a short name of the data folder,
     /// which rustc resolves back to the Cyrillic one), its own for each data folder.
     #[test]
@@ -5772,19 +5797,56 @@ pub fn {f}("
         fs::create_dir_all(&game).unwrap();
         fs::write(run.join(GRAPHICS_FILE), "graphicsApi:opengl\n").unwrap();
         fs::write(game.join(GRAPHICS_FILE), "graphicsApi:auto\n").unwrap();
-        assert_eq!(switch_after_start_crash(&run, &game, "dx12"), Ok(false));
+        assert_eq!(
+            switch_after_start_crash(&run, &game, "dx12", "nightly-1"),
+            Ok(false)
+        );
         assert_eq!(
             fs::read_to_string(game.join(GRAPHICS_FILE)).unwrap(),
             "graphicsApi:auto\n"
         );
+        assert!(!run.join(api_fallback::FILE).exists());
+        assert!(!game.join(api_fallback::FILE).exists());
         // On Auto, the run's home and the game home both switch.
         fs::write(run.join(GRAPHICS_FILE), "graphicsApi:auto\n").unwrap();
-        assert_eq!(switch_after_start_crash(&run, &game, "dx12"), Ok(true));
+        assert_eq!(
+            switch_after_start_crash(&run, &game, "dx12", "nightly-1"),
+            Ok(true)
+        );
         for home in [&run, &game] {
             assert_eq!(
                 fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
                 "graphicsApi:dx12\n"
             );
+            // Each home that switched says so, and asks its instance's player about it.
+            let switch = api_fallback::read(home).switch.unwrap();
+            assert_eq!(
+                (
+                    switch.from.as_str(),
+                    switch.to.as_str(),
+                    switch.build.as_str()
+                ),
+                ("auto", "dx12", "nightly-1")
+            );
+            assert!(api_fallback::notice(home, "windows").is_some());
+        }
+        // Linux's switch to OpenGL stays as it was: no record and no notice.
+        for home in [&run, &game] {
+            fs::write(
+                home.join(GRAPHICS_FILE),
+                "graphicsApi:auto
+",
+            )
+            .unwrap();
+            fs::remove_file(home.join(api_fallback::FILE)).unwrap();
+        }
+        assert_eq!(
+            switch_after_start_crash(&run, &game, "opengl", "nightly-1"),
+            Ok(true)
+        );
+        for home in [&run, &game] {
+            assert!(!home.join(api_fallback::FILE).exists());
+            assert_eq!(api_fallback::notice(home, "linux"), None);
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -7102,7 +7164,7 @@ pub fn {f}("
     fn links_fall_back_to_the_built_in_ones() {
         let defaults = Links::default();
         assert_eq!(defaults.discord, "https://discord.gg/playhorizon");
-        assert_eq!(defaults.sponsor, "https://github.com/sponsors/ludovic111");
+        assert_eq!(defaults.sponsor, "https://opencollective.com/horizonrust");
         assert_eq!(defaults.website, "https://playhorizon.dev");
         assert_eq!(
             Links::parse(r#"{"roadmap":"https://example.org/tasks","docs":" "}"#),
@@ -7134,6 +7196,21 @@ pub fn {f}("
                 .as_deref(),
             Some("0.2.80")
         );
+        // A link the OS would open as another scheme keeps the built-in one.
+        for bad in [
+            "file:///etc/passwd",
+            "smb://host/share",
+            "javascript:alert(1)",
+            "http://x.y",
+            "x://y",
+        ] {
+            assert_eq!(
+                Links::parse(&format!(
+                    r#"{{"discord": "{bad}", "sponsor": "{bad}", "website": "{bad}", "roadmap": "{bad}", "docs": "{bad}"}}"#
+                )),
+                defaults
+            );
+        }
         // A key that is missing keeps its default; a new address replaces it; empty hides it.
         assert_eq!(
             Links::parse(r#"{"discord": "https://x.y/z"}"#),
