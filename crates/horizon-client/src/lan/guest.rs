@@ -122,6 +122,15 @@ pub struct SentEffect {
 
 /// ServerGamePacketListenerImpl.CLIENT_LOADED_TIMEOUT_TIME.
 pub const CLIENT_LOADED_TIMEOUT: u8 = 60;
+/// Ticks after a join or a respawn that a client on its loading screen hovers without floating
+/// (`Guest::loading_exempt_until`): enough for a slow client, too few to hover past by never
+/// saying it loaded.
+pub(super) const LOADING_GRACE: u64 = 300;
+/// Ticks after a server teleport or a respawn that a client hovers in a chunk it wasn't sent
+/// without floating (`Guest::unsent_exempt_until`): enough for the chunks of an `/rtp` to come.
+pub(super) const ARRIVAL_GRACE: u64 = 200;
+/// Ticks after a glide's landing that its moves excuse the prediction replay (`glide_landing`).
+const GLIDE_LANDING: u8 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestKind {
@@ -371,6 +380,12 @@ pub struct Guest {
     /// (ServerGamePacketListenerImpl.clientLoadedTimeoutTimer): 60 at join and
     /// after a respawn, 0 once it comes.
     pub load_timeout: u8,
+    /// The hub tick until which `loading` excuses a hovering move from floating: set at a join and
+    /// a respawn, and moved by nothing else.
+    pub loading_exempt_until: u64,
+    /// The hub tick until which a hovering move into a chunk the client wasn't sent isn't floating:
+    /// set by a server teleport and a respawn, never by a move or a chunk acknowledgement.
+    pub unsent_exempt_until: u64,
     // Chunks.
     pub center: Option<(i32, i32)>,
     pub sent_chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
@@ -478,6 +493,10 @@ pub struct Guest {
     /// ServerEntity.sendChanges, so the cleared flag reaches the client with the next tick's data: a landing glide
     /// lasts one more tick on its ground, and a jump then keeps the speed (the elytra hop).
     pub glide_end_unsent: bool,
+    /// Ticks left in which the prediction replay excuses the moves after a glide ended where the
+    /// server has the player resting on the ground (`GLIDE_LANDING` from `end_glide`): the client
+    /// glides on until the server's flag reaches it.
+    pub glide_landing: u8,
     /// Pose last delivered to this player's own entity data, initially Standing.
     pub sent_pose: Pose,
     /// Avatar.DATA_PLAYER_MAIN_HAND last sent to this player's own entity data, RIGHT (1) first.
@@ -848,6 +867,8 @@ impl Guest {
             loaded: false,
             loading: true,
             load_timeout: CLIENT_LOADED_TIMEOUT,
+            loading_exempt_until: 0,
+            unsent_exempt_until: 0,
             center: None,
             sent_chunks: Default::default(),
             far_sent_chunks: Default::default(),
@@ -901,6 +922,7 @@ impl Guest {
             sent_frozen: 0,
             sent_shared: 0,
             glide_end_unsent: false,
+            glide_landing: 0,
             sent_pose: Pose::Standing,
             sent_main_hand: 1,
             sent_skin: 0,
@@ -1175,6 +1197,9 @@ impl Guest {
     pub fn end_glide(&mut self) {
         self.fall_flying = false;
         self.glide_end_unsent = true;
+        if self.rests_on_ground {
+            self.glide_landing = GLIDE_LANDING;
+        }
     }
     /// The pose this player's own data tells its client, where this sender owns it (standing,
     /// crouching, gliding): a glide's pose goes too (vanilla's updatePlayerPose), and one ended this

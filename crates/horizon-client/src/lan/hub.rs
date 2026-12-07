@@ -1738,6 +1738,7 @@ impl Hub {
             g.center_sent = Some((cx, cz));
             g.placed_at = self.ticks;
             g.level_entered = self.ticks;
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
             g.last_reported = (g.position, [g.yaw, g.pitch]);
         });
         self.send_active_effects(i);
@@ -1859,6 +1860,7 @@ impl Hub {
             g.placed = true;
             g.placed_at = self.ticks;
             g.level_entered = self.ticks;
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
             g.last_reported = (g.position, [g.yaw, g.pitch]);
         });
         // The player list entry of the newcomer, to everyone placed or held (itself included).
@@ -2165,9 +2167,11 @@ impl Hub {
     /// ends with it too: the moves until the client confirms are dropped, so nothing would end it,
     /// and a teleport far away (`/rtp`) whose confirmation came late was kicked for flying.
     fn reset_flying_ticks(&mut self, i: usize) {
+        let ticks = self.ticks;
         self.guests.update(i, |g| {
             g.above_ground_ticks = 0;
             g.client_is_floating = false;
+            g.unsent_exempt_until = ticks + super::guest::ARRIVAL_GRACE;
         });
     }
 
@@ -4881,13 +4885,16 @@ impl Hub {
         // levitation, gliding, riptide). A move whose ground claim the anticheat dropped never counts:
         // a false claim ends in the anticheat's own kick, logged and told to the operators, or not at all.
         // One it dropped again without a flag (standing still where one was dropped) counts.
-        // Nor does one made where the client can't fall: on its loading screen, or in a chunk it
-        // wasn't sent yet (after a respawn or a teleport far away), it hovers until the chunk comes.
+        // Nor does one made where the client can't fall yet, for a while the server sets: on its
+        // loading screen after a join or a respawn, or in a chunk it wasn't sent after a respawn or
+        // a teleport far away, it hovers until the chunk comes.
         let floating = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
             let chunk = ((to[0].floor() as i32) >> 4, (to[2].floor() as i32) >> 4);
-            !g.loading
-                && g.sent_chunks.contains(&chunk)
+            let loading = g.loading && self.ticks < g.loading_exempt_until;
+            let unsent = !g.sent_chunks.contains(&chunk) && self.ticks < g.unsent_exempt_until;
+            !loading
+                && !unsent
                 && to[1] - g.position[1] >= -0.03125
                 && !stands
                 && !g.spectator()
@@ -5321,6 +5328,8 @@ impl Hub {
             // is no death, which would have ended the floating).
             g.client_is_floating = false;
             g.above_ground_ticks = 0;
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
+            g.unsent_exempt_until = self.ticks + super::guest::ARRIVAL_GRACE;
             // ServerLevel.removePlayerImmediately: the dead player's
             // Entity.setRemoved (KILLED) stops its riding; the new player rides
             // nothing.

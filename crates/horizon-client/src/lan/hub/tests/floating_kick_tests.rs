@@ -1,9 +1,10 @@
 //! Vanilla's floating kick (`tick_floating`) for a client that can't fall: one whose last move
 //! before a teleport or a respawn hovered, and one on its loading screen or in a chunk it wasn't
-//! sent yet.
+//! sent yet, for a while the server sets.
 use super::ground_claim_tests::air_only;
-use super::pending_move_tests::with_input_context;
+use super::pending_move_tests::{InboxItem, standing, tick_end, with_input_context};
 use super::*;
+use horizon_protocol::packets::Empty;
 use horizon_world::{
     block_collision::BlockCollisionRegistry, collision::CachedCollisionRegistry,
     registry::BlockStateId,
@@ -50,17 +51,19 @@ fn a_teleport_or_a_respawn_ends_the_floating_of_the_move_before() {
     assert!(kicked_after(&mut hub, 2));
 }
 
-#[test]
-fn a_client_that_cant_fall_yet_is_not_floating() {
+/// `run` with a level of air, the chunks at (0, 0) and (2, 2) held by the server.
+fn in_air<T>(run: impl FnOnce(&mut TickCtx<'_>) -> T) -> T {
     let (registry, table) = air_only();
     let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
     let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
     let mut world = World::new(BlockStateId(0), 0);
-    world
-        .chunks
-        .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+    for (x, z) in [(0, 0), (2, 2)] {
+        world
+            .chunks
+            .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
+    }
     let (mut next_entity, border) = (2, crate::worldborder::WorldBorder::default());
-    let ctx = TickCtx {
+    run(&mut TickCtx {
         sea_level: 63,
         world: &mut world,
         entities: &[],
@@ -77,38 +80,153 @@ fn a_client_that_cant_fall_yet_is_not_floating() {
         collision: Some(&collision),
         border: &border,
         streaming: None,
-    };
-    // A survival guest standing still in the air at (0.5, 64, 0.5): on its loading screen, in a
-    // chunk it wasn't sent, and, once neither, floating.
-    for (loading, sent, floating) in [
-        (true, true, false),
-        (false, false, false),
-        (false, true, true),
-    ] {
-        let (mut hub, _rx) = hub_with_a_guest();
+    })
+}
+
+/// Guest 0's client for `ticks` server ticks, through its inbox: each tick `packets`, then its tick
+/// end. The tick it was kicked for floating on, if it was.
+fn play(hub: &mut Hub, ctx: &mut TickCtx, ticks: u32, packets: fn(&Hub) -> Vec<S>) -> Option<u64> {
+    for _ in 0..ticks {
+        hub.ticks += 1;
+        let mut sent = packets(hub);
+        sent.push(tick_end());
         hub.guests.update(0, |g| {
-            g.position = [0.5, 64.0, 0.5];
-            g.loading = loading;
-            if sent {
-                g.sent_chunks.insert((0, 0));
-            }
+            g.inbox.extend(sent.into_iter().map(InboxItem::uncredited))
         });
-        let mut events = Vec::new();
-        let at = [0.5, 64.0, 0.5];
-        hub.position_change(
-            0,
-            at,
-            (0.0, 0.0),
-            0,
-            (true, true),
-            Hearing::Heard,
-            &ctx,
-            &mut events,
+        let events = hub.drain_packets(ctx);
+        if events
+            .iter()
+            .any(|e| matches!(e, HostEvent::Warn(w) if w.contains("floating")))
+        {
+            return Some(hub.ticks);
+        }
+    }
+    None
+}
+
+/// A move where the guest is, over air.
+fn hover(hub: &Hub) -> Vec<S> {
+    let [x, y, z] = hub.guests[0].position;
+    vec![S::MovePlayerPos(play::MovePlayerPos { x, y, z, flags: 0 })]
+}
+
+/// The client confirms the server's teleport.
+fn confirm(hub: &Hub) -> Vec<S> {
+    let (id, [x, y, z]) = hub.guests[0].awaiting_teleport.expect("a teleport waits");
+    vec![S::AcceptTeleportation(play::AcceptTeleportation {
+        id,
+        x,
+        y,
+        z,
+        yaw: 0.0,
+        pitch: 0.0,
+    })]
+}
+
+/// A guest that respawned in the chunk at (0, 0), which it was sent, and whose loading the server
+/// stopped waiting for (`load_timeout`): the respawn's tick.
+fn respawned(hub: &mut Hub, ctx: &mut TickCtx) -> u64 {
+    hub.respawn(0, [0.5, 64.0, 0.5], None, ctx);
+    hub.guests.update(0, |g| {
+        g.load_timeout = 0;
+        g.sent_chunks.insert((0, 0));
+    });
+    let at = hub.ticks;
+    assert_eq!(play(hub, ctx, 1, confirm), None);
+    at
+}
+
+#[test]
+fn a_client_that_never_says_it_loaded_is_kicked_once_its_loading_grace_ends() {
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        let at = respawned(&mut hub, ctx);
+        let kicked = play(&mut hub, ctx, 600, hover).expect("kicked for floating");
+        assert!(
+            kicked - at > 200,
+            "hovered on its loading screen first: {kicked}"
         );
-        let g = &hub.guests[0];
+    });
+}
+
+#[test]
+fn a_client_that_loads_slowly_where_it_stands_is_not_kicked() {
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        respawned(&mut hub, ctx);
+        // Twelve seconds on its loading screen, then loaded, where it stands still.
+        assert_eq!(play(&mut hub, ctx, 240, hover), None);
         assert_eq!(
-            g.client_is_floating, floating,
-            "loading {loading}, sent {sent}"
+            play(&mut hub, ctx, 1, |_| vec![S::PlayerLoaded(Empty)]),
+            None
         );
+        assert!(!hub.guests[0].loading);
+        assert_eq!(play(&mut hub, ctx, 300, |_| Vec::new()), None);
+    });
+}
+
+#[test]
+fn a_hover_in_a_chunk_never_sent_is_kicked_once_the_arrival_window_ends() {
+    // Sent the chunk it stood in, or no chunk at all.
+    for sent in [vec![(0, 0)], Vec::new()] {
+        in_air(|ctx| {
+            let mut hub = standing(false, vec![]);
+            hub.guests.update(0, |g| {
+                g.loading = false;
+                g.loaded = true;
+                g.sent_chunks.extend(sent.iter().copied());
+            });
+            // To the chunk at (2, 2), which the server holds and never sends.
+            hub.teleport(0, Some([40.5, 64.0, 40.5]));
+            let at = hub.ticks;
+            assert_eq!(play(&mut hub, ctx, 1, confirm), None);
+            let kicked = play(&mut hub, ctx, 600, hover).expect("kicked for floating");
+            assert!(kicked - at > 100, "hovered while its chunks came: {kicked}");
+            assert!(!hub.guests[0].sent_chunks.contains(&(2, 2)));
+        });
+    }
+}
+
+#[test]
+fn a_client_that_cant_fall_yet_is_not_floating() {
+    // A survival guest that respawned, standing still in the air at (0.5, 64, 0.5), `after` ticks
+    // later: on its loading screen, in a chunk it wasn't sent, and, once neither or long after the
+    // respawn, floating.
+    for (loading, sent, after, floating) in [
+        (true, true, 0, false),
+        (true, true, 400, true),
+        (false, false, 0, false),
+        (false, false, 400, true),
+        (false, true, 0, true),
+    ] {
+        in_air(|ctx| {
+            let (mut hub, _rx) = hub_with_a_guest();
+            hub.respawn(0, [0.5, 64.0, 0.5], None, ctx);
+            hub.ticks += after;
+            hub.guests.update(0, |g| {
+                g.position = [0.5, 64.0, 0.5];
+                g.loading = loading;
+                if sent {
+                    g.sent_chunks.insert((0, 0));
+                }
+            });
+            let mut events = Vec::new();
+            let at = [0.5, 64.0, 0.5];
+            hub.position_change(
+                0,
+                at,
+                (0.0, 0.0),
+                0,
+                (true, true),
+                Hearing::Heard,
+                ctx,
+                &mut events,
+            );
+            let g = &hub.guests[0];
+            assert_eq!(
+                g.client_is_floating, floating,
+                "loading {loading}, sent {sent}, {after} ticks after"
+            );
+        });
     }
 }
