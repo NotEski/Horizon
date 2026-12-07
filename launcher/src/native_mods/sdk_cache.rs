@@ -945,14 +945,16 @@ fn build_of_in(
     // channel only: the version's own prefix, checked whole, names it, never a release's title.
     let channel = horizon_release_sign::Channel::of(version)
         .filter(|channel| horizon_release_sign::is_build(*channel, version));
-    // The Nightly being served is published as `nightly` and renamed `nightly-<date>` when the
-    // next one goes out: the current tag is tried first. Its v2 signature binds the exact
-    // version, so whichever tag serves it, only that version's index is accepted. A snapshot is
-    // served under its version alone. When rotation replaces an earlier Nightly of the same
-    // date, its three signed metadata files stay under a tag named for that exact version.
+    // A Nightly the lists offer is published under its full version, tried first. One published
+    // before them is served as `nightly`, renamed `nightly-<date>` when the next one went out.
+    // Its v2 signature binds the exact version, so whichever tag serves it, only that version's
+    // index is accepted. A snapshot is served under its version alone. When rotation replaced an
+    // earlier Nightly of the same date, its three signed metadata files stay under a tag named
+    // for that exact version.
     let archive = format!("mod-index-{version}");
     let tags: Vec<String> = match (channel, horizon_release_sign::nightly_date(version)) {
         (Some(horizon_release_sign::Channel::Nightly), Some(date)) => vec![
+            version.to_owned(),
             horizon_release_sign::NIGHTLY.to_owned(),
             format!("nightly-{date}"),
             archive.clone(),

@@ -831,3 +831,17 @@ fn sdk_checksums_need_the_current_release_keys() {
     assert_eq!(keys_from(Some(&snapshot)), [keys.releases.public()]);
     assert!(keys_from(None).is_empty());
 }
+
+/// A Nightly the lists offer is published under its full version only: its index is read there.
+#[test]
+fn a_listed_nightly_names_its_build_from_its_own_version() {
+    let fixture = Fixture::new();
+    let base = fixture.scratch.path().join("base");
+    let kept = fixture.scratch.path().join("versions");
+    let version = "nightly-2026-12-06-0123456";
+    let index = index_of(&[], rust_toolchain::VERSION).to_json();
+    let read = || build_of_in(&kept, version, &fixture.base(), &fixture.keys());
+    assert!(matches!(read(), Err(Refusal::NoSdk { .. })));
+    publish(&base, version, version, &fixture.key, index.as_bytes(), &[]);
+    assert_eq!(read().unwrap(), COMMIT);
+}
