@@ -17,7 +17,7 @@ pub struct NativeClientHooks {
     pub living_heal: fn(&LoopContext, u32, &mut f32, &mut bool),
     /// `living_heal_cause`: the entity, the cause name and the amount applied.
     pub living_heal_cause: fn(&LoopContext, u32, &str, f32),
-    pub living_breathe: fn(&LoopContext, u32, &str, &mut bool, &mut i32, &mut i32),
+    pub living_breathe: fn(&LoopContext, u32, &str, [i32; 2], &mut bool, &mut i32, &mut i32),
     /// `player_login_profile`: a login's UUID, name and profile properties, before the login
     /// success sends them. The login thread calls it, so the callback has no host.
     pub player_login_profile: fn(u128, &str, &mut Vec<mod_api::ProfileProperty>),
@@ -34,6 +34,7 @@ pub struct NativeClientHooks {
     pub living_drown: fn(&LoopContext, u32, &str, &mut bool, &mut f32, &mut i32, &mut bool),
     pub living_fall: fn(&LoopContext, u32, &str, &mut f64, &mut f32, &mut bool),
     pub living_jump: fn(&LoopContext, u32, &str),
+    pub living_jump_velocity: fn(&LoopContext, u32, &str, [f64; 3]),
     pub living_jump_power: fn(&LoopContext, u32, &str, &mut f32),
     pub living_speed: fn(&LoopContext, u32, &str, &mut f32),
     pub living_flying_speed: fn(&LoopContext, u32, &str, &mut f32),
@@ -140,12 +141,13 @@ pub(crate) fn living_breathe(
     context: &LoopContext,
     entity: u32,
     kind: &str,
+    air: [i32; 2],
     can_breathe: &mut bool,
     consume: &mut i32,
     refill: &mut i32,
 ) {
     if let Some(hooks) = HOOKS.get() {
-        (hooks.living_breathe)(context, entity, kind, can_breathe, consume, refill);
+        (hooks.living_breathe)(context, entity, kind, air, can_breathe, consume, refill);
     }
 }
 
@@ -254,6 +256,17 @@ pub(crate) fn living_fall(
 pub(crate) fn living_jump(context: &LoopContext, entity: u32, kind: &str) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.living_jump)(context, entity, kind);
+    }
+}
+
+pub(crate) fn living_jump_velocity(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    velocity: [f64; 3],
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.living_jump_velocity)(context, entity, kind, velocity);
     }
 }
 

@@ -47,6 +47,7 @@ pub mod ping_ledger;
 pub mod player_shown;
 pub mod playerdata;
 pub mod prediction;
+pub mod recipe_snapshot;
 pub mod recipes;
 mod recording;
 mod registry_names;
@@ -483,7 +484,7 @@ pub struct Shared {
     connections: AtomicUsize,
     /// Those connections by address.
     by_address: Mutex<HashMap<IpAddr, usize>>,
-    /// Those not playing yet (handshake, status, login, configuration), oldest first.
+    /// Those not admitted yet (handshake, status, login up to `try_admit`), oldest first.
     waiting: Mutex<Vec<Waiting>>,
     next_connection: AtomicU64,
     /// Those whose play ended, waiting for their writer to finish.
@@ -594,40 +595,35 @@ impl Shared {
         {
             return Some(reason);
         }
-        {
-            let online = self.online.lock().unwrap();
-            let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
-            let taken = online.len();
-            if taken >= self.max_players() && !bypass {
-                return Some(translatable("multiplayer.disconnect.server_full", &[]));
-            }
-        }
-        if self.is_online(uuid) {
-            let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while self.is_online(uuid) {
-                if std::time::Instant::now() > deadline {
-                    return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+        let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
+        // The full check, the duplicate check and taking the place happen under one lock, so
+        // two logins as one profile (or two waiting for its old session to go) can't both get
+        // in: the first takes the place, and the other waits for it as for any duplicate.
+        let mut deadline = None;
+        loop {
+            {
+                let mut online = self.online.lock().unwrap();
+                if online.len() >= self.max_players() && !bypass {
+                    return Some(translatable("multiplayer.disconnect.server_full", &[]));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                if !online.iter().any(|(u, _, _)| *u == uuid) {
+                    online.push((uuid, name.to_owned(), true));
+                    return None;
+                }
             }
+            let deadline = *deadline.get_or_insert_with(|| {
+                let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
+                Instant::now() + Duration::from_secs(30)
+            });
+            if Instant::now() > deadline {
+                return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.online
-            .lock()
-            .unwrap()
-            .push((uuid, name.to_owned(), true));
-        None
     }
     /// A stop has begun: every login from now on is refused as the server's shutdown.
     pub fn refuse_logins(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
-    }
-    fn is_online(&self, uuid: u128) -> bool {
-        self.online
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(u, _, _)| *u == uuid)
     }
     pub fn motd(&self) -> String {
         self.motd.lock().unwrap().clone()
@@ -1107,7 +1103,7 @@ impl Shared {
         Some(Counted(self.clone(), ip, id))
     }
 
-    /// Notes `stream`, counted as `counted`, as waiting until it plays.
+    /// Notes `stream`, counted as `counted`, as waiting until its login is admitted.
     fn wait(&self, counted: &Counted, stream: &TcpStream) {
         if let Ok(stream) = stream.try_clone() {
             let w = Waiting {
@@ -1122,8 +1118,9 @@ impl Shared {
         }
     }
 
-    /// The connection this thread serves plays now: a full server no longer closes it.
-    pub(crate) fn entered_play(&self) {
+    /// The connection this thread serves was admitted ([`Self::try_admit`]) and holds a
+    /// player's place now, through configuration and play: a full server no longer closes it.
+    pub(crate) fn admitted(&self) {
         if let Some(id) = WAITING.take() {
             self.waiting
                 .lock()
@@ -1135,7 +1132,7 @@ impl Shared {
     /// The server is full: closes the connection that has waited longest, if for more than
     /// [`MAKE_ROOM_AFTER`] (a login or a server-list ping takes a fraction of that), so that a
     /// crowd of sockets that never finish can't keep players out. Its thread ends at once. A
-    /// player in the game is never closed.
+    /// connection admitted as a player (configuring or in the game) is never closed.
     fn make_room(&self) -> bool {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let Some(oldest) = waiting
@@ -1195,7 +1192,7 @@ impl Shared {
             "WARN",
             &format!(
                 "Turned away {count} connection(s), or closed one that waited to make room: {} of \
-                 {most} places taken ({before_play} before play, {closing} closing), by \
+                 {most} places taken ({before_play} not yet admitted, {closing} closing), by \
                  {addresses} address(es), most by {top} (at most {PER_ADDRESS} an address)",
                 self.connections.load(Ordering::Acquire)
             ),
@@ -1469,6 +1466,43 @@ mod tests {
             Some(translatable("multiplayer.disconnect.server_shutdown", &[]))
         );
         assert_eq!(lan.shared.online(), 1);
+    }
+
+    /// Two logins waiting for one profile's old session to go: when it goes, one of them takes
+    /// the place and the other waits on, until that one goes too.
+    #[test]
+    fn two_logins_as_one_profile_never_both_hold_a_place() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Twice".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = lan.shared.clone();
+        assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Twin").is_none());
+        let (done, finished) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let (shared, done) = (shared.clone(), done.clone());
+            std::thread::spawn(move || done.send(shared.try_admit(MEMORY_ADDRESS, 7, "Twin")));
+        }
+        // Each asks the server to kick the old session, then waits for it to go.
+        for _ in 0..2 {
+            let kick = lan
+                .events
+                .recv_timeout_owned(Duration::from_secs(5))
+                .unwrap();
+            assert!(matches!(kick.into_parts().0, NetEvent::Duplicate(7)));
+        }
+        shared.release(7);
+        let first = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(shared.online(), 1, "one place for the profile");
+        assert!(finished.try_recv().is_err(), "the other login still waits");
+        shared.release(7);
+        let second = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second, None);
+        assert_eq!(shared.online(), 1);
     }
 
     /// `IntegratedPlayerList.canPlayerLogin`: a login whose name is the
@@ -1772,11 +1806,11 @@ mod tests {
         let logged = lines.lock().unwrap().clone();
         assert_eq!(logged.len(), 1, "one report a minute: {logged:?}");
         assert!(logged[0].contains("127.0.0.1"), "{logged:?}");
-        // Its thread ends and uncounts it; a connection that plays is never closed.
+        // Its thread ends and uncounts it; an admitted connection is never closed.
         held.remove(1);
         shared.wait(&newcomer, &server_side);
         WAITING.set(Some(newcomer.2));
-        shared.entered_play();
+        shared.admitted();
         assert!(shared.waiting.lock().unwrap().is_empty());
         drop((held, newcomer));
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);
