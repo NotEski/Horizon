@@ -568,10 +568,12 @@ fn a_claim_in_another_level_has_no_grace() {
 fn a_claim_after_the_grace_without_a_new_repair_is_flagged() {
     // The grace is over, and the same spot is claimed again: the cells are told again, in the same
     // repair, and each claim is flagged; no claim begins a new grace.
-    let (mut hub, rx, level) = repaired();
+    let (mut hub, rx, _) = repaired();
     next_tick(&mut hub, 30);
+    // The level by then, decayed.
+    let before = claim_the_ground(&mut hub, Vec::new());
     let again = claim_the_ground(&mut hub, vec![moved_to(0.1, 63.0, 1)]);
-    assert!(again > level, "flagged: {level} {again}");
+    assert!(again > before, "flagged: {before} {again}");
     assert!(!corrected(&rx).is_empty(), "told again");
     next_tick(&mut hub, 1);
     let next = claim_the_ground(&mut hub, vec![moved_to(0.2, 63.0, 1)]);
