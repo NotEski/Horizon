@@ -922,9 +922,12 @@ fn classifier_ends_with(classifier: &str, names: &[&str]) -> bool {
 fn native_library_matches(library: &Value, names: &[&str]) -> bool {
     let arm = rule_architectures().contains(&"arm64");
     let name = library.get("name").and_then(Value::as_str).unwrap_or("");
+    // The name an ARM variant starts with: Prism rebuilds some ARM natives under their own
+    // version (`org.lwjgl:lwjgl-freetype-natives-linux-arm64:3.4.3-lwjgl.1` beside the x64
+    // `...-natives-linux:3.4.3`), so a Prism variant matches whatever its version.
     let (classifier, variant) = match name.split(':').collect::<Vec<_>>()[..] {
-        [group, artifact, version] if artifact.contains("-natives-") => {
-            (artifact, format!("{group}:{artifact}-{{}}:{version}"))
+        [group, artifact, _] if artifact.contains("-natives-") => {
+            (artifact, format!("{group}:{artifact}-{{}}:"))
         }
         [_, _, _, classifier, ..] => (classifier, format!("{name}-{{}}")),
         _ => ("", String::new()),
@@ -936,9 +939,12 @@ fn native_library_matches(library: &Value, names: &[&str]) -> bool {
         return !arm;
     }
     if arm && classifier.contains("natives-") {
-        return !["arm64", "aarch64"]
-            .iter()
-            .any(|suffix| names.contains(&variant.replace("{}", suffix).as_str()));
+        return !["arm64", "aarch64"].iter().any(|suffix| {
+            let variant = variant.replace("{}", suffix);
+            names.iter().any(|name| {
+                name == &variant || (variant.ends_with(':') && name.starts_with(&variant))
+            })
+        });
     }
     true
 }
@@ -973,11 +979,20 @@ fn client_library_artifacts(manifest: &Value) -> Result<Vec<(&str, &Value)>, Str
 /// Prism Launcher never downloads them (#1487). Preparing imports one when the launcher has it.
 fn runs_without(name: &str) -> bool {
     let mut parts = name.split(':');
-    parts.next() == Some("io.netty")
-        && parts
+    match parts.next() {
+        Some("io.netty") => {
+            parts
+                .next()
+                .is_some_and(|artifact| artifact.starts_with("netty-transport-native-"))
+                && parts.nth(1).is_some()
+        }
+        // Tracy's profiler natives, which the game loads only when profiling. Prism has no ARM
+        // build of them and skips the x64 one there, so Linux on ARM never has the jar.
+        Some("com.mojang") => parts
             .next()
-            .is_some_and(|artifact| artifact.starts_with("netty-transport-native-"))
-        && parts.nth(1).is_some()
+            .is_some_and(|artifact| artifact.starts_with("jtracy-natives-")),
+        _ => false,
+    }
 }
 
 /// A relative path with only normal components and forward slashes, from a manifest or bundle.
@@ -2339,6 +2354,7 @@ mod tests {
         assert!(runs_without(
             "io.netty:netty-transport-native-epoll:4.2.16.Final:linux-x86_64"
         ));
+        assert!(runs_without("com.mojang:jtracy-natives-linux:1.14.38"));
         for required in [
             "io.netty:netty-transport-native-unix-common:4.2.16.Final",
             "io.netty:netty-transport-classes-kqueue:4.2.16.Final",
@@ -2380,6 +2396,12 @@ mod tests {
         );
         assert_eq!(
             native_library_matches(&lib("a:b-natives-macos:1"), &prism),
+            !arm
+        );
+        // Prism's ARM build of a native carries its own version.
+        let rebuilt = ["a:b-natives-linux:1", "a:b-natives-linux-arm64:1-lwjgl.1"];
+        assert_eq!(
+            native_library_matches(&lib("a:b-natives-linux:1"), &rebuilt),
             !arm
         );
         let rule = |os: &str| {
