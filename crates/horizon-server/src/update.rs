@@ -542,13 +542,14 @@ fn download_with<R: Read>(
     Err(why)
 }
 
-/// Whether `name` is one [`staging`] makes: `.<pid>-<n>-<asset>`.
+/// Whether `name` is one [`staging`] makes: `.<pid>-<n>-<asset>`, `<asset>` an archive this
+/// computer's releases come as.
 fn is_staging(name: &str) -> bool {
     let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     name.strip_prefix('.')
         .and_then(|rest| rest.split_once('-'))
         .and_then(|(pid, rest)| Some((pid, rest.split_once('-')?)))
-        .is_some_and(|(pid, (n, asset))| number(pid) && number(n) && !asset.is_empty())
+        .is_some_and(|(pid, (n, asset))| number(pid) && number(n) && ASSETS.contains(&asset))
 }
 
 /// A downloaded archive, removed however the update ends.
@@ -1645,11 +1646,13 @@ mod tests {
         let folder = install.root.join("downloads");
         std::fs::create_dir_all(&folder).unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
+        let (old, young) = (format!(".1-0-{}", ASSETS[0]), format!(".2-0-{}", ASSETS[0]));
         for (name, age) in [
-            (".1-0-old.tar.gz", 2 * day),
-            (".2-0-young.tar.gz", day / 2),
+            (old.as_str(), 2 * day),
+            (young.as_str(), day / 2),
             (".keep", 2 * day),
             (".1-x-other", 2 * day),
+            (".123-0-notes.txt", 2 * day),
         ] {
             let file = std::fs::File::create(folder.join(name)).unwrap();
             file.set_modified(std::time::SystemTime::now() - age)
@@ -1667,11 +1670,12 @@ mod tests {
             Ok(std::io::Cursor::new(good.clone()))
         })
         .unwrap();
-        assert!(!folder.join(".1-0-old.tar.gz").exists());
-        assert!(folder.join(".2-0-young.tar.gz").exists());
+        assert!(!folder.join(old).exists());
+        assert!(folder.join(young).exists());
         // Old dot files the updater didn't make stay.
-        assert!(folder.join(".keep").exists());
-        assert!(folder.join(".1-x-other").exists());
+        for kept in [".keep", ".1-x-other", ".123-0-notes.txt"] {
+            assert!(folder.join(kept).exists(), "{kept}");
+        }
     }
 
     /// Two updates at once each check and keep only the bytes they downloaded: one that fails while
