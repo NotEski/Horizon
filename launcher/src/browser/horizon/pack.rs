@@ -166,8 +166,9 @@ fn install_version_in(
     }
     // Settings once: the player's own changes to the profile stay on updates.
     let first = !work.join(RECORD).exists();
+    let mut overrides = None;
     if first {
-        Modpack::extract_overrides(&path, &home)?;
+        overrides = Some(Overrides::put_in(&path, &pack, work, &home)?);
     }
     archive
         .persist(&kept)
@@ -188,7 +189,95 @@ fn install_version_in(
         Ok(())
     };
     write_record().map_err(|e| format!("{}: {e}", manifest.display()))?;
+    if let Some(overrides) = &mut overrides {
+        overrides.done = true;
+    }
     Ok(record)
+}
+
+/// A pack's overrides put into its profile, undone when dropped before the install is done: what
+/// they added goes again, and each file of the player's one replaced gets its own bytes back.
+struct Overrides {
+    /// Where they were unpacked (`new/`), and the player's files they replaced (`old/`).
+    stage: Option<tempfile::TempDir>,
+    /// Each file put in, and where the player's file it replaced was kept.
+    put: Vec<(PathBuf, Option<PathBuf>)>,
+    done: bool,
+}
+
+impl Overrides {
+    /// Unpacks the overrides of the pack at `path` beside the profile (in `work`), so one that
+    /// can't be unpacked changes nothing in it, then moves each into `home`. A file there is moved
+    /// aside first; anything else there refuses the pack.
+    fn put_in(path: &Path, pack: &Modpack, work: &Path, home: &Path) -> Result<Self, String> {
+        let at = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+        let stage = tempfile::Builder::new()
+            .prefix(".overrides-")
+            .tempdir_in(work)
+            .map_err(|e| at(work, e))?;
+        let (new, old) = (stage.path().join("new"), stage.path().join("old"));
+        Modpack::extract_overrides(path, &new)?;
+        let mut done = Overrides {
+            stage: Some(stage),
+            put: Vec::new(),
+            done: false,
+        };
+        for (n, name) in pack.overrides.iter().enumerate() {
+            let to = home.join(name);
+            let there = match fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(at(&to, e)),
+                Ok(meta) if !meta.is_file() => {
+                    return Err(format!(
+                        "{} is in the way: move it away first.",
+                        to.display()
+                    ))
+                }
+                Ok(_) => {
+                    fs::create_dir_all(&old).map_err(|e| at(&old, e))?;
+                    let kept = old.join(n.to_string());
+                    fs::rename(&to, &kept).map_err(|e| at(&to, e))?;
+                    done.put.push((to.clone(), Some(kept)));
+                    true
+                }
+            };
+            if let Some(dir) = to.parent() {
+                fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
+            }
+            fs::rename(new.join(name), &to).map_err(|e| at(&to, e))?;
+            if !there {
+                done.put.push((to, None));
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl Drop for Overrides {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut failed = Vec::new();
+        for (to, kept) in self.put.iter().rev() {
+            let undone = match kept {
+                Some(kept) => fs::rename(kept, to),
+                None => fs::remove_file(to),
+            };
+            if let Err(e) = undone {
+                failed.push(format!("{}: {e}", to.display()));
+            }
+        }
+        if !failed.is_empty() {
+            // What couldn't be put back stays where it was kept, for the player.
+            let stage = self.stage.take().map(tempfile::TempDir::keep);
+            eprintln!(
+                "The pack's settings weren't all taken back out: {} (the player's files are in {})",
+                failed.join("; "),
+                stage.map_or_else(String::new, |s| s.display().to_string())
+            );
+        }
+    }
 }
 
 /// Turns the game's command into the pack's profile: its own game folder (the player's
@@ -227,6 +316,19 @@ mod tests {
 
     /// [`registry`] with the pack at `pack_version`.
     fn registry_at(dir: &Path, pack_version: &str, on: bool, extra: &str) -> Index {
+        registry_with(dir, pack_version, on, extra, OPTIONS)
+    }
+
+    const OPTIONS: &[(&str, &str)] = &[("options.txt", "renderDistance:8\n")];
+
+    /// [`registry_at`] with the pack's `overrides`.
+    fn registry_with(
+        dir: &Path,
+        pack_version: &str,
+        on: bool,
+        extra: &str,
+        overrides: &[(&str, &str)],
+    ) -> Index {
         let hmod_src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../crates/horizon-mod-package/tests/index/coords_hud-0.1.0.hmod");
         let hmod = dir.join("coords_hud-0.1.0.hmod");
@@ -242,8 +344,10 @@ mod tests {
              [[mods]]\nid = \"coords_hud\"\nversion = \"0.1.0\"\nsha256 = \"{hmod_sha}\"\non = {on}\n"
         )
         .unwrap();
-        zip.start_file("overrides/options.txt", o).unwrap();
-        zip.write_all(b"renderDistance:8\n").unwrap();
+        for (name, text) in overrides {
+            zip.start_file(format!("overrides/{name}"), o).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
         zip.finish().unwrap();
         let size = |p: &Path| fs::metadata(p).unwrap().len();
         // A `file:///` URL: forward slashes (a Windows path's backslashes would be escapes in
@@ -388,6 +492,74 @@ mod tests {
                 "the failed update must not reinstall the mod"
             );
         }
+    }
+
+    /// What a pack's first install leaves in a profile the player set up before it, with
+    /// `options.txt` of their own: the install's result, `options.txt`, whether the pack's resource
+    /// pack is in, and how many files beside `home` the install left. A folder can be put in the
+    /// way of the pack's resource pack (`resource_pack`), which fails the install partway, or of the
+    /// archive it keeps (`archive`), which fails it once the overrides are in.
+    fn first_install(
+        name: &str,
+        resource_pack: bool,
+        archive: bool,
+    ) -> (Result<Installed, String>, String, bool, usize) {
+        let dir = scratch(name);
+        let overrides = [OPTIONS[0], ("resourcepacks/Cozy Look.zip", "zip")];
+        let index = registry_with(&dir, "1.0.0", true, "", &overrides);
+        let packs = dir.join("horizon-packs");
+        let home = home(&packs.join("cozy"));
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("options.txt"), "the player's").unwrap();
+        let pack = home.join("resourcepacks/Cozy Look.zip");
+        if resource_pack {
+            fs::create_dir_all(&pack).unwrap();
+        }
+        if archive {
+            fs::create_dir_all(packs.join("cozy/cozy-1.0.0.hpack")).unwrap();
+        }
+        let result = install_in(&index, true, "cozy", &packs, &|_, _| {});
+        let options =
+            fs::read_to_string(home.join("options.txt")).unwrap_or_else(|e| format!("({e})"));
+        let left = fs::read_dir(packs.join("cozy"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != "home")
+            .count();
+        let added = pack.is_file();
+        fs::remove_dir_all(&dir).unwrap();
+        (result, options, added, left)
+    }
+
+    /// A first install into a profile with the player's `options.txt` succeeds, and the pack's
+    /// `options.txt` replaces theirs, as it always did.
+    #[test]
+    fn a_first_install_puts_the_packs_settings_over_the_players() {
+        let (result, options, added, left) = first_install("first-ok", false, false);
+        result.unwrap();
+        assert!(added);
+        assert_eq!(options, OPTIONS[0].1);
+        assert_eq!(left, 2, "the archive and the record, nothing staged");
+    }
+
+    /// A first install that fails partway, before all the pack's overrides are in, gives the player
+    /// their own `options.txt` back.
+    #[test]
+    fn a_first_install_that_fails_partway_puts_the_players_settings_back() {
+        let (result, options, _, left) = first_install("first-partway", true, false);
+        assert!(result.is_err());
+        assert_eq!(options, "the player's");
+        assert_eq!(left, 0, "nothing staged left");
+    }
+
+    /// A first install that fails once the pack's overrides are in gives the player their own
+    /// `options.txt` back and takes out what it added.
+    #[test]
+    fn a_first_install_that_fails_late_puts_the_players_settings_back() {
+        let (result, options, added, left) = first_install("first-late", false, true);
+        assert!(result.is_err());
+        assert_eq!(options, "the player's");
+        assert!(!added, "what it added went again");
+        assert_eq!(left, 1, "the folder in the archive's way, nothing staged");
     }
 
     #[test]
