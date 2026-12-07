@@ -479,8 +479,7 @@ impl Game<'_> {
         let line = Text::translate("chat.type.admin", &[who, message])
             .with_color(text::GRAY)
             .italic();
-        self.admin_feedback
-            .push((line, to_operators, to_console));
+        self.admin_feedback.push((line, to_operators, to_console));
     }
     /// What a guest's `/save-all` reports once their turn ends, read while the
     /// source that ran it is current: `CommandSourceStack.sendSuccess` and
@@ -620,6 +619,7 @@ impl Game<'_> {
                 Text::translate("entity.minecraft.falling_block_type", &[block])
             }
             Target::Mob(id) => self.mob_command_name(id),
+            Target::Dragon(id) => self.dragon_command_name(id),
             other => {
                 // Entity.getDisplayName: the CustomName component, else the type.
                 // An ominous item spawner keeps its compound in its own `raw`.
@@ -1202,7 +1202,13 @@ impl Game<'_> {
     fn cmd_help(&mut self, ctx: &Context) -> R<i32> {
         horizon_gameplay::commands::help::help(self, ctx)
     }
-    pub(super) fn set_game_mode(&mut self, mut mode: GameMode) -> bool {
+    #[allow(dead_code)]
+    pub(super) fn set_game_mode(&mut self, mode: GameMode) -> bool {
+        self.set_game_mode_because(mode, "unknown")
+    }
+    /// `set_game_mode` that tells `player_game_mode_cause` why (`command`, `switcher`, `plugin`,
+    /// `hardcore_death` or `unknown`) once the change is applied.
+    pub(super) fn set_game_mode_because(&mut self, mut mode: GameMode, cause: &str) -> bool {
         if self.mode == mode {
             return false;
         }
@@ -1215,8 +1221,18 @@ impl Game<'_> {
                 return false;
             }
         }
+        let from = self.mode;
         self.set_mode(mode);
-
+        if let Some(uuid) = self.lan_acting_uuid {
+            let name = self.acting_player_name().to_owned();
+            self.native_player_game_mode_cause(mod_api::__private::PlayerGameModeCauseCall {
+                player: uuid,
+                name: &name,
+                from,
+                to: mode,
+                cause,
+            });
+        }
         true
     }
     fn cmd_gamemode(&mut self, ctx: &Context) -> R<i32> {
@@ -1239,7 +1255,7 @@ impl Game<'_> {
                     .rules
                     .bool_at(horizon_client::gamerules::vanilla::SEND_COMMAND_FEEDBACK);
             let changed = self.for_player(t, |g| {
-                if !g.set_game_mode(mode) {
+                if !g.set_game_mode_because(mode, "command") {
                     return false;
                 }
                 if told {
@@ -1655,7 +1671,7 @@ impl Game<'_> {
             }
             Target::Item(id) => {
                 if let Some(i) = self.dropped.iter_mut().find(|i| i.id == id) {
-                    i.position = v;
+                    i.set_position(v);
                     i.previous = v;
                     if let Some(r) = rotation {
                         Entity::set_rotation(i, r);
@@ -2311,7 +2327,14 @@ impl Game<'_> {
         fn summon_custom_name(nbt: &str) -> Option<Text> {
             use horizon_core::nbt::Tag;
             const CONTENTS: [&str; 9] = [
-                "type", "text", "translate", "keybind", "score", "selector", "nbt", "sprite",
+                "type",
+                "text",
+                "translate",
+                "keybind",
+                "score",
+                "selector",
+                "nbt",
+                "sprite",
                 "player",
             ];
             let (tag, _) = horizon_core::nbt::parse_snbt(nbt).ok()?;
@@ -2361,7 +2384,14 @@ impl Game<'_> {
                     ),
                 )
                 .ok_or_else(|| err("commands.summon.failed.uuid", &[]))?;
-            name = self.target_name(Target::Mob(id));
+            // `spawn_dragon_spawned` gives the level's dragon id, not a mob's.
+            name = if kind == "minecraft:ender_dragon" {
+                // The UUID `Entity`'s constructor gives it, for the name's insertion.
+                let _ = self.uuid_for(id);
+                self.target_name(Target::Dragon(id))
+            } else {
+                self.target_name(Target::Mob(id))
+            };
         } else {
             match short.as_str() {
                 "experience_orb" => {
@@ -2590,7 +2620,7 @@ impl Game<'_> {
         let needs_entity = !self.world.block_entities.stateful_entity(landed.0) && old != new;
         if needs_entity
             && self.res.facts().get(landed).name == new
-            && !self.sculk_place_entity(landed)
+            && !self.sculk_place_entity(key, landed)
             && let Some(entity) = self.new_block_entity_for_state(landed)
         {
             self.world.block_entities.insert(key, entity);
@@ -3787,7 +3817,8 @@ impl Game<'_> {
     /// Whether the game's files or a world pack define the tag of `registry`.
     fn tag_exists(&self, registry: &str, tag: &str) -> bool {
         let (ns, path) = tag.split_once(':').unwrap_or(("minecraft", tag));
-        self.tag_file(registry, ns, path).is_some_and(|f| f.is_file())
+        self.tag_file(registry, ns, path)
+            .is_some_and(|f| f.is_file())
             || self
                 .fns
                 .store
@@ -3941,7 +3972,9 @@ impl Game<'_> {
                 }
                 Text::translate("chat.type.announcement", &[name, message])
             }
-            "me" if self.lan.is_some() && self.command_source.is_some_and(|s| s.entity.is_none()) => {
+            "me" if self.lan.is_some()
+                && self.command_source.is_some_and(|s| s.entity.is_none()) =>
+            {
                 // EmoteCommands from a source that is no player (the console, a command block):
                 // every player gets it, an unsigned announcement like `say`'s, and the log keeps it.
                 let line = Text::translate("chat.type.emote", &[name.clone(), message.clone()]);
@@ -4163,6 +4196,8 @@ mod clone_writes_tests;
 
 #[cfg(test)]
 mod air_filter_tests;
+#[cfg(test)]
+mod enchant_player_tests;
 #[cfg(test)]
 mod teleport_pitch_tests {
     #[test]
