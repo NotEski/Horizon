@@ -1,7 +1,7 @@
 //! The live attribute map of a living entity, shared by the player, mobs,
 //! armor stands and the dragon: vanilla's `AttributeMap` over the type's
 //! defaults, the `attributes` NBT list (`AttributeMap.pack` and `apply`) and
-//! the item modifiers of `LivingEntity.collectEquipmentChanges`.
+//! the item and enchantment modifiers of `LivingEntity.collectEquipmentChanges`.
 //!
 //! A player owns its map from the start. The others build theirs on first use
 //! (an item with attribute modifiers, a read through a `LivingRef`, the save),
@@ -9,6 +9,7 @@
 use crate::Result;
 use horizon_client_core::nbt_value::{float, string, text};
 use horizon_items::{
+    enchant::Enchantments,
     equipment::Equipment,
     items::{ItemStack, Items},
 };
@@ -505,14 +506,16 @@ impl LivingAttributes {
     /// `LivingEntity.collectEquipmentChanges` for the item modifiers: every
     /// slot, in `EquipmentSlot` order, whose item is not the one the map
     /// holds loses the old item's modifiers; then the changed slots, in the
-    /// same order, take the new item's. Nothing is allocated when no slot
-    /// changed.
+    /// same order, take the new item's (`ItemStack.forEachModifier`: its
+    /// `attribute_modifiers`, then its enchantments' `minecraft:attributes`
+    /// effects from `enchantments`). Nothing is allocated when no slot changed.
     pub fn collect_equipment_changes(
         &mut self,
         catalog: &Arc<Catalog>,
         entity: &str,
         equipment: &Equipment,
         items: &Items,
+        enchantments: &Enchantments,
         seed: impl FnOnce() -> Vec<Tag>,
     ) -> Result<()> {
         let item = |slot: usize| equipment.get(slot);
@@ -542,7 +545,7 @@ impl LivingAttributes {
                 worn[slot] = None;
                 continue;
             };
-            apply_item(map, &old, slot, items, false)?;
+            apply_item(map, &old, slot, items, enchantments, false)?;
         }
         for slot in 0..8 {
             if changed & (1 << slot) == 0 {
@@ -552,7 +555,9 @@ impl LivingAttributes {
             let Some(new) = &worn[slot] else {
                 continue;
             };
-            if crate::item_attributes::attribute_modifiers(new, items).is_empty() {
+            if crate::item_attributes::attribute_modifiers(new, items).is_empty()
+                && enchantments.modifier_rows(new).is_empty()
+            {
                 continue;
             }
             if self.map.get().is_none() {
@@ -561,7 +566,7 @@ impl LivingAttributes {
                 self.map.get_or_init(|| Box::new(built));
             }
             if let Some(map) = self.map.get_mut() {
-                apply_item(map, new, slot, items, true)?;
+                apply_item(map, new, slot, items, enchantments, true)?;
             }
         }
         self.worn = Some(worn);
@@ -590,11 +595,14 @@ impl LivingAttributes {
     }
 }
 
+/// `ItemStack.forEachModifier(EquipmentSlot, ...)` of `stack` worn in `slot`,
+/// each modifier put in the map (or, with `present` false, taken out).
 fn apply_item(
     map: &mut Live,
     stack: &ItemStack,
     slot: usize,
     items: &Items,
+    enchantments: &Enchantments,
     present: bool,
 ) -> Result<()> {
     let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
@@ -608,6 +616,25 @@ fn apply_item(
     {
         if modifier_applies(group, slot_name) {
             set_modifier(map, attribute, id, *amount, operation, present)?;
+        }
+    }
+    // `EnchantmentHelper.forEachModifier`: an enchantment whose slot groups
+    // cover the slot (`matchingSlot`) adds each of its `minecraft:attributes`
+    // effects, the effect's id suffixed with the slot
+    // (`EnchantmentAttributeEffect.getModifier`, `idForSlot`). Respiration's
+    // `oxygen_bonus` and Depth Strider's `water_movement_efficiency` reach a
+    // mob this way (horizon-rust/horizon#20780).
+    for row in enchantments.modifier_rows(stack) {
+        if modifier_applies(&row.slot, slot_name) {
+            let id = format!("{}/{slot_name}", row.id);
+            set_modifier(
+                map,
+                &row.attribute,
+                &id,
+                row.amount,
+                &row.operation,
+                present,
+            )?;
         }
     }
     Ok(())

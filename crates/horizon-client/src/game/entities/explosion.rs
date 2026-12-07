@@ -1176,6 +1176,15 @@ impl Game<'_> {
                             from: Some(center),
                             attacker_species: cause,
                         };
+                        // `DamageSource.isDirect`: a blast's direct entity is the
+                        // one that exploded, so only a mob's own blast (a creeper's,
+                        // a wither's) is its causing entity's direct hit; a primed
+                        // TNT's, a projectile's or a crystal's is not.
+                        let own_blast = self.combat.blast_owner.is_none()
+                            && self.combat.explosion_owner.is_none()
+                            && self.combat.explicit_explosion_cause.is_none();
+                        m.indirect_blast = source.attacker.is_some()
+                            && !(own_blast && source.attacker == exploding.map(Who::Mob));
                         // The push resists `EXPLOSION_KNOCKBACK_RESISTANCE`
                         // (`blast_hit`), not `KNOCKBACK_RESISTANCE`: its base is
                         // 0 for every mob type, so iron golems and ravagers are pushed.
@@ -1187,6 +1196,7 @@ impl Game<'_> {
                             cause,
                             (amount, source),
                         );
+                        self.mobs[i].indirect_blast = false;
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = self.combat.blast_guest;

@@ -3,6 +3,7 @@
 //! `getMaxZoom`), and the local player drawn as a model: in third person
 //! and in the inventory (`InventoryScreen.extractEntityInInventoryFollowsMouse`).
 use super::{Game, Screen, native_mob_draw::PlayerRender, shoulders::shoulder_variants};
+use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_client::{
     blocks::BlockFacts,
     camera::{CameraEntity, CameraType, LivingCamera},
@@ -545,9 +546,12 @@ impl Game<'_> {
         let charged = self.inventory[self.selected]
             .as_ref()
             .is_some_and(|s| s.data().is_some_and(|d| !d.charged.is_empty()));
-        let charge_duration = self.inventory[self.selected]
-            .as_ref()
-            .map_or(25, |s| Self::charge_ticks(s).max(1)) as i32;
+        let charge_duration = self
+            .using
+            .and_then(|(slot, _)| self.stack_in(slot))
+            .map_or(DEFAULT_CROSSBOW_CHARGE_TICKS, |stack| {
+                self.crossbow_charge_preview(stack, &p.random)
+            });
         let attack = (self.swing.old_animation, self.swing.animation);
         let swinging = self.swing.swinging();
         // currentSwing.hand().asArm(mainArm).
@@ -711,7 +715,18 @@ impl Game<'_> {
     /// agent's `turn`.
     /// The model's old pitch is the player's `xRotO`, which the turn moves
     /// with `xRot` (`turn_rotation`).
-    pub(super) fn turn_player(&mut self, xo: f64, yo: f64) {
+    pub(in crate::game) fn turn_player(&mut self, xo: f64, yo: f64) {
+        // `player_turn`: a mod hears the turn before the view moves and may
+        // change the deltas or cancel it; without a listener this costs nothing.
+        let mut xo = xo;
+        let mut yo = yo;
+        let mut cancel = false;
+        if mod_api::__private::listened(mod_api::HookId::PlayerTurn) {
+            self.native_player_turn(&mut xo, &mut yo, &mut cancel);
+        }
+        if cancel {
+            return;
+        }
         if self.studio.flying() {
             self.studio
                 .freecam
@@ -864,6 +879,9 @@ impl Game<'_> {
         let Some(hidden) = pre else {
             return;
         };
+        // What it wears and holds as a mod's `render_worn_equipment` lets it be drawn: its
+        // armour, wings, held and head items read it; the screens' previews don't.
+        let _equipment = self.mod_render_equipment(m, true, alpha as f32);
         // The mods' layers' posed parts, kept from the draw below while they want them.
         let mut parts = None;
         let layers = if shows(Layer::CustomLayers) {
@@ -1153,6 +1171,21 @@ impl Game<'_> {
             .extra
             .slot_stack(horizon_items::equipment::CHEST)
             .filter(|s| chest == Some(&*s.item));
+        // As a mod's `render_worn_equipment` lets the wings be drawn.
+        let shown = horizon_client::mobs::render::shown_equipment();
+        let (wings, glint) = (
+            mod_api::EquipmentRenderSlot::Elytra,
+            mod_api::EquipmentRenderPart::Glint,
+        );
+        if shown.hides(wings, mod_api::EquipmentRenderPart::Base) {
+            return;
+        }
+        let overlay = if shown.hides(wings, glint) {
+            0
+        } else {
+            self.wings_overlay(stack)
+        };
+        let start = out.len();
         self.wings_geometry(
             chest,
             stack,
@@ -1162,9 +1195,10 @@ impl Game<'_> {
             m.extra.elytra.angles(partial),
             m.extra.crouching,
             light,
-            self.wings_overlay(stack),
+            overlay,
             out,
         );
+        horizon_client::mobs::render::tint_vertices(&mut out[start..], shown.tint_color(wings));
     }
     /// `WingsLayer` draws through `EquipmentLayerRenderer.renderLayers`: the
     /// armour glint when the worn elytra `hasFoil()`.
