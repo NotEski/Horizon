@@ -77,4 +77,6 @@ from the pinned build's signed SDK, through the
 same fetch and `HORIZON_SDK_BASE`: its `build-data.tar.xz` is unpacked once into
 `.horizon/cache/<build id>/build-data/`. Inside it, `.archive.sha256` names the archive it came from: the folder
 is unpacked under another name, stamped, and then put in place whole. It is used only while that is the archive the
-build's checked `sdk.json` lists; otherwise it is unpacked again. A build with no SDK release is refused by name.
+build's checked `sdk.json` lists; otherwise it is unpacked again. Build data kept from before that stamp is used
+as it is only before there are roles past the built-in root. Otherwise it is unpacked again, and when its release
+can't be fetched any more, the command fails and names a newer build to move to. A build with no SDK release is refused by name.

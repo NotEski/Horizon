@@ -53,7 +53,8 @@ fn release_in(base: &Path, build: &str, nightly: Option<&str>) -> PublicKey {
 /// SDKs checked by their signatures, against `key` alone.
 fn trusting(key: PublicKey) -> Trust {
     Trust {
-        keys: vec![key],
+        keys: vec![key.clone()],
+        kept_keys: vec![key],
         list: None,
     }
 }
@@ -176,6 +177,7 @@ fn a_build_is_named_by_sha_short_sha_or_nightly() {
             &base,
             &Trust {
                 keys: Vec::new(),
+                kept_keys: Vec::new(),
                 list: None
             },
             BUILD
@@ -188,6 +190,7 @@ fn a_build_is_named_by_sha_short_sha_or_nightly() {
             &base,
             &Trust {
                 keys: Vec::new(),
+                kept_keys: Vec::new(),
                 list: None
             },
             "0123456"
@@ -200,6 +203,7 @@ fn a_build_is_named_by_sha_short_sha_or_nightly() {
             &base,
             &Trust {
                 keys: Vec::new(),
+                kept_keys: Vec::new(),
                 list: None
             },
             "nightly-2026-11-13"
@@ -211,6 +215,7 @@ fn a_build_is_named_by_sha_short_sha_or_nightly() {
         &base,
         &Trust {
             keys: Vec::new(),
+            kept_keys: Vec::new(),
             list: None,
         },
         "nightly",
@@ -222,6 +227,7 @@ fn a_build_is_named_by_sha_short_sha_or_nightly() {
             &base,
             &Trust {
                 keys: Vec::new(),
+                kept_keys: Vec::new(),
                 list: None
             },
             "89abcde"
@@ -234,6 +240,7 @@ fn a_build_is_named_by_sha_short_sha_or_nightly() {
             &base,
             &Trust {
                 keys: Vec::new(),
+                kept_keys: Vec::new(),
                 list: None
             },
             "main"
@@ -268,6 +275,7 @@ fn a_nightly_name_is_only_nightly_or_a_dated_one() {
             &base,
             &Trust {
                 keys: Vec::new(),
+                kept_keys: Vec::new(),
                 list: None,
             },
             text,

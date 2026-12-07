@@ -41,6 +41,7 @@ fn a_listed_sdk_is_checked_against_the_lists_pins() {
     fs::remove_file(folder.join(horizon_release_sign::SIGNATURE)).unwrap();
     let trust = Trust {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         list: Some(listing(base.path(), &[&format!("sdk-{BUILD}")])),
     };
     let project = tempfile::tempdir().unwrap();
@@ -78,6 +79,7 @@ fn a_nightly_is_the_listed_sdk_that_says_it_is_that_nightly() {
     ];
     let trust = Trust {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         list: Some(listing(base.path(), &tags)),
     };
     let source = Base::Folder(base.path().to_owned());
@@ -200,6 +202,7 @@ fn the_hosts_are_the_lists_bases_once_there_is_one() {
     };
     let mut trust = Trust {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         list: None,
     };
     assert_eq!(urls(&trust), ["https://built.in/t/f"]);
@@ -262,6 +265,7 @@ fn unpacked_build_data_is_checked_again_before_use() {
     let listed = || listing(base.path(), &[&tag]);
     let trust = |list| Trust {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         list: Some(list),
     };
     assert_eq!(
@@ -296,6 +300,7 @@ fn a_listed_sdk_file_must_be_the_one_the_list_pins() {
         pin.sha256 = "00".repeat(32);
         let trust = Trust {
             keys: Vec::new(),
+            kept_keys: Vec::new(),
             list: Some(list),
         };
         let project = tempfile::tempdir().unwrap();
@@ -321,6 +326,7 @@ fn a_nightly_needs_the_signed_list_on_horizons_hosts() {
     };
     let trust = Trust {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         list: None,
     };
     for text in ["nightly", "nightly-2026-12-06"] {
@@ -342,6 +348,7 @@ fn a_cached_listed_sdk_is_checked_against_todays_list() {
     let list = listing(base.path(), &[&tag]);
     let trust = |list: Releases| Trust {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         list: Some(list),
     };
     let project = tempfile::tempdir().unwrap();
@@ -600,6 +607,7 @@ fn a_kept_sdk_is_used_only_while_it_still_checks() {
         }
         Trust {
             keys: Vec::new(),
+            kept_keys: Vec::new(),
             list: Some(list),
         }
     };
@@ -689,4 +697,66 @@ fn unpacked_build_data_is_bound_to_its_archive() {
     assert_eq!(again, into);
     assert!(!into.join("stale").exists() && into.join("deps/a.rmeta").is_file());
     assert_eq!(fs::read_to_string(&stamp).unwrap(), sha);
+}
+
+/// Build data kept from before its stamp is used as it is only under the bare built-in root. Under
+/// lists that no longer offer its release it is refused, naming the newer build to move to, and
+/// stays on disk.
+#[test]
+fn unstamped_build_data_serves_only_the_bare_root() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let source = Base::Folder(base.path().to_owned());
+    let into = build_data_from(&source, &trusting(key.clone()), project.path(), BUILD).unwrap();
+    fs::remove_file(into.join(BUILD_DATA_STAMP)).unwrap();
+    let offline = Base::Dist {
+        bases: Vec::new(),
+        records: project.path().join("records"),
+    };
+    assert_eq!(
+        build_data_with(&offline, project.path(), BUILD).unwrap(),
+        into
+    );
+    // Lists that offer only a newer Nightly: the old release is gone.
+    let newer = "89abcdef0123456789abcdef0123456789abcdef";
+    let hosts = tempfile::tempdir().unwrap();
+    release_in(hosts.path(), newer, Some("nightly-2026-12-08"));
+    let tags = ["nightly-2026-12-08-89abcde", &format!("sdk-{newer}")];
+    let trust = Trust {
+        keys: vec![key.clone()],
+        kept_keys: vec![key],
+        list: Some(listing(hosts.path(), &tags)),
+    };
+    let moved = Base::Folder(hosts.path().to_owned());
+    let error = build_data_from(&moved, &trust, project.path(), BUILD).unwrap_err();
+    assert!(
+        error.contains(&format!("update --horizon {newer}")),
+        "{error}"
+    );
+    assert!(into.join("deps/a.rmeta").is_file());
+}
+
+/// A superseded releases list authorises no new SDK download, from `HORIZON_SDK_BASE` or anywhere,
+/// though today's roles' keys signed it; an SDK kept from before is still used while those keys
+/// vouch for it.
+#[test]
+fn a_superseded_list_authorises_no_new_download() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let records = project.path().join("records");
+    let mut snapshot = dist_store::snapshot(&records, &Anchor::built_in()).unwrap();
+    snapshot.roles.releases = vec![key.clone()];
+    snapshot.releases = Some(dist::Record::Superseded { epoch: 0 });
+    let superseded = Trust::from_snapshot(&snapshot);
+    let dir = project.path().join(CACHE).join(BUILD);
+    let error = fetch(&source, &superseded, BUILD, &dir, false).unwrap_err();
+    assert!(error.contains("isn't current"), "{error}");
+    assert!(!dir.exists());
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let gone = Base::Folder(project.path().join("nowhere"));
+    assert_eq!(
+        fetch(&gone, &superseded, BUILD, &dir, false).unwrap().build,
+        BUILD
+    );
 }

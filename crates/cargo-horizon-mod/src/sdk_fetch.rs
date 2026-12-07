@@ -316,7 +316,12 @@ fn sdk_starting(releases: &[String], prefix: &str) -> Result<String, String> {
 /// What SDK releases are checked against, from one reading of Horizon's signed lists: a listed SDK
 /// by the list's pins, any other by its `SHA256SUMS` signed with the current roles' release keys.
 pub(crate) struct Trust {
+    /// The current roles' release keys while their releases list is current: what a new download
+    /// is checked by.
     keys: Vec<PublicKey>,
+    /// The current roles' release keys whatever their list's state: what checks an SDK kept from
+    /// before.
+    kept_keys: Vec<PublicKey>,
     /// The current releases list, when there is one.
     list: Option<Releases>,
 }
@@ -339,14 +344,31 @@ impl Trust {
         if let Some(dist::Record::Damaged(_)) = snapshot.releases {
             return Err(snapshot.releases().expect_err("a damaged record"));
         }
-        let mut keys = snapshot.roles.releases.clone();
+        Ok(Self::from_snapshot(&snapshot))
+    }
+
+    /// Trust by `snapshot`: its roles' release keys check what is kept whatever its releases
+    /// list's state, and authorise a new download only while that list is current, as the
+    /// launcher's do.
+    fn from_snapshot(snapshot: &dist_store::Snapshot) -> Self {
+        let list = snapshot.releases().ok().cloned();
         // `sdk_keys_for` of a repository without release keys is only a debug build's
         // `HORIZON_SDK_TRUSTED_KEY`, the daily run's throwaway SDK key.
-        keys.extend(horizon_release_sign::sdk_keys_for(""));
-        Ok(Self {
+        let debug = horizon_release_sign::sdk_keys_for("");
+        let roles = &snapshot.roles.releases;
+        let mut keys = if list.is_some() {
+            roles.clone()
+        } else {
+            Vec::new()
+        };
+        keys.extend(debug.iter().cloned());
+        let mut kept_keys = roles.clone();
+        kept_keys.extend(debug);
+        Self {
             keys,
-            list: snapshot.releases().ok().cloned(),
-        })
+            kept_keys,
+            list,
+        }
     }
 }
 
@@ -693,20 +715,28 @@ fn by_name(
         .map_err(|e| format!("game build {build} has no signed SDK (release {tag}): {e}"))?;
     let signature = host.read(tag, horizon_release_sign::SIGNATURE, MAX_SUMS)?;
     let bytes = host.read(tag, sdk::INDEX, SMALL)?;
-    signed_index(trust, tag, &sums, &signature, &bytes)?;
+    signed_index(trust, false, tag, &sums, &signature, &bytes)?;
     Ok((bytes, sums, signature))
 }
 
 /// Whether `bytes` is the `sdk.json` that `sums` lists, signed for `tag` with the current roles'
-/// release keys.
+/// release keys: those for an SDK `kept` from before, else those for a new download.
 fn signed_index(
     trust: &Trust,
+    kept: bool,
     tag: &str,
     sums: &[u8],
     signature: &[u8],
     bytes: &[u8],
 ) -> Result<(), String> {
-    if trust.keys.is_empty() {
+    let keys = if kept { &trust.kept_keys } else { &trust.keys };
+    if keys.is_empty() && !trust.kept_keys.is_empty() {
+        return Err(format!(
+            "{tag}: Horizon's releases list isn't current, so it authorises no new SDK download: \
+             run again with network access to fetch the current one"
+        ));
+    }
+    if keys.is_empty() {
         let how = if std::env::var_os("HORIZON_SDK_BASE").is_some_and(|base| !base.is_empty()) {
             "run once without HORIZON_SDK_BASE to fetch them"
         } else {
@@ -717,7 +747,7 @@ fn signed_index(
         ));
     }
     let listed =
-        horizon_release_sign::verify(tag, sums, &String::from_utf8_lossy(signature), &trust.keys)?;
+        horizon_release_sign::verify(tag, sums, &String::from_utf8_lossy(signature), keys)?;
     let digest = format!("{:x}", Sha256::digest(bytes));
     if !listed
         .iter()
@@ -746,6 +776,7 @@ fn still_trusted(trust: &Trust, build: &str, dir: &Path, bytes: &[u8]) -> Result
     let read = |name: &str| fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
     signed_index(
         trust,
+        true,
         &tag,
         &read(horizon_release_sign::SUMS)?,
         &read(horizon_release_sign::SIGNATURE)?,
@@ -822,23 +853,43 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
 /// The folder holding `build`'s build data, from its signed SDK's `build-data.tar.xz`, unpacked
 /// once into `.horizon/cache/<build>/build-data/`. A build with no SDK release is refused by name;
 /// nothing else is read. Each build's folder stays after a repin, so an update can still show the
-/// old pin's signatures once its release is gone.
+/// old pin's signatures once its release is gone, while its kept `sdk.json` still checks.
 pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
     build_data_with(&Base::from_env(), project, build)
 }
 
 fn build_data_with(base: &Base, project: &Path, build: &str) -> Result<PathBuf, String> {
     // Before there are roles past the built-in root nothing can check it: build data unpacked from
-    // the kept index's archive is used as it is, offline, as before. With roles, only while they
-    // or the list vouch for that index.
+    // the kept index's archive, or kept from before its stamp, is used as it is, offline, as
+    // before. With roles, only while they or the list vouch for that index.
     let dir = project.join(CACHE).join(build);
     if Trust::bare(base)
         && let Ok(Some(index)) = stamped(&dir, build)
-        && let Some(into) = unpacked(&dir, &index)
+        && let Some(into) = unpacked(&dir, &index).or_else(|| unstamped(&dir))
     {
         return Ok(into);
     }
     build_data_from(base, &Trust::read(base, false)?, project, build)
+}
+
+/// The build data's folder in the cache entry `dir` when it was kept from before its stamp.
+fn unstamped(dir: &Path) -> Option<PathBuf> {
+    let into = dir.join(BUILD_DATA);
+    (into.is_dir() && !into.join(BUILD_DATA_STAMP).exists()).then_some(into)
+}
+
+/// Why build data kept for `build` is refused: it can't be used as it is, and its release can't
+/// be fetched again (`why`), so the mod moves to a newer build, named when the lists name one.
+fn moved_on(base: &Base, trust: &Trust, build: &str, why: String) -> String {
+    let newer = resolve(base, trust, "nightly")
+        .ok()
+        .filter(|newer| newer != build);
+    let to = newer.as_deref().unwrap_or("nightly");
+    format!(
+        "the build data kept for game build {build} can't be used as it is, and its release can't \
+         be fetched again ({why}). Move the mod to a newer build: cargo horizon-mod update \
+         --horizon {to}"
+    )
 }
 
 /// The build data's folder in the cache entry `dir` when it was unpacked from the archive `index`
@@ -859,12 +910,18 @@ fn build_data_from(
     build: &str,
 ) -> Result<PathBuf, String> {
     let dir = project.join(CACHE).join(build);
+    // Build data kept on disk that can't be checked or fetched again is refused, naming a build to
+    // move to: its folder stays for a later check.
+    let refused = |why: String| match dir.join(BUILD_DATA).is_dir() {
+        true => moved_on(base, trust, build, why),
+        false => why,
+    };
     // A cached `sdk.json` authorizes no new download by itself: it is used only while the entry
     // checks under today's roles or releases list ([`kept`]). Otherwise the SDK is fetched again,
     // as any miss is, and the index that fetch verified is the one used.
     let index = match kept(trust, build, &dir, false) {
         Some(index) => index,
-        None => fresh(base, trust, build, &dir, false)?,
+        None => fresh(base, trust, build, &dir, false).map_err(refused)?,
     };
     agrees(
         trust
@@ -897,7 +954,8 @@ fn build_data_from(
         &dir,
         &own,
         BUILD_DATA_LIMIT,
-    )?;
+    )
+    .map_err(refused)?;
     let archive = (index.asset(build_data::ARCHIVE)).map_err(|e| format!("sdk-{build}: {e}"))?;
     let stamp = fresh.join(BUILD_DATA_STAMP);
     let placed = fs::write(&stamp, &archive.sha256)
