@@ -222,6 +222,8 @@ struct Overrides {
     stage: PathBuf,
     /// Each file put in, and where the player's file it replaced was kept.
     put: Vec<(PathBuf, Option<PathBuf>)>,
+    /// [`folder_lock`] on each folder they go to, held until the install is done or undone.
+    _locks: Vec<fs::File>,
 }
 
 impl Overrides {
@@ -237,6 +239,7 @@ impl Overrides {
         let mut done = Overrides {
             stage,
             put: Vec::new(),
+            _locks: Vec::new(),
         };
         match done.put_each(path, pack, home) {
             Ok(()) => Ok(done),
@@ -247,6 +250,20 @@ impl Overrides {
     fn put_each(&mut self, path: &Path, pack: &Modpack, home: &Path) -> Result<(), String> {
         let (new, old) = (self.stage.join("new"), self.stage.join("old"));
         Modpack::extract_overrides(path, &new)?;
+        // One install at a time in each folder they go to, through commit or rollback: two
+        // profiles can link the same `resourcepacks/`, and one's rollback must never take out the
+        // other's file. In one order, so two installs never wait on each other.
+        let mut folders = Vec::new();
+        for name in &pack.overrides {
+            let dir = home.join(name).parent().unwrap_or(home).to_path_buf();
+            fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
+            folders.push(dir.canonicalize().map_err(|e| at(&dir, e))?);
+        }
+        folders.sort();
+        folders.dedup();
+        for dir in &folders {
+            self._locks.push(folder_lock(dir)?);
+        }
         for name in &pack.overrides {
             let to = home.join(name);
             let there = match fs::symlink_metadata(&to) {
@@ -261,23 +278,21 @@ impl Overrides {
                 Ok(_) => {
                     let kept = old.join(name);
                     fs::create_dir_all(kept.parent().unwrap_or(&old)).map_err(|e| at(&old, e))?;
-                    moved(&to, &kept).map_err(|e| at(&to, e))?;
+                    moved(&to, &kept, &mut || {}).map_err(|e| at(&to, e))?;
                     self.put.push((to.clone(), Some(kept)));
                     true
                 }
             };
-            if let Some(dir) = to.parent() {
-                fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
-            }
             if !there {
-                // Taken before the move, and only if nothing appeared there meanwhile (two profiles
-                // may share `resourcepacks/`): from then on it is this install's to take out again,
-                // even if a move across drives fails after putting it in.
                 fault("absent", &to).map_err(|e| at(&to, e))?;
-                fs::File::create_new(&to).map_err(|e| at(&to, e))?;
+            }
+            let mut placed = false;
+            let moved_in = moved(&new.join(name), &to, &mut || placed = true);
+            // Recorded once it is in, even when removing its source then failed.
+            if placed && !there {
                 self.put.push((to.clone(), None));
             }
-            moved(&new.join(name), &to).map_err(|e| at(&to, e))?;
+            moved_in.map_err(|e| at(&to, e))?;
         }
         Ok(())
     }
@@ -293,7 +308,7 @@ impl Overrides {
         let mut failed = Vec::new();
         for (to, kept) in self.put.iter().rev() {
             let undone = match kept {
-                Some(kept) => moved(kept, to),
+                Some(kept) => moved(kept, to, &mut || {}),
                 None => crate::build_import::retried(|| match fs::remove_file(to) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     done => done,
@@ -320,16 +335,42 @@ fn at(path: &Path, e: std::io::Error) -> String {
 }
 
 /// `from` moved to `to`: renamed, tried again while Windows holds the file (a scanner), and copied
-/// then removed when the two are on different drives (a linked `resourcepacks/`).
-fn moved(from: &Path, to: &Path) -> std::io::Result<()> {
+/// then removed when the two are on different drives (a linked `resourcepacks/`). `placed` runs
+/// once `to` holds it, before its source is removed.
+fn moved(from: &Path, to: &Path, placed: &mut dyn FnMut()) -> std::io::Result<()> {
     crate::build_import::retried(
         || match fault("rename", to).and_then(|()| fs::rename(from, to)) {
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copied_beside(from, to)
-                .and_then(|()| fault("remove", to))
-                .and_then(|()| fs::remove_file(from)),
-            done => done,
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                copied_beside(from, to)?;
+                placed();
+                fault("remove", to)?;
+                fs::remove_file(from)
+            }
+            done => done.inspect(|_| placed()),
         },
     )
+}
+
+/// The launcher's lock on a folder overrides go to (canonical `dir`), waited for. Its file is in
+/// the launcher's own `locks/`, never in the player's folder.
+fn folder_lock(dir: &Path) -> Result<fs::File, String> {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
+    let name: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let path = crate::backend::data_dir()
+        .join("locks")
+        .join(format!("overrides-{name}.lock"));
+    path.parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| {
+            fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        })
+        .and_then(|file| file.lock().map(|()| file))
+        .map_err(|e| at(&path, e))
 }
 
 /// `from` copied into a new file beside `to`, then renamed over it: a copy that fails (a full
@@ -701,33 +742,79 @@ mod tests {
         MOVE_STEP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
     }
 
-    /// Another install (a profile sharing `resourcepacks/`) puts its resource pack in after this
-    /// install found none there: this one fails without writing over it, and its rollback leaves
-    /// the other's file whole.
-    #[test]
-    fn an_override_never_replaces_a_file_that_appeared_meanwhile() {
-        let dir = scratch("appeared");
-        let overrides = [OPTIONS[0], ("resourcepacks/Cozy Look.zip", "zip")];
-        let _ = registry_with(&dir, "1.0.0", true, "", &overrides);
-        let path = dir.join("cozy-1.0.0.hpack");
-        let work = dir.join("cozy");
-        let home = home(&work);
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join("options.txt"), "the player's").unwrap();
-        on_move(|at, to| {
-            if at == "absent" && to.ends_with("Cozy Look.zip") {
-                fs::write(to, "another install's").unwrap();
-            }
-            Ok(())
+    /// Profile A's first install pauses once it found its resource pack absent, while profile B
+    /// installs into the same folder (with `link`, B's own `resourcepacks/` links to A's). B waits
+    /// for A's lock on the folder. A's move then puts its file in but fails to remove its source,
+    /// and A's rollback takes that file out again. Only then does B put its own in, which stays.
+    fn installs_into_one_folder_take_turns(name: &str, link: bool) {
+        let dir = scratch(name);
+        let pack = |at: &str, text: &str| {
+            let folder = dir.join(at);
+            fs::create_dir_all(folder.join("cozy")).unwrap();
+            let overrides = [("resourcepacks/Cozy Look.zip", text)];
+            let _ = registry_with(&folder, "1.0.0", true, "", &overrides);
+            (folder.join("cozy-1.0.0.hpack"), folder.join("cozy"))
+        };
+        let ((path_a, work_a), (path_b, work_b)) = (pack("a", "A's"), pack("b", "B's"));
+        let home_a = home(&work_a);
+        fs::create_dir_all(home_a.join("resourcepacks")).unwrap();
+        let home_b = match link {
+            true => home(&work_b),
+            false => home_a.clone(),
+        };
+        #[cfg(unix)]
+        if link {
+            fs::create_dir_all(&home_b).unwrap();
+            std::os::unix::fs::symlink(home_a.join("resourcepacks"), home_b.join("resourcepacks"))
+                .unwrap();
+        }
+        let shared = home_a.join("resourcepacks/Cozy Look.zip");
+        std::thread::scope(|s| {
+            let (found, absent) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let a = s.spawn(move || {
+                on_move(move |at, _| match at {
+                    "absent" => {
+                        found.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Ok(())
+                    }
+                    "rename" => Err(std::io::ErrorKind::CrossesDevices.into()),
+                    "remove" => Err(std::io::Error::other("remove")),
+                    _ => Ok(()),
+                });
+                let pack = Modpack::read(&path_a).unwrap();
+                Overrides::put_in(&path_a, &pack, &work_a, &home_a).err()
+            });
+            absent.recv().unwrap();
+            let (finished, b_finished) = std::sync::mpsc::channel();
+            let b = s.spawn(move || {
+                let pack = Modpack::read(&path_b).unwrap();
+                let put = Overrides::put_in(&path_b, &pack, &work_b, &home_b);
+                finished.send(()).unwrap();
+                put.map(Overrides::done)
+            });
+            let waited = b_finished.recv_timeout(std::time::Duration::from_millis(500));
+            assert!(waited.is_err(), "B didn't wait for A's lock");
+            go.send(()).unwrap();
+            assert!(a.join().unwrap().is_some(), "A's move failed");
+            b.join().unwrap().unwrap();
         });
-        let put = Overrides::put_in(&path, &Modpack::read(&path).unwrap(), &work, &home);
-        MOVE_STEP.with(|hook| *hook.borrow_mut() = None);
-        assert!(put.is_err(), "the install went on over the other's file");
-        let other = fs::read_to_string(home.join("resourcepacks/Cozy Look.zip"));
-        assert_eq!(other.unwrap(), "another install's");
-        let options = fs::read_to_string(home.join("options.txt")).unwrap();
-        assert_eq!(options, "the player's");
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "B's");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two installs into one profile's `resourcepacks/` take turns.
+    #[test]
+    fn installs_into_one_folder_take_turns_and_keep_each_others_files() {
+        installs_into_one_folder_take_turns("turns", false);
+    }
+
+    /// A profile whose `resourcepacks/` links to another's takes the same lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_linking_the_folder_takes_the_same_lock() {
+        installs_into_one_folder_take_turns("turns-linked", true);
     }
 
     /// An override moved to another drive where nothing was, whose copy fails partway (a full
