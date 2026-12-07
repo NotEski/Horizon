@@ -27,6 +27,7 @@ fn sibling_link_args() -> Vec<String> {
 
 /// Keep mod registration in the individual DLLs, but let rustc load one copy of the
 /// registry crates they share. The provider has no hooks or function replacements.
+/// Returns its folder and the packages it links.
 fn stage_shared_libraries(
     out: &Path,
     sdk: &Path,
@@ -35,7 +36,7 @@ fn stage_shared_libraries(
     template: &str,
     build: &str,
     rust: &Toolchain,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<(PathBuf, std::collections::BTreeSet<String>)>, String> {
     if projects.len() < 2 {
         return Ok(None);
     }
@@ -74,6 +75,7 @@ fn stage_shared_libraries(
     };
     let mut dependencies = toml::Table::new();
     let mut entry = prebuilt::library_entry(template, &[], build, SHARED, "0", &[]);
+    let ids = packages.iter().map(|package| package.id.clone()).collect();
     for (index, package) in packages.into_iter().enumerate() {
         let alias = format!("dependency_{index}");
         let version = format!("={}", package.version);
@@ -139,7 +141,7 @@ fn stage_shared_libraries(
         source.push_str(&format!("\nextern crate {alias} as _;\n"));
         fs::write(entry, source).map_err(|e| e.to_string())?;
     }
-    Ok(Some(provider))
+    Ok(Some((provider, ids)))
 }
 
 pub(super) struct Options<'a> {
@@ -544,7 +546,7 @@ pub(super) fn compile(
     if inventory.added_crates > 0 && !options.consent.is_some_and(|ask| ask(&inventory)) {
         return Err(crate::i18n::tr("Registry dependency compilation was not approved").into());
     }
-    let provider = stage_shared_libraries(
+    let shared = stage_shared_libraries(
         out,
         &sdk_root,
         &metadata,
@@ -553,7 +555,7 @@ pub(super) fn compile(
         sdk.commit(),
         rust,
     )?;
-    if let Some(provider) = &provider {
+    if let Some((provider, _)) = &shared {
         // Resolve the new local edges offline. Their addition may not move any pinned
         // identity or attach new registry edges to the already-approved dependency graph.
         super::registry_inventory::read(rust, out)?;
@@ -655,7 +657,7 @@ pub(super) fn compile(
         )?;
         runtime.push(library);
     }
-    if provider.is_some() {
+    if shared.is_some() {
         let library = release.join(prebuilt::dylib_name(SHARED));
         super::library_record::validate_exports(&library, SHARED)?;
         super::library_record::stamp(&library, sdk.commit(), SHARED, "0", true)?;
@@ -665,9 +667,35 @@ pub(super) fn compile(
     super::library_record::validate_exports(&library, "horizon_patch")?;
     super::library_record::stamp(&library, sdk.commit(), "horizon_patch", "0", true)?;
     runtime.push(library);
+    // Each built library with the SDK providers linked into it: the shared library's when several
+    // mods share the provider, otherwise each mod's own library that reaches it.
+    let roots: Vec<_> = projects
+        .iter()
+        .map(|project| {
+            out.join("native-api")
+                .join(&project.bundle.manifest.id)
+                .join("Cargo.toml")
+        })
+        .collect();
+    let mut linked: BTreeMap<PathBuf, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for provider in &providers {
+        let files = match &shared {
+            Some((_, ids)) if ids.contains(&provider.id) => {
+                vec![release.join(prebuilt::dylib_name(SHARED))]
+            }
+            _ => metadata
+                .linking(&provider.id, &roots)?
+                .into_iter()
+                .map(|index| release.join(prebuilt::dylib_name(&projects[index].crate_name())))
+                .collect(),
+        };
+        for file in files {
+            linked.entry(file).or_default().insert(provider.id.clone());
+        }
+    }
     let built: Vec<_> = runtime[sdk_libraries..]
         .iter()
-        .map(|file| (file.clone(), std::collections::BTreeSet::new()))
+        .map(|file| (file.clone(), linked.remove(file).unwrap_or_default()))
         .collect();
     outputs.system_providers(&providers, target_dir, &built, &game_libraries)?;
     for library in outputs.runtime(&metadata.runtime_packages()?, target_dir)? {

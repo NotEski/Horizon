@@ -74,7 +74,7 @@ struct Kind {
 
 #[derive(Deserialize)]
 pub(super) struct Package {
-    id: String,
+    pub id: String,
     pub name: String,
     pub version: String,
     pub source: Option<String>,
@@ -126,6 +126,17 @@ fn tree_package(label: &str) -> Option<(&str, &str, Option<&Path>)> {
 
 impl Metadata {
     fn reachable(&self, runtime: bool) -> Result<BTreeSet<&str>, String> {
+        let members = self.workspace_members.iter().map(String::as_str).collect();
+        self.reachable_from(members, runtime, &BTreeSet::new())
+    }
+
+    /// The packages `seeds` reach, not going past the packages in `stop`.
+    fn reachable_from<'a>(
+        &'a self,
+        seeds: Vec<&'a str>,
+        runtime: bool,
+        stop: &BTreeSet<&str>,
+    ) -> Result<BTreeSet<&'a str>, String> {
         let nodes: std::collections::BTreeMap<_, _> = self
             .resolve
             .nodes
@@ -137,9 +148,12 @@ impl Metadata {
             .iter()
             .map(|package| (package.id.as_str(), package))
             .collect();
-        let mut pending: Vec<_> = self.workspace_members.iter().map(String::as_str).collect();
+        let mut pending = seeds;
         let mut reachable = BTreeSet::new();
         while let Some(id) = pending.pop() {
+            if stop.contains(id) {
+                continue;
+            }
             let package = packages.get(id).ok_or("Cargo metadata: missing package")?;
             if runtime
                 && package
@@ -171,6 +185,32 @@ impl Metadata {
             );
         }
         Ok(reachable)
+    }
+
+    /// The staged mods (by manifest) whose own libraries link `package`: reached through their
+    /// runtime dependencies, but not through another staged mod, whose library links it itself.
+    pub fn linking(&self, package: &str, roots: &[PathBuf]) -> Result<Vec<usize>, String> {
+        let ids = roots
+            .iter()
+            .map(|root| {
+                self.packages
+                    .iter()
+                    .find(|candidate| candidate.manifest_path == *root)
+                    .map(|candidate| candidate.id.as_str())
+                    .ok_or("Cargo metadata: missing staged mod")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut linking = Vec::new();
+        for (index, &root) in ids.iter().enumerate() {
+            let others = ids.iter().copied().filter(|&id| id != root).collect();
+            if self
+                .reachable_from(vec![root], true, &others)?
+                .contains(package)
+            {
+                linking.push(index);
+            }
+        }
+        Ok(linking)
     }
 
     pub fn runtime_packages(&self) -> Result<BTreeSet<String>, String> {

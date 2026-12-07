@@ -50,8 +50,17 @@ fn dynamic(path: &Path) -> bool {
         || name.contains(".so.")
 }
 
-/// An ELF library's needed sonames (`DT_NEEDED`) and search paths (`DT_RPATH`, `DT_RUNPATH`).
-fn elf_dynamic(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+/// An ELF library's dynamic entries.
+#[derive(Default)]
+struct Dynamic {
+    /// `DT_NEEDED` sonames.
+    needed: Vec<String>,
+    /// `DT_RPATH` and `DT_RUNPATH` search paths.
+    search: Vec<String>,
+    soname: Option<String>,
+}
+
+fn elf_dynamic(path: &Path) -> Result<Dynamic, String> {
     let error = |e: object::read::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file = object::read::elf::ElfFile64::<object::Endianness>::parse(bytes.as_slice())
@@ -60,16 +69,25 @@ fn elf_dynamic(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
         .elf_section_table()
         .dynamic_table(file.endian(), file.data())
         .map_err(error)?;
-    let (mut needed, mut paths) = (Vec::new(), Vec::new());
+    let mut dynamic = Dynamic::default();
     for entry in &table {
-        let list = match entry.tag {
-            object::elf::DT_NEEDED => &mut needed,
-            object::elf::DT_RPATH | object::elf::DT_RUNPATH => &mut paths,
-            _ => continue,
-        };
-        list.push(String::from_utf8_lossy(table.string(entry).map_err(error)?).into_owned());
+        if !matches!(
+            entry.tag,
+            object::elf::DT_NEEDED
+                | object::elf::DT_RPATH
+                | object::elf::DT_RUNPATH
+                | object::elf::DT_SONAME
+        ) {
+            continue;
+        }
+        let value = String::from_utf8_lossy(table.string(entry).map_err(error)?).into_owned();
+        match entry.tag {
+            object::elf::DT_NEEDED => dynamic.needed.push(value),
+            object::elf::DT_SONAME => dynamic.soname = Some(value),
+            _ => dynamic.search.push(value),
+        }
     }
-    Ok((needed, paths))
+    Ok(dynamic)
 }
 
 /// `path` resolved where it exists.
@@ -199,10 +217,10 @@ impl Outputs {
     /// The mod's copies of SDK native providers share the game's shared libraries. A static
     /// library, or a search path into this build or Cargo's sources, is native code of the
     /// provider's own: refused, as is a provider with no build record. Cargo's record can't show
-    /// what the linker took for a bare `-lname`, so the ELF files decide: the libraries this build
-    /// linked (`built`, each with the providers linked into it) must need a `libname.so*` soname
-    /// that the prebuilt game (`game`) needs too, and must not search a folder the provider named.
-    /// A record naming no library passes.
+    /// what the linker took for a bare `-lname`, so the ELF files decide: each library this build
+    /// linked the provider into (`built`, each with the providers linked into it) must need a
+    /// `libname.so*` soname that the prebuilt game (`game`) needs too, and must not search a folder
+    /// the provider named. A record naming no library passes.
     pub fn system_providers(
         &self,
         providers: &[super::registry_inventory::Provider],
@@ -270,28 +288,39 @@ impl Outputs {
                 .map(|file| elf_dynamic(file))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let built: Vec<_> = built.iter().map(|(file, _)| file.clone()).collect();
-        let (built, game) = (read(&built)?, read(game)?);
+        let game = read(game)?;
         for (provider, name, paths) in linked {
+            let files: Vec<_> = built
+                .iter()
+                .filter(|(_, providers)| providers.contains(&provider.id))
+                .map(|(file, _)| file.clone())
+                .collect();
+            if files.is_empty() {
+                return Err(format!(
+                    "{} (no library of this build links it)",
+                    provider.refusal
+                ));
+            }
             let soname = |needed: &&String| {
                 *needed == &format!("lib{name}.so") || needed.starts_with(&format!("lib{name}.so."))
             };
-            let needed: Vec<_> = built
+            let files = read(&files)?;
+            for needed in files
                 .iter()
-                .flat_map(|(needed, _)| needed)
-                .filter(soname)
-                .collect();
-            if needed.is_empty() {
-                return Err(format!("{} (the mod's libraries need no shared lib{name}.so: the linker took a static or bundled copy)", provider.refusal));
-            }
-            if let Some(missing) = needed
-                .iter()
-                .find(|needed| !game.iter().any(|(game, _)| game.contains(*needed)))
+                .map(|file| file.needed.iter().filter(soname).collect::<Vec<_>>())
             {
-                return Err(format!(
-                    "{} (the prebuilt game doesn't need {missing}: it has its own copy)",
-                    provider.refusal
-                ));
+                if needed.is_empty() {
+                    return Err(format!("{} (a mod library that links it needs no shared lib{name}.so: the linker took a static or bundled copy)", provider.refusal));
+                }
+                if let Some(missing) = needed
+                    .iter()
+                    .find(|needed| !game.iter().any(|game| game.needed.contains(*needed)))
+                {
+                    return Err(format!(
+                        "{} (the prebuilt game doesn't need {missing}: it has its own copy)",
+                        provider.refusal
+                    ));
+                }
             }
             let folders: Vec<_> = paths
                 .iter()
@@ -303,9 +332,9 @@ impl Outputs {
                     ))
                 })
                 .collect();
-            if let Some(entry) = built
+            if let Some(entry) = files
                 .iter()
-                .flat_map(|(_, runpaths)| runpaths)
+                .flat_map(|file| &file.search)
                 .flat_map(|runpath| runpath.split(':'))
                 .find(|entry| {
                     folders
@@ -325,7 +354,39 @@ impl Outputs {
 
 /// Linux: no staged file may stand in for a system library the game loads. `staged` are the files
 /// this build installs beside the game; `game` are the prebuilt game's executable and libraries.
-pub(super) fn shadows(_staged: &[PathBuf], _game: &[PathBuf]) -> Result<(), String> {
+/// A staged file the game would load instead: named as, or with the soname of, a library the
+/// game needs and doesn't ship (`$ORIGIN` comes before the system's folders). A file that isn't an
+/// ELF library can't be loaded as one.
+pub(super) fn shadows(staged: &[PathBuf], game: &[PathBuf]) -> Result<(), String> {
+    let name = |file: &Path| {
+        file.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    let shipped: BTreeSet<_> = game.iter().filter_map(|file| name(file)).collect();
+    let mut system = BTreeSet::new();
+    for file in game {
+        system.extend(
+            elf_dynamic(file)?
+                .needed
+                .into_iter()
+                .filter(|needed| !shipped.contains(needed)),
+        );
+    }
+    for file in staged {
+        let Ok(dynamic) = elf_dynamic(file) else {
+            continue;
+        };
+        if let Some(library) = [name(file), dynamic.soname]
+            .into_iter()
+            .flatten()
+            .find(|library| system.contains(library))
+        {
+            return Err(format!(
+                "Native runtime output {} would stand in for {library}, a system library the game loads",
+                file.display()
+            ));
+        }
+    }
     Ok(())
 }
 
