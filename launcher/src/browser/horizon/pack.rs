@@ -269,8 +269,12 @@ impl Overrides {
             if let Some(dir) = to.parent() {
                 fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
             }
-            // Recorded first: a move across drives that fails late may have put it in already.
             if !there {
+                // Taken before the move, and only if nothing appeared there meanwhile (two profiles
+                // may share `resourcepacks/`): from then on it is this install's to take out again,
+                // even if a move across drives fails after putting it in.
+                fault("absent", &to).map_err(|e| at(&to, e))?;
+                fs::File::create_new(&to).map_err(|e| at(&to, e))?;
                 self.put.push((to.clone(), None));
             }
             moved(&new.join(name), &to).map_err(|e| at(&to, e))?;
@@ -342,27 +346,25 @@ fn copied_beside(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+type MoveHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
-    /// A test's move to another drive: the file name moved there, and the step that fails.
-    static ACROSS: std::cell::RefCell<Option<(String, &'static str)>> = const { std::cell::RefCell::new(None) };
+    /// What a test runs on its thread at each step of putting a file at a destination: "absent"
+    /// (found not there), "rename", "copy" (copied beside it) and "remove" (the source). Its error
+    /// fails that step.
+    static MOVE_STEP: std::cell::RefCell<Option<MoveHook>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Ok outside tests. In a test moving a file named as in [`ACROSS`], its rename crosses drives and
-/// its `step` fails.
+/// Runs the test's [`MOVE_STEP`] hook; Ok outside tests.
 fn fault(step: &str, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     {
-        let failing = ACROSS.with(|a| {
-            let a = a.borrow();
-            a.as_ref()
-                .filter(|(name, _)| to.ends_with(name))
-                .map(|(_, failing)| *failing)
-        });
-        match failing {
-            Some(_) if step == "rename" => Err(std::io::ErrorKind::CrossesDevices.into()),
-            Some(failing) if failing == step => Err(std::io::Error::other(step)),
-            _ => Ok(()),
-        }
+        MOVE_STEP.with(|hook| {
+            hook.borrow_mut()
+                .as_mut()
+                .map_or(Ok(()), |hook| hook(step, to))
+        })
     }
     #[cfg(not(test))]
     {
@@ -694,6 +696,40 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Sets this thread's [`MOVE_STEP`] hook.
+    fn on_move(hook: impl FnMut(&str, &Path) -> std::io::Result<()> + 'static) {
+        MOVE_STEP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Another install (a profile sharing `resourcepacks/`) puts its resource pack in after this
+    /// install found none there: this one fails without writing over it, and its rollback leaves
+    /// the other's file whole.
+    #[test]
+    fn an_override_never_replaces_a_file_that_appeared_meanwhile() {
+        let dir = scratch("appeared");
+        let overrides = [OPTIONS[0], ("resourcepacks/Cozy Look.zip", "zip")];
+        let _ = registry_with(&dir, "1.0.0", true, "", &overrides);
+        let path = dir.join("cozy-1.0.0.hpack");
+        let work = dir.join("cozy");
+        let home = home(&work);
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("options.txt"), "the player's").unwrap();
+        on_move(|at, to| {
+            if at == "absent" && to.ends_with("Cozy Look.zip") {
+                fs::write(to, "another install's").unwrap();
+            }
+            Ok(())
+        });
+        let put = Overrides::put_in(&path, &Modpack::read(&path).unwrap(), &work, &home);
+        MOVE_STEP.with(|hook| *hook.borrow_mut() = None);
+        assert!(put.is_err(), "the install went on over the other's file");
+        let other = fs::read_to_string(home.join("resourcepacks/Cozy Look.zip"));
+        assert_eq!(other.unwrap(), "another install's");
+        let options = fs::read_to_string(home.join("options.txt")).unwrap();
+        assert_eq!(options, "the player's");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// An override moved to another drive where nothing was, whose copy fails partway (a full
     /// drive) or whose source can't be removed once it is in: the install fails and leaves
     /// nothing there, and the player's `options.txt` is theirs again.
@@ -708,9 +744,14 @@ mod tests {
             let home = home(&work);
             fs::create_dir_all(&home).unwrap();
             fs::write(home.join("options.txt"), "the player's").unwrap();
-            ACROSS.with(|a| *a.borrow_mut() = Some(("Cozy Look.zip".into(), step)));
+            on_move(move |at, to| match at {
+                _ if !to.ends_with("Cozy Look.zip") => Ok(()),
+                "rename" => Err(std::io::ErrorKind::CrossesDevices.into()),
+                _ if at == step => Err(std::io::Error::other(step)),
+                _ => Ok(()),
+            });
             let put = Overrides::put_in(&path, &Modpack::read(&path).unwrap(), &work, &home);
-            ACROSS.with(|a| *a.borrow_mut() = None);
+            MOVE_STEP.with(|hook| *hook.borrow_mut() = None);
             let error = put.err().expect("the install fails");
             assert!(
                 error.ends_with(&format!("Cozy Look.zip: {step}")),
