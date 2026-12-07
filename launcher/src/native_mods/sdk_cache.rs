@@ -923,10 +923,10 @@ fn fetch_into(
     let stamp = stamp_path(into);
     let tag = tag(sdk.commit());
     let start = fetched.done;
+    vouch(sdk, base)?;
     let (archive, downloaded) = match base.local(&tag, name) {
         Some(path) => (path, None),
         None => {
-            vouch(sdk, base)?;
             let file = match own_download {
                 true => parent.join(format!("{name}.{}.download", unique())),
                 false => parent.join(format!("{name}.download")),
