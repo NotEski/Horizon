@@ -54,8 +54,6 @@ pub(crate) static TEST_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const PREFIX: &str = "native-";
 // A staging change invalidates both installed builds and patched-source snapshots.
 const STAGING: &str = "area-aware-mixins-input-v1";
-/// horizon-mixins, for bundles that don't name the revision they were tested with.
-const MIXINS_GIT: &str = horizon_addresses::HORIZON_MIXINS_GIT;
 pub const MIXINS_REV: &str = horizon_platform::mod_package::mixins_tool::REV;
 
 /// `native-build --mixins-from-source`: this process builds the horizon-mixins tool from its
@@ -753,46 +751,25 @@ fn newest(
         .unwrap_or_default())
 }
 
-/// When commit `revision` of GitHub's `repo` was made (ISO 8601, so it sorts), from the dates kept
-/// in [`DATES`] when it was asked before: a commit's date never changes, so a build of mods made
-/// for different revisions can be used again offline or past GitHub's rate limit.
-fn committed(repo: &str, revision: &str) -> Result<String, String> {
-    remembered(&root().join(DATES), repo, revision, ask_github)
+/// When the source `key` (`horizon-mixins@<rev>`) was committed (ISO 8601, so it sorts), as the
+/// current releases list pins it: a source no list pins is refused.
+fn committed(key: &str) -> Result<String, String> {
+    let snapshot = crate::dist::snapshot()?;
+    let object = pinned_object(&snapshot, key)?;
+    Ok(object.date.clone())
 }
 
-/// The file in [`root`] keeping the commit dates GitHub gave, as `{"repo@revision": date}`.
-const DATES: &str = "commit-dates.json";
-
-/// The date `file` keeps for `repo`'s `revision`, else `ask`'s, then kept in `file`.
-fn remembered(
-    file: &Path,
-    repo: &str,
-    revision: &str,
-    ask: impl FnOnce(&str, &str) -> Result<String, String>,
-) -> Result<String, String> {
-    let key = format!("{repo}@{revision}");
-    let mut dates: serde_json::Map<String, serde_json::Value> = fs::read(file)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    if let Some(date) = dates.get(&key).and_then(|d| d.as_str()) {
-        return Ok(date.to_owned());
-    }
-    let date = ask(repo, revision)?;
-    dates.insert(key, date.clone().into());
-    if let Ok(text) = serde_json::to_vec_pretty(&dates) {
-        let _ = fs::write(file, text);
-    }
-    Ok(date)
-}
-
-fn ask_github(repo: &str, revision: &str) -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{repo}/commits/{revision}");
-    let commit = crate::github::json(&url)?;
-    commit["commit"]["committer"]["date"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("GitHub doesn't know {repo} commit {revision}."))
+/// The source `key` the releases list pins (`horizon@<commit>`, `horizon-mixins@<rev>`).
+fn pinned_object<'a>(
+    snapshot: &'a crate::dist::Snapshot,
+    key: &str,
+) -> Result<&'a horizon_release_sign::dist::Object, String> {
+    snapshot.releases()?.objects.get(key).ok_or_else(|| {
+        trf(
+            "{key} is a source Horizon's releases list doesn't pin, so it isn't used until a              list does.",
+            &[("key", key)],
+        )
+    })
 }
 
 /// How [`build`] starts its error when mods pin another Horizon revision.
@@ -830,12 +807,8 @@ pub fn revision_of(version: &str) -> Result<String, String> {
     if crate::developer_install::is_developer(version) {
         return crate::developer_install::revision(version);
     }
-    sdk_cache::build_of(
-        version,
-        &sdk_cache::Base::from_env(),
-        &horizon_release_sign::sdk_keys_for(backend::REPO),
-    )
-    .map_err(|refusal| refusal.to_string())
+    let (base, keys) = sdk_cache::reader();
+    sdk_cache::build_of(version, &base, &keys).map_err(|refusal| refusal.to_string())
 }
 
 /// What a native build was made from: its `native-mods.json`.
@@ -1532,8 +1505,8 @@ fn diagnostic(text: &str) -> Option<String> {
     Some(line)
 }
 
-/// horizon-mixins at commit `rev`, built once with the launcher's cargo (`cargo install --locked`);
-/// `progress` hears [`Step::Tool`] only when it is built.
+/// horizon-mixins at commit `rev`, built once with the launcher's cargo (`cargo install --locked`)
+/// from the source the releases list pins; `progress` hears [`Step::Tool`] only when it is built.
 fn tool(rust: &Toolchain, rev: &str, progress: &impl Fn(Step)) -> Result<PathBuf, String> {
     let dir = root().join("tools").join(&rev[..12]);
     let bin = dir
@@ -1541,15 +1514,23 @@ fn tool(rust: &Toolchain, rev: &str, progress: &impl Fn(Step)) -> Result<PathBuf
         .join(format!("horizon-mixins{}", std::env::consts::EXE_SUFFIX));
     if !bin.is_file() {
         progress(Step::Tool);
+        let partial = dir.join(".source");
+        let top = unpack_object_until(
+            &format!("horizon-mixins@{rev}"),
+            &partial,
+            256 << 20,
+            &|| Ok(()),
+        )?;
         let mut cmd = rust.command(&rust.cargo());
         rust_toolchain::low_priority(&mut cmd);
         rust.configure_cargo(&mut cmd);
-        cmd.args([
-            "install", "--locked", "--git", MIXINS_GIT, "--rev", rev, "--root",
-        ])
-        .arg(&dir)
-        .arg("horizon-mixins-cli");
-        run(cmd, "Building horizon-mixins", |_| {})?;
+        cmd.args(["install", "--locked", "--path"])
+            .arg(top.join("crates/horizon-mixins-cli"))
+            .arg("--root")
+            .arg(&dir);
+        let built = run(cmd, "Building horizon-mixins", |_| {});
+        let _ = fs::remove_dir_all(&partial);
+        built?;
     }
     crate::storage::mark_used(&dir).map_err(cache_error)?;
     Ok(bin)
@@ -1613,12 +1594,8 @@ fn source_until(revision: &str, stop: &dyn Fn() -> Result<(), String>) -> Result
         crate::storage::mark_used(&dir).map_err(cache_error)?;
         return Ok(dir);
     }
-    let archive = format!(
-        "https://codeload.github.com/{}/tar.gz/{revision}",
-        horizon_platform::mod_package::index::native::PREBUILT_REPO
-    );
     let partial = root().join("source").join(format!(".{revision}.partial"));
-    let top = unpack_archive_until(&archive, &partial, u64::MAX, stop)?;
+    let top = unpack_object_until(&format!("horizon@{revision}"), &partial, u64::MAX, stop)?;
     fs::write(top.join(".horizon-revision"), revision).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&dir);
     fs::rename(&top, &dir).map_err(|e| e.to_string())?;
@@ -1678,6 +1655,51 @@ pub(super) fn unpack_archive_until(
         let reader = flate2::read::GzDecoder::new(response.into_reader()).take(limit);
         unpack_source(reader, partial, stop)
     });
+    if let Err(error) = unpacked {
+        let _ = fs::remove_dir_all(partial);
+        // A request that failed while Stop was pending ends as the stop, not as its error.
+        stop()?;
+        return Err(error);
+    }
+    // The archive's one top folder (<repo>-<commit>/) is the source's root.
+    fs::read_dir(partial)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .ok_or_else(|| "The source archive is empty.".into())
+}
+
+/// The source `key` the releases list pins, downloaded whole from its bases and checked, then
+/// unpacked as [`unpack_archive_until`] does.
+pub(super) fn unpack_object_until(
+    key: &str,
+    partial: &Path,
+    limit: u64,
+    stop: &dyn Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+    stop()?;
+    let snapshot = crate::dist::snapshot()?;
+    let object = pinned_object(&snapshot, key)?;
+    let _ = fs::remove_dir_all(partial);
+    fs::create_dir_all(partial).map_err(|e| e.to_string())?;
+    // Downloaded whole and checked before anything is unpacked.
+    let archive = partial.with_extension("tar.gz");
+    let unpacked = crate::dist::download(
+        &snapshot.releases()?.bases,
+        "objects",
+        (&object.sha256, &object.sha256, Some(object.size)),
+        &archive,
+        &|_| {},
+        stop,
+    )
+    .and_then(|()| fs::File::open(&archive).map_err(|e| e.to_string()))
+    .and_then(|file| {
+        let reader = flate2::read::GzDecoder::new(file).take(limit);
+        unpack_source(reader, partial, stop)
+    });
+    let _ = fs::remove_file(&archive);
     if let Err(error) = unpacked {
         let _ = fs::remove_dir_all(partial);
         // A request that failed while Stop was pending ends as the stop, not as its error.
@@ -2171,8 +2193,7 @@ fn pipeline(
     }
     let revision = build_revision(base, built_on.as_ref())?;
     let developer = crate::developer_install::is_developer(origin);
-    let sdk_base = sdk_cache::Base::from_env();
-    let keys = horizon_release_sign::sdk_keys_for(backend::REPO);
+    let (sdk_base, keys) = sdk_cache::reader();
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
     let sdk = if developer {
@@ -2303,7 +2324,7 @@ fn pipeline(
         |b| Some(&b.native().mixins),
         || Ok(MIXINS_REV.into()),
         Some(MIXINS_REV),
-        |r| committed("horizon-rust/horizon-mixins", r),
+        |r| committed(&format!("horizon-mixins@{r}")),
     )?;
     // Keep developer provenance distinct from a signed base at the same source commit.
     let developer_key = crate::developer_install::is_developer(origin)
@@ -3188,11 +3209,16 @@ mod tests {
         use std::io::Write;
         let (body, sha256) = archive(install);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/horizon-linux-x86_64.tar.gz",
-            listener.local_addr().unwrap()
-        );
-        let size = body.len() as u64;
+        let pinned = backend::Pinned {
+            bases: vec![format!(
+                "http://{}/{{tag}}/{{file}}",
+                listener.local_addr().unwrap()
+            )],
+            tag: tag.into(),
+            name: "horizon-linux-x86_64.tar.gz".into(),
+            sha256,
+            size: Some(body.len() as u64),
+        };
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
@@ -3204,17 +3230,7 @@ mod tests {
             .unwrap();
             stream.write_all(&body).unwrap();
         });
-        let release = backend::Release {
-            tag: tag.into(),
-            name: tag.into(),
-            body: String::new(),
-            date: String::new(),
-            time: String::new(),
-            asset: Some((url, size)),
-            prerelease: false,
-            nightly: None,
-        };
-        let installed = backend::install_as(&release, tag, &sha256, None, |_| {});
+        let installed = backend::install_as(tag, &pinned, None, |_| {});
         server.join().unwrap();
         installed
     }
@@ -3631,10 +3647,7 @@ mod tests {
                 .collect();
         let install_release = |tag: &str| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!(
-                "http://{}/horizon-linux-x86_64.tar.gz",
-                listener.local_addr().unwrap()
-            );
+            let listener_addr = listener.local_addr().unwrap();
             let body = archive.clone();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -3648,17 +3661,14 @@ mod tests {
                 .unwrap();
                 stream.write_all(&body).unwrap();
             });
-            let release = backend::Release {
+            let pinned = backend::Pinned {
+                bases: vec![format!("http://{}/{{tag}}/{{file}}", listener_addr)],
                 tag: tag.into(),
-                name: tag.into(),
-                body: String::new(),
-                date: String::new(),
-                time: String::new(),
-                asset: Some((url, archive.len() as u64)),
-                prerelease: false,
-                nightly: None,
+                name: "horizon-linux-x86_64.tar.gz".into(),
+                sha256: sha256.clone(),
+                size: Some(archive.len() as u64),
             };
-            backend::install_as(&release, tag, &sha256, None, |_| {}).unwrap();
+            backend::install_as(tag, &pinned, None, |_| {}).unwrap();
             server.join().unwrap();
             // `horizon-launcher prepare` writes the resources from the player's own Minecraft.
             let resources = backend::resources(tag);
@@ -4566,36 +4576,22 @@ mod tests {
         assert!(installed_mods(&home).is_err(), "only Rust and TOML sources");
     }
 
-    /// A player's report (11-04): Right-Click Crops 1.0.0 pins Nightly 2026-10-31's commit, so
-    /// The commit-date cache (`dates.json`) is asked once per revision and kept for later
-    /// builds.
+    /// A source (and its commit date) is used only when the releases list pins it.
     #[test]
-    fn a_commit_date_is_asked_once_and_kept() {
-        let d = dir("commit-dates");
-        let file = d.join(DATES);
-        let ask = |_: &str, r: &str| -> Result<String, String> { Ok(format!("date of {r}")) };
+    fn a_source_no_list_pins_is_refused() {
+        let keys = crate::dist::tests::Keys::new();
+        let snapshot = keys.snapshot_of(serde_json::json!({
+            "tags": [], "bases": ["https://dl.example/{tag}/{file}"],
+            "objects": {format!("horizon-mixins@{A}"):
+                {"sha256": "1".repeat(64), "size": 5, "date": "2026-12-01T00:00:00Z"}}
+        }));
+        let pinned = pinned_object(&snapshot, &format!("horizon-mixins@{A}")).unwrap();
         assert_eq!(
-            remembered(&file, "acme/x", A, ask).unwrap(),
-            format!("date of {A}")
+            (pinned.size, pinned.date.as_str()),
+            (5, "2026-12-01T00:00:00Z")
         );
-        let offline = |_: &str, _: &str| -> Result<String, String> { Err("offline".into()) };
-        assert_eq!(
-            remembered(&file, "acme/x", A, offline).unwrap(),
-            format!("date of {A}")
-        );
-        // Another repo or revision isn't known yet.
-        assert!(remembered(&file, "acme/y", A, offline).is_err());
-        assert!(remembered(&file, "acme/x", B, offline).is_err());
-        // A broken file is asked again and rewritten.
-        fs::write(&file, "not json").unwrap();
-        assert_eq!(
-            remembered(&file, "acme/x", B, ask).unwrap(),
-            format!("date of {B}")
-        );
-        assert_eq!(
-            remembered(&file, "acme/x", B, offline).unwrap(),
-            format!("date of {B}")
-        );
+        assert!(pinned_object(&snapshot, &format!("horizon-mixins@{B}")).is_err());
+        assert!(pinned_object(&snapshot, &format!("horizon@{A}")).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The horizon-mixins tool for `[[native.mixin]]` builds (`horizon_platform::mod_package::mixins_tool`):
-//! once per pin and patch the launcher downloads the prebuilt tool from its release, and where
-//! that release has none for this computer it downloads the tool's source at the pin, applies the
-//! carried patch only to the exact text it was written against, and builds it.
+//! once per pin and patch the launcher downloads the prebuilt tool from its release, when the
+//! releases list offers it, and otherwise the tool's source the list pins, applies the carried
+//! patch only to the exact text it was written against, and builds it.
 
 use std::fs;
 use std::io::Read;
@@ -49,17 +49,9 @@ pub(super) fn tool(rust: &Toolchain, progress: &impl Fn(Step)) -> Result<PathBuf
     let started = std::time::Instant::now();
     let seconds = || format!("{:.1}", started.elapsed().as_secs_f64());
     let target = rust.host.target;
-    let release = format!(
-        "{}/{}",
-        horizon_addresses::MIXINS_TOOL_RELEASES,
-        mixins_tool::release_tag()
-    );
-    let get = |name: &str| {
-        Ok(
-            crate::backend::get_unless_missing(&format!("{release}/{name}"))?
-                .map(|response| Box::new(response.into_reader()) as Box<dyn Read>),
-        )
-    };
+    let snapshot = crate::dist::snapshot()?;
+    let tag = mixins_tool::release_tag();
+    let get = release_files(snapshot.releases()?, &tag);
     let from_source = FROM_SOURCE.load(Ordering::Relaxed);
     let get: Get = &get;
     let got = install(&dir, target, (!from_source).then_some(get), &|| {
@@ -128,8 +120,8 @@ fn install(
 fn build(rust: &Toolchain, dir: &Path) -> Result<(), String> {
     let partial = dir.join(".source");
     // Built only during a native build: a stop ends its source download too.
-    let top = super::unpack_archive_until(
-        &format!("{}/{MIXINS_REV}", horizon_addresses::HORIZON_MIXINS_SOURCE),
+    let top = super::unpack_object_until(
+        &format!("horizon-mixins@{MIXINS_REV}"),
         &partial,
         256 << 20,
         &super::check_cancelled,
@@ -230,10 +222,72 @@ fn prebuilt(dir: &Path, target: &str, get: Get) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The files of the tool's release `tag` as `releases` offers it. An unlisted release is no
+/// release. A listed one's SHA256SUMS must be the one the list pins, which makes its line for the
+/// archive the pin the archive is checked against.
+fn release_files<'a>(
+    releases: &'a horizon_release_sign::dist::Releases,
+    tag: &'a str,
+) -> impl Fn(&str) -> Result<Option<Box<dyn Read>>, String> + 'a {
+    move |name| {
+        let Some(listed) = releases.tag(tag) else {
+            return Ok(None);
+        };
+        let bases = &releases.bases;
+        if name == SUMS {
+            let sums = crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT)?;
+            if let Some(sums) = &sums {
+                listed.check_sums(sums)?;
+            }
+            return Ok(sums.map(|b| Box::new(std::io::Cursor::new(b)) as Box<dyn Read>));
+        }
+        Ok(crate::dist::open_from(bases, tag, name)?
+            .map(|(_, response)| Box::new(response.into_reader()) as Box<dyn Read>))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// The prebuilt tool's checksums count only when they are the ones the list pins for its
+    /// tag, and a tag the list doesn't name has no files at all.
+    #[test]
+    fn a_prebuilt_tool_comes_only_from_the_sums_the_list_pins() {
+        let sums = b"0123  horizon-mixins.tar.gz\n".to_vec();
+        let base = crate::dist::tests::serve(vec![
+            ("t/SHA256SUMS".to_owned(), sums.clone()),
+            ("t/horizon-mixins.tar.gz".to_owned(), b"tool".to_vec()),
+        ]);
+        let releases = |pin: &[u8]| horizon_release_sign::dist::Releases {
+            tags: vec![horizon_release_sign::dist::Tag {
+                tag: "t".to_owned(),
+                title: String::new(),
+                sums: horizon_release_sign::sha256_hex(pin),
+                files: Vec::new(),
+            }],
+            objects: Default::default(),
+            links: serde_json::Value::Null,
+            bases: vec![base.clone()],
+        };
+        let read = |got: Option<Box<dyn Read>>| {
+            let mut bytes = Vec::new();
+            got.unwrap().read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+
+        let pinned = releases(&sums);
+        let get = release_files(&pinned, "t");
+        assert_eq!(read(get(SUMS).unwrap()), sums);
+        assert_eq!(read(get("horizon-mixins.tar.gz").unwrap()), b"tool");
+
+        let other = releases(b"other sums");
+        assert!(release_files(&other, "t")(SUMS).is_err());
+        let get = release_files(&pinned, "u");
+        assert!(get(SUMS).unwrap().is_none());
+        assert!(get("horizon-mixins.tar.gz").unwrap().is_none());
+    }
 
     const TARGET: &str = "x86_64-unknown-linux-gnu";
 

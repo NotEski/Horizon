@@ -150,18 +150,22 @@ impl Fixture {
 
 #[test]
 fn a_base_is_a_url_or_a_folder() {
-    assert_eq!(Base::parse(None), Base::Url(DEFAULT_BASE.into()));
-    assert_eq!(Base::parse(Some("".into())), Base::Url(DEFAULT_BASE.into()));
+    let listed = vec!["https://dl.example/{tag}/{file}".to_owned()];
+    assert_eq!(Base::parse(None, listed.clone()), Base::Url(listed.clone()));
     assert_eq!(
-        Base::parse(Some("https://mirror.example/sdk/".into())),
-        Base::Url("https://mirror.example/sdk".into())
+        Base::parse(Some("".into()), listed.clone()),
+        Base::Url(listed.clone())
     );
     assert_eq!(
-        Base::parse(Some("http://localhost:8000".into())),
-        Base::Url("http://localhost:8000".into())
+        Base::parse(Some("https://mirror.example/sdk/".into()), listed.clone()),
+        Base::Url(vec!["https://mirror.example/sdk/{tag}/{file}".into()])
     );
     assert_eq!(
-        Base::parse(Some("/media/usb/horizon-sdk".into())),
+        Base::parse(Some("http://localhost:8000".into()), listed.clone()),
+        Base::Url(vec!["http://localhost:8000/{tag}/{file}".into()])
+    );
+    assert_eq!(
+        Base::parse(Some("/media/usb/horizon-sdk".into()), listed),
         Base::Folder("/media/usb/horizon-sdk".into())
     );
 }
@@ -256,7 +260,10 @@ fn a_stopped_download_ends_as_cancelled_and_keeps_nothing() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = Base::Url(format!("http://{}", listener.local_addr().unwrap()));
+    let base = Base::Url(vec![format!(
+        "http://{}/{{tag}}/{{file}}",
+        listener.local_addr().unwrap()
+    )]);
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -310,7 +317,10 @@ fn a_failed_request_while_stopping_ends_as_cancelled() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = Base::Url(format!("http://{}", listener.local_addr().unwrap()));
+    let base = Base::Url(vec![format!(
+        "http://{}/{{tag}}/{{file}}",
+        listener.local_addr().unwrap()
+    )]);
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -810,4 +820,14 @@ fn a_refusal_offers_the_way_on_its_text_promises() {
         );
     }
     assert_eq!(way(Refusal::Host), None);
+}
+
+/// An SDK's checksums must be signed by the current roles' release keys: not the launcher keys,
+/// not the root, and nothing at all before there are roles. (Tests run without the debug key.)
+#[test]
+fn sdk_checksums_need_the_current_release_keys() {
+    let keys = crate::dist::tests::Keys::new();
+    let snapshot = keys.snapshot(serde_json::json!([]));
+    assert_eq!(keys_from(Some(&snapshot)), [keys.releases.public()]);
+    assert!(keys_from(None).is_empty());
 }

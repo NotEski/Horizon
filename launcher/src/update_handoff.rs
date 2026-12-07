@@ -284,6 +284,7 @@ fn wait_for_window(limit: Duration) {
 }
 
 fn install(staged: &Staged) -> Result<(), String> {
+    still_offered(&crate::dist::snapshot()?, staged)?;
     let target = backend::update_target();
     install_locked(
         &backend::update_lock_file(&target),
@@ -292,6 +293,22 @@ fn install(staged: &Staged) -> Result<(), String> {
         &backend::update_work_dir(),
         backend::place_staged,
     )
+}
+
+/// The handoff is an operation of its own, on its own snapshot: a staged update goes in only while
+/// the releases list still offers exactly those bytes for this platform.
+fn still_offered(snapshot: &crate::dist::Snapshot, staged: &Staged) -> Result<(), String> {
+    let offered = snapshot.releases()?.tag(&staged.tag).and_then(|tag| {
+        tag.file(backend::launcher_asset()?)
+            .filter(|file| file.sha256 == staged.sha256)
+    });
+    match offered {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "{} is no longer offered by Horizon's releases list, so it was not installed.",
+            staged.tag
+        )),
+    }
 }
 
 /// [`install_over`] under the update lock ([`backend::lock_update`]), with the version in place
@@ -360,6 +377,30 @@ fn failure_to_show(text: &str, version: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handoff runs on its own snapshot: a staged update the list no longer offers with those
+    /// bytes is not installed.
+    #[test]
+    fn a_staged_update_the_list_no_longer_offers_is_not_installed() {
+        let Some(asset) = backend::launcher_asset() else {
+            return;
+        };
+        let keys = crate::dist::tests::Keys::new();
+        let offered = |sha256: String| {
+            keys.snapshot(serde_json::json!([{
+                "tag": "launcher@9.0.0", "title": "", "sums": "0".repeat(64),
+                "files": [{"name": asset, "sha256": sha256, "size": 1}]
+            }]))
+        };
+        let staged = Staged {
+            tag: "launcher@9.0.0".into(),
+            payload: PathBuf::new(),
+            sha256: "a".repeat(64),
+        };
+        assert_eq!(still_offered(&offered("a".repeat(64)), &staged), Ok(()));
+        assert!(still_offered(&offered("b".repeat(64)), &staged).is_err());
+        assert!(still_offered(&keys.snapshot(serde_json::json!([])), &staged).is_err());
+    }
 
     /// A failure is shown to the launcher it failed to replace, and not to one already at that
     /// release or past it; a file without the tag line, from an older installer, still shows.

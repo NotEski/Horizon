@@ -3,10 +3,10 @@
 //! each unpacked into a folder of its own by [`sdk::unpack`] and used again after a cheap stamp
 //! check; and the small files the fit test and planning read (`surface.json`, `build-data`).
 //!
-//! Where it comes from: `<base>/sdk-<build id>/<file>`, the base being this repository's release
-//! downloads, or `HORIZON_SDK_BASE` ([`BASE_VAR`]): a URL (a mirror) or a folder (a copy for
-//! offline use). Every base is checked the same way: `SHA256SUMS` signed by a release key for the
-//! tag `sdk-<build id>`, `sdk.json`'s SHA-256 in it, then each file's size and SHA-256 in
+//! Where it comes from: `(sdk-<build id>, <file>)` from the bases the releases list names, or
+//! `HORIZON_SDK_BASE` ([`BASE_VAR`]): a URL (a mirror) or a folder (a copy for offline use). Every
+//! base is checked the same way: `SHA256SUMS` signed by the current release keys for the tag
+//! `sdk-<build id>`, `sdk.json`'s SHA-256 in it, then each file's size and SHA-256 in
 //! `sdk.json`. A game release carries a copy of its SDK's `sdk.json` under the same signature
 //! scheme, and that copy is where the game's build id comes from ([`build_of`]).
 //!
@@ -33,8 +33,6 @@ use std::path::{Path, PathBuf};
 /// Replaces the base SDK releases are read from: a URL, or a folder holding `sdk-<build id>/`
 /// folders (and game releases' folders, for their build ids).
 pub const BASE_VAR: &str = "HORIZON_SDK_BASE";
-/// Where SDK releases are read from by default.
-const DEFAULT_BASE: &str = horizon_addresses::SDK_RELEASES;
 /// The most an index, checksum list or signature file is read to, in bytes.
 const SMALL: u64 = 1 << 20;
 /// The most a slice or the build data unpacks to: a corrupt or hostile archive stops there.
@@ -243,8 +241,8 @@ pub fn known_name(commit: &str) -> String {
 /// Where SDK releases are read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Base {
-    /// `<url>/<tag>/<file>`.
-    Url(String),
+    /// URL templates with `{tag}` and `{file}`, tried in order.
+    Url(Vec<String>),
     /// `<folder>/<tag>/<file>`.
     Folder(PathBuf),
 }
@@ -259,21 +257,16 @@ enum Unread {
 }
 
 impl Base {
-    /// [`BASE_VAR`]'s base, else this repository's releases.
-    pub(super) fn from_env() -> Self {
-        Self::parse(std::env::var_os(BASE_VAR))
-    }
-
-    /// An `http://` or `https://` value is a URL (without a trailing `/`); any other value a
-    /// folder; nothing, or an empty value, the default base.
-    fn parse(value: Option<std::ffi::OsString>) -> Self {
+    /// An `http://` or `https://` value is a URL (`<url>/<tag>/<file>`); any other value a
+    /// folder; nothing, or an empty value, `bases`.
+    fn parse(value: Option<std::ffi::OsString>, bases: Vec<String>) -> Self {
         let Some(value) = value.filter(|value| !value.is_empty()) else {
-            return Self::Url(DEFAULT_BASE.into());
+            return Self::Url(bases);
         };
         match value.to_str() {
-            Some(text) if text.starts_with("https://") || text.starts_with("http://") => {
-                Self::Url(text.trim_end_matches('/').to_owned())
-            }
+            Some(text) if text.starts_with("https://") || text.starts_with("http://") => Self::Url(
+                vec![format!("{}/{{tag}}/{{file}}", text.trim_end_matches('/'))],
+            ),
             _ => Self::Folder(PathBuf::from(value)),
         }
     }
@@ -283,13 +276,20 @@ impl Base {
     /// module makes, and a name `sdk.json` lists (`Asset::parts_of` accepts only plain ones).
     fn open(&self, tag: &str, name: &str) -> Result<Option<Box<dyn Read>>, Unread> {
         match self {
-            Self::Url(url) => {
-                match crate::backend::get_unless_missing(&format!("{url}/{tag}/{name}")) {
-                    Ok(Some(response)) => Ok(Some(Box::new(response.into_reader()))),
-                    Ok(None) => Ok(None),
-                    Err(why) if why.starts_with("No connection") => Err(Unread::Offline),
-                    Err(why) => Err(Unread::Failed(why)),
+            Self::Url(bases) => {
+                let mut failed = None;
+                for base in bases {
+                    let url = horizon_release_sign::dist::fill(base, tag, name);
+                    match crate::backend::get_unless_missing(&url) {
+                        Ok(Some(response)) => return Ok(Some(Box::new(response.into_reader()))),
+                        Ok(None) => {}
+                        Err(why) if why.starts_with("No connection") => {
+                            failed = Some(Unread::Offline)
+                        }
+                        Err(why) => failed = Some(Unread::Failed(why)),
+                    }
                 }
+                failed.map_or(Ok(None), Err)
             }
             Self::Folder(folder) => {
                 let path = folder.join(tag).join(name);
@@ -327,6 +327,33 @@ impl Base {
             Self::Url(_) => None,
         }
     }
+}
+
+/// The base and keys SDKs are read with: [`BASE_VAR`], else the bases the current releases list
+/// names; the current release keys (and, in a debug build, `HORIZON_SDK_TRUSTED_KEY`'s). Without a
+/// list there are no keys, and every SDK is refused.
+pub(super) fn reader() -> (Base, Vec<PublicKey>) {
+    let snapshot = crate::dist::snapshot().ok();
+    let bases = snapshot
+        .as_ref()
+        .and_then(|s| s.releases().ok().map(|r| r.bases.clone()));
+    let base = Base::parse(std::env::var_os(BASE_VAR), bases.unwrap_or_default());
+    (base, keys_from(snapshot.as_ref()))
+}
+
+/// The keys an SDK's checksums must be signed by: the current roles' `releases` keys, plus the
+/// debug build's extra key. None without roles.
+fn keys_from(snapshot: Option<&crate::dist::Snapshot>) -> Vec<PublicKey> {
+    let built_in = horizon_release_sign::trusted_keys_for(crate::backend::REPO);
+    let mut keys = snapshot
+        .map(|s| s.roles.releases.clone())
+        .unwrap_or_default();
+    keys.extend(
+        horizon_release_sign::sdk_keys_for(crate::backend::REPO)
+            .into_iter()
+            .filter(|k| !built_in.contains(k)),
+    );
+    keys
 }
 
 /// The SDK release's tag for `commit`: what its checksums are signed for.
