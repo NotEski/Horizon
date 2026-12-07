@@ -2439,6 +2439,7 @@ impl Game<'_> {
                     (on_ground, has_position, has_rotation),
                 ),
                 HostEvent::Pong { conn, id } => self.announce_player_pong(conn, id),
+                HostEvent::PacketHeard(conn) => self.lan_packet_heard(conn),
                 HostEvent::Input { conn, flags } => {
                     if !mod_api::__private::listened(mod_api::HookId::PlayerInput) {
                         continue;
@@ -3020,6 +3021,7 @@ impl Game<'_> {
         drop(holding);
         self.flush_attachment_sync();
         self.flush_far_terrain();
+        self.rule_outgoing_packets();
         if let Some(host) = self.lan.as_ref() {
             lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
         }
@@ -3047,6 +3049,7 @@ impl Game<'_> {
         let root = self.world_root.clone();
         let in_place = host.hub.config.dimension.clone();
         let levels = host.hub.config.levels;
+        // A bot joins as a brand-new player: no saved file is read for it
         let owner = host.owner.as_mut();
         let Some((known, uuid, name)) = host.hub.update_guest(conn, |g| {
             // PlayerList.loadPlayerData: the owner gets the world's player file,

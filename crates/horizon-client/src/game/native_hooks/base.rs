@@ -39,6 +39,19 @@ impl GameLevel<'_> {
     ) {
         self.fire_block_changed(dimension, pos, old, new);
     }
+    /// `native_block_changed` for a change made while the player `player` acts, told right after
+    /// it. Server-side.
+    #[inline(always)]
+    pub(in crate::game) fn native_block_changed_by(
+        &self,
+        player: u128,
+        dimension: LevelDimension,
+        pos: BlockPos,
+        old: BlockStateId,
+        new: BlockStateId,
+    ) {
+        self.fire_block_changed_by(player, dimension, pos, old, new);
+    }
     /// A flowing fluid at `pos` is about to change level. `fluid` is `water`
     /// or `lava`; the levels are 0 through 8. Set `cancel` to keep the old
     /// level. Server-side.

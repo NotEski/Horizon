@@ -663,6 +663,7 @@ horizon-client game::first_tick_registration_tests::early_registration_keeps_sav
 horizon-client game::first_tick_registration_tests::saved_block_and_fluid_ticks_unpack_when_the_chunk_starts_ticking lib daily resources
 horizon-client game::first_tick_registration_tests::water_placed_before_the_first_world_tick_keeps_its_flow_tick lib daily resources
 horizon-client game::fishing::fishing_air_tests::cave_air_above_a_water_source_is_open_water_and_catches_treasure lib daily resources
+horizon-client game::fishing::fishing_catch_tests::fish_caught_item_gets_the_first_caught_stack lib daily resources
 horizon-client game::fishing::fishing_catch_tests::fishing_catch_cancel_keeps_damage lib daily resources
 horizon-client game::fishing::fishing_catch_tests::fishing_catch_empty_keeps_damage lib daily resources
 horizon-client game::fishing::fishing_catch_tests::fishing_catch_invalid_drops_keep_the_earlier_listeners_outputs lib daily child-process
@@ -796,6 +797,7 @@ horizon-client game::item_entities::thrown_items_tests::a_death_scatter_takes_th
 horizon-client game::item_entities::thrown_items_tests::a_pickup_pitch_is_not_drawn_from_the_levels_random lib daily resources
 horizon-client game::item_entities::thrown_items_tests::a_thrown_item_takes_the_throwers_random_not_the_levels lib daily resources
 horizon-client game::item_interact_mob_tests::actual_item_interact_mob_fallback_priority_and_filters lib daily resources
+horizon-client game::item_particle_send_tests::forced_particle_is_marked_for_512_blocks_and_plain_one_is_not lib daily resources
 horizon-client game::item_particle_send_tests::stack_particle_crosses_server_packet_and_resolves_apple lib daily resources
 horizon-client game::item_pickup_shape_tests::indexed_pickup_keeps_bound_survivors_and_processes_shifted_tail lib daily resources
 horizon-client game::item_slot_command_tests::item_replace_asks_the_slot_predicate_of_a_stand_and_the_dragon lib daily resources
@@ -1084,6 +1086,8 @@ horizon-client game::names::name_tag_tests::a_creative_player_keeps_the_tag_it_n
 horizon-client game::names::name_tag_tests::a_trades_title_draws_the_names_style lib daily resources
 horizon-client game::names::name_tag_tests::an_armour_stands_name_ignores_f1_and_team_visibility lib daily resources
 horizon-client game::names::name_tag_tests::naming_posts_entity_interact_at_the_named_entity lib daily resources
+horizon-client game::native_ban_changes_tests::a_change_is_kept_only_while_a_mod_listens lib daily resources
+horizon-client game::native_ban_changes_tests::a_name_ban_keeps_its_fields_in_the_record lib daily resources
 horizon-client game::native_biome_tag_tests::biome_tag_forwarder_distinguishes_unknown_tags_from_unknown_biomes lib daily resources
 horizon-client game::native_block_entity_draw::tests::a_full_instance_buffer_bakes_the_tail_after_the_cut lib daily resources
 horizon-client game::native_block_entity_draw::tests::a_mod_built_cube_face_draws_in_its_sprite lib daily resources
@@ -1231,6 +1235,7 @@ horizon-client game::native_entities::tests::portal_ids_follow_only_the_existing
 horizon-client game::native_entity_data::tests::an_entity_is_in_its_level_from_its_join_until_its_removal lib daily resources
 horizon-client game::native_entity_data::tests::classification_is_the_types_category lib daily resources
 horizon-client game::native_entity_data::tests::custom_name_and_visibility_are_saved_and_load_again lib daily resources
+horizon-client game::native_entity_data::tests::type_classification_needs_no_entity lib daily resources
 horizon-client game::native_entity_extinguish_tests::extinguish_fire_preserves_player_guest_stand_and_item_sound_routes lib daily resources
 horizon-client game::native_entity_extinguish_tests::extinguish_fire_uses_mob_kind_immunity_and_own_random_unlike_silent_clear lib daily resources
 horizon-client game::native_entity_index_parity_tests::cushion_get_entity_matches_vanilla_membership_oracle lib daily resources
@@ -1261,6 +1266,7 @@ horizon-client game::native_entity_motion::tests::entity_set_fall_distance_write
 horizon-client game::native_entity_motion::tests::entity_set_swimming_writes_a_players_flag_and_refuses_a_mob lib daily resources
 horizon-client game::native_entity_motion::tests::on_block_picks_the_support_nearest_the_entity_and_pick_clips_blocks lib daily resources
 horizon-client game::native_entity_motion::tests::only_a_mount_its_rider_controls_takes_the_riders_speed lib daily resources
+horizon-client game::native_entity_motion::tests::player_set_sneaking_sets_a_guests_shift_key lib daily resources
 horizon-client game::native_entity_motion::tests::reset_fall_distance_forgets_a_fall_for_mobs_carts_and_players lib daily resources
 horizon-client game::native_entity_moves::tests::moves_and_pushes_a_live_mob lib daily resources
 horizon-client game::native_entity_refs::dragon_query::tests::a_client_lists_the_dragon_and_its_parts_in_a_box lib daily resources
@@ -1376,6 +1382,8 @@ horizon-client game::native_fishing_hook_refs::tests::real_hook_lifetime_survive
 horizon-client game::native_game_event_context::tests::contextual_game_event_keeps_guest_cause_until_emission lib daily resources
 horizon-client game::native_game_event_context::tests::sensor_receives_context_source_and_affected_state_at_requested_position lib daily resources
 horizon-client game::native_game_rules_read::tests::game_rule_default_is_vanilla_and_ignores_the_current_value lib daily resources
+horizon-client game::native_give_stack_tests::item_ids_lists_every_registered_item lib daily resources
+horizon-client game::native_give_stack_tests::item_to_snbt_reads_back_through_item_from_snbt lib daily resources
 horizon-client game::native_goal_ticks::behavior_tests::a_behavior_writes_the_walk_target_and_the_refusals_hold lib daily resources
 horizon-client game::native_goal_ticks::behavior_tests::a_breeze_behavior_starts_in_fight_and_writes_its_target lib daily resources
 horizon-client game::native_goal_ticks::behavior_tests::a_failed_entry_condition_draws_nothing_and_calls_nothing lib daily resources
@@ -1544,6 +1552,7 @@ horizon-client game::native_hooks::hud_mode::tests::hud_mode_game_bridge_respect
 horizon-client game::native_hooks::ingredient_test::enumeration_tests::ingredient_keys_are_exact_for_tags_shapes_and_refuse_component_predicates lib daily resources
 horizon-client game::native_hooks::item_fall_on_tests::a_dropped_item_lands_on_a_fall_on_part lib daily resources
 horizon-client game::native_hooks::item_fall_on_tests::item_fall_on_returns_progressed_level_loan_after_part_panic lib daily resources
+horizon-client game::native_hooks::item_toss::item_toss_return_tests::a_canceled_toss_that_asked_gets_its_stack_back_and_no_item lib daily resources
 horizon-client game::native_hooks::item_toss::item_toss_tests::a_deferred_join_veto_announces_no_item_spawn lib daily resources
 horizon-client game::native_hooks::item_toss::item_toss_tests::a_listener_spawn_does_not_announce_the_toss_it_then_cancels lib daily resources
 horizon-client game::native_hooks::item_toss::item_toss_tests::item_toss_hears_the_item_entity_and_a_cancel_leaves_none lib daily resources
@@ -1685,6 +1694,7 @@ horizon-client game::native_level_events::tests::a_queued_block_event_runs_the_b
 horizon-client game::native_level_events::tests::with_the_rule_off_a_global_level_event_reaches_a_player_in_range_as_a_plain_one lib daily resources
 horizon-client game::native_level_items::tests::a_level_pops_spawns_and_awards_as_vanilla lib daily resources
 horizon-client game::native_level_items::tests::an_orb_awarded_in_a_merge_hook_is_merged_by_a_later_scan lib daily resources
+horizon-client game::native_level_items::tests::level_item_entities_lists_each_drop_with_its_stack lib daily resources
 horizon-client game::native_level_notify_tests::biome_negative_min_y_and_unwind_restore_without_publication lib daily resources
 horizon-client game::native_level_notify_tests::biome_writes_roll_back_and_only_the_root_commit_notifies_clients lib daily resources
 horizon-client game::native_level_notify_tests::bone_meal_on_an_invalid_block_changes_nothing lib daily resources
@@ -1727,8 +1737,10 @@ horizon-client game::native_level_refs::tests::mod_tickets_save_apart_from_vanil
 horizon-client game::native_level_refs::tests::natural_spawning_tickets_and_plain_ones_save_and_load_apart lib daily resources
 horizon-client game::native_level_refs::tests::respawn_data_maps_and_ticks_write_through_the_handle_and_refuse_others lib daily resources
 horizon-client game::native_level_refs::tests::review_climate_literals lib daily resources
+horizon-client game::native_level_refs::tests::section_reads_index_blocks_in_vanillas_order_and_refuse_unloaded_ones lib daily resources
 horizon-client game::native_level_refs::tests::shared_level_signal_dispatches_and_clamps_part_output lib daily resources
 horizon-client game::native_level_refs::tests::shared_level_signal_reads_live_comparator_and_refuses_other_levels lib daily resources
+horizon-client game::native_level_refs::tests::stand_check_needs_a_full_floor_and_two_clear_cells lib daily resources
 horizon-client game::native_level_refs::tests::the_sky_from_below_water_stops_at_kelp_and_not_at_a_bubble_column lib daily resources
 horizon-client game::native_level_refs::tests::validation_drops_a_removed_ticket_and_leaves_the_rest lib daily resources
 horizon-client game::native_level_refs::tests::validation_runs_when_a_parked_level_opens_and_not_without_a_listener lib daily resources
@@ -1845,6 +1857,7 @@ horizon-client game::native_menu_refs::tests::menus_read_storage_and_invalidate_
 horizon-client game::native_menus::tests::a_menu_opened_in_place_sends_no_close_returns_the_cursor_and_ignores_the_old_window lib daily resources
 horizon-client game::native_menus::tests::a_slot_written_outside_a_click_is_one_set_slot_at_the_next_sync lib daily resources
 horizon-client game::native_menus::tests::mod_menu_backend_payload_and_refusals lib daily resources
+horizon-client game::native_menus::typed_menu_tests::a_hopper_and_a_dispenser_menu_have_their_own_slot_counts lib daily resources
 horizon-client game::native_merchant_refs::tests::merchant_handles_edit_offers_and_villager_data lib daily resources
 horizon-client game::native_merchant_refs::tests::unresolved_profession_preserves_offers_but_cannot_trade_them lib daily resources
 horizon-client game::native_minecart_refs::tests::a_carts_display_block_and_offset_round_trip_through_its_handle lib daily resources
@@ -1873,7 +1886,6 @@ horizon-client game::native_mob_refs::tests::mob_flags_custom_persistence_is_ind
 horizon-client game::native_mob_refs::tests::mob_handles_read_write_and_refuse_unavailable_entities lib daily resources
 horizon-client game::native_mob_refs::tests::mob_portal_eligibility_matches_gameplay lib daily resources
 horizon-client game::native_mob_refs::tests::mob_shear_sheds_a_sheeps_wool_once_and_refuses_a_baby lib daily resources
-horizon-client game::native_mob_refs::tests::mob_zombify_turns_a_piglin_into_a_zombified_piglin_once lib daily resources
 horizon-client game::native_mob_refs::tests::mob_zombify_drops_the_admired_item_and_inventory lib daily resources
 horizon-client game::native_mob_refs::tests::piglin_target_write_drives_anger_sound_and_alert lib daily resources
 horizon-client game::native_mob_refs::tests::player_target_round_trips_through_the_mob_binding lib daily resources
@@ -1921,6 +1933,9 @@ horizon-client game::native_player_food::tests::a_stale_handle_gives_nothing lib
 horizon-client game::native_player_food::tests::levels_are_added_taken_and_clamped_at_zero lib daily resources
 horizon-client game::native_player_food::tests::more_points_than_an_int_are_refused_untouched lib daily resources
 horizon-client game::native_player_food::tests::points_repair_a_damaged_mending_item_before_experience lib daily resources
+horizon-client game::native_player_inventory::drop_selected_tests::a_guest_drops_one_then_the_rest lib daily resources
+horizon-client game::native_player_inventory::swap_hands_call_tests::a_guests_hands_trade_places_per_call lib daily resources
+horizon-client game::native_player_inventory_tests::take_inventory_empties_every_slot_and_works_on_a_dead_player lib daily resources
 horizon-client game::native_player_modes::tests::item_use_follows_the_mode_the_stack_and_the_clicked_block lib daily resources
 horizon-client game::native_player_modes::tests::one_player_may_harm_another_by_the_pvp_rule_and_their_teams lib daily resources
 horizon-client game::native_player_move_packet_tests::a_packet_is_heard_with_its_flags_and_a_gone_guest_is_not lib daily resources
@@ -1928,11 +1943,17 @@ horizon-client game::native_player_move_tests::a_veto_corrects_the_player_and_a_
 horizon-client game::native_player_move_tests::a_veto_of_the_first_of_two_reports_in_one_tick_corrects_and_the_second_is_not_heard lib daily resources
 horizon-client game::native_player_move_tests::two_reports_in_one_tick_are_heard_in_order_each_from_the_one_before_when_both_pass lib daily resources
 horizon-client game::native_player_move_tests::two_reports_in_one_tick_with_no_listener_are_committed_in_the_one_pass lib daily resources
+horizon-client game::native_player_sound::tests::a_sound_at_a_position_goes_to_that_player_at_eight_units_per_block lib daily resources
+horizon-client game::native_player_simulation_distance::tests::a_simulation_distance_is_sent_to_that_player_only lib daily resources
 horizon-client game::native_player_spectating_tests::a_guests_camera_is_heard_starting_once_and_stopping lib daily resources
 horizon-client game::native_player_spectating_tests::a_target_that_is_gone_sets_no_camera_and_is_not_heard lib daily resources
 horizon-client game::native_player_spectating_tests::switching_straight_to_another_target_is_one_start_and_no_stop lib daily resources
 horizon-client game::native_player_spectating_tests::the_start_is_heard_once_the_camera_has_moved lib daily resources
 horizon-client game::native_player_stats::tests::a_resting_guest_reads_from_their_own_record lib daily resources
+horizon-client game::native_player_visibility_tests::a_revert_sends_the_world_block_back lib daily resources
+horizon-client game::native_player_visibility_tests::each_revert_refusal_has_its_own_name lib daily resources
+horizon-client game::native_player_stats::tests::offline_statistics_are_read_from_the_stats_file lib daily resources
+horizon-client game::native_profile_skin_tests::a_mods_property_is_removed_by_name lib daily resources
 horizon-client game::native_projectile_launch_tests::owner_launch_reports_explicit_guest_to_launch_listeners lib daily resources
 horizon-client game::native_projectile_launch_tests::owner_launch_sets_owner_before_insertion_and_uses_projectile_random lib daily resources
 horizon-client game::native_projectile_refs::tests::a_boat_owned_snowball_excludes_its_owner_until_it_leaves lib daily resources
@@ -2016,6 +2037,14 @@ horizon-client game::native_server::tests::native_typed_commands_reach_listeners
 horizon-client game::native_server::tests::native_unauthorized_commands_never_reach_the_listener lib daily resources
 horizon-client game::native_server::tests::server_events_are_posted_only_on_the_dedicated_role lib daily resources
 horizon-client game::native_server::tests::the_hubs_chunk_watches_reach_the_mods_in_order lib daily resources
+horizon-client game::native_server_bans_tests::a_mod_reads_no_ban_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_add_tests::a_mod_adds_no_whitelist_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_add_tests::a_name_no_player_can_have_is_refused lib daily resources
+horizon-client game::native_server_whitelist_list_tests::a_mod_reads_no_whitelist_entries_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_remove_tests::a_mod_removes_no_whitelist_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_tests::a_mod_reads_no_whitelist_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_serverbound_packet_tests::each_packet_is_heard_in_order_and_a_cancel_drops_only_that_packet lib daily resources
+horizon-client game::native_serverbound_packet_tests::with_no_listener_the_packet_is_handled_in_place lib daily resources
 horizon-client game::native_shield_totem_tests::a_blocked_damage_above_the_hit_is_clamped_to_it lib daily resources
 horizon-client game::native_shield_totem_tests::an_uncanceled_totem_saves_the_mob lib daily resources
 horizon-client game::native_shield_totem_tests::setting_blocked_false_blocks_nothing lib daily resources
@@ -2029,6 +2058,7 @@ horizon-client game::native_spectator_shader_tests::a_mods_entity_type_puts_its_
 horizon-client game::native_state_shapes::tests::supplied_shape_state_does_not_replace_world_state lib daily resources
 horizon-client game::native_surface::tests::a_block_part_answers_the_friction_an_entity_reads lib daily resources
 horizon-client game::native_surface::tests::mob_travel_and_both_leash_sites_use_the_parts_answer_once lib daily resources
+horizon-client game::native_teams::tests::team_options_are_kept_in_the_worlds_scoreboard lib daily resources
 horizon-client game::native_tick_time::tests::a_client_level_always_has_time lib daily resources
 horizon-client game::native_tick_time::tests::a_server_has_time_until_its_tick_deadline_passes lib daily resources
 horizon-client game::native_tick_time::tests::the_tick_listeners_see_the_deadline_through_the_host lib daily resources
@@ -2724,3 +2754,4 @@ horizon-client game::zombie_villagers::tests::conversions_preserve_body_equipmen
 horizon-client game::runtime_levels_tests::a_reset_of_the_vanilla_levels_is_refused_until_the_mod_can_hold_the_place_and_nobody_is_inside lib daily resources
 horizon-client game::runtime_levels_tests::a_reset_regenerates_the_vanilla_levels_from_the_new_seed_and_keeps_the_world_border lib daily resources
 horizon-client game::control::tests::benchmark_smoke_counts_each_burst_before_the_particle_tick lib daily resources
+horizon-client game::native_hooks::block_changed_by_tests::block_changed_by_names_the_acting_player_and_is_silent_without_one lib daily resources
