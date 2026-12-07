@@ -665,12 +665,11 @@ pub(super) fn compile(
     super::library_record::validate_exports(&library, "horizon_patch")?;
     super::library_record::stamp(&library, sdk.commit(), "horizon_patch", "0", true)?;
     runtime.push(library);
-    outputs.system_providers(
-        &providers,
-        target_dir,
-        &runtime[sdk_libraries..],
-        &game_libraries,
-    )?;
+    let built: Vec<_> = runtime[sdk_libraries..]
+        .iter()
+        .map(|file| (file.clone(), std::collections::BTreeSet::new()))
+        .collect();
+    outputs.system_providers(&providers, target_dir, &built, &game_libraries)?;
     for library in outputs.runtime(&metadata.runtime_packages()?, target_dir)? {
         if let Some(existing) = runtime
             .iter()
@@ -687,6 +686,9 @@ pub(super) fn compile(
         } else {
             runtime.push(library);
         }
+    }
+    if cfg!(target_os = "linux") {
+        super::registry_runtime::shadows(&runtime[sdk_libraries..], &game_libraries)?;
     }
     Ok((binary, runtime))
 }

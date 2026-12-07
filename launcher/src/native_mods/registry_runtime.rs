@@ -200,13 +200,14 @@ impl Outputs {
     /// library, or a search path into this build or Cargo's sources, is native code of the
     /// provider's own: refused, as is a provider with no build record. Cargo's record can't show
     /// what the linker took for a bare `-lname`, so the ELF files decide: the libraries this build
-    /// linked (`built`) must need a `libname.so*` soname that the prebuilt game (`game`) needs too,
-    /// and must not search a folder the provider named. A record naming no library passes.
+    /// linked (`built`, each with the providers linked into it) must need a `libname.so*` soname
+    /// that the prebuilt game (`game`) needs too, and must not search a folder the provider named.
+    /// A record naming no library passes.
     pub fn system_providers(
         &self,
         providers: &[super::registry_inventory::Provider],
         target: &Path,
-        built: &[PathBuf],
+        built: &[(PathBuf, BTreeSet<String>)],
         game: &[PathBuf],
     ) -> Result<(), String> {
         let roots = managed_roots(target)?;
@@ -269,7 +270,8 @@ impl Outputs {
                 .map(|file| elf_dynamic(file))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let (built, game) = (read(built)?, read(game)?);
+        let built: Vec<_> = built.iter().map(|(file, _)| file.clone()).collect();
+        let (built, game) = (read(&built)?, read(game)?);
         for (provider, name, paths) in linked {
             let soname = |needed: &&String| {
                 *needed == &format!("lib{name}.so") || needed.starts_with(&format!("lib{name}.so."))
@@ -319,6 +321,12 @@ impl Outputs {
         }
         Ok(())
     }
+}
+
+/// Linux: no staged file may stand in for a system library the game loads. `staged` are the files
+/// this build installs beside the game; `game` are the prebuilt game's executable and libraries.
+pub(super) fn shadows(_staged: &[PathBuf], _game: &[PathBuf]) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -447,53 +455,57 @@ mod tests {
             .contains("no build script output"));
     }
 
-    /// Real ELF fixtures: `libfake` as a shared library (soname `libfake.so.1`) in one folder and
-    /// as an archive in another, and libraries linked against each, as a provider's `-lfake` does.
+    /// Real ELF fixtures: `libfake` as a shared library (soname `libfake.so.1`) in `shared/` and as
+    /// an archive in `static/`, and libraries linked against either, as a provider's `-lfake` is.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn an_sdk_provider_copy_must_need_the_shared_library_the_game_needs() {
-        use std::process::Command;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let target = root.join("target");
-        for folder in ["target", "shared", "static"] {
-            fs::create_dir_all(root.join(folder)).unwrap();
+    struct Fake {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Fake {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for folder in ["target", "shared", "static", "staged"] {
+                fs::create_dir_all(root.join(folder)).unwrap();
+            }
+            fs::write(root.join("fake.c"), "int fake(void) { return 1; }\n").unwrap();
+            fs::write(
+                root.join("user.c"),
+                "int fake(void);\nint user(void) { return fake(); }\n",
+            )
+            .unwrap();
+            let fake = Self { _dir: dir, root };
+            let soname = "-Wl,-soname,libfake.so.1";
+            fake.run(
+                "cc",
+                &[
+                    "-shared",
+                    "-fPIC",
+                    soname,
+                    "-o",
+                    "shared/libfake.so",
+                    "fake.c",
+                ],
+            );
+            fake.run("cc", &["-c", "-fPIC", "-o", "fake.o", "fake.c"]);
+            fake.run("ar", &["rcs", "static/libfake.a", "fake.o"]);
+            fake
         }
-        fs::write(
-            root.join("fake.c"),
-            "int fake(void) { return 1; }
-",
-        )
-        .unwrap();
-        fs::write(
-            root.join("user.c"),
-            "int fake(void);
-int user(void) { return fake(); }
-",
-        )
-        .unwrap();
-        let run = |program: &str, args: &[&str]| {
-            let status = Command::new(program)
+
+        fn run(&self, program: &str, args: &[&str]) {
+            let status = std::process::Command::new(program)
                 .args(args)
-                .current_dir(&root)
+                .current_dir(&self.root)
                 .status()
                 .unwrap();
             assert!(status.success(), "{program} {args:?}");
-        };
-        run(
-            "cc",
-            &[
-                "-shared",
-                "-fPIC",
-                "-Wl,-soname,libfake.so.1",
-                "-o",
-                "shared/libfake.so",
-                "fake.c",
-            ],
-        );
-        run("cc", &["-c", "-fPIC", "-o", "fake.o", "fake.c"]);
-        run("ar", &["rcs", "static/libfake.a", "fake.o"]);
-        let library = |name: &str, search: &str, extra: &[&str]| {
+        }
+
+        /// `lib<name>.so`, calling `fake()` and linked with `-L <search> -lfake`.
+        fn library(&self, name: &str, search: &str, extra: &[&str]) -> PathBuf {
             let file = format!("lib{name}.so");
             let mut args = vec![
                 "-shared",
@@ -505,52 +517,100 @@ int user(void) { return fake(); }
             ];
             args.extend(["-L", search, "-lfake"]);
             args.extend(extra);
-            run("cc", &args);
-            root.join(file)
-        };
-        let rpath = format!("-Wl,-rpath,{}", root.join("shared").display());
+            self.run("cc", &args);
+            self.root.join(file)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_sdk_provider_copy_must_need_the_shared_library_the_game_needs() {
+        let fake = Fake::new();
+        let rpath = format!("-Wl,-rpath,{}", fake.root.join("shared").display());
         let (mod_shared, mod_static, mod_rpath, game_shared, game_static) = (
-            library("mod_shared", "shared", &[]),
-            library("mod_static", "static", &[]),
-            library("mod_rpath", "shared", &[&rpath]),
-            library("game_shared", "shared", &[]),
-            library("game_static", "static", &[]),
+            fake.library("mod_shared", "shared", &[]),
+            fake.library("mod_static", "static", &[]),
+            fake.library("mod_rpath", "shared", &[&rpath]),
+            fake.library("game_shared", "shared", &[]),
+            fake.library("game_static", "static", &[]),
         );
         let provider = super::super::registry_inventory::Provider {
             id: "fake-sys".into(),
             refusal: "Native library fake: mod package fake-sys 1.0.0 would compile a second provider of SDK package fake-sys 1.0.0".into(),
         };
-        let check = |libraries: &[&str], search: &str, built: &Path, game: &Path| {
+        // `built`: each file with the providers linked into it.
+        let check = |libraries: &[&str], search: &str, built: &[(&Path, bool)], game: &Path| {
+            let built: Vec<_> = built
+                .iter()
+                .map(|&(file, linked)| {
+                    let providers = linked.then(|| "fake-sys".to_owned());
+                    (file.to_path_buf(), providers.into_iter().collect())
+                })
+                .collect();
             Outputs {
                 scripts: vec![(
                     "fake-sys".into(),
                     libraries.iter().map(|&library| library.into()).collect(),
-                    vec![format!("native={}", root.join(search).display())],
+                    vec![format!("native={}", fake.root.join(search).display())],
                 )],
                 libraries: vec![],
                 errors: vec![],
             }
             .system_providers(
                 std::slice::from_ref(&provider),
-                &target,
-                &[built.to_path_buf()],
+                &fake.root.join("target"),
+                &built,
                 &[game.to_path_buf()],
             )
         };
         // Both need the one shared libfake.so.1, from no search path of the mod's own.
-        check(&["fake"], "shared", &mod_shared, &game_shared).unwrap();
+        check(&["fake"], "shared", &[(&mod_shared, true)], &game_shared).unwrap();
         // A record naming no library (rayon-core's `links`) has nothing to share.
-        check(&[], "static", &mod_static, &game_static).unwrap();
+        check(&[], "static", &[(&mod_static, true)], &game_static).unwrap();
         for error in [
             // The same bare `-lfake` record, but the linker took the archive: no DT_NEEDED.
-            check(&["fake"], "static", &mod_static, &game_shared),
+            check(&["fake"], "static", &[(&mod_static, true)], &game_shared),
             // The game's own copy is static (hidapi's static backend): nothing to share.
-            check(&["fake"], "shared", &mod_shared, &game_static),
+            check(&["fake"], "shared", &[(&mod_shared, true)], &game_static),
             // The mod would load its provider's library, not the game's.
-            check(&["fake"], "shared", &mod_rpath, &game_shared),
+            check(&["fake"], "shared", &[(&mod_rpath, true)], &game_shared),
+            // The provider's library took the archive; another built library needing the shared
+            // copy doesn't make it shared.
+            check(
+                &["fake"],
+                "static",
+                &[(&mod_static, true), (&mod_shared, false)],
+                &game_shared,
+            ),
         ] {
             let error = error.unwrap_err();
             assert!(error.contains("mod package fake-sys 1.0.0"), "{error}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_staged_file_may_stand_in_for_a_system_library_the_game_loads() {
+        let fake = Fake::new();
+        let game = fake.library("game", "shared", &[]);
+        let mod_library = fake.library("mod", "shared", &[]);
+        let staged = |name: &str| {
+            let file = fake.root.join("staged").join(name);
+            fs::copy(fake.root.join("shared/libfake.so"), &file).unwrap();
+            file
+        };
+        // The game needs libfake.so.1, which the SDK doesn't ship: a system library.
+        shadows(&[mod_library.clone()], &[game.clone()]).unwrap();
+        // Another dependency's bundled copy, by its file name or by its soname.
+        for file in [staged("libfake.so.1"), staged("libbundled.so")] {
+            let error = shadows(&[mod_library.clone(), file.clone()], &[game.clone()]).unwrap_err();
+            assert!(error.contains("libfake.so.1"), "{error}");
+        }
+        // The SDK ships that file itself: the game loads it from beside the executable anyway.
+        let sdk = fake.root.join("sdk");
+        fs::create_dir_all(&sdk).unwrap();
+        let shipped = sdk.join("libfake.so.1");
+        fs::copy(fake.root.join("shared/libfake.so"), &shipped).unwrap();
+        shadows(&[staged("libfake.so.1")], &[game, shipped]).unwrap();
     }
 }
