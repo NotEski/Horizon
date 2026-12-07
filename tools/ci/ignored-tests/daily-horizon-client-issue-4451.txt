@@ -1544,6 +1544,7 @@ horizon-client game::native_hooks::hud_mode::tests::hud_mode_game_bridge_respect
 horizon-client game::native_hooks::ingredient_test::enumeration_tests::ingredient_keys_are_exact_for_tags_shapes_and_refuse_component_predicates lib daily resources
 horizon-client game::native_hooks::item_fall_on_tests::a_dropped_item_lands_on_a_fall_on_part lib daily resources
 horizon-client game::native_hooks::item_fall_on_tests::item_fall_on_returns_progressed_level_loan_after_part_panic lib daily resources
+horizon-client game::native_hooks::item_toss::item_toss_return_tests::a_refund_into_a_full_inventory_does_not_toss_again lib daily resources
 horizon-client game::native_hooks::item_toss::item_toss_tests::a_deferred_join_veto_announces_no_item_spawn lib daily resources
 horizon-client game::native_hooks::item_toss::item_toss_tests::a_listener_spawn_does_not_announce_the_toss_it_then_cancels lib daily resources
 horizon-client game::native_hooks::item_toss::item_toss_tests::item_toss_hears_the_item_entity_and_a_cancel_leaves_none lib daily resources
