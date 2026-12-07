@@ -146,8 +146,9 @@ pub(super) struct Fight {
     crystals_placed: bool,
     /// The respawn sequence (`DragonRespawnStage`) and its tick count.
     respawn: Option<(Respawn, i32)>,
-    /// The four crystals on the exit portal driving the respawn.
-    respawn_crystals: Vec<Vec3>,
+    /// `respawnCrystals`: the crystals on the exit portal driving the
+    /// respawn, as `EntityReference`s (their UUIDs).
+    respawn_crystals: Vec<RespawnCrystal>,
     /// The player behind the blast under way, whose `explosion` damage
     /// source names them: a crystal's (`EndCrystal.hurtServer`) or a large
     /// fireball's (`Explosion.getIndirectSourceEntity`, its owner).
@@ -156,7 +157,7 @@ pub(super) struct Fight {
     /// `player_killed_entity` trigger's `killing_blow`): its damage type and
     /// whether a player was behind it.
     last_blow: Option<(DamageKind, bool)>,
-    dirty: bool,
+    pub(super) dirty: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Respawn {
@@ -164,6 +165,79 @@ enum Respawn {
     Preparing,
     Pillars,
     Summoning,
+}
+/// One of `EnderDragonFight.respawnCrystals`: an `EntityReference` to an end
+/// crystal, by its UUID. Files older Horizon builds wrote kept the crystal's
+/// block under `horizon_respawn_crystals` instead: such an entry is matched by
+/// position, and saved by the UUID of the crystal it finds there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RespawnCrystal {
+    Uuid([i32; 4]),
+    At(Vec3),
+}
+impl RespawnCrystal {
+    /// `EntityReference.getEntity`'s match: `uuid` is the crystal's own.
+    fn is(&self, c: &Crystal, uuid: Option<[i32; 4]>) -> bool {
+        match self {
+            Self::Uuid(u) => uuid == Some(*u),
+            Self::At(p) => p.distance_squared(c.position) < 0.01,
+        }
+    }
+}
+/// `EnderDragonFight.CODEC`'s `respawn_crystals` (`EntityReference.codec()`:
+/// each a UUID as 4 ints), then the blocks older Horizon builds saved under
+/// `horizon_respawn_crystals`.
+fn respawn_crystals_from_nbt(data: Option<&Tag>) -> Vec<RespawnCrystal> {
+    let mut list = Vec::new();
+    if let Some(Tag::List(v)) = data.and_then(|d| d.get("respawn_crystals")) {
+        list.extend(v.iter().filter_map(|t| match t {
+            Tag::IntArray(u) if u.len() == 4 => {
+                Some(RespawnCrystal::Uuid([u[0], u[1], u[2], u[3]]))
+            }
+            _ => None,
+        }));
+    }
+    if let Some(Tag::IntArray(v)) = data.and_then(|d| d.get("horizon_respawn_crystals")) {
+        list.extend(v.as_chunks::<3>().0.iter().map(|b| {
+            RespawnCrystal::At(Vec3::new(
+                f64::from(b[0]) + 0.5,
+                f64::from(b[1]),
+                f64::from(b[2]) + 0.5,
+            ))
+        }));
+    }
+    list
+}
+/// The fight's keys for its respawn crystals: `respawn_crystals` as
+/// `EnderDragonFight.CODEC` writes it (`optionalFieldOf(.., List.of())`
+/// leaves an empty list out), and the older blocks no loaded crystal stands
+/// on yet under `horizon_respawn_crystals`.
+fn respawn_crystals_to_nbt(list: &[RespawnCrystal]) -> Vec<(&'static str, Tag)> {
+    let uuids: Vec<Tag> = list
+        .iter()
+        .filter_map(|r| match r {
+            RespawnCrystal::Uuid(u) => Some(Tag::IntArray(u.to_vec())),
+            RespawnCrystal::At(_) => None,
+        })
+        .collect();
+    let blocks: Vec<i32> = list
+        .iter()
+        .filter_map(|r| match r {
+            RespawnCrystal::At(p) => {
+                Some([p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32])
+            }
+            RespawnCrystal::Uuid(_) => None,
+        })
+        .flatten()
+        .collect();
+    let mut out = Vec::new();
+    if !uuids.is_empty() {
+        out.push(("respawn_crystals", Tag::List(uuids)));
+    }
+    if !blocks.is_empty() {
+        out.push(("horizon_respawn_crystals", Tag::IntArray(blocks)));
+    }
+    out
 }
 impl Fight {
     /// `EnderDragonFight.tick`'s ticket condition: the fight's boss bar has a
@@ -355,6 +429,15 @@ impl Phase {
             },
         }
     }
+    /// `AbstractDragonSittingPhase`: the three perched phases, whose `onHurt` shrugs
+    /// off a direct arrow or wind charge. `DragonHoverPhase` sits (`isSitting`) but
+    /// keeps the base `onHurt`, so a hovering dragon is hurt by arrows.
+    fn perched(&self) -> bool {
+        matches!(
+            self,
+            Self::Scanning { .. } | Self::Attacking { .. } | Self::Flaming { .. }
+        )
+    }
     fn sitting(&self) -> bool {
         matches!(
             self,
@@ -472,6 +555,9 @@ pub(super) struct FightPlayer {
     pub(super) alive: bool,
     creative: bool,
     spectator: bool,
+    /// `LivingEntity.getVisibilityPercent(level, dragon)`: how far into a
+    /// targeting range the dragon notices the player.
+    visibility: f64,
 }
 impl FightPlayer {
     /// `Player.canBeSeenAsEnemy`: alive, neither creative nor spectator.
@@ -479,23 +565,45 @@ impl FightPlayer {
         self.alive && !self.creative && !self.spectator
     }
 }
-/// `TargetingConditions.forCombat` (visibility aside) in
-/// `Level.getNearestPlayer`: the enemy nearest `at` among `players`, within
-/// `range` of the dragon at `from` and passing `selector`; none on Peaceful.
+/// `LivingEntity.getVisibilityPercent(level, dragon)`: 0.8 while sneaking
+/// (`isDiscrete`), and 0.7 times the armour cover (at least 0.1) while
+/// invisible, before `Game::dragon_visibility`'s hook and clamp. No worn mob
+/// head lowers it for the dragon.
+fn visibility_percent(sneaking: bool, invisible: bool, armor_cover: f32) -> f64 {
+    let mut visibility = 1.0;
+    if sneaking {
+        visibility *= 0.8;
+    }
+    if invisible {
+        visibility *= 0.7 * f64::from(armor_cover.max(0.1));
+    }
+    visibility
+}
+/// The share of a player's armour slots filled (`getArmorCoverPercentage`).
+fn armor_cover<T>(armor: &[Option<T>; 4]) -> f32 {
+    armor.iter().filter(|a| a.is_some()).count() as f32 / 4.0
+}
+/// `Level.getNearestPlayer(conditions, dragon, x, y, z)` with the dragon's
+/// `TargetingConditions.forCombat`: the enemy nearest `at` among `players`,
+/// passing `selector` and, with a `range`, within it of the dragon at `from`.
+/// With the dragon as targeter `TargetingConditions.test` takes
+/// `EnderDragon.canAttack` (`canBeSeenAsEnemy`, no Peaceful test) and scales
+/// the range by the player's visibility, to no less than 2 blocks.
 fn nearest_enemy(
     players: &[FightPlayer],
-    peaceful: bool,
     at: Vec3,
     range: Option<(Vec3, f64)>,
     selector: impl Fn(&FightPlayer) -> bool,
 ) -> Option<FightPlayer> {
-    if peaceful {
-        return None;
-    }
     players
         .iter()
         .filter(|p| p.enemy() && selector(p))
-        .filter(|p| range.is_none_or(|(from, r)| p.position.distance_squared(from) <= r * r))
+        .filter(|p| {
+            range.is_none_or(|(from, r)| {
+                let reach = (r * p.visibility).max(2.0);
+                p.position.distance_squared(from) <= reach * reach
+            })
+        })
         .min_by(|a, b| {
             a.position
                 .distance_squared(at)
@@ -779,7 +887,7 @@ impl Dragon {
         };
         self.alive()
             && !matches!(self.phase, Phase::Dying { .. })
-            && !(arrow && self.phase.sitting())
+            && !(arrow && self.phase.perched())
             && damage >= 0.01
             && counts
     }
@@ -796,7 +904,7 @@ impl Dragon {
         if matches!(self.phase, Phase::Dying { .. }) || !self.alive() {
             return Hurt::Refused;
         }
-        if arrow && self.phase.sitting() {
+        if arrow && self.phase.perched() {
             return Hurt::Shrugged;
         }
         let mut damage = damage;
@@ -1192,21 +1300,7 @@ impl Game<'_> {
                 }
                 _ => None,
             },
-            respawn_crystals: match data.and_then(|d| d.get("horizon_respawn_crystals")) {
-                Some(Tag::IntArray(v)) => v
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|b| {
-                        Vec3::new(
-                            f64::from(b[0]) + 0.5,
-                            f64::from(b[1]),
-                            f64::from(b[2]) + 0.5,
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
+            respawn_crystals: respawn_crystals_from_nbt(data),
             exit_portal: match data.and_then(|d| d.get("exit_portal_location")) {
                 Some(Tag::IntArray(v)) if v.len() == 3 => Some([v[0], v[1], v[2]]),
                 _ => None,
@@ -1238,6 +1332,14 @@ impl Game<'_> {
             fight.crystals_placed = true;
             fight.needs_scan = false;
         }
+        if let Some(Tag::IntArray(v)) = data.and_then(|d| d.get("horizon_pending_gateways")) {
+            self.end.pending_gateways = v
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|b| [b[0], b[1], b[2]])
+                .collect();
+        }
         self.fight = fight;
     }
     fn end_portal_active(&self) -> bool {
@@ -1252,7 +1354,18 @@ impl Game<'_> {
         if !self.fight.loaded || !self.fight.dirty {
             return;
         }
-
+        // A crystal found where an older file put one is saved by its UUID.
+        for i in 0..self.fight.respawn_crystals.len() {
+            if let RespawnCrystal::At(p) = self.fight.respawn_crystals[i]
+                && let Some(id) = self
+                    .crystals
+                    .iter()
+                    .find(|c| c.position.distance_squared(p) < 0.01)
+                    .map(|c| c.id)
+            {
+                self.fight.respawn_crystals[i] = RespawnCrystal::Uuid(self.uuid_for(id));
+            }
+        }
         let f = &self.fight;
         let b = |v: bool| Tag::Byte(i8::from(v));
         let mut data = vec![
@@ -1266,21 +1379,25 @@ impl Game<'_> {
         if let Some(p) = f.exit_portal {
             data.push(("exit_portal_location", Tag::IntArray(p.to_vec())));
         }
+        if !self.end.pending_gateways.is_empty() {
+            data.push((
+                "horizon_pending_gateways",
+                Tag::IntArray(
+                    self.end
+                        .pending_gateways
+                        .iter()
+                        .flat_map(|p| [p[0], p[1], p[2]])
+                        .collect(),
+                ),
+            ));
+        }
         if let Some(u) = f.dragon_uuid {
             data.push(("dragon_uuid", Tag::IntArray(u.to_vec())));
         }
         if let Some((stage, _)) = f.respawn {
             data.push(("respawn_stage", Tag::String(stage.name().into())));
-            data.push((
-                "horizon_respawn_crystals",
-                Tag::IntArray(
-                    f.respawn_crystals
-                        .iter()
-                        .flat_map(|p| [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32])
-                        .collect(),
-                ),
-            ));
         }
+        data.extend(respawn_crystals_to_nbt(&f.respawn_crystals));
         let tag = Tag::compound([
             ("data", Tag::compound(data)),
             ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
@@ -1335,6 +1452,14 @@ impl Game<'_> {
                 alive: !p.health.dead_or_dying(),
                 creative: self.creative,
                 spectator: self.spectator(),
+                visibility: self.dragon_visibility(
+                    horizon_client::lan::playerdata::ints_uuid(self.acting_uuid()),
+                    visibility_percent(
+                        self.keys.held(horizon_client::actions::Action::Sneak),
+                        self.potions.effects.get("invisibility").is_some(),
+                        armor_cover(&self.armor),
+                    ),
+                ),
             });
         }
         if let Some(h) = self.lan.as_ref() {
@@ -1347,10 +1472,30 @@ impl Game<'_> {
                     alive: !g.dead,
                     creative: g.creative(),
                     spectator: g.spectator(),
+                    visibility: self.dragon_visibility(
+                        g.uuid,
+                        visibility_percent(
+                            g.sneaking,
+                            g.effects.get("invisibility").is_some(),
+                            armor_cover(&g.armor),
+                        ),
+                    ),
                 });
             }
         }
         out
+    }
+    /// The end of `LivingEntity.getVisibilityPercent(level, dragon)` for the
+    /// player `uuid`: a mod's `living_visibility` scales it, then it clamps to
+    /// 0..=10 as vanilla's does.
+    fn dragon_visibility(&self, uuid: u128, visibility: f64) -> f64 {
+        let scaled = match (self.dragon.as_ref(), self.player(uuid)) {
+            (Some(d), Some(player)) => {
+                self.scaled_visibility(|_| player.entity(), d.id, visibility)
+            }
+            _ => visibility,
+        };
+        scaled.clamp(0.0, 10.0)
     }
     /// Run `f` as the fight's player `who` (a guest's turn, its knockback
     /// sent to its client).
@@ -1542,12 +1687,7 @@ impl Game<'_> {
         }
         let c = self.crystals.remove(index);
         // Read before the blast, which can take other respawn crystals.
-        let respawn_crystal = self.fight.respawn.is_some()
-            && self
-                .fight
-                .respawn_crystals
-                .iter()
-                .any(|p| p.distance_squared(c.position) < 0.01);
+        let respawn_crystal = self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
         if damage == CrystalDamage::Direct {
             let at = [c.position.x, c.position.y, c.position.z];
             // The blast's damage source carries the player, so the dragon
@@ -1585,13 +1725,16 @@ impl Game<'_> {
         // EnderDragonFight.onCrystalDestroyed.
         self.count_crystals();
         // EnderDragon.onCrystalDestroyed: the player behind the damage, else
-        // the one nearest the crystal's block (`CRYSTAL_DESTROY_TARGETING`,
-        // whose range `TargetingConditions.test` skips without a targeter).
+        // the one nearest the crystal's block (`CRYSTAL_DESTROY_TARGETING`).
+        // Its search has no targeter, so `TargetingConditions.test` skips the
+        // range and refuses everyone on Peaceful.
         let player = by.or_else(|| {
+            if self.ui.difficulty == 0 {
+                return None;
+            }
             let p = c.position;
             let at = Vec3::new(p.x.floor(), p.y.floor(), p.z.floor());
-            let peaceful = self.ui.difficulty == 0;
-            nearest_enemy(&self.fight_players(), peaceful, at, None, |_| true).map(|p| p.who)
+            nearest_enemy(&self.fight_players(), at, None, |_| true).map(|p| p.who)
         });
         let Some(d) = self.dragon.as_mut() else {
             return;
@@ -2289,7 +2432,6 @@ impl Game<'_> {
     /// One phase server tick (`doServerTick`).
     fn tick_phase(&mut self) {
         let players = self.fight_players();
-        let peaceful = self.ui.difficulty == 0;
         // A crystal destroyed since: strafe the player it named.
         if let Some(d) = self.dragon.as_mut()
             && let Some(who) = d.strafe_request.take()
@@ -2345,9 +2487,7 @@ impl Game<'_> {
                                 target: None,
                             });
                             chosen = true;
-                        } else if let Some(nearest) =
-                            nearest_enemy(&players, peaceful, egg, None, |_| true)
-                        {
+                        } else if let Some(nearest) = nearest_enemy(&players, egg, None, |_| true) {
                             let dist = nearest.position.distance_squared(egg_centre) / 512.0;
                             let r = &mut self.dragon.as_mut().expect("dragon").random;
                             if r.next_int_bound((dist + 2.0) as i32).unwrap_or(1) == 0
@@ -2454,7 +2594,7 @@ impl Game<'_> {
                     if path.as_ref().is_none_or(|p| p.0.done()) {
                         let current = self.closest_node(pos.x, pos.y, pos.z);
                         // NEAR_EGG_TARGETING: the enemy nearest the egg.
-                        let near_egg = nearest_enemy(&players, peaceful, egg, None, |_| true);
+                        let near_egg = nearest_enemy(&players, egg, None, |_| true);
                         let target_node = match near_egg.map(|p| p.position) {
                             Some(pp) => {
                                 let aim = glam::DVec2::new(pp.x, pp.z).normalize_or_zero();
@@ -2528,7 +2668,7 @@ impl Game<'_> {
             Phase::Scanning { time } => {
                 *time += 1;
                 // scanTargeting: within 20 blocks, at most 10 above or below.
-                let near = nearest_enemy(&players, peaceful, pos, Some((pos, 20.0)), |p| {
+                let near = nearest_enemy(&players, pos, Some((pos, 20.0)), |p| {
                     (p.position.y - pos.y).abs() <= 10.0
                 })
                 .map(|p| p.position);
@@ -2570,8 +2710,7 @@ impl Game<'_> {
                     }
                 } else if *time >= 100 {
                     // CHARGE_TARGETING: within 150 blocks.
-                    let charge =
-                        nearest_enemy(&players, peaceful, pos, Some((pos, 150.0)), |_| true);
+                    let charge = nearest_enemy(&players, pos, Some((pos, 150.0)), |_| true);
                     next = Some(match charge {
                         Some(p) => Phase::Charging {
                             target: Some(p.position),
@@ -4336,12 +4475,7 @@ impl Game<'_> {
     pub(super) fn kill_crystal(&mut self, id: u32) {
         if let Some(i) = self.crystals.iter().position(|c| c.id == id) {
             let c = self.crystals[i].clone();
-            let respawn = self.fight.respawn.is_some()
-                && self
-                    .fight
-                    .respawn_crystals
-                    .iter()
-                    .any(|p| p.distance_squared(c.position) < 0.01);
+            let respawn = self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
             self.crystal_destroyed(i, &c, None, respawn);
             self.crystals.retain(|crystal| crystal.id != id);
             self.entity_killed_event([c.position.x, c.position.y, c.position.z], false);
@@ -4398,7 +4532,7 @@ impl Game<'_> {
             // new AABB(center.relative(direction, 3)): the block cube.
             let cell = [origin[0] + d[0] * 3, origin[1] + 1, origin[2] + d[1] * 3];
             let lo = Vec3::new(f64::from(cell[0]), f64::from(cell[1]), f64::from(cell[2]));
-            let hits: Vec<Vec3> = self
+            let hits: Vec<u32> = self
                 .crystals
                 .iter()
                 .filter(|c| {
@@ -4410,7 +4544,7 @@ impl Game<'_> {
                         && p.z + 1.0 > lo.z
                         && p.z - 1.0 < lo.z + 1.0
                 })
-                .map(|c| c.position)
+                .map(|c| c.id)
                 .collect();
             if hits.is_empty() {
                 return;
@@ -4430,7 +4564,11 @@ impl Game<'_> {
         }
         let _ = self.place_podium(origin, false);
         self.fight.respawn = Some((Respawn::Start, 0));
-        self.fight.respawn_crystals = found;
+        // `EntityReference.of(crystal)`: each crystal by its UUID.
+        self.fight.respawn_crystals = found
+            .into_iter()
+            .map(|id| RespawnCrystal::Uuid(self.uuid_for(id)))
+            .collect();
         self.fight.dirty = true;
     }
     fn block_name_at(&self, p: [i32; 3]) -> std::sync::Arc<str> {
@@ -4440,10 +4578,20 @@ impl Game<'_> {
             .name
             .clone()
     }
+    /// `respawnCrystals.contains(EntityReference.of(crystal))`.
+    fn is_respawn_crystal(&self, c: &Crystal) -> bool {
+        let uuid = self.persist.uuids.get(&c.id).copied();
+        self.fight.respawn_crystals.iter().any(|r| r.is(c, uuid))
+    }
     fn respawn_beams(&mut self, target: Option<[i32; 3]>) {
-        let list = self.fight.respawn_crystals.clone();
+        let ids: Vec<u32> = self
+            .crystals
+            .iter()
+            .filter(|c| self.is_respawn_crystal(c))
+            .map(|c| c.id)
+            .collect();
         for c in &mut self.crystals {
-            if list.iter().any(|p| p.distance_squared(c.position) < 0.01) {
+            if ids.contains(&c.id) {
                 c.beam = target;
             }
         }
@@ -4467,11 +4615,8 @@ impl Game<'_> {
         let Some((stage, time)) = self.fight.respawn else {
             return;
         };
-        let alive = self.fight.respawn_crystals.iter().any(|p| {
-            self.crystals
-                .iter()
-                .any(|c| p.distance_squared(c.position) < 0.01)
-        });
+        // The references that still find their crystal.
+        let alive = self.crystals.iter().any(|c| self.is_respawn_crystal(c));
         if !alive {
             self.abort_respawn();
             return;
@@ -4714,11 +4859,11 @@ impl Game<'_> {
         self.reset_spike_crystals();
         self.fight.respawn = None;
         let list = std::mem::take(&mut self.fight.respawn_crystals);
-        for p in list {
+        for r in list {
             if let Some(i) = self
                 .crystals
                 .iter()
-                .position(|c| c.position.distance_squared(p) < 0.01)
+                .position(|c| r.is(c, self.persist.uuids.get(&c.id).copied()))
             {
                 let c = self.crystals.remove(i);
                 self.world.modified.insert((

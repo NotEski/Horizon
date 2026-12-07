@@ -1070,8 +1070,8 @@ impl Goal for ClimbOnTopOfPowderSnow {
         m.ai.jump = true;
     }
 }
-/// PanicGoal: flee to a random position after panic-causing damage (or
-/// towards water while burning).
+/// PanicGoal: flee to a random position after panic-causing damage (towards
+/// water while burning).
 #[derive(Clone, Debug)]
 pub struct Panic {
     pub speed: f64,
@@ -1099,12 +1099,12 @@ impl Panic {
 }
 #[path = "animal_panic.rs"]
 mod animal_panic;
+pub(crate) use animal_panic::animal_water_pos;
 pub use animal_panic::{AnimalPanic, water_pos};
 
 pub fn should_panic(m: &Mob) -> bool {
     m.last_damage
         .is_some_and(|(d, t)| d.causes_panic() && i64::from(m.age) - t <= 40)
-        || m.fire_ticks > 0 && !m.kind.flags.fire_immune
 }
 impl Goal for Panic {
     goal_clone!();
@@ -1115,7 +1115,7 @@ impl Goal for Panic {
         let wanted = if self.environmental {
             m.last_damage.is_some_and(|(d, t)| {
                 super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-            }) || m.fire_ticks > 0 && !m.kind.flags.fire_immune
+            })
         } else {
             should_panic(m)
         };
@@ -2265,6 +2265,11 @@ impl Goal for Tempt {
         }
     }
 }
+
+mod brain_look;
+
+pub use brain_look::BrainLookAround;
+
 fn look_angles(look: [f64; 3]) -> (f64, f64) {
     let yaw = (-look[0]).atan2(look[2]).to_degrees();
     let pitch = (-look[1]).asin().to_degrees();

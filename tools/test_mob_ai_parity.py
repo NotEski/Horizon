@@ -137,6 +137,8 @@ def scenarios():
         'mob minecraft:enderman 0.5 -60 0.5 0 352 persistent',
     ], 'rain')
     # Not onto ground that holds water (Enderman.canRandomlyTeleportTo): a floor of waterlogged slabs.
+    # LandRandomPos still accepts the walkable space above those slabs: their
+    # own path type is BLOCKED, not WATER, so they do not contribute WATER_BORDER.
     add('enderman_rain_waterlogged', 190, [
         'fill -32 -61 -32 32 -61 32 minecraft:oak_slab[type=top,waterlogged=true]',
         'fill -3 -61 -3 3 -61 3 minecraft:stone',
@@ -181,6 +183,11 @@ def scenarios():
     add('warden_alone', 400, ['mob minecraft:warden 0.5 -60 0.5 0 61 digcooldown'])
     add('warden_player', 565, ['player 5.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 62 digcooldown'])
     add('warden_player_far', 600, ['player 14.5 -60 3.5', 'mob minecraft:warden 0.5 -60 0.5 90 63 digcooldown'])
+    # Warden.createNavigation: its PathFinder costs a step by distanceToXZ. Between the warden and the
+    # player a one-block-wide staircase (up two steps, then a two-block drop): over it costs 5 for the
+    # warden and 7.06 with the 3D cost, while going round it costs 6.41: only the warden goes over.
+    add('warden_player_staircase', 400, ['block 1 -60 0 minecraft:stone', 'fill 2 -60 0 2 -59 0 minecraft:stone',
+                                         'player 5.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 69 digcooldown'])
     add('warden_creative', 300, ['player 4.5 -60 0.5 creative', 'mob minecraft:warden 0.5 -60 0.5 0 64 digcooldown'])
     add('warden_persistent', 400, ['player 7.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 65 persistent digcooldown'])
     add('warden_emerging', 300, ['player 6.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 66 emerge'])

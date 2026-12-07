@@ -750,6 +750,13 @@ fn a_perched_dragon_shrugs_arrows_off() {
         Hurt::Landed { full: true }
     );
     assert_eq!(d.health, MAX_HEALTH - 9.0);
+    // DragonHoverPhase sits but keeps the base onHurt: an arrow lands (#20703).
+    let mut d = dragon(Phase::Hover { target: None });
+    assert_eq!(
+        d.hurt(level, 0, 9.0, HIT, true),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(d.health, MAX_HEALTH - 9.0);
 }
 
 /// `EnderDragon.knockback` calls `LivingEntity.knockback` only when the
@@ -1331,6 +1338,7 @@ fn player(who: FightWho, x: f64, creative: bool, spectator: bool) -> FightPlayer
         alive: true,
         creative,
         spectator,
+        visibility: 1.0,
     }
 }
 
@@ -1369,21 +1377,64 @@ fn the_dragon_targets_any_player_it_can_attack() {
         player(FightWho::Guest(7), 2.0, true, false),
         player(FightWho::Guest(8), 30.0, false, false),
     ];
-    let t = nearest_enemy(&players, false, at, None, |_| true);
+    let t = nearest_enemy(&players, at, None, |_| true);
     assert_eq!(t.map(|p| p.who), Some(FightWho::Guest(8)));
-    // Out of a 20-block range, or filtered out, or on Peaceful: none.
-    assert!(nearest_enemy(&players, false, at, Some((at, 20.0)), |_| true).is_none());
-    assert!(nearest_enemy(&players, false, at, None, |p| p.position.x < 10.0).is_none());
-    assert!(nearest_enemy(&players, true, at, None, |_| true).is_none());
+    // Out of a 20-block range, or filtered out: none.
+    assert!(nearest_enemy(&players, at, Some((at, 20.0)), |_| true).is_none());
+    assert!(nearest_enemy(&players, at, None, |p| p.position.x < 10.0).is_none());
     // The nearest of several, measured from where it looks (the egg).
     let players = [
         player(FightWho::Host, 5.0, false, false),
         player(FightWho::Guest(8), -3.0, false, false),
     ];
-    let t = nearest_enemy(&players, false, at, None, |_| true);
+    let t = nearest_enemy(&players, at, None, |_| true);
     assert_eq!(t.map(|p| p.who), Some(FightWho::Guest(8)));
-    let t = nearest_enemy(&players, false, Vec3::new(9.0, 64.0, 0.0), None, |_| true);
+    let t = nearest_enemy(&players, Vec3::new(9.0, 64.0, 0.0), None, |_| true);
     assert_eq!(t.map(|p| p.who), Some(FightWho::Host));
+}
+
+/// `TargetingConditions.test` with the dragon as targeter scales a range by
+/// `getVisibilityPercent`, to no less than 2 blocks: a perched dragon's
+/// 20-block scan misses a player sneaking 18 blocks off (16 blocks) and an
+/// unarmoured invisible one 3 blocks off (0.07 × 20, floored at 2); a full
+/// suit keeps an invisible player seen out to 14 blocks.
+#[test]
+fn sneaking_and_invisibility_shorten_the_dragons_ranges() {
+    let at = Vec3::new(0.0, 64.0, 0.0);
+    let seen = |x: f64, sneaking, invisible, cover| {
+        let mut p = player(FightWho::Host, x, false, false);
+        p.visibility = visibility_percent(sneaking, invisible, cover);
+        nearest_enemy(&[p], at, Some((at, 20.0)), |_| true).is_some()
+    };
+    assert!(seen(18.0, false, false, 0.0));
+    assert!(!seen(18.0, true, false, 0.0));
+    assert!(seen(15.0, true, false, 0.0));
+    assert!(!seen(3.0, false, true, 0.0));
+    assert!(seen(2.0, false, true, 0.0));
+    assert!(seen(13.5, false, true, 1.0));
+    assert!(!seen(14.5, false, true, 1.0));
+}
+/// `DragonSittingScanningPhase.doServerTick` searches with the dragon as
+/// targeter, and `TargetingConditions.test` asks the difficulty only without
+/// one: on Peaceful a dragon that scanned 100 ticks with nobody in its
+/// 20-block range charges a survival player 30 blocks off, not taking off.
+#[test]
+#[ignore = "daily"]
+fn on_peaceful_a_perched_dragon_still_charges_a_player() {
+    use horizon_client::motion::PlayerMotion;
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.ui.difficulty = 0;
+        game.creative = false;
+        let at = Vec3::new(30.0, 70.0, 0.0);
+        game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
+        game.dragon.replace(dragon(Phase::Scanning { time: 99 }));
+        game.tick_phase();
+        let phase = &game.dragon.as_ref().unwrap().phase;
+        assert!(
+            matches!(phase, Phase::Charging { target: Some(t), .. } if *t == at),
+            "{phase:?}"
+        );
+    });
 }
 #[test]
 fn a_landed_hurt_sets_the_dragon_hurt_flash_time() {
@@ -1414,4 +1465,38 @@ fn the_tracked_dragon_lists_its_data_defaults() {
             ]
         );
     });
+}
+
+/// `EnderDragonFight.CODEC` keeps the respawn's crystals as UUIDs under
+/// `respawn_crystals`: a vanilla file's list loads, and is written back in the
+/// same form, so a respawn in progress survives a move between the games.
+/// A Horizon file's older blocks are read too, and stay blocks until a crystal
+/// stands on them.
+#[test]
+fn respawn_crystals_load_and_save_as_vanilla_uuids() {
+    let uuids = [[1, 2, 3, 4], [-5, 6, -7, 8]];
+    let vanilla = Tag::compound([(
+        "respawn_crystals",
+        Tag::List(uuids.iter().map(|u| Tag::IntArray(u.to_vec())).collect()),
+    )]);
+    let loaded = respawn_crystals_from_nbt(Some(&vanilla));
+    assert_eq!(
+        loaded,
+        uuids.map(RespawnCrystal::Uuid).to_vec(),
+        "vanilla's respawn crystals"
+    );
+    let saved = respawn_crystals_to_nbt(&loaded);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, "respawn_crystals");
+    assert_eq!(Some(&saved[0].1), vanilla.get("respawn_crystals"));
+
+    let older = Tag::compound([("horizon_respawn_crystals", Tag::IntArray(vec![3, 65, 0]))]);
+    let loaded = respawn_crystals_from_nbt(Some(&older));
+    assert_eq!(loaded, vec![RespawnCrystal::At(Vec3::new(3.5, 65.0, 0.5))]);
+    let saved = respawn_crystals_to_nbt(&loaded);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, "horizon_respawn_crystals");
+    assert_eq!(saved[0].1, Tag::IntArray(vec![3, 65, 0]));
+    // No respawn: neither key, as vanilla leaves the empty list out.
+    assert!(respawn_crystals_to_nbt(&[]).is_empty());
 }
