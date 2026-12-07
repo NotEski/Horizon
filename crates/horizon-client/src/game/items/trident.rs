@@ -277,7 +277,8 @@ impl Game<'_> {
         if !self.creative {
             *self.held_mut() = None;
         }
-        let start = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        // ThrownTrident's AbstractArrow(type, owner, level, ...): getEyeY() - 0.1F.
+        let start = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
         let mut projectile = horizon_client::projectiles::Projectile::new(
             horizon_client::projectiles::ProjectileKind::Snowball,
             start,
@@ -349,18 +350,6 @@ impl Game<'_> {
         )
         .in_source(SoundSource::Players);
         self.play_bound_sound(throw, id, None);
-    }
-    /// `settle_dealt_absorbed` for the player who threw a trident: a LAN guest's own
-    /// statistics are only reachable inside `as_guest`, so the host is not credited.
-    fn thrower_dealt_absorbed(&mut self, guest: Option<u32>) {
-        let Some(conn) = guest.filter(|c| self.lan_acting != Some(*c)) else {
-            self.settle_dealt_absorbed(true);
-            return;
-        };
-        let entered = self.as_guest(conn, |g| g.settle_dealt_absorbed(true));
-        if entered.is_none() {
-            self.settle_dealt_absorbed(false);
-        }
     }
     /// The thrower's `PLAYER_HURT_ENTITY` for a trident hit: run as the
     /// guest that threw it, and not at all once they have left.
@@ -795,20 +784,13 @@ impl Game<'_> {
                         attack.projectile = Some(t.id as i32);
                         attack.projectile_is_arrow = true;
                         Self::set_projectile_weapon(&mut attack, Some(&t.stack));
-                        let trident_source = DamageKind::Named(
-                            horizon_client::mobs::NamedDamage::registered(
-                                &self.health_resources.damage,
-                                "minecraft:trident",
-                            )
-                            .expect("registered vanilla trident damage"),
-                        );
                         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                             let from = Some([t.position.x, t.position.y, t.position.z]);
                             let hurt = m.damage_projectile(
                                 crate::game::entity::damage_level_of!(self, &attack),
                                 damage,
                                 Damage {
-                                    kind: trident_source,
+                                    kind: DamageKind::Trident,
                                     attacker: Some(Who::Player),
                                     from,
                                     attacker_species: None,
@@ -820,7 +802,7 @@ impl Game<'_> {
                                 hurt_at = Some([m.position.x, m.position.y, m.position.z]);
                             }
                         }
-                        self.thrower_dealt_absorbed(t.guest);
+                        self.settle_dealt_stats_of(t.guest);
                         // ThrownTrident.onHitEntity on a boat or minecart:
                         // VehicleEntity.hurtServer takes the damage; an item
                         // frame's ItemFrame.hurtServer.
@@ -1395,10 +1377,7 @@ mod tests {
             })
             .unwrap();
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
-            assert_eq!(
-                guest.position,
-                [3.0, 64.0 + f64::from(1.1999999_f32), 5.0]
-            );
+            assert_eq!(guest.position, [3.0, 64.0 + f64::from(1.1999999_f32), 5.0]);
             let teleports = packets(&rx)
                 .into_iter()
                 .filter(|p| matches!(p, C::PlayerPosition(_)))

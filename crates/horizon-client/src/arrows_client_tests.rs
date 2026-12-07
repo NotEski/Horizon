@@ -173,6 +173,7 @@ fn run_in(
         mob_griefing: rules.mob_griefing,
         tnt_explodes: true,
         owners: rules.owners,
+        can_harm_player: &(),
         border: rules.border,
     };
     let mut p = Projectile::new(

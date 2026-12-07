@@ -642,6 +642,7 @@ impl Game<'_> {
         let outcome = if self.player_place_canceled(&ctx) {
             PlaceOutcome::Failed
         } else {
+            self.sculk_prepare();
             self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
         };
         let PlaceOutcome::Placed { pos, state } = outcome else {
@@ -661,7 +662,11 @@ impl Game<'_> {
         let state = self.lectern_placed(target, state, &stack, game_master)?;
         let state = self.apply_item_block_state(target, state, &stack)?;
         let key = (target[0], target[1], target[2]);
+        // `LevelChunk.setBlockState`: finish watched sculk writes before
+        // `BlockItem.updateCustomBlockEntityTag` reads the new entity. The
+        // next sculk tick must not replace the entity after it takes the item data.
         if !self.world.block_entities.stateful_entity(state.0)
+            && !self.sculk_place_entity(key, state)
             && let Some(entity) = self.new_block_entity_for_state(state)
         {
             self.world.block_entities.insert(key, entity);
@@ -845,7 +850,8 @@ impl Game<'_> {
             return;
         };
         // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
-        let p = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        // AbstractArrow(type, owner, level, ...): getEyeY() - 0.1F, widened.
+        let p = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
         let ammo = ammo.stack;
         let (power_bonus, infinity) = self.bow_enchantments(&ammo.item);
         let effect = dispenser::tipped_effect(&ammo).or_else(|| {
