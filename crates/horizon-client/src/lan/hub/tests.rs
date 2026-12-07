@@ -6,6 +6,7 @@ mod collision_exclusion_tests;
 mod effect_meta_tests;
 #[path = "far_tests.rs"]
 mod far_tests;
+mod floating_kick_tests;
 mod glide_motion_tests;
 mod ground_claim_tests;
 mod impulse_grace_tests;

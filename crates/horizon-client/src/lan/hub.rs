@@ -2157,13 +2157,18 @@ impl Hub {
 
     /// ServerGamePacketListenerImpl.teleport: move the client and wait for its confirmation.
     pub fn teleport(&mut self, i: usize, position: Option<[f64; 3]>) {
-        // ServerPlayer.teleportTo: resetFlyingTicks.
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         self.teleport_relative(i, position, 0);
+    }
+
+    /// `ServerPlayer.teleportTo`'s `resetFlyingTicks`. The floating of the move before the teleport
+    /// ends with it too: the moves until the client confirms are dropped, so nothing would end it,
+    /// and a teleport far away (`/rtp`) whose confirmation came late was kicked for flying.
+    fn reset_flying_ticks(&mut self, i: usize) {
+        self.guests.update(i, |g| {
+            g.above_ground_ticks = 0;
+            g.client_is_floating = false;
+        });
     }
 
     /// `ServerGamePacketListenerImpl.teleport` alone (a refused or too fast
@@ -2175,11 +2180,7 @@ impl Hub {
     /// A teleport to `position` that keeps the player's motion and look
     /// (`Relative.DELTA` and `Relative.ROTATION`: an End gateway's).
     pub fn teleport_keeping_motion(&mut self, i: usize, position: [f64; 3]) {
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X_ROT, Y_ROT};
         let relatives = Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
         self.teleport_relative(i, Some(position), relatives);
@@ -2201,11 +2202,7 @@ impl Hub {
         if delta[2] {
             relatives |= DELTA_Z;
         }
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         self.teleport_relative(i, Some(position), relatives);
     }
 
@@ -2215,11 +2212,7 @@ impl Hub {
     /// `ServerPlayer.teleport` sends it), and its motion kept
     /// (`Relative.DELTA`).
     pub fn teleport_rider(&mut self, i: usize, position: [f64; 3]) {
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
         self.teleport_relative(i, Some(position), DELTA_X | DELTA_Y | DELTA_Z);
     }
@@ -4888,9 +4881,14 @@ impl Hub {
         // levitation, gliding, riptide). A move whose ground claim the anticheat dropped never counts:
         // a false claim ends in the anticheat's own kick, logged and told to the operators, or not at all.
         // One it dropped again without a flag (standing still where one was dropped) counts.
+        // Nor does one made where the client can't fall: on its loading screen, or in a chunk it
+        // wasn't sent yet (after a respawn or a teleport far away), it hovers until the chunk comes.
         let floating = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
-            to[1] - g.position[1] >= -0.03125
+            let chunk = ((to[0].floor() as i32) >> 4, (to[2].floor() as i32) >> 4);
+            !g.loading
+                && g.sent_chunks.contains(&chunk)
+                && to[1] - g.position[1] >= -0.03125
                 && !stands
                 && !g.spectator()
                 && !self.config.allow_flight
@@ -5319,6 +5317,10 @@ impl Hub {
             // reports it loaded.
             g.load_timeout = super::guest::CLIENT_LOADED_TIMEOUT;
             g.loading = true;
+            // The new player hovers over nothing until its chunks come (a respawn out of the End
+            // is no death, which would have ended the floating).
+            g.client_is_floating = false;
+            g.above_ground_ticks = 0;
             // ServerLevel.removePlayerImmediately: the dead player's
             // Entity.setRemoved (KILLED) stops its riding; the new player rides
             // nothing.

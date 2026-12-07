@@ -155,8 +155,12 @@ impl Game<'_> {
 /// it (a push, a boat or shulker to stand on, a firework it flies with); a block change near it the
 /// server hasn't sent yet (one sent but unseen, or an entity gone that the client may still have, the
 /// replay excuses itself); a moving piston; a chunk around it the client doesn't have; a riptide
-/// launch (the trident's push is the client's own).
+/// launch (the trident's push is the client's own); a glide (a vanilla client glides on after a
+/// landing until the server's flag reaches it, while the replay ends the glide a tick after it).
 fn excused(g: &Guest, world: &World, entities: &[EntityState], guests: &[Guest]) -> bool {
+    if g.fall_flying {
+        return true;
+    }
     let at = g.position;
     let slack = slack(std::array::from_fn(|i| at[i] - g.previous_position[i]));
     let unsent = world
@@ -325,6 +329,19 @@ mod tests {
         );
         g.placed = true;
         g
+    }
+
+    /// A glide excuses a guest's moves: the replay ends it a tick after a landing, the client only
+    /// when the server's flag reaches it.
+    #[test]
+    fn a_glide_excuses_the_moves() {
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut g = guest(1, [0.5, 64.0, 0.5]);
+        g.sent_chunks
+            .extend((-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))));
+        assert!(!excused(&g, &world, &[], &[]));
+        g.fall_flying = true;
+        assert!(excused(&g, &world, &[], &[]));
     }
 
     /// Another player a block away excuses a guest's moves (it may push it), but not one in
