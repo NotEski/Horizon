@@ -55,6 +55,7 @@ mod raw_inbox;
 mod selector_sync;
 mod spawn_info;
 pub(super) mod terrain;
+mod vehicle_effects;
 mod view_center;
 use advancements::AdvancementOwners;
 use chat::yellow_names;
@@ -62,6 +63,7 @@ pub use pending_move::{
     Accepted, Hearing, MOVE_PACKET_BUDGET, MOVE_PACKET_QUEUE, MovePacket, PendingMove,
 };
 use raw_inbox::{DeferredPayload, PacketDrain, yield_raw};
+pub use vehicle_effects::VehicleEffect;
 pub use view_center::ViewCenterRefusal;
 pub mod game_event {
     pub const NO_RESPAWN_BLOCK_AVAILABLE: u8 = 0;
@@ -424,6 +426,10 @@ pub struct Hub {
     /// The `player_movement_check` and `elytra_movement_check` game rules,
     /// set by the game before each tick.
     pub movement_checks: (bool, bool),
+    /// The boxes of the active level's entities that `canBeCollidedWith` a player on the
+    /// server (boats, living shulkers, held-still happy ghasts), set by the game before each
+    /// drain: a guest's move collides with them (`EntityGetter.getEntityCollisions`).
+    pub entity_colliders: Vec<horizon_core::geometry::Aabb>,
     /// The anticheat, when `server.toml` turns it on (dedicated servers).
     pub anticheat: Option<Box<super::anticheat::Anticheat>>,
     /// The chat filter, when `server.toml` turns it on (dedicated servers).
@@ -853,6 +859,7 @@ impl Hub {
             reduced_debug_info: false,
             limited_crafting: false,
             movement_checks: (true, true),
+            entity_colliders: Vec::new(),
             anticheat: None,
             chat_filter: None,
             far: None,
@@ -1192,6 +1199,18 @@ impl Hub {
             content,
             overlay: true,
         }));
+    }
+    /// [`Self::overlay_message`] to the players of the level in place only
+    /// (`ServerLevel.announceSleepStatus`'s `this.players`).
+    pub fn overlay_message_here(&self, content: Tag) {
+        let packet = C::SystemChat(play::SystemChat {
+            content,
+            overlay: true,
+        });
+        self.broadcast_to(
+            &packet,
+            self.guests.simulation_iter().filter(|g| self.here(g)),
+        );
     }
     /// A chat message from the host (a disguised chat: the host has no connection to sign with).
     pub fn chat(&self, sender: &str, text: &str) {
@@ -3440,6 +3459,15 @@ impl Hub {
         &self.sync
     }
 
+    /// The stonecutter table `player`'s menu numbers its buttons by
+    /// ([`stonecutter_table`]).
+    pub fn stonecutter_table(
+        &self,
+        player: u128,
+    ) -> Option<&std::sync::Arc<[crate::stations::Stonecutting]>> {
+        stonecutter_table(self.singleplayer_owner, player, &self.sync)
+    }
+
     /// DATA_EFFECT_PARTICLES and DATA_EFFECT_AMBIENCE_ID for `particles` and
     /// `ambient`, each left out at its default.
     pub fn particle_meta(
@@ -4885,7 +4913,8 @@ impl Hub {
                 && !stands
                 && !g.spectator()
                 && !self.config.allow_flight
-                && !g.creative()
+                // Abilities.mayfly, not the game mode: a survival player a mod lets fly hovers too.
+                && !g.abilities.may_fly
                 && g.effects.get("levitation").is_none()
                 && !g.fall_flying
                 && !g
@@ -5588,11 +5617,9 @@ pub(crate) const INBOX_LIMIT: usize = 20 * PACKETS_PER_TICK;
 /// Legacy ordinary-packet transport wire counter, not a Hub inbox quota.
 pub(crate) const INBOX_BYTES: usize = 16 << 20;
 
-/// The `minecraft:gravity` attribute of a player.
+/// The `minecraft:gravity` attribute's default, for a guest whose body does not exist yet.
 const PLAYER_GRAVITY: f64 = 0.08;
 
-/// `ServerGamePacketListenerImpl.getMaximumFlyingTicks`: 80 ticks, more where
-/// gravity is weaker, none at all (never kicked) without gravity.
 /// `ServerGamePacketListenerImpl.noBlocksAround` over a box: every block from `lo` to `hi` is
 /// `isAir()` (`air`'s state table), in loaded chunks (a chunk not loaded yet is not known to be air).
 pub fn no_blocks_in(world: &World, lo: [f64; 3], hi: [f64; 3], air: &ChunkEncoder) -> bool {
@@ -5605,6 +5632,8 @@ pub fn no_blocks_in(world: &World, lo: [f64; 3], hi: [f64; 3], air: &ChunkEncode
     })
 }
 
+/// `ServerGamePacketListenerImpl.getMaximumFlyingTicks`: 80 ticks, more where
+/// gravity is weaker, none at all (never kicked) without gravity.
 fn maximum_flying_ticks(gravity: f64) -> i32 {
     if gravity < f64::from(1.0E-5_f32) {
         return i32::MAX;
@@ -5811,6 +5840,18 @@ fn neighbours_ready(
     c: &Chunk,
 ) -> bool {
     chunks.surrounded((c.x, c.z)) || neighbours_scanned(chunks, proto, c)
+}
+
+/// The stonecutter table a player's menu on this server numbers its buttons
+/// by: a remote player's client lists the packet's choices
+/// (`SyncData::stonecutting`), while an integrated server's owner plays in
+/// the window that runs it, which lists this game's own recipes (None).
+pub(crate) fn stonecutter_table(
+    owner: Option<u128>,
+    player: u128,
+    sync: &SyncData,
+) -> Option<&std::sync::Arc<[crate::stations::Stonecutting]>> {
+    (owner != Some(player)).then_some(&sync.stonecutting)
 }
 
 #[cfg(test)]
