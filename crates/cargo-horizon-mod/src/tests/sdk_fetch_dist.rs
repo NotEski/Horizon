@@ -444,7 +444,7 @@ fn an_entry_set_aside_outlives_the_cleanup() {
     fs::File::open(&dir).unwrap().set_modified(old).unwrap();
     // The first move of a swap whose second hasn't happened yet.
     let aside = dir.with_file_name(format!(".{BUILD}-1-0-old"));
-    assert!(set_aside(&dir, &aside).unwrap());
+    assert!(set_aside(&dir, &aside).unwrap().is_some());
     // Another call's cleanup runs now.
     let staging = claim_staging(&dir, BUILD).unwrap();
     assert!(aside.join(STAMP).is_file());
@@ -476,14 +476,22 @@ fn setting_an_entry_aside_never_opens_a_link_in_it() {
         std::os::unix::fs::symlink(&outside, dir.join(name)).unwrap();
     }
     let aside = dir.with_file_name(format!(".{BUILD}-1-0-old"));
-    assert!(set_aside(&dir, &aside).unwrap());
+    assert!(set_aside(&dir, &aside).unwrap().is_some());
     assert_eq!(fs::read(&outside).unwrap(), b"keep me");
 }
 
-/// After a lost swap, the entry another call put in place is taken only if it is stamped for
-/// exactly this build.
+/// The names in the entry `dir` that a swap left behind: its markers.
+fn markers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".aside"))
+        .collect()
+}
+
+/// A swap that fails puts the old entry back as it was, without the marker that dated it.
 #[test]
-fn a_lost_swap_takes_only_an_entry_of_this_build() {
+fn a_failed_swap_puts_the_entry_back_without_its_marker() {
     let (base, key) = release(None);
     let project = tempfile::tempdir().unwrap();
     let dir = project.path().join(CACHE).join(BUILD);
@@ -495,10 +503,31 @@ fn a_lost_swap_takes_only_an_entry_of_this_build() {
         false,
     )
     .unwrap();
-    taken_by(&dir, BUILD).unwrap();
-    let other = "89abcdef0123456789abcdef0123456789abcdef";
-    let error = taken_by(&dir, other).unwrap_err();
-    assert!(error.contains("run this again"), "{error}");
-    fs::remove_file(dir.join(STAMP)).unwrap();
-    taken_by(&dir, BUILD).unwrap_err();
+    let staging = dir.with_file_name(format!(".{BUILD}-1-0"));
+    publish(&staging, &dir).unwrap_err();
+    assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
+    assert!(markers(&dir).is_empty(), "{:?}", markers(&dir));
+    assert!(!dir.with_file_name(format!(".{BUILD}-1-0-old")).exists());
+}
+
+/// An entry that can't be moved aside stays where it is, without a marker.
+#[test]
+fn an_entry_that_cant_move_aside_keeps_no_marker() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(
+        &Base::Folder(base.path().to_owned()),
+        &trusting(key),
+        BUILD,
+        &dir,
+        false,
+    )
+    .unwrap();
+    let aside = dir.with_file_name(format!(".{BUILD}-1-0-old"));
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("taken"), b"").unwrap();
+    set_aside(&dir, &aside).unwrap_err();
+    assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
+    assert!(markers(&dir).is_empty(), "{:?}", markers(&dir));
 }
