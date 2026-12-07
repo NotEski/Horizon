@@ -320,17 +320,17 @@ pub(crate) struct Trust {
 }
 
 impl Trust {
-    /// From the records kept for Horizon's hosts, refreshed first when `refresh` or when no releases
-    /// list is stored yet (the built-in roles alone hold no list). A `HORIZON_SDK_BASE` override
-    /// reads only what is stored. A damaged releases record refuses every download until it is
-    /// repaired.
+    /// From the records kept for Horizon's hosts, refreshed first when `refresh` or when no current
+    /// releases list is stored: none yet (the built-in roles alone hold no list), or one a newer
+    /// roles epoch superseded. A `HORIZON_SDK_BASE` override reads only what is stored. A damaged
+    /// releases record refuses every download until it is repaired.
     pub(crate) fn read(base: &Base, refresh: bool) -> Result<Self, String> {
         let records = records_of(base);
         let anchor = Anchor::built_in();
         dist_store::private_dir(&records, &anchor)?;
         let mut snapshot = dist_store::snapshot(&records, &anchor)?;
         if let Base::Dist { bases, .. } = base
-            && (refresh || snapshot.releases.is_none())
+            && (refresh || snapshot.releases().is_err())
         {
             let fetch = |url: &str, cap: usize| get(url, cap as u64);
             snapshot = dist_store::refresh(&records, &anchor, bases, fetch)?.snapshot;
@@ -706,20 +706,22 @@ fn signed_index(
     bytes: &[u8],
 ) -> Result<(), String> {
     let keys = if kept { &trust.kept_keys } else { &trust.keys };
+    // An override reads only the stored lists, so a missing or outdated list is fetched by one run
+    // without it.
+    let how = if std::env::var_os("HORIZON_SDK_BASE").is_some_and(|base| !base.is_empty()) {
+        "run once without HORIZON_SDK_BASE to fetch"
+    } else {
+        "run again with network access to fetch"
+    };
     if keys.is_empty() && !trust.kept_keys.is_empty() {
         return Err(format!(
             "{tag}: Horizon's releases list isn't current, so it authorises no new SDK download: \
-             run again with network access to fetch the current one"
+             {how} the current one"
         ));
     }
     if keys.is_empty() {
-        let how = if std::env::var_os("HORIZON_SDK_BASE").is_some_and(|base| !base.is_empty()) {
-            "run once without HORIZON_SDK_BASE to fetch them"
-        } else {
-            "run again with network access to fetch them"
-        };
         return Err(format!(
-            "Horizon's signed lists haven't been fetched yet: {how}"
+            "Horizon's signed lists haven't been fetched yet: {how} them"
         ));
     }
     let listed =
@@ -832,9 +834,40 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
 /// once into `.horizon/cache/<build>/build-data-<sha>/`. A build with no SDK release is refused by name;
 /// nothing else is read. Each build's folder stays after a repin, so an update can still show the
 /// old pin's signatures once its release is gone, while its kept `sdk.json` still checks.
-pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
+pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, BuildDataError> {
     let base = Base::from_env();
     build_data_from(&base, &Trust::read(&base, false)?, project, build)
+}
+
+/// Why [`build_data`] refused.
+#[derive(Debug)]
+pub(crate) enum BuildDataError {
+    /// Build data is kept for the build, but nothing current vouches for it and its release can't
+    /// be fetched again: the mod moves to a newer build ([`moved_on`]).
+    MovedOn(String),
+    Other(String),
+}
+
+impl From<String> for BuildDataError {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl From<BuildDataError> for String {
+    fn from(error: BuildDataError) -> Self {
+        match error {
+            BuildDataError::MovedOn(why) | BuildDataError::Other(why) => why,
+        }
+    }
+}
+
+impl std::fmt::Display for BuildDataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MovedOn(why) | Self::Other(why) => f.write_str(why),
+        }
+    }
 }
 
 /// Why build data kept for `build` is refused: it can't be used as it is, and its release can't
@@ -885,13 +918,13 @@ fn build_data_from(
     trust: &Trust,
     project: &Path,
     build: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, BuildDataError> {
     let dir = project.join(CACHE).join(build);
     // Build data kept on disk that can't be checked or fetched again is refused, naming a build to
     // move to: its folder stays for a later check, unless a fetch replaced the entry around it.
     let refused = |why: String| match data_folders(&dir).next().is_some() {
-        true => moved_on(base, trust, build, why),
-        false => why,
+        true => BuildDataError::MovedOn(moved_on(base, trust, build, why)),
+        false => BuildDataError::Other(why),
     };
     // A cached `sdk.json` authorizes no new download by itself: it is used only while the entry
     // checks under today's roles or releases list ([`kept`]). Otherwise the SDK is fetched again,
@@ -956,7 +989,7 @@ fn build_data_from(
         // Build data from other archives stays: a folder named like it may not be the cache's own.
         Ok(()) => Ok(into),
         // Another call put its folder in place meanwhile: used when it is this index's archive's.
-        Err(e) => unpacked(&dir, &index).ok_or(e),
+        Err(e) => unpacked(&dir, &index).ok_or(BuildDataError::Other(e)),
     }
 }
 

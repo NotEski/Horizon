@@ -227,8 +227,9 @@ fn a_cached_sdk_is_checked_again_before_it_authorizes_a_download() {
     // The cache stays stamped under the old key throughout, as if another call had restored it:
     // each fetch is still checked under the rotated key, and refused.
     for _ in 0..2 {
-        let error =
-            build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
+        let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("signature doesn't match"), "{error}");
         assert_eq!(data_folders(&dir).count(), 0);
         // A failed fetch leaves the cache as it was, for offline reads, and no staging folder.
@@ -305,7 +306,9 @@ fn a_listed_sdk_file_must_be_the_one_the_list_pins() {
         };
         let project = tempfile::tempdir().unwrap();
         let error = if name == build_data::ARCHIVE {
-            build_data_from(&source, &trust, project.path(), BUILD).unwrap_err()
+            build_data_from(&source, &trust, project.path(), BUILD)
+                .unwrap_err()
+                .to_string()
         } else {
             fetch(&source, &trust, BUILD, &project.path().join(DIR), true).unwrap_err()
         };
@@ -361,7 +364,9 @@ fn a_cached_listed_sdk_is_checked_against_todays_list() {
         .find(|f| f.name == sdk::INDEX)
         .unwrap();
     pin.sha256 = "00".repeat(32);
-    let error = build_data_from(&source, &trust(moved), project.path(), BUILD).unwrap_err();
+    let error = build_data_from(&source, &trust(moved), project.path(), BUILD)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("is not the one Horizon's releases list pins"),
         "{error}"
@@ -383,7 +388,9 @@ fn a_leftover_staging_folder_is_never_taken() {
     fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
     fs::rename(&made, &leftover).unwrap();
     let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
-    let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
+    let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("signature doesn't match"), "{error}");
     assert!(leftover.join(STAMP).is_file());
 }
@@ -717,7 +724,9 @@ fn unstamped_build_data_is_unpacked_again_or_refused() {
         list: Some(listing(hosts.path(), &tags)),
     };
     let moved = Base::Folder(hosts.path().to_owned());
-    let error = build_data_from(&moved, &trust, project.path(), BUILD).unwrap_err();
+    let error = build_data_from(&moved, &trust, project.path(), BUILD)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!("update --horizon {newer}")),
         "{error}"
@@ -793,7 +802,9 @@ fn a_build_data_miss_needs_a_current_list() {
         names
     };
     let before = entry();
-    let error = build_data_from(&source, &superseded, project.path(), BUILD).unwrap_err();
+    let error = build_data_from(&source, &superseded, project.path(), BUILD)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("isn't current"), "{error}");
     assert_eq!(entry(), before, "nothing was unpacked");
     let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
@@ -830,6 +841,43 @@ fn build_data_is_kept_under_its_archives_name() {
     assert!(into.join("deps/a.rmeta").is_file());
     assert!(others.iter().all(|other| other.is_dir()));
     assert!(dir.join(build_data::ARCHIVE).is_file());
+}
+
+/// A stored releases list that newer roles superseded is no list to download by: reading the trust
+/// (as `ensure_sdk` and `build_data` do) asks Horizon's hosts for the current one first.
+#[test]
+fn a_superseded_list_stored_refreshes_on_read() {
+    use horizon_release_sign::dist::{Envelope, Kind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let asked = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = asked.clone();
+    let empty = tempfile::tempdir().unwrap();
+    let port = serve_then(
+        vec![empty.path().to_owned()],
+        Box::new(move || seen.store(true, Ordering::SeqCst)),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let records = home.path().join("dist");
+    let anchor = Anchor::built_in();
+    dist_store::private_dir(&records, &anchor).unwrap();
+    // A list of epoch 0, below the built-in roles' epoch 1: read back as superseded.
+    let state = dist_store::state_dir(&records, &anchor);
+    let body = br#"{"tags": [], "bases": []}"#;
+    let payload = dist::make_payload(Kind::Releases, 0, 1, "2026-12-07", body).unwrap();
+    fs::write(state.join(".lock"), "").unwrap();
+    fs::write(
+        state.join("releases.json"),
+        Envelope::new(&payload).to_bytes(),
+    )
+    .unwrap();
+    let stored = dist_store::snapshot(&records, &anchor).unwrap();
+    assert_eq!(stored.releases, Some(dist::Record::Superseded { epoch: 0 }));
+    let base = Base::Dist {
+        bases: vec![format!("http://127.0.0.1:{port}/0/{{tag}}/{{file}}")],
+        records: records.clone(),
+    };
+    Trust::read(&base, false).unwrap();
+    assert!(asked.load(Ordering::SeqCst));
 }
 
 /// With no releases list stored, reading the trust asks Horizon's hosts first, even though the

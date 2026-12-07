@@ -68,6 +68,7 @@ impl Fixture {
             .env("HORIZON_LAUNCHER", &self.launcher)
             .env("HORIZON_SDK_BASE", self.root.join("no-sdk"))
             .env(kept_sdk::trusted_key().0, kept_sdk::trusted_key().1)
+            .env("HORIZON_HOME", self.root.join("home"))
             .output()
             .unwrap();
         assert!(

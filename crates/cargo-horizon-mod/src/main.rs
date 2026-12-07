@@ -514,9 +514,14 @@ fn update(dir: &Path, horizon: Option<&str>) -> Result<(), String> {
     let horizon = pin(horizon)?;
     if !manifest.internals.is_empty() {
         // arismoko/horizon#2593: these become the pinned catalogs with the mod's own modules applied.
-        let old = internals::load(dir, &native.horizon)?;
+        // Build data that nothing current vouches for any more, with no release left to fetch it
+        // from, doesn't hold the move back: the declarations follow the new catalog, uncompared.
+        let old = internals::load_old(dir, &native.horizon)?;
         let new = internals::load(dir, &horizon)?;
-        print!("{}", internals::refresh(&manifest, &mut doc, &old, &new)?);
+        print!(
+            "{}",
+            internals::refresh(&manifest, &mut doc, old.as_deref(), &new)?
+        );
     }
     internals::set_string(
         doc["native"]["horizon"].as_value_mut().expect("native pin"),

@@ -137,7 +137,7 @@ pub(crate) fn catalog_directory(dir: &Path, manifest: &Manifest) -> Result<PathB
         .as_ref()
         .ok_or("catalog needs a native mod")?;
     if native.module.is_empty() {
-        return crate::sdk_fetch::build_data(dir, &native.horizon);
+        return crate::sdk_fetch::build_data(dir, &native.horizon).map_err(String::from);
     }
     let launcher =
         std::env::var_os("HORIZON_LAUNCHER").unwrap_or_else(|| "horizon-launcher".into());
@@ -342,7 +342,7 @@ fn replace(text: &str, entries: &[ListedInternal]) -> Result<(String, String), S
 pub fn refresh(
     manifest: &Manifest,
     doc: &mut DocumentMut,
-    old: &[ListedInternal],
+    old: Option<&[ListedInternal]>,
     new: &[ListedInternal],
 ) -> Result<String, String> {
     manifest
@@ -358,6 +358,16 @@ pub fn refresh(
                 report.push_str(&format!("missing: {path} ({error})\n"));
                 continue;
             }
+        };
+        let Some(old) = old else {
+            report.push_str(&format!(
+                "not compared: {path} (the old build's signatures are unavailable)\n  → {}\n",
+                entry.signature
+            ));
+            if declared.hash.is_some() {
+                set_fingerprint(doc, index, &entry.hash, declared.kind.as_deref())?;
+            }
+            continue;
         };
         match internals::resolve(old, &manifest.id, path, declared.kind.as_deref()) {
             Ok(previous) if previous.hash == entry.hash => {
@@ -429,7 +439,22 @@ pub fn set_string(value: &mut Value, text: &str) {
 
 /// The internals of the game build `revision`, from its signed SDK's build data.
 pub fn load(dir: &Path, revision: &str) -> Result<Vec<ListedInternal>, String> {
-    let path = crate::sdk_fetch::build_data(dir, revision)?.join(CATALOG);
+    read_catalog(&crate::sdk_fetch::build_data(dir, revision)?)
+}
+
+/// The internals of the build a mod moves away from, or None when its kept build data can't be
+/// checked any more and its release can't be fetched again: nothing of it is read, and the move
+/// goes on without comparing. A catalog that is read and refused still fails.
+pub fn load_old(dir: &Path, revision: &str) -> Result<Option<Vec<ListedInternal>>, String> {
+    match crate::sdk_fetch::build_data(dir, revision) {
+        Ok(data) => read_catalog(&data).map(Some),
+        Err(crate::sdk_fetch::BuildDataError::MovedOn(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_catalog(data: &Path) -> Result<Vec<ListedInternal>, String> {
+    let path = data.join(CATALOG);
     let text = crate::bounded::read(&path, crate::bounded::MAX_CATALOG)?;
     internals::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
