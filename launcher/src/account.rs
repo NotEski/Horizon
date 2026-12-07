@@ -133,6 +133,22 @@ fn request_to(method: &str, url: &str) -> ureq::Request {
 /// One request's result: the status and the JSON body (empty when there is none). Transport
 /// errors name the service, never the URL's query or the request.
 fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
+    // libtest captures `eprint!`, not writes to `io::stderr()`, which would split its own lines.
+    #[cfg(test)]
+    let mut log = std::io::sink();
+    #[cfg(not(test))]
+    let mut log = std::io::stderr();
+    send_logging_to(&mut log, request, body, service)
+}
+
+/// `send`, with the transport error's log line going to `log`. A failed write is ignored:
+/// `eprintln!` would panic when stderr is closed, and the player still needs the card.
+fn send_logging_to(
+    log: &mut dyn std::io::Write,
+    request: ureq::Request,
+    body: Option<Body>,
+    service: &str,
+) -> Result<(u16, Value), String> {
     let result = match body {
         None => request.call(),
         Some(Body::Form(fields)) => request.send_form(&fields),
@@ -143,7 +159,7 @@ fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u1
         Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(e)) => {
             let (shown, logged) = transport_failure(service, &e);
-            eprintln!("Horizon: {logged}");
+            let _ = writeln!(log, "Horizon: {logged}");
             return Err(shown);
         }
     };
@@ -153,37 +169,52 @@ fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u1
 }
 
 /// A request that got no answer: what the card says (the kind of failure in a few words) and what
-/// the log says (ureq's kind, message and causes). Neither has the URL: `Transport`'s `Display`
-/// starts with it, query and all.
+/// the log says. The log has fixed names only, never a dependency's text: ureq's messages and the
+/// causes' `Display` can quote header bytes, a proxy setting's query or a certificate's URI names,
+/// and `Transport`'s own `Display` starts with the URL.
 fn transport_failure(service: &str, e: &ureq::Transport) -> (String, String) {
     let causes = causes(e);
     let shown = match reason(e.kind(), e.message(), &causes) {
         Some(why) => format!("Could not reach {service}: {why}. Check your internet connection."),
         None => format!("Could not reach {service}. Check your internet connection."),
     };
-    let mut logged = format!("could not reach {service}: {}", e.kind());
-    // Other kinds' messages quote the server's header lines or a redirect's Location.
-    if let (
-        ureq::ErrorKind::Dns
-        | ureq::ErrorKind::ConnectionFailed
-        | ureq::ErrorKind::Io
-        | ureq::ErrorKind::ProxyConnect
-        | ureq::ErrorKind::ProxyUnauthorized,
-        Some(message),
-    ) = (e.kind(), e.message())
-    {
-        logged += &format!(": {message}");
-    }
-    let mut last = String::new();
+    let mut logged = format!("could not reach {service}: {:?}", e.kind());
     for cause in causes {
-        // An io::Error that wraps another prints the same text as the error it wraps.
-        let text = cause.to_string();
-        if text != last {
-            logged += &format!(": {text}");
-            last = text;
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            logged += &format!("; io={:?}", io.kind());
+            if let Some(code) = io.raw_os_error() {
+                logged += &format!(" os={code}");
+            }
+        } else if let Some(tls) = cause.downcast_ref::<ureq::rustls::Error>() {
+            logged += &format!("; tls={}", tls_name(tls));
+        } else if let Some(inner) = cause.downcast_ref::<ureq::Error>() {
+            logged += &format!("; ureq={:?}", inner.kind());
         }
+        // Anything else is left out: an io::Error made from a message wraps that text.
     }
     (shown, logged)
+}
+
+/// A fixed name for a TLS error: rustls's `Display` can include the certificate's names.
+fn tls_name(e: &ureq::rustls::Error) -> &'static str {
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    match e {
+        Tls::InvalidCertificate(cert) => match cert {
+            Cert::UnknownIssuer => "UnknownIssuer",
+            Cert::Expired | Cert::ExpiredContext { .. } => "Expired",
+            Cert::NotValidYet | Cert::NotValidYetContext { .. } => "NotValidYet",
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => "NotValidForName",
+            Cert::Revoked => "Revoked",
+            Cert::BadSignature => "BadSignature",
+            _ => "InvalidCertificate",
+        },
+        Tls::InvalidMessage(_) => "InvalidMessage",
+        Tls::AlertReceived(_) => "AlertReceived",
+        Tls::PeerIncompatible(_) => "PeerIncompatible",
+        Tls::PeerMisbehaved(_) => "PeerMisbehaved",
+        Tls::DecryptError => "DecryptError",
+        _ => "other",
+    }
 }
 
 /// The error's causes, outermost first. `io::Error::source` skips the error it wraps (rustls's
@@ -234,7 +265,9 @@ fn reason(
         (_, Some(_), _) => "the secure connection failed",
         (K::Dns, _, _) => "the server's address could not be found (DNS)",
         (K::ProxyConnect, _, _) => "the proxy could not connect",
-        (K::ProxyUnauthorized, _, _) => "the proxy rejected its username or password",
+        (K::ProxyUnauthorized, _, _) => {
+            "the proxy requires authentication or rejected its credentials"
+        }
         (K::InvalidProxyUrl, _, _) => "the proxy setting is not valid",
         (K::ConnectionFailed | K::Io, _, Some(Io::TimedOut | Io::WouldBlock)) => {
             "the connection timed out"
@@ -243,8 +276,10 @@ fn reason(
         (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionRefused)) => {
             "the connection was refused"
         }
-        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionReset | Io::ConnectionAborted)) => {
-            "the connection was reset"
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionReset)) => "the connection was reset",
+        // ureq's error for a peer that closes before answering.
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionAborted)) => {
+            "the connection closed unexpectedly"
         }
         (K::ConnectionFailed, _, _) => "the connection failed",
         _ => return None,

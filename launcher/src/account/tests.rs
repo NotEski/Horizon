@@ -787,8 +787,13 @@ fn refusals_have_messages() {
         "Sign-in was declined in the browser."
     );
     // Nothing listening: a message with the kind of failure, not a URL.
+    let (refused, _held, _peer) = refused_port();
+    let closed = Endpoints {
+        microsoft: format!("http://127.0.0.1:{refused}/ms"),
+        ..offline()
+    };
     assert_eq!(
-        device_code(&offline(), "x").unwrap_err(),
+        device_code(&closed, "x").unwrap_err(),
         "Could not reach Microsoft: the connection was refused. Check your internet connection."
     );
 }
@@ -2584,25 +2589,41 @@ fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A listener that answers a TLS handshake with plain HTTP, as a broken proxy or a captive portal
-/// would. Its port.
-fn not_tls() -> u16 {
+/// A listener that answers every connection with `reply` and then stops writing, held open until
+/// the launcher hangs up. Its port.
+fn answering(reply: &'static [u8]) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let _ = stream.write_all(
-                b"HTTP/1.1 400 Bad Request
-Content-Length: 0
-
-",
-            );
-            // Open until the launcher hangs up, so the handshake fails on the bytes, not an EOF.
+            let _ = stream.write_all(reply);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             let _ = stream.read_to_end(&mut Vec::new());
         }
     });
     port
+}
+
+/// A listener that answers a TLS handshake with plain HTTP, as a broken proxy or a captive portal
+/// would. Its port.
+fn not_tls() -> u16 {
+    answering(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// A loopback port the test owns that nothing listens on: the local end of a connection it holds
+/// open (no other program can take the port meanwhile). Connecting to it is refused.
+fn refused_port() -> (u16, std::net::TcpStream, std::net::TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client.local_addr().unwrap().port(), client, server)
+}
+
+/// What a secret looks like in the log: as text, or as the decimal bytes ureq prints a cut-off
+/// header line in.
+fn leaks(text: &str) -> bool {
+    text.contains("SECRET") || text.contains("83, 69, 67, 82, 69, 84")
 }
 
 #[test]
@@ -2621,9 +2642,10 @@ fn a_failed_handshake_says_the_secure_connection_failed() {
 
 #[test]
 fn the_card_and_the_log_never_have_the_url() {
+    let (refused, _held, _peer) = refused_port();
     let urls = [
         format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls()),
-        "http://127.0.0.1:9/ms/token?code=SECRET".to_owned(),
+        format!("http://127.0.0.1:{refused}/ms/token?code=SECRET"),
     ];
     for url in urls {
         let Err(ureq::Error::Transport(e)) = request_to("GET", &url).call() else {
@@ -2679,7 +2701,7 @@ fn each_transport_failure_has_its_clause() {
             K::Io,
             None,
             Some(Io::ConnectionAborted.into()),
-            Some("the connection was reset"),
+            Some("the connection closed unexpectedly"),
         ),
         (
             K::ConnectionFailed,
@@ -2733,7 +2755,7 @@ fn each_transport_failure_has_its_clause() {
             K::ProxyUnauthorized,
             None,
             None,
-            Some("the proxy rejected its username or password"),
+            Some("the proxy requires authentication or rejected its credentials"),
         ),
         (
             K::InvalidProxyUrl,
@@ -2772,9 +2794,89 @@ fn an_untrusted_certificate_reaches_the_card_through_the_io_error() {
     };
     let (shown, logged) = transport_failure("Xbox Live", &e);
     assert_eq!(shown, "Could not reach Xbox Live: the secure connection was refused (certificate not trusted). Check your internet connection.");
-    // The certificate error once, not again for the io::Error around it.
     assert_eq!(
         logged,
-        "could not reach Xbox Live: Network Error: invalid peer certificate: UnknownIssuer"
+        "could not reach Xbox Live: Io; io=InvalidData; tls=UnknownIssuer"
+    );
+}
+
+/// The transport error a request to `url` through `agent` ends in.
+fn transport_error(agent: &ureq::Agent, url: &str) -> ureq::Transport {
+    match agent.post(url).call() {
+        Err(ureq::Error::Transport(e)) => e,
+        other => panic!("{url}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_cut_off_header_never_reaches_the_log() {
+    // A response that ends inside a header line: ureq quotes the line's bytes in its error.
+    let port = answering(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/?code=SECRET");
+    let e = transport_error(
+        &builder().build(),
+        &format!("http://127.0.0.1:{port}/ms/token"),
+    );
+    let (shown, logged) = transport_failure("Microsoft", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(logged, "could not reach Microsoft: Io; io=InvalidInput");
+}
+
+#[test]
+fn a_certificate_for_another_name_never_reaches_the_log() {
+    use ureq::rustls::pki_types::ServerName;
+    // webpki lists the certificate's names, URI names too, and rustls prints them.
+    let mismatch = ureq::rustls::Error::InvalidCertificate(
+        ureq::rustls::CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("xsts.auth.xboxlive.com").unwrap(),
+            presented: vec!["https://example.com/?code=SECRET".into()],
+        },
+    );
+    let io = std::io::Error::new(std::io::ErrorKind::InvalidData, mismatch);
+    let ureq::Error::Transport(e) = ureq::Error::from(io) else {
+        unreachable!()
+    };
+    let (shown, logged) = transport_failure("XSTS", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(
+        logged,
+        "could not reach XSTS: Io; io=InvalidData; tls=NotValidForName"
+    );
+}
+
+#[test]
+fn a_proxy_setting_s_query_never_reaches_the_log() {
+    // ureq keeps a port-less proxy address's query in its host, and quotes it when DNS fails.
+    let agent = builder()
+        .proxy(ureq::Proxy::new("http://proxy.invalid?code=SECRET").unwrap())
+        .resolver(|_: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .build();
+    let e = transport_error(&agent, "http://example.com/xsts");
+    let (shown, logged) = transport_failure("XSTS", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(
+        shown,
+        "Could not reach XSTS: the server's address could not be found (DNS). Check your internet connection."
+    );
+    assert_eq!(logged, "could not reach XSTS: Dns; io=NotFound");
+}
+
+#[test]
+fn a_closed_stderr_still_gives_the_card() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let (refused, _held, _peer) = refused_port();
+    let url = format!("http://127.0.0.1:{refused}/ms/token");
+    assert_eq!(
+        send_logging_to(&mut Closed, request_to("POST", &url), None, "Microsoft").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
     );
 }
