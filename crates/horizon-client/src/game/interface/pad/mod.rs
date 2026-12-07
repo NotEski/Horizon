@@ -325,7 +325,10 @@ impl Pads {
     pub(super) fn device_or_virtual(&self) -> Option<Device> {
         self.device.clone().or_else(|| {
             self.in_use.then(|| Device {
-                name: "Virtual controller".to_owned(),
+                name: horizon_client::lang::get_or(
+                    "horizon.pad.virtual_controller",
+                    "Virtual controller",
+                ),
                 vendor: None,
                 product: None,
             })
@@ -584,7 +587,11 @@ impl Game<'_> {
         self.pad.radial.cancel();
         self.direct_craft_stop();
         let held_sticks = [
-            self.pad_stick_held(0, self.pad.state.left, self.settings.controller.move_deadzone),
+            self.pad_stick_held(
+                0,
+                self.pad.state.left,
+                self.settings.controller.move_deadzone,
+            ),
             self.pad_stick_held(
                 1,
                 self.pad.state.right,

@@ -205,6 +205,7 @@ impl Game<'_> {
         let transferred = local.is_none() && cookies.is_some();
         self.server_packs_connect_for(local.is_none().then_some(address), user, cookies.is_some());
         let external_server = local.is_none();
+        self.insecure_chat.connect(cookies.is_some());
         let session = match local {
             Some(pipe) => Session::connect_local(
                 pipe,
@@ -898,6 +899,8 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.clear_sections(self.world.layout());
         }
+        // DisconnectionDetails: what an exception left goes to this screen, or with the world.
+        let details = self.disconnect_details.take().unwrap_or_default();
         if transferring {
             return Ok(());
         }
@@ -919,6 +922,8 @@ impl Game<'_> {
                 retry: None,
                 lines: std::cell::Cell::new(1),
                 to_title: single_player,
+                report: details.report,
+                bug_report: details.bug_report,
             },
             None => horizon_client::multiplayer::Screen::list(&saves),
         });

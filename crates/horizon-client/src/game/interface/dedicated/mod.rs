@@ -29,7 +29,7 @@ use horizon_protocol::text::translatable;
 use mod_api::PermissionLevel;
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -40,6 +40,7 @@ use std::{
 
 mod biome_regions;
 mod missing_mods;
+mod safe_mode;
 pub(crate) use missing_mods::is_missing_mods_refusal;
 pub(super) mod events;
 mod management;
@@ -256,6 +257,94 @@ struct Setup {
     started: Instant,
     /// `--allowMissingMods`: open a world whose saved mods are missing (`missing_mods`).
     allow_missing_mods: bool,
+    /// `--safeMode`: load the world with the vanilla data pack only (`safe_mode`).
+    safe_mode: bool,
+    /// `--bonusChest`: a new world gets the spawn bonus chest (`Main.createNewWorldData`).
+    bonus_chest: bool,
+    /// `--forceUpgrade` or `--recreateRegionFiles`: upgrade an existing world before the server starts.
+    force_upgrade: Option<ForceUpgrade>,
+}
+
+/// `Main.forceUpgrade`'s options: `--eraseCache` and `--recreateRegionFiles`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ForceUpgrade {
+    erase_cache: bool,
+    recreate_region_files: bool,
+}
+
+impl ForceUpgrade {
+    /// `Main.main`: `options.has(forceUpgrade) || recreateRegionFilesValue` runs the upgrade;
+    /// `--eraseCache` alone does nothing.
+    fn requested(force: bool, erase_cache: bool, recreate_region_files: bool) -> Option<Self> {
+        (force || recreate_region_files).then_some(Self {
+            erase_cache,
+            recreate_region_files,
+        })
+    }
+}
+
+/// `Main.main` on an existing world, with `--forceUpgrade` or `--recreateRegionFiles`: the checks
+/// and file fixes `Main` runs first, then [`force_upgrade`], holding the world's `session.lock`
+/// as vanilla's `LevelStorageAccess` does. A world the open refuses (level data that does not read,
+/// another series) is left untouched: the open below refuses it as before.
+fn force_upgrade_existing_world(world_dir: &Path, upgrade: ForceUpgrade) -> Result<()> {
+    // First, as vanilla's `LevelStorageAccess`: a world another instance holds is left unchanged.
+    let _lock = horizon_client::save::SessionLock::acquire(world_dir)?;
+    if horizon_client::save::fall_back_to_level_dat_old(world_dir) {
+        ::log::warn!(
+            "Horizon: level.dat of \"{}\" did not read; level.dat_old took its place",
+            world_dir.display()
+        );
+    }
+    if horizon_client::save::level_data_needs_recovery(world_dir).is_some()
+        || horizon_client::save::incompatible_version(world_dir).is_some()
+    {
+        return Ok(());
+    }
+    // `DataFixers.getFileFixer().fix`: an older world is brought to the current layout first.
+    horizon_client::save::upgrade_older_world(world_dir)?;
+    force_upgrade(world_dir, upgrade, Duration::from_secs(1));
+    Ok(())
+}
+
+/// `Main.forceUpgrade`: runs a `WorldUpgrader` to the end, logging its status whenever it changes
+/// and the share of chunks done every `interval` (vanilla's `Thread.sleep(1000L)`).
+fn force_upgrade(world_dir: &Path, upgrade: ForceUpgrade, interval: Duration) {
+    use horizon_world::datafix::world_upgrader::{WorldUpgrader, world_dimensions};
+    log_from("main", "INFO", "Forcing world upgrade!");
+    let mut upgrader = WorldUpgrader::new(
+        world_dir,
+        world_dimensions(world_dir),
+        upgrade.erase_cache,
+        upgrade.recreate_region_files,
+    );
+    let mut last_status = None;
+    while !upgrader.is_finished() {
+        // `UpgradeStatusTranslator` hands out one component per status: a new key is a new status.
+        let status = upgrader.status_key();
+        if last_status.as_ref() != Some(&status) {
+            let key = upgrader.status_key();
+            let line = missing_mods::in_english(|| {
+                horizon_client::lang::get_or(&key, horizon_client::title::status_fallback(&key))
+            });
+            log_from("main", "INFO", &line);
+            last_status = Some(status);
+        }
+        let total = upgrader.total_chunks();
+        if total > 0 {
+            let done = upgrader.converted() + upgrader.skipped();
+            // Mth.floor((float)done / totalChunks * 100.0F)
+            let percent = (done as f32 / total as f32 * 100.0).floor() as i32;
+            log_from(
+                "main",
+                "INFO",
+                &format!("{percent}% completed ({done} / {total} chunks)..."),
+            );
+        }
+        std::thread::sleep(interval);
+    }
+    // `close`.
+    upgrader.cancel();
 }
 /// Whether `horizon-server` runs this game, and so starts it again after a `/restart`.
 pub(super) fn supervised() -> bool {
@@ -535,19 +624,19 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
     let mut port = None;
     let mut init_settings = false;
     let mut allow_missing_mods = false;
+    let mut safe_mode = false;
+    let mut bonus_chest = false;
+    let (mut force, mut erase_cache, mut recreate_region_files) = (false, false, false);
     for argument in crate::entry::dedicated_arguments::parse(&args) {
         let (name, value) = argument?;
         match name {
-            "nogui"
-            | "demo"
-            | "bonusChest"
-            | "forceUpgrade"
-            | "eraseCache"
-            | "recreateRegionFiles"
-            | "safeMode"
-            | "jfrProfile"
-            | "game-tests" => {}
+            "nogui" | "demo" | "jfrProfile" | "game-tests" => {}
+            "forceUpgrade" => force = true,
+            "eraseCache" => erase_cache = true,
+            "recreateRegionFiles" => recreate_region_files = true,
             "initSettings" => init_settings = true,
+            "safeMode" => safe_mode = true,
+            "bonusChest" => bonus_chest = true,
             name if name == horizon_client::save::level_mods::ALLOW_FLAG => {
                 allow_missing_mods = true
             }
@@ -556,7 +645,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
                     horizon_client::lang::get("horizon.missing_mods.server.help")
                 });
                 eprintln!(
-                    "Option                Description\n------                -----------\n--allowMissingMods    {allow}\n--help\n--game-tests          Enables test-only mod content (or HORIZON_GAME_TESTS=1/true)\n--initSettings        Initializes 'server.properties' and 'eula.txt', then quits\n--nogui\n--port <Integer>      (default: -1)\n--universe <String>   (default: .)\n--world <String>"
+                    "Option                Description\n------                -----------\n--allowMissingMods    {allow}\n--help\n--game-tests          Enables test-only mod content (or HORIZON_GAME_TESTS=1/true)\n--initSettings        Initializes 'server.properties' and 'eula.txt', then quits\n--nogui\n--port <Integer>      (default: -1)\n--safeMode            Loads level with vanilla datapack only\n--universe <String>   (default: .)\n--world <String>"
                 );
                 return Ok(false);
             }
@@ -646,6 +735,9 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
             port,
             started,
             allow_missing_mods,
+            safe_mode,
+            bonus_chest,
+            force_upgrade: ForceUpgrade::requested(force, erase_cache, recreate_region_files),
         });
     Ok(true)
 }
@@ -912,8 +1004,14 @@ impl Game<'_> {
     /// DedicatedServerProperties.createDimensions for a world that doesn't
     /// exist yet: `level-type`'s preset, a flat world's `generator-settings`
     /// and `generate-structures`, written before the world opens so that
-    /// streaming reads them.
-    fn write_world_gen(&self, dir: &std::path::Path, props: &ServerProperties) -> Result<()> {
+    /// streaming reads them. `Main.createNewWorldData`: `--bonusChest` sets the
+    /// world's `bonus_chest` (`WorldOptions.withBonusChest`), hardcore or not.
+    fn write_world_gen(
+        &self,
+        dir: &std::path::Path,
+        props: &ServerProperties,
+        bonus_chest: bool,
+    ) -> Result<()> {
         let level_type = &props.level_type;
         let preset = parse_identifier(level_type)
             .as_deref()
@@ -952,7 +1050,7 @@ impl Game<'_> {
         let options = horizon_client::save::WorldGen {
             preset,
             structures: props.generate_structures,
-            bonus_chest: false,
+            bonus_chest,
         };
         horizon_client::save::write_world_gen_settings_with(
             dir, props.seed, options, settings, None, None,
@@ -1147,6 +1245,9 @@ impl Game<'_> {
             port,
             started,
             allow_missing_mods,
+            safe_mode,
+            bonus_chest,
+            force_upgrade,
         } = SETUP
             .get()
             .and_then(|m| m.lock().unwrap().take())
@@ -1156,11 +1257,19 @@ impl Game<'_> {
         let world_dir = std::env::current_dir()?.join(&universe).join(&level_name);
         let new_world = !world_dir.join("level.dat").exists();
         if new_world {
-            self.write_world_gen(&world_dir, &props)?;
+            self.write_world_gen(&world_dir, &props, bonus_chest)?;
         } else {
             // Before anything writes the world: a refusal leaves it as it was saved.
             self.check_missing_mods(&world_dir, allow_missing_mods)?;
+            // Main.main: after the world's data loads and before the server is made.
+            if let Some(upgrade) = force_upgrade {
+                force_upgrade_existing_world(&world_dir, upgrade)?;
+            }
         }
+        // Main.main: the warning, then the safe selection the world loads with (`safe_mode`).
+        let safe_mode = safe_mode
+            .then(|| self.begin_safe_mode(&world_dir))
+            .transpose()?;
         // The console thread starts first, as in initServer.
         let (tx, console) = mpsc::channel();
         std::thread::Builder::new()
@@ -1305,6 +1414,10 @@ impl Game<'_> {
         // `finish_open_world` loads the data packs, which admits the reloadable registries (WorldLoader)
         // before the server listens or reports Ready.
         self.finish_open_world(prepared)?;
+        // Main.main's `access.saveDataTag`: the packs loaded, so their selection is the world's.
+        if let Some(safe_mode) = safe_mode {
+            safe_mode.keep(self.fns.enabled());
+        }
         if new_world {
             self.level.hardcore = props.hardcore;
         }
@@ -1330,8 +1443,11 @@ impl Game<'_> {
                 self.game_rule_changed("minecraft:show_advancement_messages", value, None);
             }
         }
+        // ChunkMap.setServerViewDistance clamps the view distance to 2..32; the simulation
+        // distance goes to PlayerList and the DistanceManager as written, so 0 or 1 tick less
+        // than 2 (the tickets floor their level at 0).
         self.settings.render_distance = props.view_distance.clamp(2, 32);
-        self.settings.simulation_distance = props.simulation_distance.clamp(2, 32);
+        self.settings.simulation_distance = props.simulation_distance;
         // Nothing is kept around the spawn while nobody is on.
         self.streaming.radius = -1;
         self.settle_spawn()?;
@@ -1447,7 +1563,7 @@ impl Game<'_> {
             force_game_mode: props.force_game_mode,
             hardcore: self.level.hardcore,
             view_distance: props.view_distance.clamp(2, 32),
-            simulation_distance: props.simulation_distance.clamp(2, 32),
+            simulation_distance: props.simulation_distance,
             dimension: self.dim.id().to_owned(),
             levels: self.level_shapes,
             level_seeds: self.levels.runtime.seeds(),
@@ -1583,7 +1699,7 @@ impl Game<'_> {
             compression: props.network_compression_threshold,
             view: (
                 props.view_distance.clamp(2, 32) as u32,
-                props.simulation_distance.clamp(2, 32) as u32,
+                props.simulation_distance.max(0) as u32,
             ),
             max_players: props.max_players.max(0) as usize,
         };
@@ -1784,6 +1900,20 @@ impl Game<'_> {
                 };
                 self.level.spawn = Some([f64::from(x), f64::from(y), f64::from(z)]);
                 self.level.world_spawn.get_or_insert([x, y, z]);
+                // setInitialSpawn's bonus chest, by the spawn just found, from the
+                // world's saved `bonus_chest`. Its chunk loads first (getChunk(FULL)),
+                // and so do the four beside it: a side torch's support can lie there,
+                // and vanilla's level loads that chunk when the torch reads it.
+                if !self.spawn_hook_cancelled
+                    && horizon_client::save::WorldGen::read(&self.world_root)
+                        .is_some_and(|g| g.bonus_chest)
+                {
+                    for [dx, dz] in [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]] {
+                        let key = ((x >> 4) + dx, (z >> 4) + dz);
+                        self.streaming.load_full_chunk(&mut self.world, key);
+                    }
+                    self.place_bonus_chest([x, y, z])?;
+                }
                 self.streaming.extra.clear();
             }
             self.spawn = self
@@ -2229,11 +2359,10 @@ impl Game<'_> {
                 };
                 self.console_reply(Text::translate(key, &[lit(&ip)]));
             }
-            "kick" if !rest.is_empty() => {
-                let Some(user) = self.online_player(rest[0]) else {
-                    self.console_reply(Text::translate("argument.entity.notfound.player", &[]));
-                    return;
-                };
+            // A selector's players are the dispatcher's
+            // (`EntityArgument.getPlayers`): this arm is a single online name.
+            "kick" if !rest.is_empty() && self.online_player(rest[0]).is_some() => {
+                let user = self.online_player(rest[0]).expect("the guard found them");
                 let reason = if rest.len() > 1 {
                     Tag::String(JavaString::from(rest[1..].join(" ").as_str()))
                 } else {
@@ -2311,10 +2440,12 @@ impl Game<'_> {
             let parse = dispatcher.parse(line, &g.ui.registries);
             match parse.executable() {
                 Ok((ctx, _)) => match ctx.get("message") {
-                    Some(horizon_client::command::Arg::Str(s)) => {
-                        Ok(g.expand_selectors(s).plain())
-                    }
-                    _ => Ok(line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")),
+                    Some(horizon_client::command::Arg::Str(s)) => Ok(g.expand_selectors(s).plain()),
+                    _ => Ok(line
+                        .split_whitespace()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" ")),
                 },
                 Err(e) => {
                     g.chat_capture = Some(Vec::new());
@@ -3361,9 +3492,13 @@ mod console_source_tests {
         game.block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        assert_eq!(game.console_say_message("say hello"), Ok("hello".to_owned()));
         assert_eq!(
-            game.console_say_message("say hello @s").map(|m| m.trim_end().to_owned()),
+            game.console_say_message("say hello"),
+            Ok("hello".to_owned())
+        );
+        assert_eq!(
+            game.console_say_message("say hello @s")
+                .map(|m| m.trim_end().to_owned()),
             Ok("hello".to_owned())
         );
         let (ok, _) = console(&mut game, "summon pig 0 80 0 {NoAI:1b}");
@@ -3392,7 +3527,11 @@ mod console_command_hook_tests {
     struct Probe(Arc<Mutex<Vec<(String, String)>>>);
     #[mod_api::__subscriptions]
     impl Hooks for Probe {
-        fn console_command(&self, _: &mut dyn ServerHost, event: &mut ConsoleCommandEvent<'_>) -> Flow {
+        fn console_command(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ConsoleCommandEvent<'_>,
+        ) -> Flow {
             self.0
                 .lock()
                 .unwrap()
@@ -3410,8 +3549,11 @@ mod console_command_hook_tests {
     #[ignore = "daily"]
     fn a_mod_hears_and_cancels_a_console_line() {
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let mods: mod_api::Mods =
-            vec![ModEntry::new("console-probe", Box::new(Probe(Arc::clone(&heard))))].into();
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "console-probe",
+            Box::new(Probe(Arc::clone(&heard))),
+        )]
+        .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
                 assert!(game.console_line_allowed("list"));
@@ -3427,5 +3569,69 @@ mod console_command_hook_tests {
                 );
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod force_upgrade_tests {
+    use super::{ForceUpgrade, capture_log, force_upgrade_existing_world};
+    use horizon_core::nbt::{Limits, NamedTag, Tag};
+    use horizon_core::position::ChunkPos;
+    use horizon_world::compression::Compression;
+    use horizon_world::region::{ChunkRecord, RegionFile};
+
+    /// `Main.main` with `--forceUpgrade`: every chunk of an existing world is brought to the current
+    /// DataVersion before the server starts, with `Main.forceUpgrade`'s log lines.
+    #[test]
+    fn force_upgrade_rewrites_old_chunks_before_the_server_starts() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-force-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        horizon_client::save::write_dat(
+            &dir.join("level.dat"),
+            Tag::compound([(
+                "Data",
+                Tag::compound([("DataVersion", Tag::Int(horizon_world::DATA_VERSION))]),
+            )]),
+        )
+        .unwrap();
+        let file = dir.join("dimensions/minecraft/overworld/entities/r.0.0.mca");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let chunk = NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(4000)),
+                ("Position", Tag::IntArray(vec![0, 0])),
+                ("Entities", Tag::List(vec![])),
+            ]),
+        };
+        let record =
+            ChunkRecord::from_nbt(&chunk, Compression::Zlib, 1, Limits::default()).unwrap();
+        RegionFile::open_writable(&file, true)
+            .unwrap()
+            .write(ChunkPos::new(0, 0), &record)
+            .unwrap();
+
+        let upgrade = ForceUpgrade::requested(true, false, false).unwrap();
+        let lines = capture_log(|| force_upgrade_existing_world(&dir, upgrade).unwrap());
+
+        let saved = RegionFile::open(&file)
+            .unwrap()
+            .read(ChunkPos::new(0, 0))
+            .unwrap()
+            .unwrap()
+            .nbt(Limits::default())
+            .unwrap()
+            .tag;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            saved.get("DataVersion"),
+            Some(&Tag::Int(horizon_world::DATA_VERSION))
+        );
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("Forcing world upgrade!")
+        );
     }
 }
