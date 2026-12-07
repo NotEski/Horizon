@@ -279,6 +279,13 @@ pub fn process_overrides<'a>(
     module.entry_points = entry_points;
     module.overrides = overrides;
 
+    // Constant-folded branches (e.g. `if SPRITE_ARRAYS == 1u { return ... }` or
+    // `if HDR_LIGHTING && ...`) may leave whole helper functions and texture/sampler
+    // bindings unreachable; compact them out before codegen so GLSL drivers like
+    // Intel HD 4000 (`ig7icd64.dll` / `igdusc64.dll`) do not have to inline and
+    // compile dead multi-sampler switch trees.
+    compact(&mut module, KeepUnused::No);
+
     // Now that we've rewritten all the expressions, we need to
     // recompute their types and other metadata. For the time being,
     // do a full re-validation.
@@ -459,6 +466,17 @@ fn process_function(
 
     filter_emits_in_block(&mut function.body, &function.expressions);
 
+    let mut local_consts = crate::FastHashMap::default();
+    let mut emitted_bools = crate::FastHashMap::default();
+    prune_constant_branches_in_block(
+        &mut function.body,
+        &function.expressions,
+        &module.constants,
+        &module.global_expressions,
+        &mut local_consts,
+        &mut emitted_bools,
+    );
+
     // Update local expression initializers.
     for (_, local) in function.local_variables.iter_mut() {
         if let &mut Some(ref mut init) = &mut local.init {
@@ -467,12 +485,25 @@ fn process_function(
     }
 
     // We've changed the keys of `function.named_expression`, so we have to
-    // rebuild it from scratch.
+    // rebuild it from scratch, dropping names whose expressions were pruned
+    // along with dead branches so `compact` can remove dead calls/bindings.
+    let mut live_exprs = crate::FastHashSet::default();
+    collect_live_exprs_in_block(&function.body, &mut live_exprs);
     let named_expressions = mem::take(&mut function.named_expressions);
     for (expr_h, name) in named_expressions {
-        function
-            .named_expressions
-            .insert(adjusted_local_expressions[expr_h], name);
+        let new_h = adjusted_local_expressions[expr_h];
+        let keep = live_exprs.contains(&new_h)
+            || matches!(
+                function.expressions[new_h],
+                Expression::FunctionArgument(_)
+                    | Expression::Literal(_)
+                    | Expression::Constant(_)
+                    | Expression::ZeroValue(_)
+                    | Expression::LocalVariable(_)
+            );
+        if keep {
+            function.named_expressions.insert(new_h, name);
+        }
     }
 
     Ok(())
@@ -945,6 +976,573 @@ fn adjust_stmt(new_pos: &HandleVec<Expression, Handle<Expression>>, stmt: &mut S
 /// [`Emit`]: Statement::Emit
 /// [`needs_pre_emit`]: Expression::needs_pre_emit
 /// [`Override`]: Expression::Override
+fn collect_live_exprs_in_block(
+    block: &Block,
+    live: &mut crate::FastHashSet<Handle<Expression>>,
+) {
+    for stmt in block.iter() {
+        match *stmt {
+            Statement::Emit(ref range) => {
+                for h in range.clone() {
+                    live.insert(h);
+                }
+            }
+            Statement::Block(ref b) => collect_live_exprs_in_block(b, live),
+            Statement::If {
+                condition,
+                ref accept,
+                ref reject,
+            } => {
+                live.insert(condition);
+                collect_live_exprs_in_block(accept, live);
+                collect_live_exprs_in_block(reject, live);
+            }
+            Statement::Switch {
+                selector,
+                ref cases,
+            } => {
+                live.insert(selector);
+                for c in cases {
+                    collect_live_exprs_in_block(&c.body, live);
+                }
+            }
+            Statement::Loop {
+                ref body,
+                ref continuing,
+                break_if,
+            } => {
+                collect_live_exprs_in_block(body, live);
+                collect_live_exprs_in_block(continuing, live);
+                if let Some(h) = break_if {
+                    live.insert(h);
+                }
+            }
+            Statement::Return { value } => {
+                if let Some(h) = value {
+                    live.insert(h);
+                }
+            }
+            Statement::Store { pointer, value } => {
+                live.insert(pointer);
+                live.insert(value);
+            }
+            Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } => {
+                live.insert(image);
+                live.insert(coordinate);
+                if let Some(h) = array_index {
+                    live.insert(h);
+                }
+                live.insert(value);
+            }
+            Statement::Atomic {
+                pointer,
+                value,
+                result,
+                ref fun,
+            } => {
+                live.insert(pointer);
+                live.insert(value);
+                if let Some(h) = result {
+                    live.insert(h);
+                }
+                if let crate::AtomicFunction::Exchange { compare: Some(h) } = *fun {
+                    live.insert(h);
+                }
+            }
+            Statement::ImageAtomic {
+                image,
+                coordinate,
+                array_index,
+                value,
+                ..
+            } => {
+                live.insert(image);
+                live.insert(coordinate);
+                if let Some(h) = array_index {
+                    live.insert(h);
+                }
+                live.insert(value);
+            }
+            Statement::WorkGroupUniformLoad { pointer, result } => {
+                live.insert(pointer);
+                live.insert(result);
+            }
+            Statement::Call {
+                ref arguments,
+                result,
+                ..
+            } => {
+                for &h in arguments {
+                    live.insert(h);
+                }
+                if let Some(h) = result {
+                    live.insert(h);
+                }
+            }
+            Statement::RayQuery { query, ref fun } => {
+                live.insert(query);
+                if let crate::RayQueryFunction::Initialize {
+                    acceleration_structure,
+                    descriptor,
+                } = *fun
+                {
+                    live.insert(acceleration_structure);
+                    live.insert(descriptor);
+                }
+            }
+            Statement::SubgroupBallot { result, predicate } => {
+                live.insert(result);
+                if let Some(h) = predicate {
+                    live.insert(h);
+                }
+            }
+            Statement::SubgroupCollectiveOperation {
+                argument, result, ..
+            } => {
+                live.insert(argument);
+                live.insert(result);
+            }
+            Statement::SubgroupGather {
+                ref mode,
+                argument,
+                result,
+            } => {
+                live.insert(argument);
+                live.insert(result);
+                match *mode {
+                    crate::GatherMode::BroadcastFirst => {}
+                    crate::GatherMode::Broadcast(h)
+                    | crate::GatherMode::Shuffle(h)
+                    | crate::GatherMode::ShuffleDown(h)
+                    | crate::GatherMode::ShuffleUp(h)
+                    | crate::GatherMode::ShuffleXor(h)
+                    | crate::GatherMode::QuadBroadcast(h) => {
+                        live.insert(h);
+                    }
+                    crate::GatherMode::QuadSwap(_) => {}
+                }
+            }
+            Statement::CooperativeStore { target, ref data } => {
+                live.insert(target);
+                live.insert(data.pointer);
+                live.insert(data.stride);
+            }
+            Statement::RayPipelineFunction(ref fun) => {
+                let crate::RayPipelineFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                } = *fun;
+                live.insert(acceleration_structure);
+                live.insert(descriptor);
+                live.insert(payload);
+            }
+            Statement::Break
+            | Statement::Continue
+            | Statement::Kill
+            | Statement::ControlBarrier(_)
+            | Statement::MemoryBarrier(_) => {}
+        }
+    }
+}
+
+fn root_local_variable(
+    mut handle: Handle<Expression>,
+    expressions: &Arena<Expression>,
+) -> Option<Handle<crate::LocalVariable>> {
+    loop {
+        match expressions[handle] {
+            Expression::LocalVariable(lv) => return Some(lv),
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                handle = base;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn collect_written_locals(
+    block: &Block,
+    expressions: &Arena<Expression>,
+    written: &mut crate::FastHashSet<Handle<crate::LocalVariable>>,
+) {
+    for stmt in block.iter() {
+        match *stmt {
+            Statement::Store { pointer, .. }
+            | Statement::Atomic { pointer, .. }
+            | Statement::WorkGroupUniformLoad { pointer, .. } => {
+                if let Some(lv) = root_local_variable(pointer, expressions) {
+                    written.insert(lv);
+                }
+            }
+            Statement::Call { ref arguments, .. } => {
+                for &arg in arguments {
+                    if let Some(lv) = root_local_variable(arg, expressions) {
+                        written.insert(lv);
+                    }
+                }
+            }
+            Statement::Block(ref b) => collect_written_locals(b, expressions, written),
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                collect_written_locals(accept, expressions, written);
+                collect_written_locals(reject, expressions, written);
+            }
+            Statement::Switch { ref cases, .. } => {
+                for c in cases {
+                    collect_written_locals(&c.body, expressions, written);
+                }
+            }
+            Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                collect_written_locals(body, expressions, written);
+                collect_written_locals(continuing, expressions, written);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_const_bool(
+    handle: Handle<Expression>,
+    expressions: &Arena<Expression>,
+    constants: &Arena<Constant>,
+    global_expressions: &Arena<Expression>,
+    emitted_bools: &crate::FastHashMap<Handle<Expression>, bool>,
+    local_consts: Option<&crate::FastHashMap<Handle<crate::LocalVariable>, bool>>,
+) -> Option<bool> {
+    if let Some(&b) = emitted_bools.get(&handle) {
+        return Some(b);
+    }
+    match expressions[handle] {
+        Expression::Literal(Literal::Bool(b)) => Some(b),
+        Expression::Constant(c) => eval_const_bool(
+            constants[c].init,
+            global_expressions,
+            constants,
+            global_expressions,
+            emitted_bools,
+            None,
+        ),
+        Expression::Load { pointer } => {
+            if let Some(locals) = local_consts {
+                if let Expression::LocalVariable(lv) = expressions[pointer] {
+                    return locals.get(&lv).copied();
+                }
+            }
+            None
+        }
+        Expression::Unary {
+            op: crate::UnaryOperator::LogicalNot,
+            expr,
+        } => eval_const_bool(
+            expr,
+            expressions,
+            constants,
+            global_expressions,
+            emitted_bools,
+            local_consts,
+        )
+        .map(|b| !b),
+        Expression::Binary {
+            op: crate::BinaryOperator::LogicalAnd,
+            left,
+            right,
+        } => match eval_const_bool(
+            left,
+            expressions,
+            constants,
+            global_expressions,
+            emitted_bools,
+            local_consts,
+        ) {
+            Some(false) => Some(false),
+            Some(true) => eval_const_bool(
+                right,
+                expressions,
+                constants,
+                global_expressions,
+                emitted_bools,
+                local_consts,
+            ),
+            None => None,
+        },
+        Expression::Binary {
+            op: crate::BinaryOperator::LogicalOr,
+            left,
+            right,
+        } => match eval_const_bool(
+            left,
+            expressions,
+            constants,
+            global_expressions,
+            emitted_bools,
+            local_consts,
+        ) {
+            Some(true) => Some(true),
+            Some(false) => eval_const_bool(
+                right,
+                expressions,
+                constants,
+                global_expressions,
+                emitted_bools,
+                local_consts,
+            ),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Simplifies `Statement::If` whose condition became a compile-time boolean constant
+/// after override evaluation (including WGSL short-circuit `&&`/`||` chains lowered
+/// through temporary boolean locals), and drops unreachable statements after an
+/// unconditional terminator in the same block. Returns `true` if `block`
+/// unconditionally terminates.
+fn prune_constant_branches_in_block(
+    block: &mut Block,
+    expressions: &Arena<Expression>,
+    constants: &Arena<Constant>,
+    global_expressions: &Arena<Expression>,
+    local_consts: &mut crate::FastHashMap<Handle<crate::LocalVariable>, bool>,
+    emitted_bools: &mut crate::FastHashMap<Handle<Expression>, bool>,
+) -> bool {
+    let original = mem::replace(block, Block::with_capacity(block.len()));
+    let mut terminated = false;
+    for (stmt, span) in original.span_into_iter() {
+        if terminated {
+            break;
+        }
+        match stmt {
+            Statement::Emit(ref range) => {
+                for expr_h in range.clone() {
+                    if let Some(b) = eval_const_bool(
+                        expr_h,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        emitted_bools,
+                        Some(local_consts),
+                    ) {
+                        emitted_bools.insert(expr_h, b);
+                    }
+                }
+                block.push(stmt, span);
+            }
+            Statement::Store { pointer, value } => {
+                if let Expression::LocalVariable(lv) = expressions[pointer] {
+                    match eval_const_bool(
+                        value,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        emitted_bools,
+                        None,
+                    ) {
+                        Some(b) => {
+                            local_consts.insert(lv, b);
+                        }
+                        None => {
+                            local_consts.remove(&lv);
+                        }
+                    }
+                } else if let Some(lv) = root_local_variable(pointer, expressions) {
+                    local_consts.remove(&lv);
+                }
+                block.push(Statement::Store { pointer, value }, span);
+            }
+            Statement::If {
+                condition,
+                mut accept,
+                mut reject,
+            } => match eval_const_bool(
+                condition,
+                expressions,
+                constants,
+                global_expressions,
+                emitted_bools,
+                None,
+            ) {
+                Some(true) => {
+                    terminated = prune_constant_branches_in_block(
+                        &mut accept,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        local_consts,
+                        emitted_bools,
+                    );
+                    for (s, sp) in accept.span_into_iter() {
+                        block.push(s, sp);
+                    }
+                }
+                Some(false) => {
+                    terminated = prune_constant_branches_in_block(
+                        &mut reject,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        local_consts,
+                        emitted_bools,
+                    );
+                    for (s, sp) in reject.span_into_iter() {
+                        block.push(s, sp);
+                    }
+                }
+                None => {
+                    let mut accept_consts = local_consts.clone();
+                    let mut reject_consts = local_consts.clone();
+                    let accept_term = prune_constant_branches_in_block(
+                        &mut accept,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        &mut accept_consts,
+                        emitted_bools,
+                    );
+                    let reject_term = prune_constant_branches_in_block(
+                        &mut reject,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        &mut reject_consts,
+                        emitted_bools,
+                    );
+                    if accept_term && !reject_term {
+                        *local_consts = reject_consts;
+                    } else if reject_term && !accept_term {
+                        *local_consts = accept_consts;
+                    } else if !accept_term && !reject_term {
+                        local_consts.clear();
+                        for (k, v) in accept_consts {
+                            if reject_consts.get(&k) == Some(&v) {
+                                local_consts.insert(k, v);
+                            }
+                        }
+                    }
+                    block.push(
+                        Statement::If {
+                            condition,
+                            accept,
+                            reject,
+                        },
+                        span,
+                    );
+                    if accept_term && reject_term {
+                        terminated = true;
+                    }
+                }
+            },
+            Statement::Block(mut child) => {
+                terminated = prune_constant_branches_in_block(
+                    &mut child,
+                    expressions,
+                    constants,
+                    global_expressions,
+                    local_consts,
+                    emitted_bools,
+                );
+                block.push(Statement::Block(child), span);
+            }
+            Statement::Switch {
+                selector,
+                mut cases,
+            } => {
+                let mut written = crate::FastHashSet::default();
+                for case in &mut cases {
+                    collect_written_locals(&case.body, expressions, &mut written);
+                    let mut case_consts = local_consts.clone();
+                    prune_constant_branches_in_block(
+                        &mut case.body,
+                        expressions,
+                        constants,
+                        global_expressions,
+                        &mut case_consts,
+                        emitted_bools,
+                    );
+                }
+                for lv in written {
+                    local_consts.remove(&lv);
+                }
+                block.push(Statement::Switch { selector, cases }, span);
+            }
+            Statement::Loop {
+                mut body,
+                mut continuing,
+                break_if,
+            } => {
+                let mut written = crate::FastHashSet::default();
+                collect_written_locals(&body, expressions, &mut written);
+                collect_written_locals(&continuing, expressions, &mut written);
+                for lv in written {
+                    local_consts.remove(&lv);
+                }
+                let mut body_consts = local_consts.clone();
+                prune_constant_branches_in_block(
+                    &mut body,
+                    expressions,
+                    constants,
+                    global_expressions,
+                    &mut body_consts,
+                    emitted_bools,
+                );
+                let mut cont_consts = local_consts.clone();
+                prune_constant_branches_in_block(
+                    &mut continuing,
+                    expressions,
+                    constants,
+                    global_expressions,
+                    &mut cont_consts,
+                    emitted_bools,
+                );
+                block.push(
+                    Statement::Loop {
+                        body,
+                        continuing,
+                        break_if,
+                    },
+                    span,
+                );
+            }
+            Statement::Call { ref arguments, .. } => {
+                for &arg in arguments {
+                    if let Some(lv) = root_local_variable(arg, expressions) {
+                        local_consts.remove(&lv);
+                    }
+                }
+                block.push(stmt, span);
+            }
+            Statement::Atomic { pointer, .. }
+            | Statement::WorkGroupUniformLoad { pointer, .. } => {
+                if let Some(lv) = root_local_variable(pointer, expressions) {
+                    local_consts.remove(&lv);
+                }
+                block.push(stmt, span);
+            }
+            Statement::Return { .. }
+            | Statement::Break
+            | Statement::Continue
+            | Statement::Kill => {
+                block.push(stmt, span);
+                terminated = true;
+            }
+            other => block.push(other, span),
+        }
+    }
+    terminated
+}
+
 fn filter_emits_in_block(block: &mut Block, expressions: &Arena<Expression>) {
     let original = mem::replace(block, Block::with_capacity(block.len()));
     for (stmt, span) in original.span_into_iter() {
@@ -1213,5 +1811,156 @@ fn test_map_value_to_literal() {
     assert_eq!(
         map_value_to_literal(f64::MAX, Scalar::F64),
         Ok(Literal::F64(f64::MAX))
+    );
+}
+
+#[test]
+#[cfg(all(feature = "wgsl-in", feature = "glsl-out"))]
+fn process_overrides_prunes_dead_override_branches_and_unreachable_bindings() {
+    let wgsl = r#"
+        @group(0) @binding(0) var tex0: texture_2d<f32>;
+        @group(0) @binding(1) var tex1: texture_2d<f32>;
+        @group(0) @binding(2) var samp: sampler;
+        override ARRAYS: u32 = 1u;
+        override USE_EXTRA: bool = false;
+
+        fn sample_tex(uv: vec2<f32>, idx: u32) -> vec4<f32> {
+            if ARRAYS == 1u {
+                return textureSample(tex0, samp, uv);
+            }
+            switch idx {
+                case 0u: { return textureSample(tex0, samp, uv); }
+                default: { return textureSample(tex1, samp, uv); }
+            }
+        }
+
+        @fragment
+        fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+            var c = sample_tex(uv, 0u);
+            if USE_EXTRA {
+                c += textureSample(tex1, samp, uv);
+            }
+            return c;
+        }
+    "#;
+    let module = crate::front::wgsl::parse_str(wgsl).unwrap();
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .unwrap();
+    let constants = PipelineConstants::from([("ARRAYS".into(), 1.0), ("USE_EXTRA".into(), 0.0)]);
+    let (resolved, resolved_info) = process_overrides(
+        &module,
+        &info,
+        Some((crate::ShaderStage::Fragment, "fs_main")),
+        &constants,
+    )
+    .unwrap();
+
+    // `tex1` became unreachable after pruning `if ARRAYS == 1u` (followed by switch) and `if USE_EXTRA`.
+    assert!(
+        resolved
+            .global_variables
+            .iter()
+            .all(|(_, gv)| gv.name.as_deref() != Some("tex1")),
+        "dead binding tex1 should be compacted out"
+    );
+
+    let mut glsl = String::new();
+    let options = crate::back::glsl::Options {
+        version: crate::back::glsl::Version::Desktop(400),
+        ..Default::default()
+    };
+    let pipeline_options = crate::back::glsl::PipelineOptions {
+        shader_stage: crate::ShaderStage::Fragment,
+        entry_point: "fs_main".into(),
+        multiview: None,
+    };
+    let mut writer = crate::back::glsl::Writer::new(
+        &mut glsl,
+        &resolved,
+        &resolved_info,
+        &options,
+        &pipeline_options,
+        crate::proc::BoundsCheckPolicies::default(),
+    )
+    .unwrap();
+    writer.write().unwrap();
+    assert!(!glsl.contains("switch"), "dead switch should be pruned:\n{glsl}");
+}
+
+#[test]
+#[cfg(all(feature = "wgsl-in", feature = "glsl-out"))]
+fn process_overrides_prunes_short_circuit_override_branches() {
+    let wgsl = r#"
+@group(0) @binding(0) var tex0: texture_2d<f32>;
+@group(0) @binding(1) var tex1: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var<uniform> flag: vec4<f32>;
+override ENABLE_EXTRA: bool = true;
+
+fn heavy_helper(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(tex1, samp, uv, 0.0);
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    if ENABLE_EXTRA && flag.x > 0.5 && flag.y > 0.5 {
+        let h = heavy_helper(uv);
+        return h;
+    }
+    return textureSampleLevel(tex0, samp, uv, 0.0);
+}
+"#;
+    let module = crate::front::wgsl::parse_str(wgsl).unwrap();
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .unwrap();
+    let constants = PipelineConstants::from([("ENABLE_EXTRA".into(), 0.0)]);
+    let (resolved, resolved_info) = process_overrides(
+        &module,
+        &info,
+        Some((crate::ShaderStage::Fragment, "fs_main")),
+        &constants,
+    )
+    .unwrap();
+
+    assert!(
+        resolved
+            .global_variables
+            .iter()
+            .all(|(_, gv)| gv.name.as_deref() != Some("tex1")),
+        "dead binding tex1 behind short-circuit && should be compacted out"
+    );
+    assert!(
+        resolved
+            .functions
+            .iter()
+            .all(|(_, f)| f.name.as_deref() != Some("heavy_helper")),
+        "dead helper heavy_helper behind short-circuit && should be compacted out"
+    );
+
+    let mut glsl = String::new();
+    let options = crate::back::glsl::Options {
+        version: crate::back::glsl::Version::Desktop(400),
+        ..Default::default()
+    };
+    let pipeline_options = crate::back::glsl::PipelineOptions {
+        shader_stage: crate::ShaderStage::Fragment,
+        entry_point: "fs_main".into(),
+        multiview: None,
+    };
+    let mut writer = crate::back::glsl::Writer::new(
+        &mut glsl,
+        &resolved,
+        &resolved_info,
+        &options,
+        &pipeline_options,
+        crate::proc::BoundsCheckPolicies::default(),
+    )
+    .unwrap();
+    writer.write().unwrap();
+    assert!(
+        !glsl.contains("heavy_helper"),
+        "dead helper should not appear in GLSL:\n{glsl}"
     );
 }
