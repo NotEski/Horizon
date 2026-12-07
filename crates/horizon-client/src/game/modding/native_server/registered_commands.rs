@@ -6,7 +6,7 @@
 use super::{CommandArguments, Game, command_arguments, command_tree, register_dispatcher};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -19,8 +19,13 @@ pub(in crate::game) struct NativeCommands {
     /// The mods' tree, without Horizon's moderation commands.
     pub(super) tree: Value,
     pub(super) arguments: CommandArguments,
-    /// The usages the mods registered, for the hub's tree with the moderation commands.
+    /// The usages the mods registered, aliases expanded, for the hub's tree with the moderation
+    /// commands.
     usages: Vec<mod_api::Command>,
+    /// Each alias that made it into the tree, to the root it stands for (`Command::alias`).
+    pub(super) aliases: HashMap<String, String>,
+    /// The roots (aliases included) that have a secret usage (`Command::secret_input`).
+    pub(super) secret: HashSet<String>,
 }
 
 /// The session's state of the mods' commands.
@@ -41,6 +46,15 @@ impl NativeCommandState {
     pub(in crate::game) fn level(&self, line: &str) -> Option<u8> {
         let name = line.split(' ').next().unwrap_or_default();
         self.registered.as_ref()?.levels.get(name).copied()
+    }
+
+    /// Whether `line`'s root has a secret usage (`Command::secret_input`): its text is not
+    /// echoed into the log.
+    pub(in crate::game) fn secret(&self, line: &str) -> bool {
+        let name = line.trim_start().split(' ').next().unwrap_or_default();
+        self.registered
+            .as_ref()
+            .is_some_and(|commands| commands.secret.contains(name))
     }
 
     /// The text a player below the level of `line`'s root is answered with, when a usage of that
@@ -90,6 +104,8 @@ impl Game<'_> {
         for p in problems {
             log::warn!("Horizon: a native mod's command was left out: {p}");
         }
+        let mut aliases = HashMap::new();
+        let secret = secret_roots(&usages);
         let state = &mut self.native_commands;
         state.generation = state.generation.wrapping_add(1);
         state.registered = Some(NativeCommands {
@@ -98,6 +114,8 @@ impl Game<'_> {
             tree,
             arguments,
             usages,
+            aliases,
+            secret,
         });
         self.ui.dispatcher.0 = Arc::new(vanilla);
         self.restore_native_commands();
@@ -157,6 +175,61 @@ impl Game<'_> {
         }
     }
 }
+/// The first word of a usage.
+fn root_of(usage: &str) -> &str {
+    usage.split_whitespace().next().unwrap_or_default()
+}
+
+/// `usages` with each alias (`Command::alias`) added as a usage of its own, the same words after
+/// the alias as after the root, and the alias to root pairs asked for. The first root to claim
+/// a word wins: an alias another command's root or an earlier alias already uses is left out and
+/// logged. The tree then drops one vanilla has.
+fn expand_aliases(usages: Vec<mod_api::Command>) -> (Vec<mod_api::Command>, Vec<(String, String)>) {
+    let roots: HashSet<String> = usages
+        .iter()
+        .map(|u| root_of(&u.usage).to_owned())
+        .collect();
+    let mut taken = HashSet::new();
+    let mut asked = Vec::new();
+    let mut out = Vec::with_capacity(usages.len());
+    let mut extra = Vec::new();
+    for usage in usages {
+        let root = root_of(&usage.usage).to_owned();
+        for alias in &usage.aliases {
+            let known = asked
+                .iter()
+                .any(|(a, t): &(String, String)| a == alias && *t == root);
+            if known {
+                // The same alias on another usage of the root: its usage follows too.
+            } else if alias == &root || roots.contains(alias) || !taken.insert(alias.clone()) {
+                log::warn!(
+                    "Horizon: a native mod's alias was left out: `{alias}` for `{root}` is taken"
+                );
+                continue;
+            } else {
+                asked.push((alias.clone(), root.clone()));
+            }
+            let rest = usage.usage.trim_start()[root.len()..].to_owned();
+            let mut copy = usage.clone();
+            copy.usage = format!("{alias}{rest}");
+            copy.aliases = Vec::new();
+            extra.push(copy);
+        }
+        out.push(usage);
+    }
+    out.extend(extra);
+    (out, asked)
+}
+
+/// The roots that have a usage marked `Command::secret_input`.
+fn secret_roots(usages: &[mod_api::Command]) -> HashSet<String> {
+    usages
+        .iter()
+        .filter(|usage| usage.secret)
+        .map(|usage| root_of(&usage.usage).to_owned())
+        .collect()
+}
+
 /// The root of each usage that sets a denied text: the first usage of a root that sets one
 /// answers for it, so a usage's own level still decides who runs the command.
 fn denied_texts(usages: &[mod_api::Command]) -> HashMap<String, String> {
@@ -178,11 +251,16 @@ impl Game<'_> {
     pub(in crate::game) fn native_command_info(&self, label: &str) -> Option<mod_api::CommandInfo> {
         let label = label.strip_prefix('/').unwrap_or(label);
         let empty = HashMap::new();
-        let (usages, levels) = match &self.native_commands.registered {
-            Some(commands) => (commands.usages.as_slice(), &commands.levels),
-            None => (&[][..], &empty),
+        let no_aliases = HashMap::new();
+        let (usages, levels, aliases) = match &self.native_commands.registered {
+            Some(commands) => (
+                commands.usages.as_slice(),
+                &commands.levels,
+                &commands.aliases,
+            ),
+            None => (&[][..], &empty, &no_aliases),
         };
-        mod_command_info(usages, levels, label)
+        mod_command_info(usages, levels, aliases, label)
             .or_else(|| vanilla_command_info(&self.ui.dispatcher.0, label))
     }
 
@@ -205,14 +283,24 @@ impl Game<'_> {
     }
 }
 
-/// The native mods' command whose root is `label`: its usages in registration order, and its
-/// level from `levels` (the registered roots, as `command_tree` returned them). None when
-/// `label` is not a registered root, so a usage the tree left out never answers.
+/// The native mods' command whose root is `label` (an alias of one resolved): its usages in
+/// registration order, and its level from `levels` (the registered roots, as `command_tree`
+/// returned them). None when `label` is not a registered root, so a usage the tree left out
+/// never answers.
 fn mod_command_info(
     usages: &[mod_api::Command],
     levels: &HashMap<String, u8>,
+    aliases: &HashMap<String, String>,
     label: &str,
 ) -> Option<mod_api::CommandInfo> {
+    // An alias answers as its root, which names it among its aliases.
+    let label = aliases.get(label).map_or(label, String::as_str);
+    let mut names: Vec<String> = aliases
+        .iter()
+        .filter(|(_, target)| target.as_str() == label)
+        .map(|(alias, _)| alias.clone())
+        .collect();
+    names.sort();
     let level = *levels.get(label)?;
     let mine: Vec<&mod_api::Command> = usages
         .iter()
@@ -220,7 +308,7 @@ fn mod_command_info(
         .collect();
     Some(mod_api::CommandInfo::new(
         label.to_owned(),
-        Vec::new(),
+        names,
         mine.iter().map(|command| command.usage.clone()).collect(),
         level,
         false,
@@ -277,6 +365,8 @@ mod tests {
                 tree: Value::Null,
                 arguments: CommandArguments::default(),
                 usages: Vec::new(),
+                aliases: HashMap::new(),
+                secret: HashSet::new(),
             }),
             ..NativeCommandState::default()
         };
@@ -313,19 +403,22 @@ mod tests {
             mod_api::Command::op("warpadmin", 3),
         ];
         let levels = HashMap::from([("warp".to_owned(), 0), ("warpadmin".to_owned(), 3)]);
-        let info = mod_command_info(&usages, &levels, "warp").unwrap();
+        let info = mod_command_info(&usages, &levels, &HashMap::new(), "warp").unwrap();
         assert_eq!(info.name, "warp");
         assert_eq!(info.usages, ["warp <name:word>", "warp set <name:word>"]);
         assert_eq!(info.level, 0);
         assert!(info.aliases.is_empty());
         assert!(!info.vanilla);
         assert_eq!(
-            mod_command_info(&usages, &levels, "warpadmin")
+            mod_command_info(&usages, &levels, &HashMap::new(), "warpadmin")
                 .unwrap()
                 .level,
             3
         );
-        assert_eq!(mod_command_info(&usages, &levels, "missing"), None);
+        assert_eq!(
+            mod_command_info(&usages, &levels, &HashMap::new(), "missing"),
+            None
+        );
     }
 
     #[test]
@@ -337,8 +430,14 @@ mod tests {
         let arguments = command_arguments();
         let (_, levels, problems) = command_tree(&usages, |name| name == "give", &arguments);
         assert_eq!(problems.len(), 2);
-        assert_eq!(mod_command_info(&usages, &levels, "foo"), None);
-        assert_eq!(mod_command_info(&usages, &levels, "give"), None);
+        assert_eq!(
+            mod_command_info(&usages, &levels, &HashMap::new(), "foo"),
+            None
+        );
+        assert_eq!(
+            mod_command_info(&usages, &levels, &HashMap::new(), "give"),
+            None
+        );
     }
 
     #[test]
@@ -358,5 +457,74 @@ mod tests {
             ["tp"]
         );
         assert_eq!(vanilla_command_info(&d, "missing"), None);
+    }
+
+    #[test]
+    fn an_alias_is_a_usage_of_its_own_and_resolves_to_its_root() {
+        let usages = vec![
+            mod_api::Command::new("tool <x:word>").alias("t"),
+            mod_api::Command::op("tool reload", 2).alias("t"),
+            mod_api::Command::new("other").alias("tool").alias("o"),
+            mod_api::Command::new("third").alias("o"),
+        ];
+        let (expanded, asked) = expand_aliases(usages);
+        let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
+        assert_eq!(
+            words,
+            [
+                "tool <x:word>",
+                "tool reload",
+                "other",
+                "third",
+                "t <x:word>",
+                "t reload",
+                "o"
+            ]
+        );
+        assert_eq!(expanded[5].level, 2);
+        // `tool` is another command's root, and `o` is taken by `other` first.
+        assert_eq!(
+            asked,
+            [
+                ("t".to_owned(), "tool".to_owned()),
+                ("o".to_owned(), "other".to_owned())
+            ]
+        );
+        let levels = HashMap::from([
+            ("tool".to_owned(), 0),
+            ("t".to_owned(), 0),
+            ("other".to_owned(), 0),
+        ]);
+        let aliases: HashMap<String, String> = asked.into_iter().collect();
+        let info = mod_command_info(&expanded, &levels, &aliases, "t").unwrap();
+        assert_eq!(info.name, "tool");
+        assert_eq!(info.aliases, ["t"]);
+        assert_eq!(info.usages, ["tool <x:word>", "tool reload"]);
+        let info = mod_command_info(&expanded, &levels, &aliases, "tool").unwrap();
+        assert_eq!(info.aliases, ["t"]);
+    }
+
+    #[test]
+    fn a_secret_usage_marks_its_root_and_the_state_answers_for_a_line() {
+        let usages = [
+            mod_api::Command::op("key set <k:word>", 4).secret_input(),
+            mod_api::Command::new("plain"),
+        ];
+        let secret = secret_roots(&usages);
+        let state = NativeCommandState {
+            registered: Some(NativeCommands {
+                levels: HashMap::new(),
+                denied: HashMap::new(),
+                tree: Value::Null,
+                arguments: CommandArguments::default(),
+                usages: Vec::new(),
+                aliases: HashMap::new(),
+                secret,
+            }),
+            ..NativeCommandState::default()
+        };
+        assert!(state.secret("key set abc"));
+        assert!(!state.secret("plain"));
+        assert!(!state.secret("other"));
     }
 }

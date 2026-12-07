@@ -610,9 +610,11 @@ thread_local! {
 
 /// Runs `f` and returns the lines it logged.
 pub(in crate::game) fn capture_log(f: impl FnOnce()) -> Vec<String> {
-    CAPTURE.set(Some(Vec::new()));
+    // A capture inside another (a mod's console command during a control request) keeps its
+    // own lines and leaves the outer one as it was.
+    let outer = CAPTURE.replace(Some(Vec::new()));
     f();
-    CAPTURE.take().unwrap_or_default()
+    CAPTURE.replace(outer).unwrap_or_default()
 }
 
 /// Main.main up to the server start: arguments, server.properties (stored
@@ -2215,13 +2217,31 @@ impl Game<'_> {
     /// included, goes to the game's dispatcher, where `GameProfileArgument` reads selectors and
     /// Brigadier refuses what is left over (`command.unknown.argument`).
     fn console_command(&mut self, state: &mut ServerState, line: &str) {
+        let lists = state.lists.clone();
+        self.console_builtin(Some(state), &lists, line, true);
+    }
+
+    /// The console's line as `console_command` runs it, with only the lists a mod can reach.
+    /// With `dispatch` off, a line no dedicated-only command takes is not run and the answer is
+    /// false (a mod's `Commands::run_console_command` hands it to the game's dispatcher itself);
+    /// without `state` the commands that need the tick loop's own state (`horizon-report`,
+    /// `horizon-trace`) answer that they cannot run. True when the line was taken.
+    /// This is `DedicatedServer.handleConsoleInputs` for one line.
+    fn console_builtin(
+        &mut self,
+        state: Option<&mut ServerState>,
+        lists: &Arc<Mutex<Lists>>,
+        line: &str,
+        dispatch: bool,
+    ) -> bool {
         let line = line.strip_prefix('/').unwrap_or(line);
         if !self.console_line_allowed(line) {
-            return;
+            // A mod refused the line: it counts as taken, so nothing else runs it.
+            return true;
         }
         let mut words = line.split_whitespace();
         let Some(command) = words.next() else {
-            return;
+            return false;
         };
         let rest: Vec<&str> = words.collect();
         let lit = |s: &str| Text::literal(s.to_owned());
@@ -2231,18 +2251,25 @@ impl Game<'_> {
                 Ok(()) => log("INFO", "digest-sync done"),
                 Err(e) => log("WARN", &format!("digest-sync: {e}")),
             }
-            return;
+            return true;
         }
         match command {
             // Horizon's own, unlike its tree entry also here without the supervisor, to say why it does nothing.
             "restart" => {
-                let mut lists = state.lists.lock().unwrap();
+                let mut lists = lists.lock().unwrap();
                 let reply = request_restart(supervised(), &mut lists.stop);
                 drop(lists);
                 self.console_reply(reply);
             }
             // Horizon's own, on the console only: a performance report (report.rs).
             "horizon-report" | "horizon-trace" => {
+                let Some(state) = state else {
+                    log(
+                        "INFO",
+                        "horizon-report and horizon-trace run from the console only",
+                    );
+                    return true;
+                };
                 let trace = command == "horizon-trace";
                 let parsed = if trace {
                     report::parse_trace(&rest)
@@ -2331,13 +2358,13 @@ impl Game<'_> {
                 let ip = self.ban_ip_target(target);
                 let Some(ip) = ip else {
                     self.console_reply(Text::translate("commands.banip.invalid", &[]));
-                    return;
+                    return true;
                 };
                 let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
-                let added = state.lists.lock().unwrap().ban_ip(&ip, reason.clone());
+                let added = lists.lock().unwrap().ban_ip(&ip, reason.clone());
                 if !added {
                     self.console_reply(Text::translate("commands.banip.failed", &[]));
-                    return;
+                    return true;
                 }
                 self.console_reply(Text::translate(
                     "commands.banip.success",
@@ -2376,9 +2403,9 @@ impl Game<'_> {
                 let ip = rest[0].to_owned();
                 if ip.parse::<std::net::IpAddr>().is_err() {
                     self.console_reply(Text::translate("commands.pardonip.invalid", &[]));
-                    return;
+                    return true;
                 }
-                let removed = state.lists.lock().unwrap().ip_bans.remove(&ip);
+                let removed = lists.lock().unwrap().ip_bans.remove(&ip);
                 let key = if removed {
                     "commands.pardonip.success"
                 } else {
@@ -2418,7 +2445,7 @@ impl Game<'_> {
                         for text in replies {
                             self.console_reply(text);
                         }
-                        return;
+                        return true;
                     }
                 };
                 // An RCON client's `say` is `[Rcon] message`, and its reply stays empty: the line is
@@ -2433,6 +2460,7 @@ impl Game<'_> {
                     h.hub.say(name, &message);
                 }
             }
+            _ if !dispatch => return false,
             _ => {
                 // The game's dispatcher, captured for the console.
                 self.chat_capture = Some(Vec::new());
@@ -2456,6 +2484,29 @@ impl Game<'_> {
                 }
             }
         }
+        true
+    }
+
+    /// `Commands::run_console_command`'s first half: `line` (no slash) as the dedicated console
+    /// runs a command only it knows (`restart`, `horizon-report`, `say`, a single-name `kick`...),
+    /// with the lines it answered, as plain text. None when `line` is not one of those, or no
+    /// dedicated server is open: the game's dispatcher is then the caller's to ask. The
+    /// operators are not told of what it did (`broadcast-console-to-ops` is not the mod's).
+    pub(in crate::game) fn console_builtin_for_mod(&mut self, line: &str) -> Option<Vec<String>> {
+        let lists = self.server_lists.clone()?;
+        let outer = self.console_broadcast.replace(false);
+        let mut taken = false;
+        let lines = capture_log(|| taken = self.console_builtin(None, &lists, line, false));
+        self.console_broadcast = outer;
+        taken.then(|| {
+            lines
+                .into_iter()
+                .map(|l| {
+                    l.strip_prefix("System chat: ")
+                        .map_or(l.clone(), str::to_owned)
+                })
+                .collect()
+        })
     }
 
     /// The message of a console `say` line as `SayCommand` takes it: the line is parsed as the
@@ -2954,6 +3005,19 @@ mod tests {
             reply.translation_key(),
             Some("horizon.commands.restart.restarting")
         );
+    }
+
+    /// A capture inside another keeps its own lines and leaves the outer one as it was.
+    #[test]
+    fn a_nested_log_capture_leaves_the_outer_one_unchanged() {
+        let mut inner = Vec::new();
+        let outer = capture_log(|| {
+            log("INFO", "outer before");
+            inner = capture_log(|| log("INFO", "inner"));
+            log("INFO", "outer after");
+        });
+        assert_eq!(inner, ["inner"]);
+        assert_eq!(outer, ["outer before", "outer after"]);
     }
 
     /// A console line runs in the overworld even after a server tick left the nether in place.

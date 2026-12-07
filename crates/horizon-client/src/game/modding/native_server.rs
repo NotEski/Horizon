@@ -2364,6 +2364,10 @@ impl Game<'_> {
     }
 }
 
+/// What the console logs for a failed line of a secret root, in place of the parser's text.
+pub(super) const SECRET_INPUT_FAILED: &str =
+    "The command failed; its text is not logged (secret input)";
+
 impl Game<'_> {
     /// A console line for the mods: true when a mod registered its command
     /// (`native_register_commands`). The console is level 4, so a registered
@@ -2373,6 +2377,7 @@ impl Game<'_> {
         if self.lan.is_none() || self.native_commands.level(line).is_none() {
             return false;
         }
+        let secret = self.native_commands.secret(line);
         self.as_console_in_overworld(|game| {
             let previous = game
                 .command_source
@@ -2380,8 +2385,17 @@ impl Game<'_> {
                     silent: false,
                     ..game.server_source()
                 });
-            game.run_command(line);
+            let ran = game.run_command(line);
             game.command_source = previous;
+            // A failed line of a secret root (`Command::secret_input`) is answered with the
+            // parser's context, which holds what was typed: the caller logs this text instead.
+            if !ran
+                && secret
+                && let Some(captured) = game.chat_capture.as_mut()
+            {
+                captured.clear();
+                captured.push(Text::literal(SECRET_INPUT_FAILED));
+            }
         });
         true
     }

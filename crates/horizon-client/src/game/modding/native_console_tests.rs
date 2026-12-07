@@ -232,3 +232,51 @@ fn console_log_writes_one_prefixed_line_at_its_level() {
         assert_eq!(found, [log::Level::Warn]);
     });
 }
+
+/// `run_console_command` reaches the dedicated console's own commands (the ones the game's
+/// dispatcher does not have) with their feedback, and hands any other line to the dispatcher as
+/// `run_command_with_output` does.
+#[test]
+#[ignore = "daily"]
+fn the_console_command_reaches_the_dedicated_consoles_own_commands() {
+    use horizon_client::server::user_lists::{BanList, IpBanList, OpList, WhiteList};
+    with_guests(|game| {
+        let dir = std::env::temp_dir().join(format!("console-builtin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lists = Arc::new(Mutex::new(crate::game::dedicated::Lists {
+            ops: OpList::new(dir.join("ops.json")),
+            white: WhiteList::new(dir.join("whitelist.json")),
+            bans: BanList::new(dir.join("banned-players.json")),
+            ip_bans: IpBanList::new(dir.join("banned-ips.json")),
+            use_whitelist: false,
+            enforce_whitelist: false,
+            op_level: 4,
+            player_idle_timeout: 0,
+            stop: false,
+            autosave: true,
+            whitelist_bypass: Vec::new(),
+        }));
+        game.server_lists = Some(lists.clone());
+        // A line that is not the console's own goes to the dispatcher.
+        let result = game.native_run_console_command("time query gametime");
+        assert!(result.success, "{result:?}");
+        assert!(
+            result.feedback[0].starts_with("The game time is"),
+            "{result:?}"
+        );
+        assert!(
+            !game
+                .native_run_console_command("gamerule nosuchrule")
+                .success
+        );
+        // The report commands need the tick loop and are not run from a mod.
+        let result = game.native_run_console_command("horizon-report");
+        assert!(result.success && !result.feedback.is_empty(), "{result:?}");
+        assert!(!lists.lock().unwrap().stop);
+        // A dedicated-server-less game has no console of its own: the line is the dispatcher's,
+        // which knows no `horizon-report`.
+        game.server_lists = None;
+        assert!(!game.native_run_console_command("horizon-report").success);
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
