@@ -14,6 +14,10 @@ use horizon_protocol::packets::play::{self, Clientbound as C};
 use horizon_world::attribute_map::ValueKind;
 use horizon_world::damage_source::Catalog as DamageCatalog;
 
+#[cfg(test)]
+#[path = "playsound_command_tests.rs"]
+mod playsound_command_tests;
+
 /// Queue bookkeeping for synchronous command damage, preserving prior requests
 /// and unrelated events. The existing game policy handles each extracted request.
 fn take_new_reinforcements(events: &mut Vec<MobEvent>, queued: usize) -> Vec<(u32, Who)> {
@@ -350,12 +354,12 @@ impl Game<'_> {
                     let attack = self.current_attack();
                     let hurt = self
                         .as_guest(conn, |g| {
-                            let hurt = g.with_attack(attack, |g| {
-                                g.command_damage_mob(id, amount, damage)
-                            });
+                            let hurt =
+                                g.with_attack(attack, |g| g.command_damage_mob(id, amount, damage));
                             // `DamageSource.getDirectEntity` as the command built it, for
                             // the death message's advancement and loot views.
-                            if hurt && let Some(direct) = &direct_type
+                            if hurt
+                                && let Some(direct) = &direct_type
                                 && let Some(m) = g.mobs.iter_mut().find(|m| m.id == id)
                             {
                                 m.last_direct = Some(direct.clone());
@@ -369,7 +373,8 @@ impl Game<'_> {
                     hurt
                 } else {
                     let hurt = self.command_damage_mob(id, amount, damage);
-                    if hurt && let Some(direct) = &direct_type
+                    if hurt
+                        && let Some(direct) = &direct_type
                         && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
                     {
                         m.last_direct = Some(direct.clone());
@@ -580,7 +585,15 @@ impl Game<'_> {
                     host.hub.send_to(conn, &packet);
                 }
             }
-            None => self.audio.play_on(source, sound, Some(at), volume, pitch),
+            None => {
+                // PlaySoundCommand sends one packet per target and never a
+                // level sound: this client's own player plays it from the
+                // same seed, and it is not captured for the guests.
+                let capture = self.audio.capture.take();
+                self.audio
+                    .play_seeded(sound, Some(at), volume, pitch, seed, Some(source));
+                self.audio.capture = capture;
+            }
         }
     }
     /// `StopSoundCommand`: each target's connection gets the packet; the
@@ -1623,7 +1636,8 @@ impl Game<'_> {
     pub(in crate::game) fn passenger_vehicle_target(&self, target: Target) -> Option<Target> {
         match super::super::native_entities::target_id(target) {
             Some(id) => self.passenger_vehicle(id).and_then(|parent| {
-                self.level_entity(parent as i32).or_else(|| self.ride_vehicle(target))
+                self.level_entity(parent as i32)
+                    .or_else(|| self.ride_vehicle(target))
             }),
             None => self.ride_vehicle(target),
         }
@@ -2214,8 +2228,8 @@ mod allay_owner_damage_tests {
 #[cfg(test)]
 mod tests {
     use super::{look_at, take_new_reinforcements};
-    use horizon_gameplay::commands::sound::playsound_placement;
     use horizon_client::mobs::{MobEvent, Who};
+    use horizon_gameplay::commands::sound::playsound_placement;
 
     #[test]
     fn command_reinforcements_leave_prior_requests_and_other_events_queued() {

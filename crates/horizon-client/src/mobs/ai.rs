@@ -366,6 +366,9 @@ mod inside_walk_tests {
 mod fall_flying_tests;
 #[path = "ai_glide.rs"]
 mod glide;
+#[cfg(test)]
+#[path = "no_ai_chicken_tests.rs"]
+mod no_ai_chicken_tests;
 use glide::update_fall_flying;
 #[cfg(test)]
 #[path = "cramming_tests.rs"]
@@ -1213,15 +1216,19 @@ fn ai_and_finish_tick(
             super::equine::tail_tick(m);
         }
         // LivingEntity.aiStep: without AI there is no serverAiStep and no
-        // travel, but the motion below 0.003 is still dropped and
-        // pushEntities still runs, so a NoAI mob pushes what it overlaps
-        // (and is pushed back by its own push).
+        // travel, but the motion below 0.003 is still dropped, the blocks'
+        // effects still apply (a bubble column's lift, kept for the next
+        // tick's move) and pushEntities still runs, so a NoAI mob pushes what
+        // it overlaps (and is pushed back by its own push).
         drop_tiny_motion(m);
+        m.apply_effects_from_blocks(w, events);
         push_entities(m, w, level, events);
         ageable_step(m, w, level, events);
         animal_step(m, events);
         if m.species() == Species::Chicken {
-            farm::chicken_egg_step(m, events);
+            // Chicken.aiStep runs without AI too: the wings, the slowed fall
+            // (a chicken summoned falling stops by 0.6 a tick) and the eggs.
+            farm::chicken_ai_step(m, w, events);
         }
         if m.species() == Species::Allay {
             super::allay::passive_heal(m, w.loop_context);
@@ -2191,11 +2198,17 @@ fn base_tick(
     };
     // LavaCauldronBlock.entityInside: LAVA_IGNITE and lavaHurt, as in lava.
     let lava = lava || crate::entities::lava_cauldron_contacts(w.world, w.registry, m.bounds()) > 0;
-    block_contact_damage(m, w, level, fire, lava);
+    // A dead mob's fire is not lit again, and a death from this contact is
+    // counted from the next tick: the parity fuzzer's rows show a pig killed
+    // in fire with DeathTime 0 on that tick and its Fire running down after.
+    let alive = m.alive();
+    if alive {
+        block_contact_damage(m, w, level, fire, lava);
+    }
     // Enderman.hurtServer and Shulker.hurtServer teleport inside the hurt
     // (fire, lava, a block, an effect).
     hurt_teleports(m, w, events);
-    if !m.alive() {
+    if !alive {
         m.death_time += 1;
     }
     // Hurt sounds of the damage above come before the ambient sound.
@@ -6587,6 +6600,35 @@ mod burn_and_rose_tests {
         assert!(ran, "the vanilla test resources must be available");
     }
 
+    /// A mob killed by a fire block's hit starts counting its death on the
+    /// next tick, and the fire it lies in does not light it again: its Fire
+    /// runs down from 160.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_killed_in_fire_counts_its_death_from_the_next_tick_and_burns_down() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:fire"),
+            |w, types| {
+                let mut m = golem(types);
+                m.health = 1.0;
+                let mut events = Vec::new();
+                base_tick(&mut m, w, level, &mut events);
+                assert!(!m.alive(), "the fire's hit kills it");
+                assert_eq!(m.fire_ticks, 160, "lit to the full time by the hit");
+                assert_eq!(m.death_time, 0, "killed after the death count");
+                for tick in 1..=3 {
+                    base_tick(&mut m, w, level, &mut events);
+                    assert_eq!(m.death_time, tick);
+                    assert_eq!(m.fire_ticks, 160 - tick, "not lit again while dead");
+                }
+            },
+        );
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
     /// `LavaCauldronBlock.entityInside` ignites and hurts a mob standing in a
     /// lava cauldron as lava does (#13100: a chicken farm's cauldron).
     #[test]
@@ -8273,5 +8315,110 @@ mod walk_target_tests {
         assert!(!is_inert_static_mannequin_inside("mymod:magic_pad"));
         assert!(!is_inert_static_mannequin_below("minecraft:magma_block"));
         assert!(!is_inert_static_mannequin_inside("minecraft:powder_snow"));
+    }
+}
+
+#[cfg(test)]
+mod no_ai_block_effect_tests {
+    use super::*;
+
+    /// `LivingEntity.aiStep` runs `applyEffectsFromBlocks` without AI too (only
+    /// `serverAiStep` and `travel` are skipped): a NoAI pig in a bubble column over soul
+    /// sand takes the column's 0.06 lift but does not move with it this tick (vanilla
+    /// 26.3: Motion y 0.06, Pos unchanged).
+    #[test]
+    #[ignore = "daily"]
+    fn a_no_ai_mob_in_a_bubble_column_takes_its_lift_without_moving() {
+        let mut out = None;
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+            );
+            let mut lift = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            lift.properties.insert("drag".into(), "false".into());
+            let lift = registry.resolve(&lift).unwrap();
+            world
+                .set(
+                    1,
+                    63,
+                    1,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
+                .unwrap();
+            for y in 64..=68 {
+                world.set(1, y, 1, lift).unwrap();
+            }
+        };
+        crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
+            let at = Vec3::new(1.5, 65.0, 1.5);
+            let mut m = Mob::new(1, kind, at, 0.0);
+            m.no_ai = true;
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
+            tick(&mut m, w, level, &mut Vec::new());
+            out = Some((m.position, m.velocity));
+        });
+        let Some((position, velocity)) = out else {
+            return;
+        };
+        assert_eq!(position, Vec3::new(1.5, 65.0, 1.5), "no travel, no move");
+        assert!(
+            (velocity.y - 0.06).abs() < 1.0e-9,
+            "the column's lift: {}",
+            velocity.y
+        );
+    }
+
+    /// `Entity.isAffectedByBlocks` is false with `noPhysics`: a NoAI mob a mod set to no
+    /// physics takes no lift from the column and sends no bubbles.
+    #[test]
+    #[ignore = "daily"]
+    fn a_no_ai_mob_without_physics_takes_no_column_effects() {
+        let mut out = None;
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+            );
+            let lift = registry.default_state("minecraft:bubble_column").unwrap();
+            world
+                .set(
+                    1,
+                    63,
+                    1,
+                    registry.default_state("minecraft:magma_block").unwrap(),
+                )
+                .unwrap();
+            for y in 64..=68 {
+                world.set(1, y, 1, lift).unwrap();
+            }
+        };
+        crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(1.5, 68.5, 1.5), 0.0);
+            m.no_ai = true;
+            m.no_physics = true;
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
+            let mut events = Vec::new();
+            tick(&mut m, w, level, &mut events);
+            let bubbles = events
+                .iter()
+                .filter(|e| matches!(e, MobEvent::BubbleColumnParticles { .. }))
+                .count();
+            out = Some((m.velocity, bubbles));
+        });
+        let Some((velocity, bubbles)) = out else {
+            return;
+        };
+        assert_eq!(velocity, Vec3::ZERO, "no lift or drag");
+        assert_eq!(bubbles, 0, "no bubbles");
     }
 }
