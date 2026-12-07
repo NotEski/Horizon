@@ -119,7 +119,11 @@ impl Fixture {
     }
 
     fn base(&self) -> Base {
-        Base::Folder(self.scratch.path().join("base"))
+        Base {
+            from: Source::Folder(self.scratch.path().join("base")),
+            keys: self.keys().to_vec(),
+            listed: Vec::new(),
+        }
     }
 
     fn kept(&self) -> PathBuf {
@@ -144,29 +148,41 @@ impl Fixture {
         let tag = tag(COMMIT);
         let base = self.scratch.path().join("base");
         publish(&base, &tag, &tag, &self.key, index.as_bytes(), &files);
-        index_in(&self.kept(), &self.base(), COMMIT, &self.keys())
+        index_in(&self.kept(), &self.base(), COMMIT)
+    }
+}
+
+/// A base of list bases `template` (no keys, no pins): served on the loopback in tests.
+fn served(template: String) -> Base {
+    Base {
+        from: Source::Listed(vec![template]),
+        keys: Vec::new(),
+        listed: Vec::new(),
     }
 }
 
 #[test]
 fn a_base_is_a_url_or_a_folder() {
     let listed = vec!["https://dl.example/{tag}/{file}".to_owned()];
-    assert_eq!(Base::parse(None, listed.clone()), Base::Url(listed.clone()));
     assert_eq!(
-        Base::parse(Some("".into()), listed.clone()),
-        Base::Url(listed.clone())
+        Source::parse(None, listed.clone()),
+        Source::Listed(listed.clone())
     );
     assert_eq!(
-        Base::parse(Some("https://mirror.example/sdk/".into()), listed.clone()),
-        Base::Url(vec!["https://mirror.example/sdk/{tag}/{file}".into()])
+        Source::parse(Some("".into()), listed.clone()),
+        Source::Listed(listed.clone())
     );
     assert_eq!(
-        Base::parse(Some("http://localhost:8000".into()), listed.clone()),
-        Base::Url(vec!["http://localhost:8000/{tag}/{file}".into()])
+        Source::parse(Some("https://mirror.example/sdk/".into()), listed.clone()),
+        Source::Url("https://mirror.example/sdk/{tag}/{file}".into())
     );
     assert_eq!(
-        Base::parse(Some("/media/usb/horizon-sdk".into()), listed),
-        Base::Folder("/media/usb/horizon-sdk".into())
+        Source::parse(Some("http://localhost:8000".into()), listed.clone()),
+        Source::Url("http://localhost:8000/{tag}/{file}".into())
+    );
+    assert_eq!(
+        Source::parse(Some("/media/usb/horizon-sdk".into()), listed),
+        Source::Folder("/media/usb/horizon-sdk".into())
     );
 }
 
@@ -179,11 +195,11 @@ fn a_signed_index_is_read_kept_and_used_offline() {
     assert!(fixture.kept().join(COMMIT).join(INDEX).is_file());
     // With nothing at the base any more, the kept index serves.
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
-    let again = index_in(&fixture.kept(), &fixture.base(), COMMIT, &fixture.keys()).unwrap();
+    let again = index_in(&fixture.kept(), &fixture.base(), COMMIT).unwrap();
     assert_eq!(again.index, sdk.index);
     // A build id that is not one is refused before any path is made of it.
     assert!(matches!(
-        index_in(&fixture.kept(), &fixture.base(), "../x", &fixture.keys()),
+        index_in(&fixture.kept(), &fixture.base(), "../x"),
         Err(Refusal::Refused { .. })
     ));
 }
@@ -193,7 +209,7 @@ fn an_index_is_refused_by_name_when_its_signature_or_contents_do_not_hold() {
     let fixture = Fixture::new();
     let base = fixture.scratch.path().join("base");
     let tag = tag(COMMIT);
-    let read = || index_in(&fixture.kept(), &fixture.base(), COMMIT, &fixture.keys());
+    let read = || index_in(&fixture.kept(), &fixture.base(), COMMIT);
     // No index at all: no SDK for that build.
     assert_eq!(
         read().unwrap_err(),
@@ -260,10 +276,10 @@ fn a_stopped_download_ends_as_cancelled_and_keeps_nothing() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = Base::Url(vec![format!(
+    let base = served(format!(
         "http://{}/{{tag}}/{{file}}",
         listener.local_addr().unwrap()
-    )]);
+    ));
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -317,10 +333,10 @@ fn a_failed_request_while_stopping_ends_as_cancelled() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = Base::Url(vec![format!(
+    let base = served(format!(
         "http://{}/{{tag}}/{{file}}",
         listener.local_addr().unwrap()
-    )]);
+    ));
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -631,7 +647,7 @@ fn a_superseded_nightly_uses_its_archived_signed_index() {
     for tag in ["nightly", "nightly-2026-11-18", &archive] {
         publish(&base, tag, replacement, &fixture.key, index.as_bytes(), &[]);
     }
-    let read = || build_of_in(&kept, version, &fixture.base(), &fixture.keys());
+    let read = || build_of_in(&kept, version, &fixture.base());
     assert!(matches!(read(), Err(Refusal::Unsigned { .. })));
     assert!(!kept.join(version).exists());
 
@@ -664,7 +680,7 @@ fn a_game_release_names_its_build_through_its_signed_index() {
         index.as_bytes(),
         &[],
     );
-    let read = |version: &str| build_of_in(&kept, version, &fixture.base(), &fixture.keys());
+    let read = |version: &str| build_of_in(&kept, version, &fixture.base());
     assert_eq!(read(version).unwrap(), COMMIT);
     assert_eq!(fs::read_to_string(kept.join(version)).unwrap(), COMMIT);
     // Kept: known offline.
@@ -827,9 +843,12 @@ fn a_refusal_offers_the_way_on_its_text_promises() {
 #[test]
 fn sdk_checksums_need_the_current_release_keys() {
     let keys = crate::dist::tests::Keys::new();
-    let snapshot = keys.snapshot(serde_json::json!([]));
+    let mut snapshot = keys.snapshot(serde_json::json!([]));
     assert_eq!(keys_from(Some(&snapshot)), [keys.releases.public()]);
     assert!(keys_from(None).is_empty());
+    // Roles with no current list behind them (missing or damaged) give the reader nothing.
+    snapshot.releases = None;
+    assert!(keys_from(Some(&snapshot)).is_empty());
 }
 
 /// A Nightly the lists offer is published under its full version only: its index is read there.
@@ -840,8 +859,98 @@ fn a_listed_nightly_names_its_build_from_its_own_version() {
     let kept = fixture.scratch.path().join("versions");
     let version = "nightly-2026-12-06-0123456";
     let index = index_of(&[], rust_toolchain::VERSION).to_json();
-    let read = || build_of_in(&kept, version, &fixture.base(), &fixture.keys());
+    let read = || build_of_in(&kept, version, &fixture.base());
     assert!(matches!(read(), Err(Refusal::NoSdk { .. })));
     publish(&base, version, version, &fixture.key, index.as_bytes(), &[]);
     assert_eq!(read().unwrap(), COMMIT);
+}
+
+/// The list's entry for `tag`, pinning `sdk.json` at `bytes`.
+fn listed_tag(tag: &str, bytes: &[u8]) -> horizon_release_sign::dist::Tag {
+    horizon_release_sign::dist::Tag {
+        tag: tag.to_owned(),
+        title: String::new(),
+        sums: String::new(),
+        files: vec![horizon_release_sign::dist::File {
+            name: INDEX.to_owned(),
+            sha256: sha256(bytes),
+            size: bytes.len() as u64,
+        }],
+    }
+}
+
+/// A kept index names a missing slice only while today's keys still vouch for it: under a
+/// rotated release key it is fetched again and refused. Fully kept slices need no keys at all.
+#[test]
+fn a_kept_index_needs_the_current_keys_before_it_names_a_download() {
+    let fixture = Fixture::new();
+    fixture.sdk(&[]).unwrap();
+    let prebuilt = fixture.scratch.path().join("prebuilt");
+    let fetch = |base: &Base| {
+        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
+        slices_in(
+            &prebuilt,
+            &sdk,
+            base,
+            Route::Api,
+            TRIPLE,
+            Side::Client,
+            &|_| {},
+            &|| Ok(()),
+        )
+    };
+    let rotated = Base {
+        keys: vec![SigningKey::generate().unwrap().0.public()],
+        ..fixture.base()
+    };
+    assert!(matches!(fetch(&rotated), Err(Refusal::Unsigned { .. })));
+    fetch(&fixture.base()).unwrap();
+    // Offline with no roles: the kept index and stamped slices serve.
+    fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
+    let nothing = Base {
+        keys: Vec::new(),
+        ..fixture.base()
+    };
+    fetch(&nothing).unwrap();
+}
+
+/// An SDK the list names is taken at the list's pin, with no keys needed; another copy is refused.
+#[test]
+fn a_listed_sdk_is_read_at_the_lists_pin() {
+    let fixture = Fixture::new();
+    fixture.sdk(&[]).unwrap();
+    let path = fixture.scratch.path().join("base").join(tag(COMMIT));
+    let bytes = fs::read(path.join(INDEX)).unwrap();
+    let kept = fixture.scratch.path().join("listed");
+    let base = |pinned: &[u8]| Base {
+        keys: Vec::new(),
+        listed: vec![listed_tag(&tag(COMMIT), pinned)],
+        ..fixture.base()
+    };
+    assert!(matches!(
+        index_in(&kept, &base(b"another index"), COMMIT),
+        Err(Refusal::Unsigned { .. })
+    ));
+    assert_eq!(
+        index_in(&kept, &base(&bytes), COMMIT).unwrap().commit(),
+        COMMIT
+    );
+}
+
+/// A game version the list names takes its index at the list's pin, with no signature beside it.
+#[test]
+fn a_listed_version_names_its_build_at_the_lists_pin() {
+    let fixture = Fixture::new();
+    let version = "nightly-2026-12-06-0123456";
+    let index = index_of(&[], rust_toolchain::VERSION).to_json();
+    let folder = fixture.scratch.path().join("base").join(version);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(INDEX), &index).unwrap();
+    let kept = fixture.scratch.path().join("versions");
+    let base = Base {
+        keys: Vec::new(),
+        listed: vec![listed_tag(version, index.as_bytes())],
+        ..fixture.base()
+    };
+    assert_eq!(build_of_in(&kept, version, &base).unwrap(), COMMIT);
 }

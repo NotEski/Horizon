@@ -471,6 +471,7 @@ pub fn sync_internals(
     folder: &Path,
 ) -> Result<Vec<horizon_platform::mod_package::internals::ListedInternal>, Failed> {
     require_consent()?;
+    let _lists = Operation::start();
     internals_sync::check(folder).map_err(|error| Failed::Other(error.to_string()))
 }
 
@@ -751,12 +752,61 @@ fn newest(
         .unwrap_or_default())
 }
 
+/// The signed lists one native operation (a build, a route or update check, an internals sync)
+/// reads from start to end: taken once at its start through the refreshing path. A failed read
+/// is kept as it is: a build whose every piece is kept needs no list.
+type Lists = Result<crate::dist::Snapshot, String>;
+
+thread_local! {
+    static LISTS: std::cell::RefCell<Option<std::rc::Rc<Lists>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Holds the [`Lists`] of the operation running on this thread until it is dropped. An operation
+/// inside another reads the outer one's.
+pub struct Operation(bool);
+
+impl Operation {
+    pub fn start() -> Self {
+        Self::with(crate::backend::release_list())
+    }
+
+    fn with(lists: Lists) -> Self {
+        Self(LISTS.with(|held| {
+            let mut held = held.borrow_mut();
+            let outer = held.is_none();
+            if outer {
+                *held = Some(std::rc::Rc::new(lists));
+            }
+            outer
+        }))
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        if self.0 {
+            LISTS.with(|held| *held.borrow_mut() = None);
+        }
+    }
+}
+
+/// This thread's operation's lists; outside one, the records as they are now.
+fn lists() -> std::rc::Rc<Lists> {
+    LISTS
+        .with(|held| held.borrow().clone())
+        .unwrap_or_else(|| std::rc::Rc::new(crate::dist::snapshot()))
+}
+
+/// `read` on [`lists`]'s snapshot, or why there is none.
+fn listed<T>(read: impl FnOnce(&crate::dist::Snapshot) -> Result<T, String>) -> Result<T, String> {
+    read(lists().as_ref().as_ref().map_err(String::clone)?)
+}
+
 /// When the source `key` (`horizon-mixins@<rev>`) was committed (ISO 8601, so it sorts), as the
 /// current releases list pins it: a source no list pins is refused.
 fn committed(key: &str) -> Result<String, String> {
-    let snapshot = crate::dist::snapshot()?;
-    let object = pinned_object(&snapshot, key)?;
-    Ok(object.date.clone())
+    listed(|snapshot| Ok(pinned_object(snapshot, key)?.date.clone()))
 }
 
 /// The source `key` the releases list pins (`horizon@<commit>`, `horizon-mixins@<rev>`).
@@ -808,8 +858,8 @@ pub fn revision_of(version: &str) -> Result<String, String> {
     if crate::developer_install::is_developer(version) {
         return crate::developer_install::revision(version);
     }
-    let (base, keys) = sdk_cache::reader();
-    sdk_cache::build_of(version, &base, &keys).map_err(|refusal| refusal.to_string())
+    let base = sdk_cache::reader();
+    sdk_cache::build_of(version, &base).map_err(|refusal| refusal.to_string())
 }
 
 /// What a native build was made from: its `native-mods.json`.
@@ -1513,8 +1563,11 @@ fn tool(rust: &Toolchain, rev: &str, progress: &impl Fn(Step)) -> Result<PathBuf
     let bin = dir
         .join("bin")
         .join(format!("horizon-mixins{}", std::env::consts::EXE_SUFFIX));
-    if !bin.is_file() {
+    let key = format!("horizon-mixins@{rev}");
+    let pin = listed(|snapshot| Ok(pinned_object(snapshot, &key)?.sha256.clone()))?;
+    if !bin.is_file() || !made_under(&dir, &pin) {
         progress(Step::Tool);
+        let _ = fs::remove_file(dir.join(PIN));
         let partial = dir.join(".source");
         let top = unpack_object_until(
             &format!("horizon-mixins@{rev}"),
@@ -1532,9 +1585,19 @@ fn tool(rust: &Toolchain, rev: &str, progress: &impl Fn(Step)) -> Result<PathBuf
         let built = run(cmd, "Building horizon-mixins", |_| {});
         let _ = fs::remove_dir_all(&partial);
         built?;
+        fs::write(dir.join(PIN), &pin).map_err(|e| e.to_string())?;
     }
     crate::storage::mark_used(&dir).map_err(cache_error)?;
     Ok(bin)
+}
+
+/// The file in a cache folder naming the list's digest of what the folder was made from.
+const PIN: &str = ".pin";
+
+/// Whether the cache folder `dir` was made from what the current list pins at `pin`: one made
+/// before the lists, or under another pin, is made again, never reused.
+fn made_under(dir: &Path, pin: &str) -> bool {
+    fs::read_to_string(dir.join(PIN)).is_ok_and(|made| made == pin)
 }
 
 /// External mixins traverse ordinary module declarations, not generated OUT_DIR includes.
@@ -1591,13 +1654,15 @@ fn source(revision: &str) -> Result<PathBuf, String> {
 /// [`check_cancelled`]; internals sync, outside a build, never stops).
 fn source_until(revision: &str, stop: &dyn Fn() -> Result<(), String>) -> Result<PathBuf, String> {
     let dir = root().join("source").join(revision);
-    if dir.join(".horizon-revision").is_file() {
+    let key = format!("horizon@{revision}");
+    let pin = listed(|snapshot| Ok(pinned_object(snapshot, &key)?.sha256.clone()))?;
+    if made_under(&dir, &pin) {
         crate::storage::mark_used(&dir).map_err(cache_error)?;
         return Ok(dir);
     }
     let partial = root().join("source").join(format!(".{revision}.partial"));
-    let top = unpack_object_until(&format!("horizon@{revision}"), &partial, u64::MAX, stop)?;
-    fs::write(top.join(".horizon-revision"), revision).map_err(|e| e.to_string())?;
+    let top = unpack_object_until(&key, &partial, u64::MAX, stop)?;
+    fs::write(top.join(PIN), &pin).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&dir);
     fs::rename(&top, &dir).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&partial);
@@ -1681,8 +1746,9 @@ pub(super) fn unpack_object_until(
 ) -> Result<PathBuf, String> {
     use std::io::Read;
     stop()?;
-    let snapshot = crate::dist::snapshot()?;
-    let object = pinned_object(&snapshot, key)?;
+    let lists = lists();
+    let snapshot = lists.as_ref().as_ref().map_err(String::clone)?;
+    let object = pinned_object(snapshot, key)?;
     let _ = fs::remove_dir_all(partial);
     fs::create_dir_all(partial).map_err(|e| e.to_string())?;
     // Downloaded whole and checked before anything is unpacked.
@@ -2055,6 +2121,7 @@ fn pipeline(
     progress: &impl Fn(Step),
 ) -> Result<Built, Failed> {
     let started = std::time::Instant::now();
+    let _lists = Operation::start();
     let built_on = checked_about(base)?;
     backend::ready(base).map_err(|not| match not {
         backend::NotReady::Unprepared(tag) => Failed::NotPrepared(tag),
@@ -2194,7 +2261,7 @@ fn pipeline(
     }
     let revision = build_revision(base, built_on.as_ref())?;
     let developer = crate::developer_install::is_developer(origin);
-    let (sdk_base, keys) = sdk_cache::reader();
+    let sdk_base = sdk_cache::reader();
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
     let sdk = if developer {
@@ -2204,7 +2271,7 @@ fn pipeline(
         None
     } else {
         check_cancelled()?;
-        Some(sdk_cache::index(&sdk_base, &revision, &keys).map_err(refused_unless_stopped)?)
+        Some(sdk_cache::index(&sdk_base, &revision).map_err(refused_unless_stopped)?)
     };
     let mut fitted: Vec<String> = Vec::new();
     if let Some(sdk) = &sdk {
@@ -2373,7 +2440,7 @@ fn pipeline(
                     Some(sdk) => sdk,
                     None => {
                         check_cancelled()?;
-                        fetched = sdk_cache::index(&sdk_base, &revision, &keys)
+                        fetched = sdk_cache::index(&sdk_base, &revision)
                             .map_err(refused_unless_stopped)?;
                         &fetched
                     }
@@ -4593,6 +4660,25 @@ mod tests {
         );
         assert!(pinned_object(&snapshot, &format!("horizon-mixins@{B}")).is_err());
         assert!(pinned_object(&snapshot, &format!("horizon@{A}")).is_err());
+    }
+
+    /// One operation reads one snapshot from start to end, an operation inside it the same one;
+    /// outside an operation the records are read each time.
+    #[test]
+    fn one_native_operation_reads_one_snapshot() {
+        let keys = crate::dist::tests::Keys::new();
+        {
+            let _build = Operation::with(Ok(keys.snapshot(serde_json::json!([]))));
+            let taken = lists();
+            assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            {
+                let _inner = Operation::with(Err("another read".into()));
+                assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            }
+            assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            assert!(listed(|s| Ok(s.roles.epoch)).is_ok());
+        }
+        assert!(!std::rc::Rc::ptr_eq(&lists(), &lists()));
     }
 
     #[test]

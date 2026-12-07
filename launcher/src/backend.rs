@@ -701,7 +701,7 @@ fn release_list_with(fresh: bool) -> Result<crate::dist::Snapshot, String> {
     })
 }
 
-fn release_list() -> Result<crate::dist::Snapshot, String> {
+pub(crate) fn release_list() -> Result<crate::dist::Snapshot, String> {
     release_list_with(false)
 }
 

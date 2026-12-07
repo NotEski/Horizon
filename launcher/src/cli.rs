@@ -1339,6 +1339,8 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
         } => {
             native_permission(trust_native_code)?;
             native_mods::mixins_from_source(mixins_from_source);
+            // One refreshed snapshot of the lists for the whole command, as the app's builds.
+            let _lists = native_mods::Operation::start();
             if catalog {
                 let discovered =
                     native_mods::pinned_catalog_with_modules(&folder.expect("required by clap"))?;

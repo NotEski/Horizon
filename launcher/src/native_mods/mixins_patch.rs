@@ -42,19 +42,31 @@ pub(super) fn tool(rust: &Toolchain, progress: &impl Fn(Step)) -> Result<PathBuf
         .join(&MIXINS_REV[..12])
         .join(format!("patched-{}", &mixins_tool::patch_hash()[..12]));
     let bin = executable(&dir);
-    if bin.is_file() {
+    let target = rust.host.target;
+    let lists = super::lists();
+    let snapshot = lists.as_ref().as_ref().map_err(String::clone)?;
+    let tag = mixins_tool::release_tag();
+    // Both things the tool may come from, as the current list pins them.
+    let archive = snapshot
+        .releases()?
+        .tag(&tag)
+        .and_then(|t| t.file(&mixins_tool::archive(target)));
+    let source = super::pinned_object(snapshot, &format!("horizon-mixins@{MIXINS_REV}"));
+    let pin = format!(
+        "{} {}",
+        archive.map_or("", |file| file.sha256.as_str()),
+        source.map_or("", |object| object.sha256.as_str())
+    );
+    if bin.is_file() && super::made_under(&dir, &pin) {
         return Ok(bin);
     }
     progress(Step::Tool);
     let started = std::time::Instant::now();
     let seconds = || format!("{:.1}", started.elapsed().as_secs_f64());
-    let target = rust.host.target;
-    let snapshot = crate::dist::snapshot()?;
-    let tag = mixins_tool::release_tag();
     let get = release_files(snapshot.releases()?, &tag, &dir);
     let from_source = FROM_SOURCE.load(Ordering::Relaxed);
     let get: Get = &get;
-    let got = install(&dir, target, (!from_source).then_some(get), &|| {
+    let got = install(&dir, (target, &pin), (!from_source).then_some(get), &|| {
         if !from_source {
             super::append_log(&trf(
                 "horizon-mixins tool: no prebuilt for {target}; building from source (once per pin)",
@@ -91,7 +103,7 @@ enum Got {
 /// prebuilt tool is looked for first; `build` runs only where there is none.
 fn install(
     dir: &Path,
-    target: &str,
+    (target, pin): (&str, &str),
     release: Option<Get>,
     build: &dyn Fn() -> Result<(), String>,
 ) -> Result<Got, String> {
@@ -104,16 +116,19 @@ fn install(
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    if executable(dir).is_file() {
+    if executable(dir).is_file() && super::made_under(dir, pin) {
         return Ok(Got::Cached);
     }
-    if let Some(get) = release {
-        if prebuilt(dir, target, get)? {
-            return Ok(Got::Downloaded);
+    let _ = fs::remove_file(dir.join(super::PIN));
+    let got = match release {
+        Some(get) if prebuilt(dir, target, get)? => Got::Downloaded,
+        _ => {
+            build()?;
+            Got::Built
         }
-    }
-    build()?;
-    Ok(Got::Built)
+    };
+    fs::write(dir.join(super::PIN), pin).map_err(|e| e.to_string())?;
+    Ok(got)
 }
 
 /// The tool built from its pinned source with the carried patch, into `dir`.
@@ -486,7 +501,7 @@ mod tests {
         let got = std::thread::scope(|scope| {
             let run = || {
                 start.wait();
-                install(&tool, TARGET, Some(&get), &never).unwrap()
+                install(&tool, (TARGET, "pin"), Some(&get), &never).unwrap()
             };
             let first = scope.spawn(run);
             let second = scope.spawn(run);
@@ -498,7 +513,7 @@ mod tests {
         );
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read_to_string(executable(&tool)).unwrap(), "the tool");
-        assert_eq!(left(&tool), [".lock", "bin"]);
+        assert_eq!(left(&tool), [".lock", ".pin", "bin"]);
     }
 
     #[test]
@@ -511,11 +526,34 @@ mod tests {
         };
         let none = release(None, None);
         assert_eq!(
-            install(dir.path(), TARGET, Some(&none), &build),
+            install(dir.path(), (TARGET, "pin"), Some(&none), &build),
             Ok(Got::Built)
         );
         // `--mixins-from-source`: no release is asked.
-        assert_eq!(install(dir.path(), TARGET, None, &build), Ok(Got::Built));
+        assert_eq!(
+            install(dir.path(), (TARGET, "pin"), None, &build),
+            Ok(Got::Built)
+        );
         assert_eq!(built.load(Ordering::SeqCst), 2);
+    }
+
+    /// A tool is reused only under the pin it was made from: one made before the lists (no pin)
+    /// or under another pin is made again.
+    #[test]
+    fn a_tool_is_reused_only_under_its_current_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = AtomicUsize::new(0);
+        let build = || {
+            built.fetch_add(1, Ordering::SeqCst);
+            let bin = executable(dir.path());
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::write(bin, "the tool").map_err(|e| e.to_string())
+        };
+        build().unwrap();
+        let install = |pin| install(dir.path(), (TARGET, pin), None, &build);
+        assert_eq!(install("a"), Ok(Got::Built));
+        assert_eq!(install("a"), Ok(Got::Cached));
+        assert_eq!(install("b"), Ok(Got::Built));
+        assert_eq!(built.load(Ordering::SeqCst), 3);
     }
 }
