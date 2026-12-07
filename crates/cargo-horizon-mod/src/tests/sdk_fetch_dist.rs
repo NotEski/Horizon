@@ -617,7 +617,7 @@ fn a_kept_sdk_is_used_only_while_it_still_checks() {
     }
 }
 
-/// Records with roles past the built-in root, or that can't be read, leave no stored roles bare.
+/// Records whose roles can't be read.
 fn damage_records(records: &Path) {
     let state = dist_store::state_dir(records, &Anchor::built_in());
     fs::create_dir_all(&state).unwrap();
@@ -625,10 +625,10 @@ fn damage_records(records: &Path) {
     fs::write(state.join("roles.json"), "damaged").unwrap();
 }
 
-/// The pinned SDK is used as it is, offline, only under the bare built-in root read without
-/// error: records that can't be read check it as roles would, and here refuse it.
+/// Offline, a pinned SDK is used only while today's trust vouches for it: one signed with a key
+/// the built-in roles don't name is refused, and so is every SDK when the records can't be read.
 #[test]
-fn a_pinned_sdk_alone_serves_only_the_bare_root() {
+fn a_pinned_sdk_the_built_in_roles_dont_vouch_for_is_refused() {
     let (base, key) = release(None);
     let project = tempfile::tempdir().unwrap();
     fs::write(
@@ -654,19 +654,15 @@ fn a_pinned_sdk_alone_serves_only_the_bare_root() {
         bases: Vec::new(),
         records: records.clone(),
     };
-    assert!(Trust::bare(&offline));
-    assert_eq!(
-        ensure_sdk_from(&offline, project.path()).unwrap().build,
-        BUILD
-    );
+    assert!(ensure_sdk_from(&offline, project.path()).is_err());
+    assert!(dir.join(sdk::INDEX).is_file());
     damage_records(&records);
-    assert!(!Trust::bare(&offline));
     assert!(ensure_sdk_from(&offline, project.path()).is_err());
 }
 
 /// Unpacked build data is used only when its stamp names the archive the index in use lists:
 /// build data from another archive is unpacked again where that archive can be fetched, and
-/// refused where it can't, under the bare root too.
+/// refused where it can't.
 #[test]
 fn unpacked_build_data_is_bound_to_its_archive() {
     let (base, key) = release(None);
@@ -680,18 +676,13 @@ fn unpacked_build_data_is_bound_to_its_archive() {
         .join(build_data::ARCHIVE);
     let sha = format!("{:x}", Sha256::digest(fs::read(archive).unwrap()));
     assert_eq!(fs::read_to_string(&stamp).unwrap(), sha);
-    let offline = Base::Dist {
-        bases: Vec::new(),
-        records: project.path().join("records"),
-    };
+    let gone = Base::Folder(project.path().join("nowhere"));
     assert_eq!(
-        build_data_with(&offline, project.path(), BUILD).unwrap(),
+        build_data_from(&gone, &trusting(key), project.path(), BUILD).unwrap(),
         into
     );
     fs::write(&stamp, "00".repeat(32)).unwrap();
     fs::write(into.join("stale"), "").unwrap();
-    assert!(build_data_with(&offline, project.path(), BUILD).is_err());
-    let gone = Base::Folder(project.path().join("nowhere"));
     assert!(build_data_from(&gone, &trusting(key), project.path(), BUILD).is_err());
     let again = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
     assert_eq!(again, into);
@@ -699,11 +690,11 @@ fn unpacked_build_data_is_bound_to_its_archive() {
     assert_eq!(fs::read_to_string(&stamp).unwrap(), sha);
 }
 
-/// Build data kept from before its stamp is used as it is only under the bare built-in root. Under
-/// lists that no longer offer its release it is refused, naming the newer build to move to, and
-/// stays on disk.
+/// Build data kept from before its stamp is never used as it is: it is unpacked again where its
+/// release can be fetched. Under lists that no longer offer its release it is refused, naming the
+/// newer build to move to, and stays on disk.
 #[test]
-fn unstamped_build_data_serves_only_the_bare_root() {
+fn unstamped_build_data_is_unpacked_again_or_refused() {
     let (base, key) = release(None);
     let project = tempfile::tempdir().unwrap();
     let source = Base::Folder(base.path().to_owned());
@@ -712,14 +703,9 @@ fn unstamped_build_data_serves_only_the_bare_root() {
     // As build data unpacked before the stamps was kept: `build-data/`, unstamped.
     let into = keyed.with_file_name(BUILD_DATA);
     fs::rename(&keyed, &into).unwrap();
-    let offline = Base::Dist {
-        bases: Vec::new(),
-        records: project.path().join("records"),
-    };
-    assert_eq!(
-        build_data_with(&offline, project.path(), BUILD).unwrap(),
-        into
-    );
+    let gone = Base::Folder(project.path().join("nowhere"));
+    assert!(build_data_from(&gone, &trusting(key), project.path(), BUILD).is_err());
+    assert!(into.join("deps/a.rmeta").is_file());
     // Lists that offer only a newer Nightly: the old release is gone.
     let newer = "89abcdef0123456789abcdef0123456789abcdef";
     let hosts = tempfile::tempdir().unwrap();
@@ -844,4 +830,31 @@ fn build_data_is_kept_under_its_archives_name() {
     assert!(into.join("deps/a.rmeta").is_file());
     assert!(others.iter().all(|other| other.is_dir()));
     assert!(dir.join(build_data::ARCHIVE).is_file());
+}
+
+/// With no releases list stored, reading the trust asks Horizon's hosts first, even though the
+/// built-in roles already name release keys: a new install starts from the list. Hosts that serve
+/// nothing leave the built-in roles' keys for what is kept, and no list to download by, as offline.
+#[test]
+fn a_first_read_with_no_list_stored_refreshes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let asked = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = asked.clone();
+    let empty = tempfile::tempdir().unwrap();
+    let port = serve_then(
+        vec![empty.path().to_owned()],
+        Box::new(move || seen.store(true, Ordering::SeqCst)),
+    );
+    let records = tempfile::tempdir().unwrap();
+    let base = Base::Dist {
+        bases: vec![format!("http://127.0.0.1:{port}/0/{{tag}}/{{file}}")],
+        records: records.path().join("dist"),
+    };
+    let trust = Trust::read(&base, false).unwrap();
+    assert!(asked.load(Ordering::SeqCst));
+    assert!(trust.list.is_none());
+    let release_key =
+        horizon_release_sign::parse_keys("m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw=").unwrap();
+    assert!(trust.kept_keys.contains(&release_key[0]));
+    assert!(!trust.keys.contains(&release_key[0]));
 }

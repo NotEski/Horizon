@@ -170,8 +170,7 @@ modules, and keep the discovery catalog under `target/horizon-mod/catalog-snapsh
 run. Each build's data is kept in
 `.horizon/cache/<build id>/build-data-<archive>/`, so `update` can show the old signatures after that release expires, while
 the build's kept `sdk.json` still checks under today's release keys. Build data kept from before its archive stamp
-(`.archive.sha256`) is refused once its release is gone, except before there are roles past the built-in root; the
-error names a newer build to move to.
+(`.archive.sha256`) is refused once its release is gone; the error names a newer build to move to.
 If a needed catalog is neither cached nor downloadable, the command fails without changing the pin
 or declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
 Rust lifetimes or other shell metacharacters, for example:

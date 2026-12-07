@@ -79,6 +79,6 @@ same fetch and `HORIZON_SDK_BASE`: its `build-data.tar.xz` is unpacked once into
 one. Inside it, `.archive.sha256` names that archive too: the folder is downloaded and unpacked under names of the
 command's own, stamped, and then put in place whole. Build data from other archives stays until you delete it. A
 new download needs a current releases list, as for any SDK file. It is used only while that is the archive the
-build's checked `sdk.json` lists; otherwise it is unpacked again. Build data kept from before that stamp is used
-as it is only before there are roles past the built-in root. Otherwise it is unpacked again, and when its release
-can't be fetched any more, the command fails and names a newer build to move to. A build with no SDK release is refused by name.
+build's checked `sdk.json` lists; otherwise it is unpacked again. Build data kept from before that stamp is
+unpacked again too, and when its release can't be fetched any more, the command fails and names a newer build to
+move to. A build with no SDK release is refused by name.

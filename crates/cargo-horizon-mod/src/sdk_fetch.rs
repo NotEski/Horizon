@@ -70,13 +70,6 @@ pub(crate) fn ensure_sdk(project: &Path) -> Result<PinnedSdk, String> {
 fn ensure_sdk_from(base: &Base, project: &Path) -> Result<PinnedSdk, String> {
     let build = pin(project)?;
     let dir = project.join(DIR);
-    // Before there are roles past the built-in root nothing can check it: the kept SDK is used as
-    // it is, offline, as before. Otherwise only while today's list or roles vouch for it.
-    if Trust::bare(base)
-        && let Some(index) = stamped(&dir, &build)?
-    {
-        return Ok(pinned(&index, &dir));
-    }
     fetch(base, &Trust::read(base, false)?, &build, &dir, true)
 }
 
@@ -327,16 +320,17 @@ pub(crate) struct Trust {
 }
 
 impl Trust {
-    /// From the records kept for Horizon's hosts, refreshed first when `refresh` or when no roles
-    /// are stored yet. A `HORIZON_SDK_BASE` override reads only what is stored. A damaged releases
-    /// record refuses every download until it is repaired.
+    /// From the records kept for Horizon's hosts, refreshed first when `refresh` or when no releases
+    /// list is stored yet (the built-in roles alone hold no list). A `HORIZON_SDK_BASE` override
+    /// reads only what is stored. A damaged releases record refuses every download until it is
+    /// repaired.
     pub(crate) fn read(base: &Base, refresh: bool) -> Result<Self, String> {
         let records = records_of(base);
         let anchor = Anchor::built_in();
         dist_store::private_dir(&records, &anchor)?;
         let mut snapshot = dist_store::snapshot(&records, &anchor)?;
         if let Base::Dist { bases, .. } = base
-            && (refresh || snapshot.roles.epoch == 0)
+            && (refresh || snapshot.releases.is_none())
         {
             let fetch = |url: &str, cap: usize| get(url, cap as u64);
             snapshot = dist_store::refresh(&records, &anchor, bases, fetch)?.snapshot;
@@ -369,14 +363,6 @@ impl Trust {
             kept_keys,
             list,
         }
-    }
-}
-
-impl Trust {
-    /// Whether the stored roles are the built-in root's alone, read with no network.
-    fn bare(base: &Base) -> bool {
-        dist_store::snapshot(&records_of(base), &Anchor::built_in())
-            .is_ok_and(|snapshot| snapshot.roles.epoch == 0)
     }
 }
 
@@ -587,16 +573,6 @@ fn first<T>(
         }
     }
     Err(why)
-}
-
-/// `dir`'s index when its stamp names `build`, as it is, unchecked: for the bare built-in root.
-fn stamped(dir: &Path, build: &str) -> Result<Option<Index>, String> {
-    if !fs::read_to_string(dir.join(STAMP)).is_ok_and(|stamp| stamp == build) {
-        return Ok(None);
-    }
-    let bytes = fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{DIR}: {e}"))?;
-    let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
-    Ok(Some(index))
 }
 
 /// `dir`'s index when its stamp names `build` and the entry still checks under `trust`: its
@@ -849,11 +825,6 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
     let trust = Trust::read(&base, !horizon_mod_package::manifest::revision(text))?;
     let build = resolve(&base, &trust, text)?;
     let dir = project.join(CACHE).join(&build);
-    if Trust::bare(&base)
-        && let Some(index) = stamped(&dir, &build)?
-    {
-        return Ok(pinned(&index, &dir));
-    }
     fetch(&base, &trust, &build, &dir, false)
 }
 
@@ -862,27 +833,8 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
 /// nothing else is read. Each build's folder stays after a repin, so an update can still show the
 /// old pin's signatures once its release is gone, while its kept `sdk.json` still checks.
 pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
-    build_data_with(&Base::from_env(), project, build)
-}
-
-fn build_data_with(base: &Base, project: &Path, build: &str) -> Result<PathBuf, String> {
-    // Before there are roles past the built-in root nothing can check it: build data unpacked from
-    // the kept index's archive, or kept from before its stamp, is used as it is, offline, as
-    // before. With roles, only while they or the list vouch for that index.
-    let dir = project.join(CACHE).join(build);
-    if Trust::bare(base)
-        && let Ok(Some(index)) = stamped(&dir, build)
-        && let Some(into) = unpacked(&dir, &index).or_else(|| unstamped(&dir))
-    {
-        return Ok(into);
-    }
-    build_data_from(base, &Trust::read(base, false)?, project, build)
-}
-
-/// The build data's folder in the cache entry `dir` when it was kept from before its stamp.
-fn unstamped(dir: &Path) -> Option<PathBuf> {
-    let into = dir.join(BUILD_DATA);
-    (into.is_dir() && !into.join(BUILD_DATA_STAMP).exists()).then_some(into)
+    let base = Base::from_env();
+    build_data_from(&base, &Trust::read(&base, false)?, project, build)
 }
 
 /// Why build data kept for `build` is refused: it can't be used as it is, and its release can't

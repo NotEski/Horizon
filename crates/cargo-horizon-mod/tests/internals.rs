@@ -49,6 +49,7 @@ impl Project {
             .current_dir(&self.dir)
             // An SDK base with no releases: nothing is downloaded.
             .env("HORIZON_SDK_BASE", self.dir.join("no-sdk"))
+            .env(kept_sdk::trusted_key().0, kept_sdk::trusted_key().1)
             .output()
             .unwrap()
     }
