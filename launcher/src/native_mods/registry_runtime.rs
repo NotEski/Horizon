@@ -62,9 +62,9 @@ fn elf_dynamic(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
         .map_err(error)?;
     let (mut needed, mut paths) = (Vec::new(), Vec::new());
     for entry in &table {
-        let list = match u32::try_from(entry.tag) {
-            Ok(object::elf::DT_NEEDED) => &mut needed,
-            Ok(object::elf::DT_RPATH | object::elf::DT_RUNPATH) => &mut paths,
+        let list = match entry.tag {
+            object::elf::DT_NEEDED => &mut needed,
+            object::elf::DT_RPATH | object::elf::DT_RUNPATH => &mut paths,
             _ => continue,
         };
         list.push(String::from_utf8_lossy(table.string(entry).map_err(error)?).into_owned());
