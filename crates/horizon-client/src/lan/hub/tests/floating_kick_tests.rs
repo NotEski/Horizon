@@ -150,6 +150,27 @@ fn a_client_that_never_says_it_loaded_is_kicked_once_its_loading_grace_ends() {
 }
 
 #[test]
+fn a_joined_client_that_never_says_it_loaded_is_kicked_once_its_loading_grace_ends() {
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        hub.guests.update(0, |g| g.placed = false);
+        let conn = hub.guests[0].conn;
+        hub.place_new_player(conn, ctx);
+        let at = hub.ticks;
+        hub.guests.update(0, |g| {
+            g.load_timeout = 0;
+            g.sent_chunks.insert((0, 0));
+        });
+        assert_eq!(play(&mut hub, ctx, 1, confirm), None);
+        let kicked = play(&mut hub, ctx, 600, hover).expect("kicked for floating");
+        assert!(
+            kicked - at > 200,
+            "hovered on its loading screen first: {kicked}"
+        );
+    });
+}
+
+#[test]
 fn a_client_that_loads_slowly_where_it_stands_is_not_kicked() {
     in_air(|ctx| {
         let mut hub = standing(false, vec![]);

@@ -157,9 +157,10 @@ impl Game<'_> {
 /// replay excuses itself); a moving piston; a chunk around it the client doesn't have; a riptide
 /// launch (the trident's push is the client's own); a glide's landing where the server has the player
 /// resting on the ground (a vanilla client glides on after it until the server's flag reaches it,
-/// while the replay ends the glide a tick after it). A glide in the air counts as any move.
+/// while the replay ends the glide a tick after it). A glide in the air counts as any move, a new
+/// one in that window too.
 fn excused(g: &Guest, world: &World, entities: &[EntityState], guests: &[Guest]) -> bool {
-    if (g.fall_flying && g.rests_on_ground) || g.glide_landing > 0 {
+    if (g.fall_flying && g.rests_on_ground) || (!g.fall_flying && g.glide_landing > 0) {
         return true;
     }
     let at = g.position;
@@ -365,6 +366,10 @@ mod tests {
         g.end_glide();
         g.rests_on_ground = false;
         assert!(excused(&g, &world, &[], &[]), "landed");
+        // A jump into a new glide while the window is open: in the air, it counts.
+        g.fall_flying = true;
+        assert!(!excused(&g, &world, &[], &[]), "gliding again");
+        g.fall_flying = false;
         g.glide_landing = 0;
         assert!(!excused(&g, &world, &[], &[]), "a while after");
     }

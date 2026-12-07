@@ -1197,9 +1197,11 @@ impl Guest {
     pub fn end_glide(&mut self) {
         self.fall_flying = false;
         self.glide_end_unsent = true;
-        if self.rests_on_ground {
-            self.glide_landing = GLIDE_LANDING;
-        }
+        self.glide_landing = if self.rests_on_ground {
+            GLIDE_LANDING
+        } else {
+            0
+        };
     }
     /// The pose this player's own data tells its client, where this sender owns it (standing,
     /// crouching, gliding): a glide's pose goes too (vanilla's updatePlayerPose), and one ended this
