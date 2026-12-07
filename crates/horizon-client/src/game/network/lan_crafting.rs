@@ -162,6 +162,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
+            stonecutting: self.recipe_ui.server_properties.stonecutting.as_ref(),
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: None,
@@ -214,6 +215,9 @@ impl Game<'_> {
             limited_crafting: host.hub.limited_crafting,
             can_equip: Some(&parts),
             known_recipes: Some(&host.hub.guests[gi].recipe_book),
+            // A remote guest's client lists the packet's stonecutter
+            // choices; the integrated server's owner, the window's own.
+            stonecutting: host.hub.stonecutter_table(host.hub.guests[gi].uuid),
             ..self.menu_env()
         };
         let limits = host.hub.guests[gi]
@@ -1499,12 +1503,16 @@ impl Game<'_> {
             .iter()
             .filter_map(|(c, p)| p.crafting.table.as_ref().map(|t| (*c, t.0, t.3)))
             .filter(|&(c, window, pos)| {
-                host.hub.guests.iter().find(|g| g.conn == c).is_some_and(|g| {
-                    host.hub.here(g)
-                        && !self
-                            .portable_station_valid(g, window)
-                            .unwrap_or_else(|| self.lan_table_valid(g, pos))
-                })
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.conn == c)
+                    .is_some_and(|g| {
+                        host.hub.here(g)
+                            && !self
+                                .portable_station_valid(g, window)
+                                .unwrap_or_else(|| self.lan_table_valid(g, pos))
+                    })
             })
             .map(|(c, window, _)| (c, window))
             .collect();
