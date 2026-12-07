@@ -1,5 +1,5 @@
 name: launcher
-# Builds the launcher on Linux, macOS, Windows x64 and ARM64, and releases it by itself (docs/release-flow.md): after a
+# Builds the launcher on Linux x64 and ARM64, macOS, Windows x64 and ARM64, and releases it by itself (docs/release-flow.md): after a
 # push to main that changes the launcher or a crate it builds in (the paths below),
 # every 10 minutes (a release waiting for merges to settle goes out) and by hand, tools/release_train.py decides as
 # for the game.
@@ -12,7 +12,7 @@ name: launcher
 # signing stays on main (tests/test_launcher_workflow.py).
 # Linux ships two archives of one binary: the .tar.gz the launcher updates itself from, and an
 # AppImage (packaging/linux/appimage.sh) for players without a distribution package, which replaces
-# itself instead (launcher/src/backend.rs).
+# itself instead (launcher/src/backend.rs). Both for x86_64 and, built natively on GitHub's ARM runner, for ARM64.
 # macOS: Apple Silicon, and Intel cross-built for x86_64-apple-darwin on the same runner, its tests and smoke test
 # under Rosetta 2 (#1161). With the repository variable MACOS_SIGN_IDENTITY set, Horizon.app and the .dmg are signed with
 # Developer ID, notarized and stapled, from the runner's signing keychain (packaging/macos/README.md);
@@ -143,10 +143,10 @@ jobs:
     needs: decide
     if: needs.decide.outputs.release == 'true'
     name: build ${{ matrix.name }}
-    # Windows ARM64 is new: its failure never holds the other platforms' release (the signing job
+    # Windows ARM64 and Linux ARM64 are new: a failure never holds the other platforms' release (the signing job
     # needs this job, and a failed entry of it would fail it). The release steps leave the missing
     # ARM64 files out with a warning.
-    continue-on-error: ${{ matrix.name == 'windows-arm64' }}
+    continue-on-error: ${{ matrix.name == 'windows-arm64' || matrix.name == 'linux-arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -154,6 +154,11 @@ jobs:
           - name: linux
             os: ubuntu-22.04
             asset: horizon-launcher-linux-x86_64.tar.gz
+            binary: horizon-launcher
+          # Linux on ARM (#15597): built natively, so the glibc is the x86_64 build's (ubuntu-22.04).
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            asset: horizon-launcher-linux-arm64.tar.gz
             binary: horizon-launcher
           - name: macos
             mac: true
@@ -309,13 +314,13 @@ jobs:
           retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
           retry "$launcher" versions
           "$launcher" links --json
-          # The Intel Mac launcher can come out before any game build has its asset (#1161): then there is nothing
-          # to install yet. Only that entry skips, and only on a version list that parsed and had no build here
+          # The Intel Mac and Linux ARM64 launchers can come out before any game build has its asset (#1161, #15597):
+          # then there is nothing to install yet. Only that entry skips, and only on a version list that parsed and had no build here
           # (exit 3); a launcher or a script that fails still fails the step. "Here" is what `install latest` takes:
           # a release that isn't a pre-release (backend.rs, install_tag), so an older pre-release with an Intel
           # build doesn't count. The Windows ARM64 launcher always has
           # one: it installs the x64 build where a release has no ARM64 one (backend.rs, GAME_FALLBACK).
-          if [[ "${{ matrix.name }}" == macos-x64 ]]; then
+          if [[ "${{ matrix.name }}" == macos-x64 || "${{ matrix.name }}" == linux-arm64 ]]; then
             versions=$(retry "$launcher" --json versions)
             no_build='import json, sys; sys.exit(3 if not any(r["available_here"] and not r["prerelease"] for r in json.load(sys.stdin)) else 0)'
             status=0
@@ -482,11 +487,12 @@ jobs:
         run: |
           key=(); [[ -n "$EPHEMERAL" ]] && key=(--key "$(cat dist/ephemeral.pub)")
           cargo run --locked --quiet -p horizon-release-sign -- verify --repository "$GITHUB_REPOSITORY" --tag "$TAG" --publishing "${key[@]}" dist
-      - name: The Windows ARM64 launcher, if it built
-        # Its build may fail without holding the release (continue-on-error): the release then has no ARM64
+      - name: The ARM64 launchers, if they built
+        # Their builds may fail without holding the release (continue-on-error): the release then has no ARM64
         # files, and ARM64 launchers stay on their version until one has (backend::launcher_update_from).
         run: |
-          for file in horizon-launcher-windows-arm64.zip horizon-launcher-setup-arm64.exe; do
+          for file in horizon-launcher-windows-arm64.zip horizon-launcher-setup-arm64.exe \
+                      horizon-launcher-linux-arm64.tar.gz horizon-launcher-linux-arm64.AppImage; do
             [[ -f "dist/$file" ]] || echo "::warning::$file is missing: this release goes out without it"
           done
       - name: Dry run, the release that would be published

@@ -1,6 +1,6 @@
 name: game build
-# Builds the game for every platform from `ref`: the Java exporters, then Linux and the Linux server, the Linux ARM64
-# server, Windows x64 and ARM64 on GitHub, and macOS on the Mac mini's runner with a 1500-frame offscreen run of a new world (smoke-test.json): Apple
+# Builds the game for every platform from `ref`: the Java exporters, then Linux and the Linux server, Linux ARM64,
+# Windows x64 and ARM64 on GitHub, and macOS on the Mac mini's runner with a 1500-frame offscreen run of a new world (smoke-test.json): Apple
 # Silicon, and Intel cross-built there for x86_64-apple-darwin and checked under Rosetta 2 (#1161). Called by
 # nightly-build.yml (the Nightly, which release.yml starts), always from main's copy of this file: the caller's
 # commit, never the one being built. It holds no secrets: signing the checksums is the callers' own job,
@@ -198,11 +198,12 @@ jobs:
             musl: true
             dir: horizon-linux-musl-x86_64
             asset: horizon-linux-musl-x86_64.tar.gz
-          # The dedicated server only, built natively on GitHub's ARM Linux runner (#15597): no game archive until
-          # the game has been tried on an ARM board.
+          # Linux on ARM (Raspberry Pi 5, Graviton, Ampere; #15597): the game and the dedicated server, built natively
+          # on GitHub's ARM Linux runner, so the glibc is the x64 build's (ubuntu-22.04).
           - name: linux-arm64
             os: ubuntu-22.04-arm
-            server_only: true
+            dir: horizon-linux-arm64
+            asset: horizon-linux-arm64.tar.gz
             server_dir: horizon-server-linux-arm64
             server_asset: horizon-server-linux-arm64.tar.gz
           - name: windows
@@ -296,7 +297,7 @@ jobs:
         if: runner.os == 'Linux' && !matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
       - name: Build the official game, horizon-ctl, horizon-prepare and horizon-server
-        if: ${{ !matrix.musl && !matrix.server_only }}
+        if: ${{ !matrix.musl }}
         run: |
           # Turns at compiling on the self-hosted Mac (tools/compile_lock.py), exec'd so a cancelled job's signals
           # reach the turn's holder.
@@ -306,13 +307,10 @@ jobs:
             else echo "  compile lock: this ref has no tools/ci/compile-lock.sh: compiling without a turn"; fi
           fi
           exec $lock cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
-      - name: Build horizon-prepare and horizon-server (the server archive's programs)
-        if: matrix.server_only
-        run: cargo build --release --locked -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
       - name: The official game is the game players get, under its name
         # horizon-official: horizon-client's game with Horizon's own parts plugged in (docs/layers.md, "How a
         # Horizon crate plugs in"). Everything below, the launcher and players know it as horizon-client.
-        if: ${{ !matrix.musl && !matrix.server_only }}
+        if: ${{ !matrix.musl }}
         run: cp -f "$BIN/horizon-official${{ matrix.exe }}" "$BIN/horizon-client${{ matrix.exe }}"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -322,7 +320,7 @@ jobs:
         if: ${{ !matrix.musl }}
         run: cp wasm-std/horizon-wasm-std.wasm "$BIN/horizon-wasm-std.wasm"
       - name: Every program the release folder takes was built
-        if: ${{ !matrix.musl && !matrix.server_only }}
+        if: ${{ !matrix.musl }}
         run: |
           for binary in horizon-client horizon-ctl horizon-prepare horizon-server; do
             test -f "$BIN/$binary${{ matrix.exe }}" || { echo "::error::$BIN/$binary${{ matrix.exe }} is missing"; exit 1; }
@@ -350,8 +348,7 @@ jobs:
             codesign --verify --strict --verbose=2 "$BIN/$binary"
           done
       - name: Only system libraries
-        # A server-only entry: the server step below checks its programs (check_imports.py --server).
-        if: ${{ !matrix.musl && !matrix.server_only }}
+        if: ${{ !matrix.musl }}
         # Windows: no non-system DLL (a "DLL not found" dialog on some players' machines). Linux: the standard
         # loader and libraries every desktop distribution has. macOS: only the system's own libraries.
         run: |
@@ -366,15 +363,16 @@ jobs:
           done
       - name: Baseline x86-64 CPUs only
         # No POPCNT or LZCNT at all (the script says why only those): a C library's count intrinsic killed the
-        # game before main on a Core 2 (#7264). Not the Mac builds: every Intel Mac that runs macOS 11 has both.
-        if: runner.os != 'macOS' && matrix.pe_arch != 'arm64' && !matrix.musl && !matrix.server_only
+        # game before main on a Core 2 (#7264). Not the Mac builds: every Intel Mac that runs macOS 11 has both. Not
+        # the ARM builds: the script reads x86-64 instructions.
+        if: runner.os != 'macOS' && matrix.pe_arch != 'arm64' && matrix.name != 'linux-arm64' && !matrix.musl
         run: |
           set -euo pipefail
           rustup component add llvm-tools
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/check_cpu_baseline.py \
             $(for binary in horizon-client horizon-ctl horizon-prepare horizon-server; do echo "$BIN/$binary${{ matrix.exe }}"; done)
       - name: Every program starts
-        if: ${{ !matrix.musl && !matrix.server_only }}
+        if: ${{ !matrix.musl }}
         run: |
           set -euo pipefail
           bin=$BIN
@@ -444,7 +442,7 @@ jobs:
           [ -f tools/ci/compile-lock.sh ] || { echo "  compile lock: this ref has no tools/ci/compile-lock.sh: compiling without a turn"; exec cargo build --locked -p xtask; }
           exec bash tools/ci/compile-lock.sh build -- cargo build --locked -p xtask
       - name: Package
-        if: ${{ !matrix.musl && !matrix.server_only }}
+        if: ${{ !matrix.musl }}
         run: |
           set -euo pipefail
           cargo run --locked -p xtask -- package "$BIN/horizon-client${{ matrix.exe }}" "dist/${{ matrix.dir }}"
@@ -477,7 +475,6 @@ jobs:
           done
           packaging/macos/notarize.sh "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !matrix.server_only }}
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
