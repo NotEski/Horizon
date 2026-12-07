@@ -24,6 +24,7 @@ impl Startup {
 pub fn prepare() -> Startup {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     horizon_mod_package::holder::enter();
+    game::exit_if_supervisor_is_gone();
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.args(std::env::args_os().skip(1));
@@ -115,6 +116,8 @@ pub fn start<G>(
     horizon_client::pack_formats::install();
     // The controller glyphs' pictures: Horizon's own art, until a platform crate registers its own.
     horizon_client::pad_glyph::install();
+    // Splitscreen's app, until its crate registers it (spec #14206).
+    game::split::register();
     // horizon-extras (docs/forking.md): without the feature, no Horizon Settings or Mods page.
     if !cfg!(feature = "horizon-extras") {
         horizon_client::options_ui::HORIZON_EXTRAS
@@ -468,6 +471,8 @@ pub(crate) fn install_client_hooks() {
         is_combine_repairable: crate::game::native_item_menu_parts::is_combine_repairable,
         can_fit_inside_container_items:
             crate::game::native_item_menu_parts::can_fit_inside_container_items,
+        crafting_recipe_choice_listens: crate::game::native_recipe_choice::listens,
+        crafting_recipe_choice: crate::game::native_recipe_choice::choose,
     }) {
         log::warn!("Native client hooks already installed; keeping the first callbacks");
     }
