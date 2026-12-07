@@ -167,6 +167,7 @@ fn an_invalid_dist_override_is_refused_never_replaced_by_the_default() {
         // Filled, these name no host, or carry a user part.
         "https://?tag={tag}&file={file}",
         "https:///{tag}/{file}",
+        "https://:443/{tag}/{file}",
         "https://user@a.example/{tag}/{file}",
     ] {
         assert!(bases_from(Some(bad)).is_err(), "{bad:?}");

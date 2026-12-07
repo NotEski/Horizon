@@ -246,6 +246,16 @@ fn catalog_for_mod_with(
 // every time. Reset only the workspace membership and the generated mod source copies.
 // The first copy is published by a rename, so an interrupted copy is never taken as warm.
 fn prepare_stage(game: &Path, stage: &Path) -> Result<(), String> {
+    // Only a stage made from the source `game` was made from is warm. Another pin's (or one from
+    // before the lists) is made again, and what Cargo built from it goes with it.
+    let pin = fs::read_to_string(game.join(super::PIN)).unwrap_or_default();
+    if stage.is_dir() && !super::made_under(stage, &pin) {
+        for old in [stage.to_path_buf(), stage.with_file_name("target")] {
+            if old.exists() {
+                fs::remove_dir_all(&old).map_err(|e| e.to_string())?;
+            }
+        }
+    }
     if !stage.is_dir() {
         let fresh = stage.with_extension("new");
         if fresh.exists() {
@@ -380,6 +390,7 @@ mod tests {
         let game = root.join("game");
         let stage = root.join("stage");
         fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(super::super::PIN), "pin").unwrap();
         fs::write(game.join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
         fs::write(game.join("Cargo.lock"), "original").unwrap();
         fs::write(game.join("game.rs"), "struct Game;").unwrap();
@@ -409,6 +420,32 @@ mod tests {
             fs::read(game.join("Cargo.toml")).unwrap()
         );
         assert!(!stage.join("native-api").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A stage made from another pin's source, or before the lists, is never compiled: it is made
+    /// again from the current tree, and the Cargo output built from it is removed.
+    #[test]
+    fn a_stage_from_another_pin_is_made_again() {
+        let root = super::super::tests::dir("discovery-stage-pin");
+        let (game, stage, target) = (root.join("game"), root.join("stage"), root.join("target"));
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(super::super::PIN), "current").unwrap();
+        fs::write(game.join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
+        fs::write(game.join("game.rs"), "struct Current;").unwrap();
+        for old in [Some("old"), None] {
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("game.rs"), "struct Stale;").unwrap();
+            match old {
+                Some(pin) => fs::write(stage.join(super::super::PIN), pin).unwrap(),
+                None => drop(fs::remove_file(stage.join(super::super::PIN))),
+            }
+            fs::create_dir_all(target.join("debug")).unwrap();
+            prepare_stage(&game, &stage).unwrap();
+            assert_eq!(fs::read(stage.join("game.rs")).unwrap(), b"struct Current;");
+            assert_eq!(fs::read(stage.join(super::super::PIN)).unwrap(), b"current");
+            assert!(!target.exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

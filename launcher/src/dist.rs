@@ -39,9 +39,10 @@ fn bases_from(value: Option<&OsStr>) -> Result<Vec<String>, String> {
         let host = url
             .strip_prefix("https://")
             .and_then(|rest| rest.split(['/', '?', '#']).next());
-        !host.is_some_and(|host| !host.is_empty() && !host.contains('@'))
-            || !base.contains("{tag}")
-            || !base.contains("{file}")
+        // The host must come before any `:port`, and there is no user part.
+        let named =
+            |host: &str| !host.contains('@') && !host.split(':').next().unwrap_or("").is_empty();
+        !host.is_some_and(named) || !base.contains("{tag}") || !base.contains("{file}")
     };
     match bases.iter().find(bad) {
         _ if bases.is_empty() => Err(format!("{DIST_VAR} names no base.")),

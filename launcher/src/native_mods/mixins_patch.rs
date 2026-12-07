@@ -175,10 +175,11 @@ fn prebuilt(dir: &Path, target: &str, get: Get) -> Result<bool, String> {
             &[("name", &name), ("why", why)],
         )
     };
-    let Some(sums) = get(SUMS).map_err(download)? else {
+    // The archive first: a pin it can't have (past the size limit) is refused before any request.
+    let Some(body) = get(&name).map_err(download)? else {
         return Ok(false);
     };
-    let Some(body) = get(&name).map_err(download)? else {
+    let Some(sums) = get(SUMS).map_err(download)? else {
         return Ok(false);
     };
     let mut listing = String::new();
@@ -454,6 +455,19 @@ mod tests {
             assert_eq!(prebuilt(dir.path(), TARGET, &get), Ok(false));
         }
         assert!(left(dir.path()).is_empty());
+    }
+
+    /// The archive is asked for before its release's `SHA256SUMS`: a refused pin asks nothing else.
+    #[test]
+    fn the_archive_is_asked_for_before_its_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let get = |name: &str| -> Result<Option<Box<dyn Read>>, String> {
+            asked.borrow_mut().push(name.to_owned());
+            Err("larger than the limit".into())
+        };
+        assert!(prebuilt(dir.path(), TARGET, &get).is_err());
+        assert_eq!(*asked.borrow(), [mixins_tool::archive(TARGET)]);
     }
 
     #[test]
