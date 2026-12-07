@@ -220,6 +220,13 @@ pub fn keep(
     agent
 }
 
+/// What is said when the proxy setting can't be used: neither the setting (it can hold a password
+/// or a query) nor ureq's error, which can quote it.
+const REJECTED: &str = concat!(
+    "The proxy setting (the launcher's, or HTTPS_PROXY, HTTP_PROXY or ALL_PROXY) can't be used ",
+    "and is ignored: downloads go without a proxy."
+);
+
 /// `spec` as a proxy, when it is one. An address that can't be used is said once: a download left
 /// to go direct would otherwise fail with nothing pointing at the proxy.
 pub fn parse(spec: &str) -> Option<ureq::Proxy> {
@@ -231,20 +238,16 @@ pub fn parse(spec: &str) -> Option<ureq::Proxy> {
     };
     match ureq::Proxy::new(&address) {
         Ok(proxy) => Some(proxy),
-        Err(e) => {
-            say(&format!(
-                "The proxy address {} can't be used ({e}); downloads go without one.",
-                redacted(spec)
-            ));
+        Err(_) => {
+            say(REJECTED);
             None
         }
     }
 }
 
-/// `spec` as it may be shown: a user name and password in it become `***`. An address that can't
-/// be used is printed to stderr and shown in the launcher, and a proxy's credentials don't belong in
-/// either. Everything up to the last `@` is the credentials, so a password with an unescaped `/` or
-/// `@` is hidden too.
+/// `spec` as it may be shown: a user name and password in it become `***`. The launcher's settings
+/// show an address that can't be used, and a proxy's credentials don't belong there. Everything up
+/// to the last `@` is the credentials, so a password with an unescaped `/` or `@` is hidden too.
 pub fn redacted(spec: &str) -> String {
     let (scheme, rest) = match spec.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
@@ -505,6 +508,34 @@ mod tests {
         assert!(parse("127.0.0.1:7890").is_some());
         assert!(parse("socks5://127.0.0.1:7891").is_some());
         assert!(parse("socks3://127.0.0.1:7890").is_none());
+    }
+
+    /// Set in the child run of the test below: it parses the setting there, where nothing else
+    /// has printed the once-only warning yet.
+    const CHILD: &str = "HORIZON_NET_REJECTED_PROXY_CHILD";
+
+    #[test]
+    fn a_rejected_proxy_setting_is_never_printed() {
+        if std::env::var_os(CHILD).is_some() {
+            assert!(parse("socks3://user:SECRET@proxy.invalid:1080/?code=SECRET").is_none());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "net::tests::a_rejected_proxy_setting_is_never_printed",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("can't be used and is ignored"), "{said}");
+        assert!(
+            !said.contains("SECRET") && !said.contains("proxy.invalid"),
+            "{said}"
+        );
     }
 
     /// A stand-in SOCKS5 proxy: answers one request itself and returns the host it was asked for.

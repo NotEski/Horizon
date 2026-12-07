@@ -133,16 +133,27 @@ fn request_to(method: &str, url: &str) -> ureq::Request {
 /// One request's result: the status and the JSON body (empty when there is none). Transport
 /// errors name the service, never the URL's query or the request.
 fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
-    // libtest captures `eprint!`, not writes to `io::stderr()`, which would split its own lines.
-    #[cfg(test)]
-    let mut log = std::io::sink();
-    #[cfg(not(test))]
-    let mut log = std::io::stderr();
-    send_logging_to(&mut log, request, body, service)
+    send_logging_to(&mut log(), request, body, service)
 }
 
-/// `send`, with the transport error's log line going to `log`. A failed write is ignored:
-/// `eprintln!` would panic when stderr is closed, and the player still needs the card.
+/// The launcher's log: stderr, written fallibly (`eprintln!` panics when stderr is closed). Tests
+/// get a sink: libtest captures `eprint!`, not writes to `io::stderr()`, which would split its
+/// own lines.
+fn log() -> impl std::io::Write {
+    #[cfg(test)]
+    return std::io::sink();
+    #[cfg(not(test))]
+    return std::io::stderr();
+}
+
+/// One line in the launcher's log; a failed write is ignored.
+fn log_line(line: std::fmt::Arguments) {
+    use std::io::Write as _;
+    let _ = writeln!(log(), "{line}");
+}
+
+/// `send`, with the transport error's log line going to `log`. A failed write is ignored: the
+/// player still needs the card.
 fn send_logging_to(
     log: &mut dyn std::io::Write,
     request: ureq::Request,
@@ -385,8 +396,8 @@ fn oauth_error(v: &Value) -> String {
         Some("invalid_client" | "unauthorized_client") => {
             "Microsoft refused this launcher's app registration (client ID).".into()
         }
-        Some(other) => format!("Microsoft sign-in failed ({other})."),
-        None => "Microsoft sign-in failed.".into(),
+        // Any other code is the server's text: it reaches neither the card nor the log.
+        Some(_) | None => "Microsoft sign-in failed.".into(),
     }
 }
 
@@ -884,7 +895,7 @@ impl Bounded {
         use std::sync::atomic::Ordering::SeqCst;
         let no_answer = || {
             let said = keyring_no_answer(self.wait);
-            eprintln!("Horizon: {said}");
+            log_line(format_args!("Horizon: {said}"));
             Err(said)
         };
         if self.stuck.load(SeqCst) > 0 {
@@ -2125,7 +2136,7 @@ pub fn launch(
                     "Can't read {name}'s sign-in: {why}",
                     &[("name", &account.name), ("why", &why)],
                 );
-                eprintln!("Horizon: {said}");
+                log_line(format_args!("Horizon: {said}"));
                 if plays {
                     pass.offline = Some(said.clone());
                 }
@@ -2465,7 +2476,7 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
         pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     Ok(session_file(game_home, pass, env))
 }
@@ -2484,7 +2495,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
         who,
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     let pass = pass?;
     let env = split_sessions(
@@ -2493,7 +2504,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
         pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     Ok(session_file(game_home, pass, env))
 }
@@ -2636,7 +2647,10 @@ fn account_sessions_until(
                 }
                 Check::DoesNot(secrets) => (None, secrets),
                 Check::NoAnswer(e, secrets) => {
-                    eprintln!("{}'s session for splitscreen: {e}", account.name);
+                    log_line(format_args!(
+                        "{}'s session for splitscreen: {e}",
+                        account.name
+                    ));
                     // Its token may still hold (no network): offered only while it does. A token
                     // for another profile is marked sign-in required, so it never is.
                     (holds(&secrets, 60).then_some(account), secrets)
@@ -2684,7 +2698,7 @@ pub fn java_player() -> Result<crate::java_launch::Player, String> {
         &mut accounts,
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     player
 }

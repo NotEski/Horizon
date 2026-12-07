@@ -333,11 +333,12 @@ fn secrets(token: &str, owns: bool) -> Secrets {
 
 /// Nothing listens there: every request fails as with no network.
 fn offline() -> Endpoints {
+    let port = refused_port();
     Endpoints {
-        microsoft: "http://127.0.0.1:9/ms".into(),
-        xbox_user: "http://127.0.0.1:9/xbl".into(),
-        xsts: "http://127.0.0.1:9/xsts".into(),
-        minecraft: "http://127.0.0.1:9/mc".into(),
+        microsoft: format!("http://127.0.0.1:{port}/ms"),
+        xbox_user: format!("http://127.0.0.1:{port}/xbl"),
+        xsts: format!("http://127.0.0.1:{port}/xsts"),
+        minecraft: format!("http://127.0.0.1:{port}/mc"),
     }
 }
 
@@ -787,7 +788,7 @@ fn refusals_have_messages() {
         "Sign-in was declined in the browser."
     );
     // Nothing listening: a message with the kind of failure, not a URL.
-    let (refused, _held, _peer) = refused_port();
+    let refused = refused_port();
     let closed = Endpoints {
         microsoft: format!("http://127.0.0.1:{refused}/ms"),
         ..offline()
@@ -2589,14 +2590,13 @@ fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A listener that answers every connection with `reply` and then stops writing, held open until
-/// the launcher hangs up. Its port.
+/// A listener that answers its one connection with `reply`, stops writing and waits for the
+/// launcher to hang up; then it and its thread end. Its port.
 fn answering(reply: &'static [u8]) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+        if let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.write_all(reply);
             let _ = stream.shutdown(std::net::Shutdown::Write);
             let _ = stream.read_to_end(&mut Vec::new());
@@ -2611,13 +2611,16 @@ fn not_tls() -> u16 {
     answering(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 }
 
-/// A loopback port the test owns that nothing listens on: the local end of a connection it holds
-/// open (no other program can take the port meanwhile). Connecting to it is refused.
-fn refused_port() -> (u16, std::net::TcpStream, std::net::TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    (client.local_addr().unwrap().port(), client, server)
+/// A loopback port the tests own that nothing listens on: the local end of a connection held open
+/// for the whole run, so no other program can take the port. Connecting to it is refused.
+fn refused_port() -> u16 {
+    static HELD: OnceLock<(std::net::TcpStream, std::net::TcpStream)> = OnceLock::new();
+    let (client, _) = HELD.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    });
+    client.local_addr().unwrap().port()
 }
 
 /// What a secret looks like in the log: as text, or as the decimal bytes ureq prints a cut-off
@@ -2642,7 +2645,7 @@ fn a_failed_handshake_says_the_secure_connection_failed() {
 
 #[test]
 fn the_card_and_the_log_never_have_the_url() {
-    let (refused, _held, _peer) = refused_port();
+    let refused = refused_port();
     let urls = [
         format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls()),
         format!("http://127.0.0.1:{refused}/ms/token?code=SECRET"),
@@ -2873,10 +2876,21 @@ fn a_closed_stderr_still_gives_the_card() {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
     }
-    let (refused, _held, _peer) = refused_port();
+    let refused = refused_port();
     let url = format!("http://127.0.0.1:{refused}/ms/token");
     assert_eq!(
         send_logging_to(&mut Closed, request_to("POST", &url), None, "Microsoft").unwrap_err(),
         "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn an_unknown_oauth_code_is_never_shown() {
+    let unknown = json!({"error": "SECRET_code", "error_description": "SECRET"});
+    assert_eq!(oauth_error(&unknown), "Microsoft sign-in failed.");
+    // The known codes keep their own messages.
+    assert_eq!(
+        oauth_error(&json!({"error": "expired_token"})),
+        "The sign-in code expired. Start again."
     );
 }
