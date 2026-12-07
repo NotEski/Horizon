@@ -729,3 +729,26 @@ fn an_oversized_stored_file_is_read_only_up_to_the_cap() {
     ));
     let _ = fs::remove_dir_all(dir);
 }
+
+/// A records folder is made private, and one another account could write is refused.
+#[cfg(unix)]
+#[test]
+fn a_records_folder_another_account_could_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("private").join("records");
+    private_dir(&dir).unwrap();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for mode in [0o770, 0o707, 0o777] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let error = private_dir(&dir).unwrap_err();
+        assert!(
+            error.contains("could be changed by another account"),
+            "{mode:o}: {error}"
+        );
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    private_dir(&dir).unwrap();
+}

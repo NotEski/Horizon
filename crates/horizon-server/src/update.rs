@@ -8,7 +8,7 @@
 
 use crate::{api::Client, backup, engine, supervisor};
 use horizon_release_sign::{
-    dist,
+    Channel, dist,
     dist_store::{Anchor, Snapshot},
 };
 use horizon_server_launch::{
@@ -248,8 +248,9 @@ pub struct Release {
     pub asset: String,
     pub urls: Vec<String>,
     pub sha256: String,
-    /// The archive's size from the list, or for a release asked for by name, the most it may be.
-    pub max_size: u64,
+    /// The archive's size as listed; `None` for a release asked for by name, which may be up to
+    /// 4 GiB.
+    pub size: Option<u64>,
 }
 
 /// The most a by-name release's `SHA256SUMS` or signature may be, and its archive.
@@ -261,6 +262,8 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .https_only(true)
         .user_agent("horizon-server")
+        // A host that stalls is passed over for the next.
+        .timeout_read(Duration::from_secs(60))
         .build()
 }
 
@@ -290,6 +293,7 @@ pub fn release(install: &Install, tag: Option<&str>) -> Result<Release, String> 
         .map(|base| base.to_string())
         .collect();
     let dir = install.root.join(".horizon").join("dist");
+    horizon_release_sign::dist_store::private_dir(&dir)?;
     let snapshot =
         horizon_release_sign::dist_store::refresh(&dir, &Anchor::built_in(), &built_in, fetch)?
             .snapshot;
@@ -306,6 +310,10 @@ fn choose(
     candidates: &[&str],
     fetch: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Result<Release, String> {
+    // A damaged record stops every new download, by name too, until it is repaired.
+    if let Some(dist::Record::Damaged(_)) = snapshot.releases {
+        return Err(snapshot.releases().expect_err("a damaged record"));
+    }
     let tag = tag.filter(|tag| *tag != horizon_release_sign::NIGHTLY);
     let list = match (tag, snapshot.releases()) {
         (Some(tag), list) if !matches!(&list, Ok(list) if list.tag(tag).is_some()) => {
@@ -319,7 +327,10 @@ fn choose(
         None => list
             .tags
             .iter()
-            .filter(|t| tag_order(&t.tag).is_some() && first_file(t, candidates).is_some())
+            .filter(|t| {
+                horizon_release_sign::is_build(Channel::Nightly, &t.tag)
+                    && first_file(t, candidates).is_some()
+            })
             .reduce(|best, t| if newer(&best.tag, &t.tag) { best } else { t })
             .ok_or("Horizon's releases list offers no build for this computer")?,
     };
@@ -335,7 +346,7 @@ fn choose(
         asset: found.name.clone(),
         urls: urls(&list.bases, &listed.tag, &found.name),
         sha256: found.sha256.clone(),
-        max_size: found.size,
+        size: Some(found.size),
     })
 }
 
@@ -357,27 +368,33 @@ fn by_name(
     candidates: &[&str],
     fetch: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Result<Release, String> {
-    // A dated Nightly's signature is the one bound to its own version.
-    let signature = if horizon_release_sign::nightly_date(tag).is_some() {
+    // A dated Nightly's or snapshot's signature is the one bound to its own version.
+    let signature = if [Channel::Nightly, Channel::Snapshot]
+        .into_iter()
+        .any(|channel| horizon_release_sign::is_build(channel, tag))
+    {
         horizon_release_sign::SIGNATURE_V2
     } else {
         horizon_release_sign::SIGNATURE
     };
-    let get = |file: &str| {
-        let mut why = format!("no base to fetch {tag}'s {file} from");
-        for url in urls(bases, tag, file) {
-            match fetch(&url, MAX_SUMS) {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) => why = e,
-            }
-        }
-        Err(format!(
-            "release {tag} isn't in Horizon's list or on its hosts ({why})"
-        ))
-    };
-    let sums = get(horizon_release_sign::SUMS)?;
-    let signature = String::from_utf8_lossy(&get(signature)?).into_owned();
-    let listed = horizon_release_sign::verify(tag, &sums, &signature, &snapshot.roles.releases)?;
+    // Each base's sums and signature are checked together, so a wrong copy is passed over.
+    let mut why = format!(
+        "no base to fetch {tag}'s {} from",
+        horizon_release_sign::SUMS
+    );
+    let listed = bases
+        .iter()
+        .find_map(|base| {
+            let get = |file: &str| fetch(&dist::fill(base, tag, file), MAX_SUMS);
+            let checked = get(horizon_release_sign::SUMS).and_then(|sums| {
+                let signature = String::from_utf8_lossy(&get(signature)?).into_owned();
+                horizon_release_sign::verify(tag, &sums, &signature, &snapshot.roles.releases)
+            });
+            checked.map_err(|e| why = e).ok()
+        })
+        .ok_or_else(|| {
+            format!("release {tag} isn't in Horizon's list or signed on its hosts ({why})")
+        })?;
     let (asset, sha256) = candidates
         .iter()
         .find_map(|name| listed.iter().find(|(file, _)| file == name))
@@ -392,7 +409,7 @@ fn by_name(
         asset: asset.clone(),
         urls: urls(bases, tag, asset),
         sha256: sha256.clone(),
-        max_size: MAX_ARCHIVE,
+        size: None,
     })
 }
 
@@ -498,30 +515,50 @@ fn download_with<R: Read>(
 ) -> Result<PathBuf, String> {
     let folder = install.root.join("downloads");
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let path = folder.join(&release.asset);
-    let part = folder.join(format!("{}.part", release.asset));
     let mut why = format!("{} has nowhere to be fetched from", release.asset);
     for url in &release.urls {
-        match open(url).and_then(|body| save(body, &part, release)) {
-            Ok(()) => {
-                return std::fs::rename(&part, &path)
-                    .map(|()| path)
-                    .map_err(|e| e.to_string());
+        let (path, mut file) = staging(&folder, &release.asset)?;
+        match open(url).and_then(|body| save(body, &mut file, release)) {
+            Ok(()) => return Ok(path),
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                why = e;
             }
-            Err(e) => why = e,
         }
     }
-    let _ = std::fs::remove_file(&part);
     Err(why)
 }
 
-/// `body` into `part`, checked against its SHA-256. Reading stops one byte past the release's size,
-/// so a longer body fails the check.
-fn save(body: impl Read, part: &Path, release: &Release) -> Result<(), String> {
-    let mut reader = body.take(release.max_size.saturating_add(1));
-    let mut file = std::fs::File::create(part).map_err(|e| format!("{}: {e}", part.display()))?;
+/// A new file in `folder` for one download of `asset`, created exclusively: two updates never
+/// write, check or unpack one another's bytes. Its name ends with `asset`, which `unpack` reads the
+/// archive's format from.
+fn staging(folder: &Path, asset: &str) -> Result<(PathBuf, std::fs::File), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = folder.join(format!(".{}-{n}-{asset}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            // One a process of the same id left behind.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+/// `body` into `file`, refused past the release's size (or 4 GiB), short of its listed size, or
+/// unless it matches its SHA-256. The bytes are counted apart from the hash.
+fn save(body: impl Read, file: &mut std::fs::File, release: &Release) -> Result<(), String> {
+    let cap = release.size.unwrap_or(MAX_ARCHIVE);
+    let mut reader = body.take(cap.saturating_add(1));
     let mut hasher = horizon_release_sign::Sha256::default();
     let mut buffer = vec![0; 1 << 16];
+    let mut total = 0u64;
     loop {
         let n = reader
             .read(&mut buffer)
@@ -529,8 +566,23 @@ fn save(body: impl Read, part: &Path, release: &Release) -> Result<(), String> {
         if n == 0 {
             break;
         }
+        total += n as u64;
+        if total > cap {
+            return Err(format!(
+                "{} is larger than {cap} bytes: not installed",
+                release.asset
+            ));
+        }
         hasher.update(&buffer[..n]);
-        std::io::Write::write_all(&mut file, &buffer[..n]).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(file, &buffer[..n]).map_err(|e| e.to_string())?;
+    }
+    if let Some(size) = release.size
+        && total != size
+    {
+        return Err(format!(
+            "{} is {total} bytes, not the {size} listed: not installed",
+            release.asset
+        ));
     }
     let got = hasher.hex();
     if got != release.sha256 {
@@ -686,6 +738,10 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
         Some(archive) => {
             let tag = version
                 .ok_or("--archive needs --version NAME: the release name to install it as")?;
+            println!(
+                "Installing {} as {tag} unverified: an archive you name is yours to check.",
+                archive.display()
+            );
             (tag, archive, false)
         }
         None => {
@@ -1297,7 +1353,7 @@ mod tests {
                     format!("https://two.test/nightly-2026-12-06-bbbbbbb/{SERVER}"),
                 ],
                 sha256: hex('a'),
-                max_size: 7,
+                size: Some(7),
             }
         );
         // The moving `nightly` means the newest; a listed tag by name takes its pin.
@@ -1306,7 +1362,7 @@ mod tests {
             chosen
         );
         let older = choose(&snapshot, &[], Some("v0.2.97"), &[SERVER], offline).unwrap();
-        assert_eq!((older.tag.as_str(), older.max_size), ("v0.2.97", 7));
+        assert_eq!((older.tag.as_str(), older.size), ("v0.2.97", Some(7)));
         // The later of two Nightlies of one day.
         let same_day = listing(
             &[
@@ -1344,9 +1400,16 @@ mod tests {
         snapshot.releases = Some(dist::Record::Damaged("bad".into()));
         let error = choose(&snapshot, &[], None, &[SERVER], offline).unwrap_err();
         assert!(error.contains("damaged"), "{error}");
-        // A list whose only archives for this computer are under SDK or launcher tags offers no build.
+        // Not by name either: `offline` would panic at a fetch.
+        let error = choose(&snapshot, &[], Some("v0.2.90"), &[SERVER], offline).unwrap_err();
+        assert!(error.contains("damaged"), "{error}");
+        // A list whose only archives for this computer are under a release, an incomplete Nightly
+        // name, SDK or launcher tags offers no build: only a Nightly is ever the newest.
         let others = listing(
             &[
+                ("v0.2.97", &[SERVER]),
+                ("nightly-2026-12-09", &[SERVER]),
+                ("nightly-2026-12-06-bbbbbbb", &["horizon-macos-arm64.zip"]),
                 ("sdk-0123456789012345678901234567890123456789", &[SERVER]),
                 ("launcher@0.2.109", &[SERVER]),
             ],
@@ -1394,8 +1457,8 @@ mod tests {
             (chosen.tag.as_str(), chosen.sha256.clone()),
             (old, hex('d'))
         );
-        assert_eq!((chosen.max_size, chosen.urls.len()), (MAX_ARCHIVE, 2));
-        // A release tag reads SHA256SUMS.sig.
+        assert_eq!((chosen.size, chosen.urls.len()), (None, 2));
+        // A release tag reads SHA256SUMS.sig; a dated snapshot, like a Nightly, its own.
         let ok = choose(
             &snapshot,
             &[],
@@ -1404,6 +1467,30 @@ mod tests {
             hosts(&key, "v0.2.90", "SHA256SUMS.sig"),
         );
         assert_eq!(ok.unwrap().tag, "v0.2.90");
+        let snap = "snapshot-2026-11-29-bbbbbbb";
+        let ok = choose(
+            &snapshot,
+            &[],
+            Some(snap),
+            &[SERVER],
+            hosts(&key, snap, "SHA256SUMS.v2.sig"),
+        );
+        assert_eq!(ok.unwrap().tag, snap);
+        // A base whose sums aren't signed for the tag is passed over for the next one's.
+        let (wrong, right) = (
+            other.sign(old, sums.as_bytes()),
+            key.sign(old, sums.as_bytes()),
+        );
+        let served = sums.clone();
+        let mixed = move |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            match url.rsplit('/').next().unwrap() {
+                "SHA256SUMS" => Ok(served.clone().into_bytes()),
+                _ if url.contains("one.test") => Ok(wrong.clone().into_bytes()),
+                _ => Ok(right.clone().into_bytes()),
+            }
+        };
+        let found = choose(&snapshot, &[], Some(old), &[SERVER], mixed).unwrap();
+        assert_eq!(found.sha256, hex('d'));
         // Another key, another tag's signature, or a Nightly's channel signature: refused.
         assert!(
             choose(
@@ -1461,7 +1548,7 @@ mod tests {
             asset: "a.tar.gz".into(),
             urls: vec!["short".into(), "long".into(), "wrong".into(), "good".into()],
             sha256: horizon_release_sign::sha256_hex(&good),
-            max_size: good.len() as u64,
+            size: Some(good.len() as u64),
         };
         let served = |url: &str| -> Result<std::io::Cursor<Vec<u8>>, String> {
             Ok(std::io::Cursor::new(match url {
@@ -1478,17 +1565,88 @@ mod tests {
         bad.urls.truncate(3);
         let error = download_with(&install, &bad, served).unwrap_err();
         assert!(error.contains("doesn't match its SHA-256"), "{error}");
-        // A longer body is read only one byte past the size, so it fails the check however it ends.
+        // The bytes are counted apart from the hash: a longer or shorter body than the listed size
+        // is refused even when the list pins its SHA-256.
         let error = download_with(
             &install,
             &Release {
                 urls: vec!["long".into()],
+                sha256: horizon_release_sign::sha256_hex(b"archive!"),
+                ..release.clone()
+            },
+            served,
+        )
+        .unwrap_err();
+        assert!(error.contains("is larger than 7 bytes"), "{error}");
+        let error = download_with(
+            &install,
+            &Release {
+                urls: vec!["short".into()],
+                sha256: horizon_release_sign::sha256_hex(b"archiv"),
                 ..release
             },
             served,
         )
         .unwrap_err();
-        assert!(error.contains("doesn't match its SHA-256 (got"), "{error}");
-        assert!(!install.root.join("downloads/a.tar.gz.part").exists());
+        assert!(error.contains("is 6 bytes, not the 7 listed"), "{error}");
+        let left: Vec<_> = std::fs::read_dir(install.root.join("downloads"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left.len(),
+            1,
+            "only the first good download stays: {left:?}"
+        );
+    }
+
+    /// Two updates at once each check and keep only the bytes they downloaded: one that fails while
+    /// the other is mid-download neither changes nor removes the other's file.
+    #[test]
+    fn two_downloads_at_once_each_keep_only_their_own_bytes() {
+        use std::sync::{Arc, Barrier};
+        struct Paused(std::io::Cursor<Vec<u8>>, Option<Arc<Barrier>>);
+        impl Read for Paused {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position() == 3
+                    && let Some(gate) = self.1.take()
+                {
+                    gate.wait();
+                }
+                let end = buf.len().min(3);
+                self.0.read(&mut buf[..end])
+            }
+        }
+        let install = Install {
+            root: scratch("download-at-once"),
+        };
+        let good = b"archive".to_vec();
+        let release = Release {
+            tag: "v1".into(),
+            asset: "a.tar.gz".into(),
+            urls: vec!["one".into()],
+            sha256: horizon_release_sign::sha256_hex(&good),
+            size: Some(7),
+        };
+        let gate = Arc::new(Barrier::new(2));
+        let first = {
+            let (install, release, gate, good) =
+                (install.clone(), release.clone(), gate.clone(), good.clone());
+            std::thread::spawn(move || {
+                download_with(&install, &release, |_| {
+                    Ok(Paused(
+                        std::io::Cursor::new(good.clone()),
+                        Some(gate.clone()),
+                    ))
+                })
+            })
+        };
+        let second = download_with(&install, &release, |_| {
+            Ok(Paused(std::io::Cursor::new(b"ARCHIVE".to_vec()), None))
+        });
+        gate.wait();
+        assert!(second.is_err());
+        let path = first.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), good);
     }
 }

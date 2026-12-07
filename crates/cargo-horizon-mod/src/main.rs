@@ -487,10 +487,10 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// The build a code mod pins: `--horizon`'s (a sha or a Nightly name), or the current Nightly's,
 /// the build players have.
 fn pin(horizon: Option<&str>) -> Result<String, String> {
-    sdk_fetch::resolve(
-        &sdk_fetch::Base::from_env(),
-        horizon.unwrap_or(horizon_release_sign::NIGHTLY),
-    )
+    let text = horizon.unwrap_or(horizon_release_sign::NIGHTLY);
+    let base = sdk_fetch::Base::from_env();
+    let trust = sdk_fetch::Trust::read(&base, !horizon_mod_package::manifest::revision(text))?;
+    sdk_fetch::resolve(&base, &trust, text)
 }
 
 /// Repins the native mod, reporting signature changes before writing. Its `Cargo.toml` names the
