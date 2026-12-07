@@ -271,11 +271,17 @@ struct RolesBody {
     floors: Floors,
 }
 
+/// A key list's keys: exactly one base64 public key per entry, so the cap counts keys.
 fn keys_of(list: &[String]) -> Result<Vec<PublicKey>, String> {
     if list.len() > MAX_KEYS {
         return Err(format!("a role lists more than {MAX_KEYS} keys"));
     }
-    parse_keys(&list.join("\n"))
+    list.iter()
+        .map(|entry| match parse_keys(entry)?[..] {
+            [key] => Ok(key),
+            _ => Err(format!("{entry:?} is not exactly one public key")),
+        })
+        .collect()
 }
 
 fn roles_body(payload: &[u8], bytes: Vec<u8>) -> Result<Roles, String> {

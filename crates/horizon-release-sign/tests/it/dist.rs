@@ -612,6 +612,13 @@ fn keys_and_signatures_are_capped_before_anything_is_trusted() {
     let payload = roles_payload_unchecked(1, &spec);
     let error = capped(&payload, &refs[..2]);
     assert!(error.contains("more than 8 keys"), "{error}");
+    // Each entry is one key: nine keys packed into one entry are refused, and so is an empty one.
+    for entry in [public(&nine_refs).join("\n"), String::new()] {
+        spec.releases = vec![entry];
+        let payload = roles_payload_unchecked(1, &spec);
+        let error = capped(&payload, &refs[..2]);
+        assert!(error.contains("is not exactly one public key"), "{error}");
+    }
     // Eight of each still work.
     let eight_refs = &nine_refs[..dist::MAX_KEYS];
     spec.root = eight_refs;

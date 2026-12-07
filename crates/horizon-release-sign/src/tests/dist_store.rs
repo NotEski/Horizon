@@ -442,6 +442,28 @@ fn embedded_roles_signed_by_another_root_are_refused() {
 }
 
 #[test]
+fn a_longer_built_in_chain_is_stored_for_clients_with_a_shorter_one() {
+    let chain = Chain::new();
+    let dir = folder("longer-chain");
+    let mut hosts = Hosts::default();
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 5, "one", &[PRIMARY]),
+    );
+    let short = chain.anchor(&[chain.roles(1, 0)]);
+    refresh(&dir, &short, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    // A client built after the bump finds nothing newer than its own chain.
+    let long = chain.anchor(&[chain.roles(1, 0), chain.roles(2, 0)]);
+    refresh(&dir, &long, &built_in(&[PRIMARY]), Hosts::default().fetch()).unwrap();
+    let stored = fs::read(chain.state(&dir).join("roles.json")).unwrap();
+    assert_eq!(Roles::checkpoint(&stored).unwrap().epoch, 2);
+    let behind = snapshot(&dir, &short).unwrap();
+    assert_eq!(behind.roles.epoch, 2);
+    assert_eq!(behind.releases, Some(Record::Superseded { epoch: 1 }));
+}
+
+#[test]
 fn a_new_root_starts_clean_and_the_same_root_keeps_its_state() {
     let old = Chain::new();
     let new = Chain::new();

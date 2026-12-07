@@ -151,6 +151,11 @@ lists yet. Downloads are still checked as
   intact, not that it was trusted: whoever can write a player's data folder can already replace the launcher.
   Checkpoints and lists are kept in a folder named for the client's built-in root, so a launcher built with a new
   root starts over from its own roles.
+- That folder must be writable only by the account that runs the client: the player's launcher data folder, the
+  server's own data folder, the user's SDK cache. Within it, the stored roles and the web addresses an outdated
+  list names are trusted as they are, not checked again from the built-in roles on every read.
+- On Windows, a power cut can undo the last list written, which only brings back the previous validly signed
+  list. Linux also syncs the folder after each write.
 
 **Who holds which key** (by role):
 

@@ -8,6 +8,11 @@
 //! verified envelopes as served. They only rise, each written to a temporary file and renamed into
 //! place while the folder's lock is held, so readers never see half a file and two refreshes never
 //! lower one another's record.
+//!
+//! The folder must be writable only by the account that runs its consumer: the player's launcher
+//! data folder, the server's own data folder, the user's SDK cache. Within that boundary the stored
+//! roles checkpoint and a superseded list's bases are trusted local state, not re-walked from the
+//! anchor on every read.
 
 use crate::dist::{self, Kind, List, Record, Registry, Releases, Roles, Root, WalkEnd};
 use std::fs;
@@ -98,14 +103,15 @@ fn record_file(kind: Kind) -> String {
 /// whichever has the higher epoch. A checkpoint that is there but no longer verifies fails closed,
 /// and so does a built-in chain its root didn't sign.
 pub fn starting_roles(dir: &Path, anchor: &Anchor) -> Result<Roles, String> {
-    starting_roles_in(&anchor.folder(dir), anchor)
+    Ok(starting_roles_in(&anchor.folder(dir), anchor)?.0)
 }
 
-fn starting_roles_in(state: &Path, anchor: &Anchor) -> Result<Roles, String> {
+/// The starting roles, and the epoch of the stored checkpoint (0 when there is none).
+fn starting_roles_in(state: &Path, anchor: &Anchor) -> Result<(Roles, u64), String> {
     let built_in = anchor.roles()?;
     let path = state.join(ROLES_FILE);
     let Some(stored) = read_stored(&path)? else {
-        return Ok(built_in);
+        return Ok((built_in, 0));
     };
     let stored = Roles::checkpoint(&stored).map_err(|e| {
         format!(
@@ -113,11 +119,8 @@ fn starting_roles_in(state: &Path, anchor: &Anchor) -> Result<Roles, String> {
             path.display()
         )
     })?;
-    Ok(if stored.epoch > built_in.epoch {
-        stored
-    } else {
-        built_in
-    })
+    let epoch = stored.epoch;
+    Ok((if epoch > built_in.epoch { stored } else { built_in }, epoch))
 }
 
 /// The stored state one operation uses from start to end.
@@ -184,7 +187,18 @@ fn read_record(state: &Path, kind: Kind, roles: &Roles) -> Result<Option<Record>
 /// The anchor's state folder, created, with its lock file open. The file is never truncated, so
 /// opening it doesn't disturb a lock another process holds.
 fn lock_file(state: &Path) -> Result<fs::File, String> {
+    let created = !state.is_dir();
     fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    // A new folder is durable once its parent is synced (see `store`).
+    #[cfg(unix)]
+    if created {
+        let parent = state.parent().expect("a state folder has a parent");
+        fs::File::open(parent)
+            .and_then(|folder| folder.sync_all())
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = created;
     let path = state.join(LOCK_FILE);
     fs::OpenOptions::new()
         .create(true)
@@ -196,7 +210,7 @@ fn lock_file(state: &Path) -> Result<fs::File, String> {
 
 /// The stored state, read by a caller that holds the folder's lock.
 fn load(state: &Path, anchor: &Anchor) -> Result<Snapshot, String> {
-    let roles = starting_roles_in(state, anchor)?;
+    let (roles, _) = starting_roles_in(state, anchor)?;
     Ok(Snapshot {
         dir: state.to_owned(),
         releases: read_record(state, Kind::Releases, &roles)?,
@@ -280,6 +294,9 @@ pub fn refresh(
         .map_err(|e| format!("{}: {e}", state.join(LOCK_FILE).display()))?;
 
     let before = load(&state, anchor)?;
+    // The checkpoint's own epoch: a built-in chain that ends above it is stored too, before any list,
+    // so clients with a shorter chain and old lists in this folder catch up.
+    let (_, stored) = starting_roles_in(&state, anchor)?;
     // Bases are transport only: what they serve is verified under the current roles. So a list
     // the roles have superseded still points at hosts worth trying.
     let mut named: Vec<String> = Vec::new();
@@ -304,11 +321,10 @@ pub fn refresh(
             .collect()
     };
 
-    let start = before.roles.epoch;
     let walk = dist::walk(before.roles.clone(), |epoch| {
         copies(&format!("roles-{epoch}.json"))
     });
-    if walk.roles.epoch > start {
+    if walk.roles.epoch > stored {
         store(&state.join(ROLES_FILE), &walk.roles.bytes)?;
     }
     let roles = walk.roles;
