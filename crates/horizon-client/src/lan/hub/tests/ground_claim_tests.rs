@@ -56,7 +56,20 @@ fn shape_tag(shape: &VoxelShape) -> Tag {
 
 /// A block registry of air alone, and its (empty) collision table.
 fn air_only() -> (BlockRegistry, Tag) {
-    shapeless(&[("minecraft:air", &[])])
+    let states = vec![Tag::compound([("id", Tag::String("minecraft:air".into()))])];
+    let registry = BlockRegistry::from_nbt(&Tag::compound([
+        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+        ("states", Tag::List(states.clone())),
+        ("defaults", Tag::compound([("minecraft:air", Tag::Int(0))])),
+    ]))
+    .unwrap();
+    let table = Tag::compound([
+        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+        ("states", Tag::List(states)),
+        ("shapes", Tag::List(vec![shape_tag(&VoxelShape::empty())])),
+        ("cached_shapes", Tag::IntArray(vec![0])),
+    ]);
+    (registry, table)
 }
 
 /// A block registry of `blocks` with their properties, one state each (the first the default),
