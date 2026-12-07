@@ -486,6 +486,8 @@ enum OwnProfile {
 pub(super) struct Remote {
     pub(super) professions: Arc<horizon_client::mobs::villager::ResolvedProfessions>,
     pub session: Session,
+    /// A network session, not the integrated server's memory connection or a replay.
+    pub(super) external_server: bool,
     pub brand: String,
     pub(super) recipe_viewer: crate::game::recipe_book::ViewerChannels,
     /// This connection's configured feature flags, carried through reconfiguration.
@@ -511,6 +513,12 @@ pub(super) struct Remote {
     /// pack's), from their synced data; `None` when the server has none.
     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
     pub(super) joined: bool,
+    /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
+    /// `TransferState`): a failed join is titled `connect.failed.transfer`.
+    pub(super) transferred: bool,
+    /// Quick play opened the connection (`QuickPlay.joinMultiplayerWorld`): one that never
+    /// opens is titled `quickplay.error.title`.
+    pub(super) quick_play: bool,
     /// `ServerReconfigScreen` is up since this tick.
     pub(super) reconfiguring: Option<u64>,
     /// `handleLogin` ran: vanilla's `Minecraft.player` exists from then on,
@@ -722,10 +730,13 @@ pub(super) struct Remote {
     pub(super) glowing: std::collections::HashSet<i32>,
     /// The player's own shared flag 5 (`Entity.isInvisible`) as the server last set it.
     pub(super) own_invisible: bool,
+    /// The player's own shared flag 6 (`Entity.isCurrentlyGlowing` on a client) as the
+    /// server last set it: its Glowing tag or effect.
+    pub(super) own_glowing: bool,
     /// The player's own shared flag 0 (`Entity.isOnFire`) as the server last
     /// set it: its fire (blaze fireballs, fire aspect, lightning) never
     /// reaches the window's own `fire_ticks` otherwise.
-    own_on_fire: bool,
+    pub(in crate::game) own_on_fire: bool,
     /// `LivingEntity.DATA_ARROW_COUNT_ID` and `DATA_STINGER_COUNT_ID` of the
     /// own player, as the server synced them.
     pub(super) own_arrows: i32,
@@ -737,7 +748,7 @@ pub(super) struct Remote {
     /// body draws it until the local pose changes.
     pub(super) own_pose: Option<(crate::pose::Pose, crate::pose::Pose)>,
     /// The local player's profile UUID (always in the level).
-    pub(super) profile: u128,
+    pub(in crate::game) profile: u128,
     /// The local player's profile name: its score holder and team member.
     pub(super) profile_name: String,
     /// `MultiPlayerGameMode.destroyBlockPos`, `.destroyProgress` and the face last sent: the block
@@ -883,6 +894,9 @@ impl Game<'_> {
     pub(super) fn connect_server(&mut self, address: &str, name: &str) -> Result<()> {
         self.connect_server_body(address, name)
     }
+    pub(super) fn connect_quick_play(&mut self, address: &str, name: &str) -> Result<()> {
+        self.connect_quick_play_body(address, name)
+    }
     pub(super) fn connect_server_with_cookies(
         &mut self,
         address: &str,
@@ -935,7 +949,7 @@ impl Game<'_> {
     fn send_action(&self, action: i32) {
         self.send_action_body(action)
     }
-    fn remote_shift_down(&self) -> bool {
+    pub(in crate::game) fn remote_shift_down(&self) -> bool {
         self.remote_shift_down_body()
     }
     fn next_sequence(&mut self) -> i32 {
@@ -958,6 +972,9 @@ impl Game<'_> {
     }
     fn remote_effect(&mut self, p: &play::UpdateMobEffect) {
         self.remote_effect_body(p)
+    }
+    fn remote_remove_effect(&mut self, p: &play::RemoveMobEffect) {
+        self.remote_remove_effect_body(p)
     }
     fn item_id(&self, name: &str) -> i32 {
         self.item_id_body(name)
@@ -1410,6 +1427,15 @@ impl Game<'_> {
     ) -> (InteractionResult, DryUse) {
         self.remote_block_reacts_body(hit, held)
     }
+    fn remote_block_reacts_hand(
+        &mut self,
+        hand: Hand,
+        hit: &super::Hit,
+        held: Option<&ItemStack>,
+    ) -> (InteractionResult, DryUse) {
+        self.remote_block_reacts_hand_body(hand, hit, held)
+    }
+    #[allow(dead_code)] // the mod API's point; the hand-aware one is what the game calls
     pub(super) fn remote_block_template(
         &mut self,
         hit: &super::Hit,
@@ -1417,6 +1443,15 @@ impl Game<'_> {
         without_item: bool,
     ) -> (InteractionResult, DryUse) {
         self.remote_block_template_body(hit, held, without_item)
+    }
+    pub(super) fn remote_block_template_hand(
+        &mut self,
+        hand: Hand,
+        hit: &super::Hit,
+        held: Option<&ItemStack>,
+        without_item: bool,
+    ) -> (InteractionResult, DryUse) {
+        self.remote_block_template_hand_body(hand, hit, held, without_item)
     }
     fn predict_place(&mut self, (pos, changes): &DryPlace, seq: i32) {
         self.predict_place_body((pos, changes), seq)
@@ -2061,6 +2096,9 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
     fn pick_hit_result(&mut self) {
         self.0.pick_tick_targets();
     }
+    fn queued_keys(&mut self) {
+        self.0.remote_queued_keys();
+    }
     fn release_hit_result(&mut self) {
         self.0.release_tick_targets();
     }
@@ -2230,6 +2268,19 @@ impl Remote {
             .filter(|id| **id != self.profile)
             .count()
     }
+    /// `ClientPacketListener.enforcesSecureChat()`: `canValidateProfileKeys() &&
+    /// serverEnforcesSecureChat`. None while the server enforces it and the services' keys are
+    /// still on their way.
+    pub(super) fn client_enforces_secure_chat(&self) -> Option<bool> {
+        if !self.enforces_secure_chat {
+            return Some(false);
+        }
+        match &*self.services_keys.lock().unwrap_or_else(|e| e.into_inner()) {
+            ServicesKeys::Ready(_) => Some(true),
+            ServicesKeys::Missing => Some(false),
+            ServicesKeys::Pending => None,
+        }
+    }
     /// `PlayerInfo.getMessageValidator().updateAndValidate(message)` for `message.sender`.
     fn validate_chat(
         &mut self,
@@ -2311,6 +2362,13 @@ impl Remote {
     pub(super) fn player_uuid(&self, id: u32) -> Option<u128> {
         let uuid = *self.level_players.get(&(id as i32))?;
         (uuid != self.profile).then_some(uuid)
+    }
+    /// `AbstractClientPlayer.isSpectator` for the player of `uuid`: its
+    /// player-info entry is in spectator mode (no entry: not a spectator).
+    pub(super) fn player_is_spectator(&self, uuid: u128) -> bool {
+        self.tab_players
+            .get(&uuid)
+            .is_some_and(|t| t.game_mode == SPECTATOR)
     }
     /// The entity id of a player in the level, by profile UUID.
     pub(super) fn player_entity(&self, uuid: u128) -> Option<u32> {
@@ -2466,24 +2524,37 @@ mod native_entity_tests;
 
 #[cfg(test)]
 mod dimension_transition_tests;
+#[cfg(test)]
+mod previous_game_mode_tests;
+
+#[cfg(test)]
+mod respawn_cooldown_tests;
 
 #[cfg(test)]
 mod effect_blend_tests;
+#[cfg(test)]
+mod event_sound_source_tests;
 #[cfg(test)]
 mod level_sound_tests;
 
 #[cfg(test)]
 mod attachment_query_tests;
 #[cfg(test)]
+mod border_use_tests;
+#[cfg(test)]
 mod item_menu_screen_tests;
 #[cfg(test)]
 mod passage_cross_tests;
+#[cfg(test)]
+mod relative_teleport_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
 #[cfg(test)]
 mod movement_input_tests;
+#[cfg(test)]
+mod spawner_player_tests;
 #[cfg(test)]
 #[path = "player_tick_tests.rs"]
 mod player_tick_tests;

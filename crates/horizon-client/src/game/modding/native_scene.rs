@@ -5,6 +5,7 @@
 //! its armour stand.
 use super::Game;
 use super::native_block_entity_draw::{BlockEntityDraw, place_turning};
+use super::native_scene_live::LiveBlockEntity;
 use glam::{Affine3A, EulerRot, Mat4, Quat, Vec3};
 use horizon_client::{
     block_entity_render::diffuse_lights,
@@ -23,6 +24,8 @@ pub(super) struct SceneBlock<'a> {
     pub pos: [i32; 3],
     pub state: horizon_world::registry::BlockStateId,
     pub entity: Option<&'a mod_api::SceneBlockEntity>,
+    /// Sky and block light levels, or none for full bright.
+    pub light: Option<[u8; 2]>,
 }
 
 struct SectionPose {
@@ -312,6 +315,15 @@ pub(super) fn face_shade(normal: Vec3) -> f32 {
     (normal.x * normal.x * 0.6 + normal.y * normal.y * up + normal.z * normal.z * 0.8).min(1.0)
 }
 
+/// `color` (ABGR) with its red, green and blue times the `lightmap`'s texel
+/// for sky level `sky` and block level `block` (RGBA rows of sky level by
+/// block level, `Renderer::lightmap_pixels`), as terrain samples it.
+pub(super) fn lit(color: u32, lightmap: &[u8; 16 * 16 * 4], [sky, block]: [u8; 2]) -> u32 {
+    let i = (usize::from(sky.min(15)) * 16 + usize::from(block.min(15))) * 4;
+    let ch = |s: u32, l: u8| ((color >> s & 255) * u32::from(l) / 255) << s;
+    (color & 0xFF00_0000) | ch(0, lightmap[i]) | ch(8, lightmap[i + 1]) | ch(16, lightmap[i + 2])
+}
+
 /// `color` (ABGR) with its red, green and blue times `shade`.
 pub(super) fn shaded(color: u32, shade: f32) -> u32 {
     let ch = |s: u32| (((color >> s & 255) as f32 * shade) as u32).min(255) << s;
@@ -322,11 +334,14 @@ impl Game<'_> {
     /// Draws `blocks`, a scene of block states at positions of its own (not
     /// the world's), into the box `rect` (x0, y0, x1, y1, GUI pixels) of a
     /// screen's `batch`, seen as `view` says: Create's Ponder scenes. Each
-    /// block is drawn with its model, full bright and shaded by face, a face
+    /// block is drawn with its model, shaded by face and full bright or, with
+    /// `light`, times this frame's lightmap at its levels (full bright while
+    /// the window has no lightmap yet), a face
     /// against a solid neighbour in the scene left out; a block with an
     /// `entity` (a mod's) is drawn by `native_block_entity_submit` as in the
-    /// world too, its `spin` parts turning with the game time. What lies
-    /// outside the box is cut off, and the scene has a depth of its own, so
+    /// world too. Its animation follows the scene clock for a kept ticking copy,
+    /// and otherwise the client clock. What lies outside the box is cut off, and
+    /// the scene has a depth of its own, so
     /// it never covers the screen's other drawing or is covered by it but in
     /// the order drawn. `extra` adds quads in the scene's coordinates before
     /// the scene is seen and sorted (a living scene's entities and particles,
@@ -337,6 +352,7 @@ impl Game<'_> {
         batch: &mut HudBatch,
         blocks: &SceneBlocks<'_, '_>,
         frame: SceneFrame,
+        animation: Option<(u64, f32, &[LiveBlockEntity])>,
         extra: impl FnOnce(&mut Vec<SceneQuad>),
     ) -> Result<(), mod_api::SceneError> {
         let SceneFrame {
@@ -364,8 +380,22 @@ impl Game<'_> {
         };
         let grass = self.pack.item_renderer.grass_color(0.5, 1.0) as u32;
         let tables = &self.pack.context.tables;
+        // All zeros until the first lightmap is built: full bright till then.
+        let lightmap = self
+            .renderer
+            .as_ref()
+            .map(|r| &r.lightmap_pixels)
+            .filter(|p| p[3] != 0);
         let mut quads = Vec::new();
-        for (block, group, transform) in blocks.iter() {
+        let (tick, partial, kept) = animation.unwrap_or((0, 0.0, &[]));
+        let mut kept = kept.iter().peekable();
+        for (i, (block, group, transform)) in blocks.iter().enumerate() {
+            let ticking = if kept.peek().is_some_and(|entry| entry.index == i) {
+                kept.next().and_then(|entry| entry.ticking.as_ref())
+            } else {
+                None
+            };
+            let first = quads.len();
             let point = |pos| transform.map_or(pos, |pose| pose.transform_point3(pos));
             let direction =
                 |normal| transform.map_or(normal, |pose| pose.transform_vector3(normal));
@@ -422,21 +452,38 @@ impl Game<'_> {
                     cull: true,
                 });
             }
-            if let Some(entity) = &block.entity {
-                let entity =
-                    mod_api::ModBlockEntity::new(entity.id.to_string(), entity.fields.clone());
+            if let Some(seed) = block.entity {
+                let original;
+                let (entity, partial, game_time, animation_time) =
+                    if let Some((_, entity)) = ticking {
+                        (
+                            entity,
+                            partial,
+                            i64::try_from(tick).unwrap_or(i64::MAX),
+                            tick as f64 + f64::from(partial),
+                        )
+                    } else {
+                        original =
+                            mod_api::ModBlockEntity::new(seed.id.to_string(), seed.fields.clone());
+                        (
+                            &original,
+                            self.clock.fraction() as f32,
+                            self.world.game_time,
+                            self.animation_time(),
+                        )
+                    };
                 let name = &*self.res.facts().get(block.state).name;
                 let mut draw = BlockEntityDraw::posed(
-                    self.clock.fraction() as f32,
-                    self.world.game_time,
+                    partial,
+                    game_time,
                     240 | 240 << 8,
                     block.pos,
                     Mat4::IDENTITY,
                     diffuse_lights(false),
                     Vec::new(),
                 )
-                .animated(self.animation_time());
-                self.native_block_entity_submit(block.pos, name, block.state, &entity, &mut draw);
+                .animated(animation_time);
+                self.native_block_entity_submit(block.pos, name, block.state, entity, &mut draw);
                 // Its text's new glyphs upload with this screen's batch.
                 batch.patches.append(&mut self.text_patches.borrow_mut());
                 let time = draw.animation();
@@ -468,6 +515,11 @@ impl Game<'_> {
                         normal,
                         cull: horizon_client::mesher::culls_back(q[0].normal),
                     });
+                }
+            }
+            if let (Some(light), Some(lightmap)) = (block.light, lightmap) {
+                for q in &mut quads[first..] {
+                    q.color = lit(q.color, lightmap, light);
                 }
             }
         }
@@ -572,5 +624,18 @@ mod tests {
         assert!((face_shade(Vec3::Z) - 0.8).abs() < 1e-6);
         assert!((face_shade(Vec3::X) - 0.6).abs() < 1e-6);
         assert_eq!(shaded(0xFF80_4020, 0.5), 0xFF40_2010);
+    }
+
+    /// A lit block takes the lightmap's colour at its sky and block levels,
+    /// its alpha kept; levels past 15 read the brightest row and column.
+    #[test]
+    fn a_lit_block_takes_the_lightmaps_texel_at_its_levels() {
+        let mut lightmap = [0u8; 16 * 16 * 4];
+        let at = |sky: usize, block: usize| (sky * 16 + block) * 4;
+        lightmap[at(3, 12)..at(3, 12) + 4].copy_from_slice(&[255, 128, 0, 255]);
+        lightmap[at(15, 15)..at(15, 15) + 4].copy_from_slice(&[255, 255, 255, 255]);
+        assert_eq!(lit(0x80FF_FFFF, &lightmap, [3, 12]), 0x8000_80FF);
+        assert_eq!(lit(0xFF80_4020, &lightmap, [0, 0]), 0xFF00_0000);
+        assert_eq!(lit(0xFF80_4020, &lightmap, [200, 99]), 0xFF80_4020);
     }
 }
