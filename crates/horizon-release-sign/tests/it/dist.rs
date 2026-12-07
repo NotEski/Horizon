@@ -559,8 +559,13 @@ fn a_launcher_needs_its_list_pin_and_the_launcher_key() {
                 .is_err()
         );
     }
-    // Signed by the launcher key, but not the SHA256SUMS the list pins.
-    let other = b"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd  launcher.zip\n";
+    // Signed by the launcher key and listing the pinned file, but not the SHA256SUMS the list pins.
+    let other = [
+        SUMS,
+        b"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd  extra.zip\n",
+    ]
+    .concat();
+    let other = other.as_slice();
     let other_sig = world.launcher.sign(&tag.tag, other);
     assert!(
         tag.check_launcher_sums(pin, other, &other_sig, &roles)
