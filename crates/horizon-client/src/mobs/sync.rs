@@ -53,6 +53,23 @@ pub fn pose_id(m: &Mob) -> u8 {
     }
 }
 
+/// `Entity.setPose` on a server mob for a mod: written where the species keeps its pose
+/// (`pose_id` reads it back). False for a species whose pose follows from its state.
+pub fn assign_pose(m: &mut Mob, id: u8) -> bool {
+    match m.species() {
+        Species::Warden
+        | Species::Breeze
+        | Species::Frog
+        | Species::Cat
+        | Species::Ocelot
+        | Species::Goat => {
+            set_pose(m, id);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `Entity.onSyncedDataUpdated(DATA_POSE)` on a client.
 pub fn set_pose(m: &mut Mob, id: u8) {
     let old = std::mem::replace(&mut m.extra.pose, id);

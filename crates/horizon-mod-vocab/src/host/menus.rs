@@ -26,6 +26,59 @@ pub trait MenusServerHost {
         replace: MenuReplace,
     ) -> Result<Option<i32>, StackWriteError>;
     /// Side: server.
+    /// Side: server.
+    /// Opens a menu showing another player's live storage, `kind` of `target`, titled `title`, to
+    /// `viewer`, in place of the menu they had open (the window id, a new one each time;
+    /// `replace` as for `open_menu`). The slots are the target's own: what a click moves is
+    /// moved in the target's inventory or ender chest at once, by the vanilla click rules
+    /// (cursor, shift click, number keys, double click, drag, throws that drop at the viewer),
+    /// and what the target does meanwhile shows in the menu on the next tick. The mod's
+    /// `menu_click` hook may veto any click (a read-only view); `menu_clicked` is not told of
+    /// these clicks, since the game runs them. `menu_closed` is told when it closes, which it
+    /// also does when the target leaves. The armour and off hand slots take any stack. Refused,
+    /// with the old menu left as it was, as `PlayerViewRefusal` says. `Ok(None)` when no window
+    /// could be opened. Read the owner back with `MenuRef::owner`.
+    #[access(WorldOnly)]
+    fn open_player_view(
+        &mut self,
+        viewer: u128,
+        target: u128,
+        kind: PlayerViewKind,
+        title: Text,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, PlayerViewRefusal>;
+    /// Side: server.
+    /// `open_player_view` for the target's inventory with more of the menu shown: a six-row
+    /// chest (`minecraft:generic_9x6`) whose slots 0 to 44 are the inventory view's and whose
+    /// slots 45 to 49 are what `extras` names (the cursor stack, the 2x2 crafting grid or the
+    /// workstation the target has open; the slots it leaves out show nothing and take no
+    /// click). The cursor and the grid follow the
+    /// vanilla click rules like the rest: a stack put at 45 becomes the target's cursor, one put
+    /// in the grid goes into their crafting grid, and the target's screen is updated if they
+    /// have no other menu open. The grid's result is shown at slot 50 and can be taken: the
+    /// click crafts as the viewer (the ingredients leave the target's grid, the product goes to
+    /// the viewer's cursor or inventory, and the viewer's recipe book and statistics count it);
+    /// a click that changes the target's grid clears their result until the game makes it again.
+    /// `PlayerViewExtras::Workstation` shows the own slots of the anvil, grindstone, smithing
+    /// table, stonecutter, loom, cartography table, enchanting table, beacon, furnace, blast
+    /// furnace or smoker the target has open at 46 to 49, inputs first, then the result, and
+    /// follows it as the target changes it or opens another. A click on them is the game's
+    /// workstation click with the viewer's inventory, cursor, levels and hooks (the viewer pays an
+    /// anvil's levels and a shift click goes to the viewer's inventory), and the target's menu
+    /// is sent what it changed. The slots show nothing and take no click while the target has no
+    /// such menu open.
+    /// Refused as `open_player_view` is, with the old menu left as it was. Read the owner back
+    /// with `MenuRef::owner`: it answers `PlayerViewKind::Inventory`.
+    #[access(WorldOnly)]
+    fn open_player_view_extras(
+        &mut self,
+        viewer: u128,
+        target: u128,
+        extras: PlayerViewExtras,
+        title: Text,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, PlayerViewRefusal>;
+    /// Side: server.
     /// The menu `open_menu` opened that the player has open as window
     /// `window` (the window id `open_menu`, `menu_clicked` and `menu_closed`
     /// give). Its slots are written as `ItemPlace::MenuSlot` in a
@@ -101,6 +154,15 @@ pub trait MenusBackend {
     /// Carried (cursor) stack; outer None means unavailable.
     #[access(WorldOnly)]
     fn menu_carried(&self, menu: MenuRef) -> Option<Option<ItemStack>>;
+    /// Side: server.
+    /// Side: server.
+    /// Whose inventory the menu shows: the viewer's own inventory menu or ender chest, or
+    /// another player's storage a mod opened with `open_player_view`. `None` for every other
+    /// menu (a chest, a furnace, a trade, a mod's own) and for a stale menu or a client's.
+    /// Paper's `InventoryHolder` of a player's inventory, for a mod that audits which
+    /// inventory a window is. Read-only.
+    #[access(WorldOnly)]
+    fn menu_owner(&self, menu: MenuRef) -> Option<MenuOwner>;
     /// Side: server.
     /// The storage menu slot `slot` shows (`Slot.container` and `getContainerSlot`): the
     /// player's inventory by `ENTITY_ITEMS` index (`InventoryMenu`'s armour slots 5..9 go head

@@ -1,0 +1,4 @@
+# A guest's menu click and drag need prepared resources.
+horizon-client game::native_hooks::menu_click::menu_click_tests::a_canceled_menu_click_is_not_told_to_menu_clicked lib daily resources
+horizon-client game::native_hooks::inventory_drag::inventory_drag_tests::a_canceled_drag_changes_nothing_and_ends_empty lib daily resources
+horizon-client game::native_hooks::inventory_drag::inventory_drag_tests::a_drag_over_a_mod_menu_is_heard_and_can_be_canceled lib daily resources

@@ -48,14 +48,14 @@ fn an_anvil_with_no_block_wears_no_block() {
         let next = |game: &super::Game<'_>| game.world.random.clone().next_long();
         let before = next(game);
         gs.menu.combined = true;
-        game.lan_station_combined(1, &mut gs, None);
+        game.lan_station_combined(1, 1, &mut gs, None);
         assert_eq!(next(game), before, "no wear rolled");
         assert_eq!(game.world.block(6, 200, 10), anvil);
 
         // The block's own anvil menu at the same place.
         assert!(game.portable_station_closed(1, window));
         gs.menu.combined = true;
-        game.lan_station_combined(1, &mut gs, None);
+        game.lan_station_combined(1, 1, &mut gs, None);
         assert_ne!(next(game), before, "the block's wear rolled");
     });
 }

@@ -90,7 +90,7 @@ pub fn get(m: &Mob) -> Option<&State> {
 fn flag(m: &Mob, f: u8) -> bool {
     get(m).is_some_and(|s| s.flags & f != 0)
 }
-fn set_flag(m: &mut Mob, f: u8, on: bool) {
+pub fn set_flag(m: &mut Mob, f: u8, on: bool) {
     let s = st(m);
     if on {
         s.flags |= f;

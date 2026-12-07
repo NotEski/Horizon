@@ -105,6 +105,157 @@ impl Game<'_> {
         true
     }
 
+    /// The mods' `menu_click` for a click in a menu a mod opened (`Slots::Native`): true when a mod
+    /// canceled it. Nothing then runs, `menu_clicked` is not told and the whole menu with the cursor
+    /// goes back to the client. A drag (click type 5) is `inventory_drag`'s, and a spectator's or a
+    /// dead player's click is not asked.
+    pub(super) fn lan_menu_click_vetoed(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
+        if p.input == 5
+            || p.container == 0
+            || !mod_api::__private::listened(mod_api::HookId::MenuClick)
+        {
+            return false;
+        }
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        let Some(g) = host.hub.guest(conn) else {
+            return false;
+        };
+        if g.spectator() || g.dead {
+            return false;
+        }
+        let Some(m) = g.menu.as_ref().filter(|m| {
+            m.window == p.container && m.slots == horizon_client::lan::menu::Slots::Native
+        }) else {
+            return false;
+        };
+        let slot = i32::from(p.slot);
+        // The menu's own slots, then the player's inventory (main 27, then hotbar 9).
+        let clicked = usize::try_from(slot).ok().and_then(|s| {
+            if s < m.size {
+                g.native_menu.get(s).cloned().flatten()
+            } else {
+                let n = s - m.size;
+                let at = match n {
+                    0..27 => n + 9,
+                    27..36 => n - 27,
+                    _ => return None,
+                };
+                g.inventory.get(at).cloned().flatten()
+            }
+        });
+        let (uuid, carried) = (g.uuid, g.carried.clone());
+        let Ok(api_carried) = carried
+            .as_ref()
+            .map(crate::game::api_values::TryIntoApi::try_into_api)
+            .transpose()
+        else {
+            return false;
+        };
+        let Ok(api_clicked) = clicked
+            .as_ref()
+            .map(crate::game::api_values::TryIntoApi::try_into_api)
+            .transpose()
+        else {
+            return false;
+        };
+        let mut canceled = false;
+        self.as_guest(conn, |game| {
+            game.native_menu_click(mod_api::__private::MenuClickCall {
+                player: uuid,
+                window: p.container,
+                slot,
+                button: i32::from(p.button),
+                mode: p.input,
+                carried: api_carried.as_ref(),
+                clicked: api_clicked.as_ref(),
+                canceled: &mut canceled,
+            });
+        });
+        if !canceled {
+            return false;
+        }
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.resend_menu(conn, p.container, &self.world);
+        }
+        true
+    }
+
+    /// The mods' `inventory_drag` for the end of a drag (click type 5, stage 2) in the guest's
+    /// inventory menu, an open block container or a menu a mod opened: true when a mod canceled it.
+    /// The drag then ends empty and the whole menu with the cursor goes back to the client. The
+    /// start and the slots added are not asked; a spectator's or a dead player's drag is not either.
+    pub(super) fn lan_inventory_drag_vetoed(
+        &mut self,
+        conn: u32,
+        p: &play::ContainerClick,
+    ) -> bool {
+        // ClickType.QUICK_CRAFT, its third stage: the end.
+        if p.input != 5
+            || p.button & 3 != 2
+            || !mod_api::__private::listened(mod_api::HookId::InventoryDrag)
+        {
+            return false;
+        }
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        let Some(g) = host.hub.guest(conn) else {
+            return false;
+        };
+        if g.spectator() || g.dead {
+            return false;
+        }
+        if p.container != 0 && g.menu.as_ref().is_none_or(|m| m.window != p.container) {
+            return false;
+        }
+        let Some((kind, slots)) = host.hub.open_drag(conn, p.container) else {
+            return false;
+        };
+        if slots.is_empty() {
+            return false;
+        }
+        let slots: Vec<i32> = slots
+            .into_iter()
+            .filter_map(|s| i32::try_from(s).ok())
+            .collect();
+        let (uuid, carried) = (g.uuid, g.carried.clone());
+        let Ok(api_carried) = carried
+            .as_ref()
+            .map(crate::game::api_values::TryIntoApi::try_into_api)
+            .transpose()
+        else {
+            return false;
+        };
+        let mut canceled = false;
+        self.as_guest(conn, |game| {
+            game.native_inventory_drag(mod_api::__private::InventoryDragCall {
+                player: uuid,
+                window: p.container,
+                kind: i32::from(kind),
+                slots: &slots,
+                carried: api_carried.as_ref(),
+                canceled: &mut canceled,
+            });
+        });
+        if !canceled {
+            return false;
+        }
+        let Some(host) = self.lan.as_mut() else {
+            return true;
+        };
+        host.hub.cancel_drag(conn, p.container);
+        if p.container == 0 {
+            if let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) {
+                host.hub.send_inventory(gi);
+            }
+        } else {
+            host.hub.resend_menu(conn, p.container, &self.world);
+        }
+        true
+    }
+
     /// `ServerGamePacketListenerImpl.handleContainerClick` for the guest `conn`: the hub's
     /// click, run with the host lifted out of the game. Returns the stacks the click threw out.
     pub(super) fn lan_hub_click(&mut self, conn: u32, p: &play::ContainerClick) -> Vec<ItemStack> {

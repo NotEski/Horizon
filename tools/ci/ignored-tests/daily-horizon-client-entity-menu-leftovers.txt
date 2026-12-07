@@ -1,0 +1,7 @@
+# Entity synched values, unspawned hanging compounds, fake-player profile and player-view extras.
+# Rows: PACKAGE TEST TARGET daily REASON.
+horizon-client game::native_entity_synched::tests::a_sniffer_a_caster_and_a_villager_take_their_values lib daily resources
+horizon-client game::native_entity_synched::tests::the_leftover_flags_land_in_their_species_fields lib daily resources
+horizon-client game::native_hanging_tests::an_unspawned_hanging_compound_takes_its_facing_and_turn lib daily resources
+horizon-client game::native_player_view_tests::the_extras_view_reaches_the_targets_cursor_and_crafting_grid lib daily resources
+horizon-client game::native_profile_skin_tests::a_fake_player_takes_a_profile_property lib daily resources

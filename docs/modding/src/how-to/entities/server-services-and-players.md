@@ -151,6 +151,10 @@ can still refuse the player.
 
 `entity.set_fuse(host, ticks)` (`entity_set_fuse`) sets the ticks left before a primed TNT explodes, as vanilla's `PrimedTnt.setFuse` and Paper's `TNTPrimed#setFuseTicks` do. A fuse of `0` or less explodes it on its next tick. It returns `false`, changing nothing, for a negative count, a stale handle or an entity that is not primed TNT (a creeper's fuse is its swell, not this).
 
+`entity.set_pose(host, pose)` (`entity_set_pose`) is `Entity.setPose` for the mobs that keep their pose in a field of their own: a warden, a breeze, a frog, a cat, an ocelot and a goat. `entity.pose(host)` reads it back. It returns `false` for a player, whose pose is derived again every tick, for mobs whose pose follows from their state (a camel's sitting, a villager's sleeping) and for a stale handle.
+
+`entity.set_synched_state(host, state, on)` (`entity_set_synched_state`) turns one `SynchedState` flag of a fox, panda, allay, vex or polar bear on or off, the value its clients animate from. It returns `false` when the entity is not the kind the state belongs to. `SynchedState` also holds an axolotl's playing-dead flag, a cat's lying, a panda's eating, a piglin's dancing, an enderman's creepy mouth and a wolf's interest. `entity.set_synched_value(host, value)` (`entity_set_synched_value`) sets the synched values that are not flags: a sniffer's `SnifferState`, the `SpellcasterSpell` of an evoker or illusioner, and a villager's or wandering trader's `VillagerUnhappyTicks` (zero or more, counting down by itself); it returns `false` for the wrong kind and a stale handle. `dragon.set_destroy_blocks(host, destroy)` (`dragon_set_destroy_blocks`) decides whether the ender dragon's wall check breaks the blocks its body touches; with it off every solid block stays and counts as a wall, as under `mob_griefing` false. It starts on and is not saved.
+
 ## Messages and visibility
 
 Send a message with `player.tell(host, text)`, `player.action_bar(host, text)` or

@@ -917,6 +917,23 @@ pub trait PlayersBackendMut {
         replace: MenuReplace,
     ) -> Result<Option<i32>, OpenMenuError>;
     /// Side: server.
+    /// Opens a trading screen for a connected player with no villager behind it
+    /// (`Player.openMenu` of a `SimpleMenuProvider` over a stand-in `Merchant`, Paper's
+    /// `HumanEntity.openMerchant(Merchant, true)`): the screen is titled `title`, lists `offers`
+    /// in order and takes the vanilla trade rules (payments, uses, the result slot, shift
+    /// clicks). It replaces the menu they had open. No experience, restock or reputation
+    /// applies. The player's selection is told as `trade_select` (no villager) and
+    /// `merchant_trade_selected` (with the window); a trade taken is not told to
+    /// `trade_with_villager`, which names a trader. The window id, or Ok(None) when a mod
+    /// cancelled the open. A refused open leaves the old menu as it was.
+    #[access(WorldOnly)]
+    fn player_open_merchant(
+        &mut self,
+        player: PlayerRef,
+        title: Text,
+        offers: Vec<MerchantOffer>,
+    ) -> Result<Option<i32>, OpenMerchantError>;
+    /// Side: server.
     /// Opens vanilla workstation menu `menu` for a connected player with no block, as a Java
     /// item does with a `ContainerLevelAccess` at the player: `minecraft:crafting`, `loom`,
     /// `grindstone`, `cartography_table`, `stonecutter`, `smithing` or `anvil`. The station
@@ -1563,8 +1580,9 @@ pub trait PlayersBackendMut {
     /// a skin: Mojang's base64 value and its signature, which the client
     /// checks on an online-mode server), replacing one of the same name.
     /// Other players see it once the player is sent to them again
-    /// (`player_refresh`). False for a stale or unavailable player, a fake
-    /// player, an empty name, a name, value or signature longer than the
+    /// (`player_refresh`); a fake player (`Host::fake_player`) takes the property too (the
+    /// profile it keeps, `player_refresh` still refuses it). False for a stale or
+    /// unavailable player, an empty name, a name, value or signature longer than the
     /// protocol allows (64, 32767 and 1024 UTF-16 code units, so a character past
     /// the basic plane counts twice), and a name the profile does not have yet
     /// when it already holds 16 properties (replacing one of its own names

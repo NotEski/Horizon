@@ -368,6 +368,9 @@ pub struct Hub {
     pub payload_player_epoch: Option<mod_api::WorldEpoch>,
     /// Clicks on and closings of native mods' menus, for the game.
     pub native_menu_events: Vec<super::menu::NativeMenuEvent>,
+    /// The player-view menus open (`open_player_view`), by the viewer's UUID: the window and
+    /// whose storage it mirrors.
+    pub(super) player_views: std::collections::HashMap<u128, (i32, super::player_view::PlayerView)>,
     /// The chunks players started and stopped watching, for the mods
     /// (`chunk_watch`): recorded only while a mod listens.
     pub chunk_watches: ChunkWatchLog,
@@ -903,6 +906,7 @@ impl Hub {
             mod_commands: (serde_json::Value::Null, None),
             selector_tokens: Vec::new(),
             native_menu_events: Vec::new(),
+            player_views: Default::default(),
             chunk_watches: ChunkWatchLog::default(),
             terrain: None,
             packet_drain: None,

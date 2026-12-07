@@ -286,3 +286,117 @@ impl MenuSlotContext {
         self.slots.get(container as usize)?.get(index)?.as_ref()
     }
 }
+
+/// Whose storage a player-view menu shows: `open_player_view`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: a player has these two inventories
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PlayerViewKind {
+    /// The target's inventory menu: the main inventory, the hotbar, the four armour slots and the
+    /// off hand. The menu is a five-row chest (`minecraft:generic_9x5`): slots 0 to 3 are the
+    /// armour from head to feet, 4 the off hand, 5 to 8 are empty and take no click, 9 to 35 the
+    /// main inventory and 36 to 44 the hotbar.
+    Inventory,
+    /// The target's ender chest (`PlayerEnderChestContainer`): a three-row chest
+    /// (`minecraft:generic_9x3`), slot by slot.
+    EnderChest,
+}
+
+/// What a player-view menu shows besides the target's inventory: `open_player_view_extras`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PlayerViewExtras {
+    /// The target's cursor stack (`AbstractContainerMenu.getCarried`), at slot 45 of a six-row
+    /// chest.
+    Cursor,
+    /// The target's inventory menu crafting grid (2x2, `InventoryMenu.craftSlots`), at slots 46
+    /// to 49 of a six-row chest, left to right and top to bottom.
+    Crafting,
+    /// Both: the cursor at 45 and the crafting grid at 46 to 49.
+    CursorAndCrafting,
+    /// The cursor at 45 and the own slots of the workstation or furnace the target has open at
+    /// 46 to 49 (an anvil's two inputs and result, a smithing table's three and result, a
+    /// furnace's input, fuel and output...), in the menu's slot order. Shows nothing and takes
+    /// no click while the target has none open.
+    Workstation,
+}
+
+/// Why `open_player_view` opened nothing. Nothing changes when one comes back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PlayerViewRefusal {
+    /// The call was made on a client; menus are the server's.
+    Client,
+    /// No player of the viewer's UUID is online and placed.
+    NoViewer,
+    /// No player of the target's UUID is online and placed. An offline player's data is not
+    /// linked to a menu.
+    NoTarget,
+    /// The viewer asked for their own inventory, which is the menu they already have.
+    OwnInventory,
+    /// The title could not cross to the game.
+    Title(crate::text::TextFormError),
+}
+
+impl From<crate::text::TextFormError> for PlayerViewRefusal {
+    fn from(error: crate::text::TextFormError) -> Self {
+        Self::Title(error)
+    }
+}
+
+impl NoBackend for PlayerViewRefusal {
+    fn no_backend() -> Self {
+        Self::NoViewer
+    }
+}
+
+/// Whose inventory a menu shows, as `MenuRef::owner` reads it. A chest, a furnace, a trade and
+/// a mod's own menu show nobody's inventory: they answer `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum MenuOwner {
+    /// The viewer's own inventory menu (window 0).
+    OwnInventory,
+    /// The viewer's own ender chest, opened at an ender chest block or through
+    /// `open_player_view`.
+    OwnEnderChest,
+    /// Another player's storage, shown by `open_player_view`: `player` is their UUID.
+    Other { player: u128, kind: PlayerViewKind },
+}
+
+/// Why `PlayerRef::open_merchant` opened no trading screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum OpenMerchantError {
+    /// The player is stale, not connected (a fake player), or a host without a game.
+    PlayerUnavailable,
+    /// The offer at this index has no real item in `base_cost_a` or `result` (or `cost_b` when
+    /// set), as for `MerchantRef::set_offer`.
+    InvalidOffer(usize),
+    /// The title could not cross to the game.
+    Title(crate::text::TextFormError),
+    /// A stack of an offer was refused at the game's item conversion boundary.
+    Stack(StackWriteError),
+}
+
+impl From<crate::text::TextFormError> for OpenMerchantError {
+    fn from(error: crate::text::TextFormError) -> Self {
+        Self::Title(error)
+    }
+}
+
+impl From<StackWriteError> for OpenMerchantError {
+    fn from(error: StackWriteError) -> Self {
+        Self::Stack(error)
+    }
+}
+
+impl NoBackend for OpenMerchantError {
+    fn no_backend() -> Self {
+        Self::PlayerUnavailable
+    }
+}

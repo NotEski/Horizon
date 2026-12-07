@@ -101,6 +101,86 @@ impl Game<'_> {
         self.player_menu_opening(conn);
         Some(window)
     }
+    /// `open_menu` for a menu that shows `target`'s live inventory or ender chest: the hub keeps its
+    /// slots in step with the target's, runs the vanilla click rules on them and writes the result
+    /// back at once. Refused, with the old menu left as it was, when the target or the viewer is
+    /// not here or the viewer asks for their own inventory.
+    pub(super) fn open_player_view(
+        &mut self,
+        viewer: u128,
+        target: u128,
+        kind: mod_api::PlayerViewKind,
+        title: Text,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, mod_api::PlayerViewRefusal> {
+        use horizon_client::lan::player_view::ViewKind;
+        let kind = match kind {
+            mod_api::PlayerViewKind::Inventory => ViewKind::Inventory,
+            mod_api::PlayerViewKind::EnderChest => ViewKind::EnderChest,
+        };
+        self.open_view(viewer, target, kind, title, replace)
+    }
+    /// `open_player_view` for the inventory with the cursor stack and the crafting grid
+    /// `extras` names shown in a sixth row.
+    pub(super) fn open_player_view_extras(
+        &mut self,
+        viewer: u128,
+        target: u128,
+        extras: mod_api::PlayerViewExtras,
+        title: Text,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, mod_api::PlayerViewRefusal> {
+        use horizon_client::lan::player_view::ViewKind;
+        use mod_api::PlayerViewExtras as Extras;
+        let kind = ViewKind::InventoryExtras {
+            cursor: matches!(
+                extras,
+                Extras::Cursor | Extras::CursorAndCrafting | Extras::Workstation
+            ),
+            crafting: matches!(extras, Extras::Crafting | Extras::CursorAndCrafting),
+            workstation: matches!(extras, Extras::Workstation),
+        };
+        self.open_view(viewer, target, kind, title, replace)
+    }
+    /// The opening both player-view calls share.
+    fn open_view(
+        &mut self,
+        viewer: u128,
+        target: u128,
+        kind: horizon_client::lan::player_view::ViewKind,
+        title: Text,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, mod_api::PlayerViewRefusal> {
+        use horizon_client::lan::player_view::ViewRefusal;
+        use mod_api::PlayerViewRefusal as Refusal;
+        if self.remote.is_some() {
+            return Err(Refusal::Client);
+        }
+        let conn = self.native_conn(viewer).ok_or(Refusal::NoViewer)?;
+        let host = self.lan.as_ref().ok_or(Refusal::NoViewer)?;
+        host.hub
+            .check_player_view(conn, target, kind)
+            .map_err(|refusal| match refusal {
+                ViewRefusal::NoViewer => Refusal::NoViewer,
+                ViewRefusal::NoTarget => Refusal::NoTarget,
+                ViewRefusal::OwnInventory => Refusal::OwnInventory,
+            })?;
+        // The workstation the target has open, as the view first shows it.
+        if let Some(target) = self.native_conn(target) {
+            self.lan_sync_station_view(target);
+        }
+        self.close_for_open(conn, replace);
+        let window = self
+            .lan
+            .as_mut()
+            .ok_or(Refusal::NoViewer)?
+            .hub
+            .open_player_view(conn, target, kind, component_nbt(&title.component()));
+        if window.is_some() {
+            self.player_menu_opening(conn);
+        }
+        Ok(window)
+    }
     /// `ServerPlayer.openMenu`'s close of the menu that was open: `closeContainer`, which then
     /// tells the client, or `doCloseContainer` for a provider that skips the client's close.
     /// Either way the old menu's `removed` runs and the mods hear it close.

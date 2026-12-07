@@ -49,6 +49,20 @@ impl Game<'_> {
         true
     }
 
+    /// Sets whether the dragon's wall check breaks the blocks it touches (`dragon_set_destroy_blocks`).
+    /// False for a stale handle or a client.
+    pub(in crate::game) fn dragon_set_destroy_blocks(
+        &mut self,
+        dragon: DragonRef,
+        destroy: bool,
+    ) -> bool {
+        let Some(d) = self.native_dragon_mut(dragon.entity()) else {
+            return false;
+        };
+        d.destroy_blocks = destroy;
+        true
+    }
+
     /// The dragon's fight: Horizon keeps the End's fight only, so it is the
     /// fight of a dragon in the level in place when that is the End.
     fn native_dragon_fight(&self, dragon: DragonRef) -> Option<&Fight> {

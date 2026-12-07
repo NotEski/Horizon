@@ -193,6 +193,97 @@ impl PathNode {
     }
 }
 
+/// A flag a mob keeps only in its synched data, set through `entity_set_synched_state`: the
+/// pose-like states of the fox, panda, allay, vex and polar bear that vanilla stores in one
+/// data value of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SynchedState {
+    /// `Fox.setSitting`.
+    FoxSitting,
+    /// `Fox.setCrouching`.
+    FoxCrouching,
+    /// `Fox.setIsInterested`.
+    FoxInterested,
+    /// `Fox.setIsPouncing`.
+    FoxPouncing,
+    /// `Fox.setSleeping`.
+    FoxSleeping,
+    /// `Fox.setFaceplanted`.
+    FoxFaceplanted,
+    /// The panda's sneeze flag.
+    PandaSneezing,
+    /// The panda's rolling flag.
+    PandaRolling,
+    /// The panda's sitting flag.
+    PandaSitting,
+    /// `Panda.setOnBack`.
+    PandaOnBack,
+    /// `Allay.setDancing`.
+    AllayDancing,
+    /// `Vex.setIsCharging`.
+    VexCharging,
+    /// `PolarBear.setStanding`.
+    PolarBearStanding,
+    /// `Axolotl.setPlayingDead`: the axolotl lies still on its side, as after a hit.
+    AxolotlPlayingDead,
+    /// `Cat.setLying`.
+    CatLying,
+    /// The panda's eating animation: `Panda.eat`, a bite every five ticks of its counter.
+    PandaEating,
+    /// `Piglin.setIsDancing`: the celebration dance of a piglin (a brute does not dance).
+    PiglinDancing,
+    /// `EnderMan.setCreepy` (`DATA_CREEPY`): the open mouth of an angry enderman.
+    EndermanCreepy,
+    /// `Wolf.setIsInterested` (`DATA_INTERESTED_ID`): the begging head tilt.
+    WolfInterested,
+}
+
+/// What a sniffer is doing (`Sniffer.State`), the value of [`SynchedValue::SnifferState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SnifferState {
+    Idling,
+    FeelingHappy,
+    Scenting,
+    Sniffing,
+    Searching,
+    Digging,
+    Rising,
+}
+
+/// The spell an evoker or illusioner is casting (`SpellcasterIllager.IllagerSpell`), the value of
+/// [`SynchedValue::SpellcasterSpell`]. `None` is no spell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SpellcasterSpell {
+    None,
+    SummonVex,
+    Fangs,
+    Wololo,
+    Disappear,
+    Blindness,
+}
+
+/// A value, not a flag, a mob keeps only in its synched data, set through
+/// `entity_set_synched_value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SynchedValue {
+    /// `Sniffer.setState`: only the data value; the sniffer's own goals go on from it.
+    SnifferState(SnifferState),
+    /// `SpellcasterIllager.setIsCastingSpell`: the spell the evoker's or illusioner's arms and
+    /// particles show.
+    SpellcasterSpell(SpellcasterSpell),
+    /// `AbstractVillager.setUnhappyCounter`: ticks left of the villager's head shake (vanilla's
+    /// `setUnhappy` sets 40); counts down by itself. Negative counts are refused.
+    VillagerUnhappyTicks(i32),
+}
+
 /// `Pose`: the stance a living entity's box follows (`Entity.setPose`),
 /// vanilla 26.3's set. A species' own box reads its state where its
 /// `getDefaultDimensions` does; a stance a species never takes answers its

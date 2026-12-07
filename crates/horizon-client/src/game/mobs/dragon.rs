@@ -535,6 +535,9 @@ pub(in crate::game) struct Dragon {
     strafe_request: Option<FightWho>,
     /// `Mob.isNoAi` (`NoAI`): it flaps in place, with no phase or flight.
     pub(super) no_ai: bool,
+    /// Whether `checkWalls` breaks the blocks the body touches (a mod's `dragon_set_destroy_blocks`);
+    /// vanilla has no such switch, so it starts on. Not saved.
+    pub(super) destroy_blocks: bool,
     /// `Entity.isSilent` as a server sent it (`Entity.DATA_SILENT`): the
     /// client copy's, which keeps its flaps and growls quiet. The server's
     /// dragon reads its saved `Silent` instead (`Game::dragon_silent`).
@@ -777,6 +780,7 @@ impl Dragon {
             nearest_crystal: None,
             strafe_request: None,
             no_ai: false,
+            destroy_blocks: true,
             silent: false,
             random: LegacyRandom::new(seed),
         }

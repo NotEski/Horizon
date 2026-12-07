@@ -14,7 +14,8 @@ use horizon_client::{
 };
 use mod_api::__private::game::*;
 use mod_api::{
-    DragKind, EntityRef, MenuClick, MenuRef, MenuSlotBacking, MouseButton, PlayerRef, SwapWith,
+    DragKind, EntityRef, MenuClick, MenuOwner, MenuRef, MenuSlotBacking, MouseButton, PlayerRef,
+    PlayerViewKind, SwapWith,
 };
 
 impl Game<'_> {
@@ -229,7 +230,10 @@ impl Game<'_> {
         (host.hub.holder_guest(guest.uuid, self.dim.id())?.conn == guest.conn).then_some(())?;
         (guest.menu_generation == menu.fields().generation).then_some(())?;
         if let Some(open) = &guest.menu {
-            (open.window == menu.fields().window && open.hidden.is_empty()).then_some(guest)
+            // A player view hides its unused chest slots but its owner is still told.
+            (open.window == menu.fields().window
+                && (open.hidden.is_empty() || host.hub.view_of_player(guest.uuid).is_some()))
+            .then_some(guest)
         } else {
             let play = host.play.get(&guest.conn);
             let menus = host.menus.get(&guest.conn);
@@ -301,6 +305,31 @@ impl Game<'_> {
         }
         let guest = self.native_menu_guest(menu)?;
         Some(guest.menu.as_ref().map_or(46, |m| m.size + 36))
+    }
+
+    /// Whose inventory the menu shows: the player's own inventory menu or ender chest, or the
+    /// storage of the player a mod opened a view of. None for any other menu.
+    pub(super) fn menu_owner(&self, menu: MenuRef) -> Option<MenuOwner> {
+        use horizon_client::lan::player_view::ViewKind;
+        let guest = self.native_menu_guest(menu)?;
+        let Some(open) = &guest.menu else {
+            return Some(MenuOwner::OwnInventory);
+        };
+        if let Some(view) = self.lan.as_ref()?.hub.view_of_player(guest.uuid) {
+            let kind = match view.kind {
+                ViewKind::Inventory | ViewKind::InventoryExtras { .. } => PlayerViewKind::Inventory,
+                ViewKind::EnderChest => PlayerViewKind::EnderChest,
+            };
+            return Some(if view.target == guest.uuid {
+                MenuOwner::OwnEnderChest
+            } else {
+                MenuOwner::Other {
+                    player: view.target,
+                    kind,
+                }
+            });
+        }
+        (open.slots == Slots::Ender).then_some(MenuOwner::OwnEnderChest)
     }
 
     /// The storage menu slot `slot` shows (`Slot.container` and `getContainerSlot`): the

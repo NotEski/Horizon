@@ -125,11 +125,14 @@ fn a_frames_item_turns_with_vanillas_wrap_and_other_kinds_are_refused() {
     with_hanging(|game| {
         let frame = game.entity(FRAME).expect("the frame's handle");
         let painting = game.entity(PAINTING).expect("the painting's handle");
+        assert_eq!(game.entity_item_frame_rotation(frame), Some(0));
+        assert_eq!(game.entity_item_frame_rotation(painting), None);
         assert!(game.entity_set_item_frame_rotation(frame, 5));
         assert_eq!(game.item_frames[0].rotation, 5);
+        assert_eq!(game.entity_item_frame_rotation(frame), Some(5));
         // ItemFrame.setRotation keeps `rotation % 8`.
         assert!(game.entity_set_item_frame_rotation(frame, 13));
-        assert_eq!(game.item_frames[0].rotation, 5);
+        assert_eq!(game.entity_item_frame_rotation(frame), Some(5));
         assert!(game.entity_set_item_frame_rotation(frame, 8));
         assert_eq!(game.item_frames[0].rotation, 0);
         // A painting has no item to turn.
@@ -248,5 +251,61 @@ fn hanging_break_names_the_nether_it_happens_in() {
             assert!(!game.break_frame_by(0, None), "the listener kept the frame");
             assert_eq!(*seen.lock().unwrap(), vec!["minecraft:the_nether"]);
         });
+    });
+}
+
+/// A frame's or painting's compound turns before it is spawned: the facing and the item's turn are
+/// written and read back as the game loads them, and a painting refuses up and down.
+#[test]
+#[ignore = "daily"]
+fn an_unspawned_hanging_compound_takes_its_facing_and_turn() {
+    use horizon_core::nbt::{Compound, JavaString, Tag};
+    with_hanging(|game| {
+        let frame = "minecraft:item_frame";
+        let nbt = game
+            .hanging_nbt_set_direction(frame, Compound::new(), Direction::West)
+            .expect("a frame takes a facing");
+        assert_eq!(nbt.get(&JavaString::from("Facing")), Some(&Tag::Byte(4)));
+        assert_eq!(
+            game.hanging_nbt_direction(frame, &nbt),
+            Some(Direction::West)
+        );
+        // No saved value is down for a frame and south for a painting.
+        assert_eq!(
+            game.hanging_nbt_direction(frame, &Compound::new()),
+            Some(Direction::Down)
+        );
+        let painting = "minecraft:painting";
+        assert_eq!(
+            game.hanging_nbt_direction(painting, &Compound::new()),
+            Some(Direction::South)
+        );
+        let nbt = game
+            .hanging_nbt_set_direction(painting, Compound::new(), Direction::East)
+            .unwrap();
+        assert_eq!(nbt.get(&JavaString::from("facing")), Some(&Tag::Byte(3)));
+        assert_eq!(
+            game.hanging_nbt_direction(painting, &nbt),
+            Some(Direction::East)
+        );
+        assert!(
+            game.hanging_nbt_set_direction(painting, Compound::new(), Direction::Up)
+                .is_none()
+        );
+        assert!(
+            game.hanging_nbt_set_direction("minecraft:zombie", Compound::new(), Direction::North)
+                .is_none()
+        );
+        let turned = game
+            .hanging_nbt_set_item_rotation("minecraft:glow_item_frame", Compound::new(), 13)
+            .unwrap();
+        assert_eq!(
+            turned.get(&JavaString::from("ItemRotation")),
+            Some(&Tag::Byte(5))
+        );
+        assert!(
+            game.hanging_nbt_set_item_rotation(painting, Compound::new(), 1)
+                .is_none()
+        );
     });
 }

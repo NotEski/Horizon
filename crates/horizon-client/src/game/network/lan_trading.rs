@@ -18,7 +18,7 @@ pub(super) struct GuestMerchant {
     pub(super) window: i32,
     state: i32,
     /// The payment slots and the result.
-    slots: [Option<ItemStack>; 3],
+    pub(super) slots: [Option<ItemStack>; 3],
     pub(super) merchant: Box<MerchantState>,
     /// The offers the client was last sent.
     sent: Vec<merchant::MerchantOffer>,
@@ -71,15 +71,23 @@ impl Game<'_> {
 
     /// A trading screen the guest's interaction opened (it opened as a
     /// station while the guest acted): handed to the guest.
-    pub(super) fn lan_open_merchant(&mut self, conn: u32, mut state: MerchantState) {
-        let Some(uuid) = self
+    pub(super) fn lan_open_merchant(&mut self, conn: u32, state: MerchantState) {
+        self.lan_open_merchant_titled(conn, state, None);
+    }
+    /// [`Self::lan_open_merchant`] with the screen's title given (a mod's trading screen has no
+    /// villager to name it), and the window's id back: None when the open was refused or a mod
+    /// cancelled it.
+    pub(in crate::game) fn lan_open_merchant_titled(
+        &mut self,
+        conn: u32,
+        mut state: MerchantState,
+        title: Option<horizon_core::nbt::Tag>,
+    ) -> Option<i32> {
+        let uuid = self
             .lan
             .as_ref()
             .and_then(|host| host.hub.guests.iter().find(|g| g.conn == conn))
-            .map(|g| uuid_words(g.uuid))
-        else {
-            return;
-        };
+            .map(|g| uuid_words(g.uuid))?;
         if let Some(id) = state.mob
             && state.session.villager
         {
@@ -94,10 +102,13 @@ impl Game<'_> {
         {
             mob.extra.trade.get_or_insert_default().offers = state.session.offers.clone();
         }
-        let title = self.merchant_display_name(&state);
+        let title = match title {
+            Some(title) => title,
+            None => self.merchant_display_name(&state),
+        };
         if !self.guest_may_open(conn, "minecraft:merchant", None) {
             self.merchant_closed(&mut state);
-            return;
+            return None;
         }
         // ServerPlayer.openMenu closes the menu that was open.
         self.guest_close_all(conn);
@@ -107,7 +118,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.open_merchant_window(conn, title))
         else {
             self.merchant_closed(&mut state);
-            return;
+            return None;
         };
         let mut gm = GuestMerchant {
             window,
@@ -124,6 +135,7 @@ impl Game<'_> {
             host.play.entry(conn).or_default().merchant = Some(gm);
         }
         self.player_menu_opening(conn);
+        Some(window)
     }
     /// `Entity.getDisplayName` of the merchant, the screen's title: its name
     /// (custom, else the profession's) with the show_entity hover event and
@@ -259,6 +271,20 @@ impl Game<'_> {
         refresh_offers: bool,
         op: impl FnOnce(&mut Menu, &Env),
     ) -> bool {
+        self.lan_merchant_op_as(conn, conn, window, refresh_offers, op)
+    }
+
+    /// `lan_merchant_op` on the trading screen of `conn` with `actor`'s inventory, cursor and
+    /// statistics: the player a view lets work at another player's trade (`lan_view_extra_click`).
+    /// The screen of `conn` is sent what changed.
+    pub(super) fn lan_merchant_op_as(
+        &mut self,
+        conn: u32,
+        actor: u32,
+        window: Option<i32>,
+        refresh_offers: bool,
+        op: impl FnOnce(&mut Menu, &Env),
+    ) -> bool {
         let Some(mut gm) = self
             .lan
             .as_mut()
@@ -276,8 +302,11 @@ impl Game<'_> {
         let Some(gi) = self
             .lan
             .as_ref()
-            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == actor))
         else {
+            if let Some(host) = self.lan.as_mut() {
+                host.play.entry(conn).or_default().merchant = Some(gm);
+            }
             return false;
         };
         let mut session = gm.merchant.session.clone();
@@ -358,7 +387,7 @@ impl Game<'_> {
         }
         self.register_exploration_maps(made);
         if !crafted_counts.is_empty() {
-            self.as_guest(conn, |g| {
+            self.as_guest(actor, |g| {
                 for (item, count) in crafted_counts {
                     g.award_stat("crafted", &item, count);
                 }
@@ -382,14 +411,14 @@ impl Game<'_> {
             if let Some((uuid, name)) = self
                 .lan
                 .as_ref()
-                .and_then(|host| host.hub.guests.iter().find(|g| g.conn == conn))
+                .and_then(|host| host.hub.guests.iter().find(|g| g.conn == actor))
                 .map(|g| (g.uuid, g.name.clone()))
                 && let Some(entity_id) = gm.merchant.mob
             {
                 self.native_player_trade(uuid, &name, entity_id);
             }
             let mob = gm.merchant.mob;
-            self.as_guest(conn, |g| {
+            self.as_guest(actor, |g| {
                 g.merchant_traded(mob, &mut session.offers, &traded)
             });
         }
@@ -480,13 +509,24 @@ impl Game<'_> {
         if self.lan_merchant_op(conn, None, false, |menu, env| {
             menu.merchant_select(env, index)
         }) {
-            let villager = self
+            let open = self
                 .lan
                 .as_ref()
                 .and_then(|host| host.play.get(&conn))
                 .and_then(|p| p.merchant.as_ref())
-                .and_then(|m| m.merchant.mob);
-            self.native_trade_select(uuid, &name, villager, index);
+                .map(|m| (m.merchant.mob, m.window));
+            self.native_trade_select(uuid, &name, open.and_then(|(mob, _)| mob), index);
+            // A screen a mod opened with no villager behind it.
+            if let Some((None, window)) = open {
+                let index = i32::try_from(index).unwrap_or(i32::MAX);
+                self.native_merchant_trade_selected(
+                    mod_api::__private::MerchantTradeSelectedCall {
+                        player: uuid,
+                        window,
+                        index,
+                    },
+                );
+            }
         }
     }
     /// The guest closed the trading window (or it is closed for them):

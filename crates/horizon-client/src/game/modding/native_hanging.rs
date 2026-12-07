@@ -1,8 +1,10 @@
 //! Turning hanging entities for mods: a painting's or item frame's facing
 //! (`entity_set_hanging_direction`, read back by `entity_hanging_direction`) and an item frame's
-//! item (`entity_set_item_frame_rotation`).
+//! item (`entity_set_item_frame_rotation`, read back by `entity_item_frame_rotation`), and the
+//! same facing and turn on the compound of one that is not spawned yet (`hanging_nbt_*`).
 use super::{Game, commands::Target};
 use horizon_core::geometry::Direction;
+use horizon_core::nbt::{Compound, JavaString, Tag};
 use mod_api::EntityRef;
 
 impl Game<'_> {
@@ -51,6 +53,15 @@ impl Game<'_> {
         true
     }
 
+    /// `ItemFrame.getRotation`: the turn of the item, 0 to 7.
+    pub(in crate::game) fn entity_item_frame_rotation(&self, entity: EntityRef) -> Option<u8> {
+        let Target::Frame(id) = self.native_entity_target(entity)? else {
+            return None;
+        };
+        let frame = self.item_frames.iter().find(|f| f.id == id)?;
+        Some(frame.rotation.rem_euclid(8) as u8)
+    }
+
     /// `ItemFrame.setRotation`: `rotation % 8`, then the comparators reading the frame.
     pub(in crate::game) fn entity_set_item_frame_rotation(
         &mut self,
@@ -68,6 +79,63 @@ impl Game<'_> {
         self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
         self.frame_output_changed(pos);
         true
+    }
+
+    /// `hanging_nbt_direction`: the facing `nbt` loads with, as `item_frame_from_nbt` and
+    /// `painting_placement_from_nbt` read it (a saved byte wraps by the table's length).
+    pub(in crate::game) fn hanging_nbt_direction(
+        &self,
+        kind: &str,
+        nbt: &Compound,
+    ) -> Option<Direction> {
+        let value = |key: &str| match nbt.get(&JavaString::from(key)) {
+            Some(Tag::Byte(v)) => i64::from(*v),
+            Some(Tag::Short(v)) => i64::from(*v as i8),
+            Some(Tag::Int(v)) => i64::from(*v as i8),
+            Some(Tag::Long(v)) => i64::from(*v as i8),
+            _ => 0,
+        };
+        match kind {
+            "minecraft:item_frame" | "minecraft:glow_item_frame" => {
+                direction_from_3d((value("Facing") % 6).unsigned_abs() as u8)
+            }
+            "minecraft:painting" => direction_from_2d((value("facing") % 4).unsigned_abs() as u8),
+            _ => None,
+        }
+    }
+
+    /// `hanging_nbt_set_direction`: `Facing` (the 3D data value) of a frame, `facing` (the 2D
+    /// one) of a painting.
+    pub(in crate::game) fn hanging_nbt_set_direction(
+        &self,
+        kind: &str,
+        mut nbt: Compound,
+        direction: Direction,
+    ) -> Option<Compound> {
+        match kind {
+            "minecraft:item_frame" | "minecraft:glow_item_frame" => {
+                nbt.insert("Facing".into(), Tag::Byte(data_3d(direction) as i8));
+            }
+            "minecraft:painting" => {
+                nbt.insert("facing".into(), Tag::Byte(data_2d(direction)? as i8));
+            }
+            _ => return None,
+        }
+        Some(nbt)
+    }
+
+    /// `hanging_nbt_set_item_rotation`: `ItemRotation`, wrapped to 0..=7.
+    pub(in crate::game) fn hanging_nbt_set_item_rotation(
+        &self,
+        kind: &str,
+        mut nbt: Compound,
+        rotation: u8,
+    ) -> Option<Compound> {
+        if !matches!(kind, "minecraft:item_frame" | "minecraft:glow_item_frame") {
+            return None;
+        }
+        nbt.insert("ItemRotation".into(), Tag::Byte((rotation % 8) as i8));
+        Some(nbt)
     }
 }
 

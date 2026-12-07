@@ -2835,6 +2835,7 @@ impl Game<'_> {
             // Persist is swapped per level, so parked dimensions retain their marks.
             self.spend_forced_meta();
             self.lan_syncs_looked();
+            self.lan_sync_station_views();
 
             // The step command reaches clients before the events its tick
             // generated, as ServerTickRateManager.updateStepTicks does.

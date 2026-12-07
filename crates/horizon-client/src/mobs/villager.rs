@@ -294,6 +294,10 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         }
     }
 }
+/// `AbstractVillager.setUnhappyCounter` for a mod: the ticks the head shake has left.
+pub fn set_unhappy_ticks(m: &mut Mob, ticks: i32) {
+    m.extra.ints[0] = ticks;
+}
 /// `Villager.setUnhappy`: shake the head for two seconds and say no.
 pub fn set_unhappy(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.extra.ints[0] = 40;

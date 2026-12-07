@@ -658,9 +658,12 @@ impl Game<'_> {
             }
             // The mods' `container_click` first: a canceled click changes nothing.
             S::ContainerClick(p) if self.lan_container_click_vetoed(conn, &p) => {}
+            S::ContainerClick(p) if self.lan_menu_click_vetoed(conn, &p) => {}
+            S::ContainerClick(p) if self.lan_inventory_drag_vetoed(conn, &p) => {}
             // AbstractContainerMenu.quickMoveStack of a mod container: the mods first.
             S::ContainerClick(p) if self.lan_mod_quick_move(conn, &p) => {}
             S::ContainerClick(p) if self.lan_merchant_click(conn, &p) => {}
+            S::ContainerClick(p) if self.lan_view_extra_click(conn, &p) => {}
             S::ContainerClick(p) if self.lan_inventory_click(conn, &p) => {}
             S::ContainerClick(p) if self.lan_crafting_click(conn, &p) => {}
             S::ContainerClick(p) if self.lan_machine_click(conn, &p) => {}

@@ -125,6 +125,13 @@ fn block_parts_answer_what_the_dragon_and_the_wither_may_destroy() {
             griefing(game, false);
             assert_eq!(walls(game, glass), (0, true));
             griefing(game, true);
+            // A dragon a mod set not to destroy breaks nothing and stands in the wall.
+            let entity = game.entity(game.dragon.as_ref().unwrap().id).unwrap();
+            let handle = game.dragon(entity).unwrap();
+            assert!(game.dragon_set_destroy_blocks(handle, false));
+            assert_eq!(walls(game, glass), (0, true));
+            assert!(game.dragon_set_destroy_blocks(handle, true));
+            assert!(walls(game, glass).0 > 0);
             // The wither asks through its mob world: stone answering no is kept, and bedrock
             // (#wither_immune) answering yes breaks; an unanswered block keeps vanilla's rule.
             game.world.set(1, 64, 1, stone).unwrap();

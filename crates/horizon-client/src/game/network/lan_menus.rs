@@ -29,6 +29,9 @@ pub(in crate::game) struct GuestMenus {
     /// no block or it takes a click: those hooks (`prepare_item_craft`...) can't open another,
     /// which would take this one's place and lose its inputs.
     pub(in crate::game) station_busy: bool,
+    /// A drag of this guest's player view has reached the target's open menu: its remaining
+    /// packets go there too (`lan_view_extra_click`).
+    pub(in crate::game) view_drag: bool,
 }
 
 impl LanHost {

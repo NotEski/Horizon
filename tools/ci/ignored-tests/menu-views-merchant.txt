@@ -1,0 +1,5 @@
+# A guest's player view and a mod's trading screen need prepared resources.
+horizon-client game::native_player_view_tests::a_click_in_a_player_view_moves_the_targets_items lib daily resources
+horizon-client game::native_player_view_tests::a_player_view_follows_the_target_and_closes_when_they_leave lib daily resources
+horizon-client game::native_player_view_tests::the_owner_of_a_menu_is_told lib daily resources
+horizon-client game::native_player_view_tests::a_mods_trading_screen_tells_the_selected_offer lib daily resources

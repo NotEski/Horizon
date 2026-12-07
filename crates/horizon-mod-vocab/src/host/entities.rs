@@ -69,6 +69,38 @@ pub trait EntitiesHost {
     /// and an unknown id.
     #[access(WorldOnly)]
     fn entity_type_is_animal(&self, id: &str) -> bool;
+    /// Side: both.
+    /// The facing of a hanging entity that is not in the world yet, read from the compound a
+    /// mod would `summon` it from: `kind` is `minecraft:item_frame`, `minecraft:glow_item_frame`
+    /// or `minecraft:painting`, `nbt` its saved data (`Facing` for a frame, `facing` for a
+    /// painting), read as the game loads it (a missing value is down for a frame, south for a
+    /// painting). None for another kind.
+    #[access(Metadata)]
+    fn hanging_nbt_direction(&self, kind: &str, nbt: &Compound) -> Option<Direction>;
+    /// Side: both.
+    /// `nbt` with the facing of an unspawned item frame or painting set (the write
+    /// `entity_set_hanging_direction` does on a spawned one, for a tree a mod builds before
+    /// `summon`): `Facing` for a frame, `facing` for a painting. The `block_pos` the entity hangs
+    /// on is not touched: a mod that turns a whole build sets it too. None for another kind and
+    /// for a vertical direction on a painting.
+    #[access(Metadata)]
+    fn hanging_nbt_set_direction(
+        &self,
+        kind: &str,
+        nbt: Compound,
+        direction: Direction,
+    ) -> Option<Compound>;
+    /// Side: both.
+    /// `nbt` of an unspawned item frame with the turn of its item set (`ItemRotation`), wrapped to
+    /// 0..=7 as `entity_set_item_frame_rotation` does. None unless `kind` is an item frame or a
+    /// glow item frame.
+    #[access(Metadata)]
+    fn hanging_nbt_set_item_rotation(
+        &self,
+        kind: &str,
+        nbt: Compound,
+        rotation: u8,
+    ) -> Option<Compound>;
 }
 /// The server host's methods of the `entities` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -602,6 +634,12 @@ pub trait EntitiesBackend {
     /// direction, as it keeps one. None for another kind or a stale handle.
     #[access(WorldOnly)]
     fn entity_hanging_direction(&self, entity: EntityRef) -> Option<Direction>;
+    /// Side: server.
+    /// The turn of the item in an item frame or glow item frame (`ItemFrame.getRotation`), in
+    /// eighths of a turn from 0 to 7: the value `entity_set_item_frame_rotation` sets. None for
+    /// another kind or a stale handle.
+    #[access(WorldOnly)]
+    fn entity_item_frame_rotation(&self, entity: EntityRef) -> Option<u8>;
 }
 /// The handles' writes of the `entities` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -1075,6 +1113,37 @@ pub trait EntitiesBackendMut {
     /// the frame take its new signal. False for another kind or a stale handle.
     #[access(WorldOnly)]
     fn entity_set_item_frame_rotation(&mut self, entity: EntityRef, rotation: u8) -> bool;
+    /// Side: server.
+    /// Sets the entity's pose (`Entity.setPose`), the value `entity_pose` reads back and clients
+    /// get through the entity's data. Taken by the mobs that keep their pose in a field of their
+    /// own: a warden's `Roaring`, `Sniffing`, `Emerging` and `Digging` (the rest stands), a
+    /// breeze's `Shooting`, `Inhaling`, `LongJumping` and `Sliding` (the rest stands), and the
+    /// pose a frog, cat, ocelot or goat keeps; the pose is written as given and nothing else
+    /// changes, as vanilla's does. False for a player (its pose is derived again every tick), for
+    /// every kind whose pose follows from its state (a camel's sitting, a villager's sleeping)
+    /// and for a stale handle.
+    #[access(WorldOnly)]
+    fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose) -> bool;
+    /// Side: server.
+    /// Sets one of the flags a mob keeps only in its synched data (see [`SynchedState`]), the
+    /// value its clients animate from. `on` turns it on or off. False when the entity is not
+    /// the kind the state belongs to (a fox's state on a panda), for a stale handle, and for an
+    /// ender dragon or a player.
+    #[access(WorldOnly)]
+    fn entity_set_synched_state(
+        &mut self,
+        entity: EntityRef,
+        state: SynchedState,
+        on: bool,
+    ) -> bool;
+    /// Side: server.
+    /// Sets one of the values a mob keeps only in its synched data (see [`SynchedValue`]): a
+    /// sniffer's state, the spell an evoker or illusioner casts, a villager's unhappy counter.
+    /// False when the entity is not the kind the value belongs to, for a negative counter, for a
+    /// stale handle and for a player. Only the data is written; the mob's goals go on from it as
+    /// they do after vanilla's own setter.
+    #[access(WorldOnly)]
+    fn entity_set_synched_value(&mut self, entity: EntityRef, value: SynchedValue) -> bool;
     /// Side: server.
     /// Sets the mob's no-gravity flag (`Entity.setNoGravity`). Returns false for players and guests.
     #[access(WorldOnly)]

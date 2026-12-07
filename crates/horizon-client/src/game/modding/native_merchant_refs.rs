@@ -7,7 +7,7 @@ use horizon_client::{
     mobs::{Species, render::VILLAGER_TYPES, villager},
 };
 use horizon_core::identifier::Identifier;
-use mod_api::{EntityRef, LevelReadError, MenuRef, MerchantRef, PlayerRef};
+use mod_api::{EntityRef, LevelReadError, MenuRef, MerchantRef, OpenMerchantError, PlayerRef};
 
 /// The index of a `minecraft:` registry id in a table of bare names.
 fn registry_index(id: &str, names: &[&str]) -> Option<u8> {
@@ -35,6 +35,35 @@ impl Game<'_> {
                 .is_none_or(|b| self.merchant_real(&b.stack))
             && self.merchant_real(&offer.result)
     }
+    /// A trading screen for a connected player with no villager behind it: the offers as the
+    /// player's session, the title as given. The vanilla trade rules run on the session, the
+    /// selection is told as `trade_select` and `merchant_trade_selected`.
+    pub(super) fn player_open_merchant(
+        &mut self,
+        player: PlayerRef,
+        title: horizon_client::text::Text,
+        offers: Vec<MerchantOffer>,
+    ) -> Result<Option<i32>, OpenMerchantError> {
+        use super::trading::MerchantState;
+        let conn = self
+            .online_player_record(player)
+            .map(|guest| guest.conn)
+            .ok_or(OpenMerchantError::PlayerUnavailable)?;
+        if let Some(index) = offers.iter().position(|o| !self.merchant_valid_offer(o)) {
+            return Err(OpenMerchantError::InvalidOffer(index));
+        }
+        let state = MerchantState {
+            session: Box::new(horizon_client::merchant::Session::new(offers, false)),
+            scroll: 0,
+            dragging: false,
+            focused: None,
+            mob: None,
+            name: None,
+        };
+        let title = horizon_client::lan::data::component_nbt(&title.component());
+        Ok(self.lan_open_merchant_titled(conn, state, Some(title)))
+    }
+
     fn native_merchant_index(&self, merchant: MerchantRef) -> Option<usize> {
         let Target::Mob(id) = self.native_entity_target(merchant.entity())? else {
             return None;

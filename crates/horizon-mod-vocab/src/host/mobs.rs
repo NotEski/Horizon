@@ -269,6 +269,14 @@ pub trait MobsBackendMut {
     #[access(WorldOnly)]
     fn dragon_set_phase(&mut self, dragon: DragonRef, phase: DragonPhase) -> bool;
     /// Side: server.
+    /// Sets whether the dragon breaks the blocks its body moves through (the wall check of
+    /// `EnderDragon.checkWalls`, which also needs `mob_griefing`); a dragon starts with it on, as
+    /// vanilla's does. With it off every solid block it touches stays and counts as a wall, as
+    /// under `mob_griefing` false. Kept while the dragon lives and not saved: a reloaded dragon
+    /// starts with it on again. False for a stale handle or a client.
+    #[access(WorldOnly)]
+    fn dragon_set_destroy_blocks(&mut self, dragon: DragonRef, destroy: bool) -> bool;
+    /// Side: server.
     /// `GoalSelector.addGoal(priority, goal)` on a mob's goal selector.
     /// Refuses a stale or unavailable mob, a client, and the dragon (it
     /// keeps no selector); a goal the mob's vanilla class does not hold (a

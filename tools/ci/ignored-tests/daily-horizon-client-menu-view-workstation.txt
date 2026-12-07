@@ -1,0 +1,9 @@
+# Player-view workstation slots and the takeable crafting result.
+# Rows: PACKAGE TEST TARGET daily REASON.
+horizon-client game::native_player_view_tests::drags_and_double_clicks_reach_the_targets_open_station lib daily resources
+horizon-client game::native_player_view_tests::the_extras_view_takes_the_crafting_result lib daily resources
+horizon-client game::native_player_view_tests::the_workstation_view_reaches_the_targets_brewing_stand lib daily resources
+horizon-client game::native_player_view_tests::the_workstation_view_reaches_the_targets_crafting_table lib daily resources
+horizon-client game::native_player_view_tests::the_workstation_view_reaches_the_targets_furnace lib daily resources
+horizon-client game::native_player_view_tests::the_workstation_view_reaches_the_targets_open_station lib daily resources
+horizon-client game::native_player_view_tests::the_workstation_view_reaches_the_targets_trade lib daily resources
