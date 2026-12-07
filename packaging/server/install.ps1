@@ -126,7 +126,6 @@ try {
     foreach ($Base in @($List.bases)) {
         if (-not "$Base".StartsWith("https://")) { continue }
         try { Invoke-WebRequest -UseBasicParsing -Uri "$Base".Replace("{tag}", $Tag).Replace("{file}", $Asset) -OutFile $Zip } catch { continue }
-        if ((Get-Item -LiteralPath $Zip).Length -ne $Item.size) { continue }
         $Got = (Get-FileHash -Algorithm SHA256 $Zip).Hash.ToLowerInvariant()
         if ($Got -eq $Item.sha256) { break }
     }

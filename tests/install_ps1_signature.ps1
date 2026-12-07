@@ -85,6 +85,9 @@ function Publish([string[]]$Tags, [string[]]$Signers = @("good"), [string]$Kind 
         $File = [ordered]@{ name = $Asset; sha256 = (Get-Sha $Path); size = (Get-Item -LiteralPath $Path).Length }
         [ordered]@{ tag = $Tag; title = $Tag; sums = ("0" * 64); files = @($File) }
     }
+    # The newest-dated Nightly has no archive for this computer, so it is never the newest one installed.
+    $Linux = [ordered]@{ name = "horizon-server-linux-x86_64.tar.gz"; sha256 = ("0" * 64); size = 1 }
+    $Entries = @($Entries) + [ordered]@{ tag = "nightly-2099-01-01-0000000"; title = "x"; sums = ("0" * 64); files = @($Linux) }
     $Payload = [ordered]@{ format = 2; role = "releases"; epoch = 1; seq = 1; issued_at = "2026-12-07"
         tags = @($Entries); objects = @{}; bases = @("https://one.test/{tag}/{file}", "https://two.test/{tag}/{file}") }
     $Bytes = [Text.Encoding]::UTF8.GetBytes(($Payload | ConvertTo-Json -Depth 8))
@@ -179,7 +182,9 @@ try {
     Publish @($New)
     $Second = Join-Path (Get-Host "two.test") $New; New-Item -ItemType Directory -Force -Path $Second | Out-Null
     Copy-Item -LiteralPath (Join-Path (Get-Host "one.test") "$New\$Asset") -Destination $Second
-    Add-Content -LiteralPath (Join-Path (Get-Host "one.test") "$New\$Asset") -Value "x"
+    # The same size as the pinned archive, so only its SHA-256 tells it apart.
+    $Wrong = Join-Path (Get-Host "one.test") "$New\$Asset"
+    $Bytes = [IO.File]::ReadAllBytes($Wrong); $Bytes[0] = $Bytes[0] -bxor 1; [IO.File]::WriteAllBytes($Wrong, $Bytes)
     $r = Invoke-Case "fallback" $P; Test-Case "a wrong copy is passed over for the next host's" $true "Downloading Horizon $New " $r
     Test-That "the second host's copy wasn't installed" ((Get-Installed $r) -eq $New)
     Add-Content -LiteralPath (Join-Path $Second $Asset) -Value "x"
