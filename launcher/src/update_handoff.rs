@@ -974,13 +974,16 @@ mod tests {
         let _ = fs::remove_dir_all(work);
     }
 
+    /// What the bridge placed: the bytes and where.
+    type Placed = Option<(Vec<u8>, PathBuf)>;
+
     /// The bridge's install with stand-ins for reading the version and placing: what went where.
     fn bridged(
         staged: &Staged,
         target: &Path,
         work: &Path,
         installed: Option<&str>,
-    ) -> (Result<(), String>, Option<(Vec<u8>, PathBuf)>) {
+    ) -> (Result<(), String>, Placed) {
         let placed = std::cell::RefCell::new(None);
         let result = install_bridge(
             staged,
