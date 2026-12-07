@@ -117,11 +117,11 @@
   extends: .mac
   tags: [horizon-nightly]
 
-# The Windows box: a shell runner (PowerShell), Git for Windows' bash for the job scripts, three local accounts.
-# horizon-windows takes merge requests' jobs and unprotected try runs; horizon-windows-main (protected, its own
-# account) the same jobs of main and the protected refs (HORIZON_WINDOWS_TAG picks); horizon-windows-release
-# (protected, a third account) the Nightly's and the launcher's release builds. Code from a merge request never runs as
-# an account whose work main or a release uses.
+# The Windows box: a shell runner (PowerShell), Git for Windows' bash for the job scripts, two local accounts, both
+# runners protected. horizon-windows-main takes the checks of main and the protected refs, horizon-windows-release (its
+# own account) the Nightly's and the launcher's release builds. A shell job runs as its runner's account and can read
+# that runner's token, so no merge request's or unprotected try run's job runs on Windows: every .windows job's rules
+# start with `$HORIZON_WINDOWS_TAG != "horizon-windows-main"` -> never (tools/ci/gitlab-runner-windows.ps1).
 .windows-shell:
   interruptible: true
   before_script:

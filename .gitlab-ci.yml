@@ -29,7 +29,7 @@ workflow:
       # Every main commit is checked to the end: the release train reads each one's verdict.
       auto_cancel:
         on_new_commit: none
-    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^cargo-horizon-mod-v/ && $CI_COMMIT_REF_PROTECTED == "true"
       variables:
         HORIZON_PIPELINE_NAME: '$CI_COMMIT_TAG'
         HORIZON_CHECKS_TAG: horizon-checks-main
@@ -84,7 +84,7 @@ variables:
   # a runner, a cache or a checkout with a merge request's (docs/ci-runners.md). Only maintainers may set pipeline
   # variables (docs/gitlab-setup.md, step 3).
   HORIZON_CHECKS_TAG: horizon-checks
-  HORIZON_WINDOWS_TAG: horizon-windows
+  HORIZON_WINDOWS_TAG: horizon-windows  # no runner: the .windows jobs run only where it is horizon-windows-main
   # Every checkout has the whole history: the checks compare with main, the release tools read the log.
   GIT_DEPTH: "0"
   # Where players' launchers download releases and Nightlies from: GitHub Releases, for now (docs/ci-runners.md).

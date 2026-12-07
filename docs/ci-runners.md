@@ -24,12 +24,15 @@ once, protected where it must be.
 | | `playhorizon-light` | `horizon-light` | Docker, `python:3.13` | no | as `vps-light` |
 | Mac mini | `macmini-builds` (`tools/ci/gitlab-runner-macmini.sh`), the maintainer's account | `horizon-macos`, `horizon-parity-main`, `horizon-nightly` | shell | **yes** | macOS builds, parity-main, the nightly audit, the Nightly's macOS and exporter legs |
 | | `macmini-release`, account `horizon-release` | `horizon-release` | shell | **yes** | every job that holds a secret or signs, publishes, tags or decides a release |
-| Windows box (to come) | `windows` (`tools/ci/gitlab-runner-windows.ps1`), account `horizon-ci` | `horizon-windows` | shell (PowerShell 7) | no | merge requests' Windows jobs (native clippy, the wasm cache tests), unprotected try runs |
-| | `windows-main`, account `horizon-main` | `horizon-windows-main` | shell | **yes** | the same jobs for main and the protected refs |
+| Windows box (to come) | `windows-main` (`tools/ci/gitlab-runner-windows.ps1`), account `horizon-main` | `horizon-windows-main` | shell (PowerShell 7) | **yes** | the Windows checks (native clippy, the wasm cache tests) and try runs' Windows builds, for main and the protected refs |
 | | `windows-release`, account `horizon-release` | `horizon-windows-release` | shell | **yes** | the Windows x64 and ARM64 release builds |
 
 The checks jobs name their runner through a variable: `HORIZON_CHECKS_TAG` and `HORIZON_WINDOWS_TAG` are the merge
-requests' pools by default, and `.gitlab-ci.yml`'s workflow sets the protected ones for every protected ref.
+requests' pools by default, and `.gitlab-ci.yml`'s workflow sets the protected ones for every protected ref. No runner
+takes `horizon-windows`: a shell job runs as its runner's account, which must read the runner's token, so a merge
+request's job could take that token and pull other jobs. The Windows jobs run only where `HORIZON_WINDOWS_TAG` is
+`horizon-windows-main`; merge requests and unprotected try runs skip them until the box runs jobs as an account
+apart from its runner's.
 
 The trust rules:
 
@@ -45,7 +48,7 @@ The trust rules:
 - **A merge request's code never reaches a protected runner, nor anything main runs.** Merge request pipelines (a
   fork's merge request runs in the fork's project unless a maintainer runs its pipeline here, and then it still sees
   no protected variable) and try runs of unprotected branches take only `horizon-checks`, `horizon-light`,
-  `horizon-game` and `horizon-windows`. Main's checks, whose verdicts the release train reads, run on `vps-main` and
+  and `horizon-game`. Main's checks, whose verdicts the release train reads, run on `vps-main` and
   `windows-main`: no cache, checkout or config a merge request's job could have left. What players download is built
   on `horizon-release-linux`, `horizon-windows-release` and the Mac. The light pool keeps nothing between jobs. The
   release pipelines (`HORIZON_PIPELINE` other than `parity-fuzz` and `pack-bench`) start on protected refs only.
@@ -53,8 +56,10 @@ The trust rules:
   unprotected, take no job that names an environment and run none of the release scripts. The game files mounted
   there are the jars, never Mojang's decompiled source: merge requests' code reads them.
 - **Jobs reach the internet, not the machine.** On the Docker machines every job runs on the `horizon-ci` network,
-  which a firewall keeps off the host and every private address. Caches and checkouts sit on file systems of their
-  own, so a job that fills one fills only it. Images built on the machine (`horizon-ci/*`) are never pulled.
+  which a firewall keeps off the host, every private address and IPv6: an nftables table of its own that Docker,
+  ufw, firewalld and `iptables-restore` leave alone, and without which `gitlab-runner` doesn't start (it stops with
+  the firewall unit). Caches and checkouts sit on file systems of their
+  own, fully allocated (an image that turns sparse fails `install`), so a job that fills one fills only it. Images built on the machine (`horizon-ci/*`) are never pulled.
 - **Only maintainers set pipeline variables** (step 3 of [gitlab-setup.md](gitlab-setup.md)): a variable picks the
   runner and the pipeline kind.
 
@@ -85,8 +90,8 @@ sudo bash tools/ci/gitlab-runner-playhorizon.sh install ~/runner-tokens
 bash tools/ci/gitlab-runner-macmini.sh install-builds ~/runner-tokens          # as the maintainer's own account
 sudo bash tools/ci/gitlab-runner-macmini.sh install-release ~/runner-tokens    # as an administrator
 
-# Windows box, PowerShell 7 as an administrator; the local accounts horizon-ci, horizon-main and horizon-release
-# exist, and the folder also holds horizon-ci.password, horizon-main.password and horizon-release.password
+# Windows box, PowerShell 7 as an administrator; the local accounts horizon-main and horizon-release exist, and the
+# folder (administrators only) also holds horizon-main.password and horizon-release.password
 pwsh tools/ci/gitlab-runner-windows.ps1 install -TokenDir C:\runner-tokens
 ```
 
@@ -122,7 +127,7 @@ Settings that live in GitLab, not in the repository. Create them before the firs
 - **Merge requests**: merged results pipelines on, merge trains on, "Pipelines must succeed" on, squash commits with
   the merge request's title (`%{title} (%{reference})`), "Delete source branch" on, default template
   `.gitlab/merge_request_templates/Default.md`. Forks' merge request pipelines run in the fork; a maintainer runs one
-  here from the merge request's Pipelines tab when the change needs our runners (parity, Windows).
+  here from the merge request's Pipelines tab when the change needs our runners (parity).
 - **Groups for code owners**: `@horizon-rust/council` and `@horizon-rust/horizon-team` as subgroups with the same
   members as the GitHub teams.
 - **Pipeline variables: Maintainers only** (Settings > CI/CD > Variables, "Minimum role to use pipeline
@@ -198,7 +203,7 @@ then start a pipeline on it with no `HORIZON_PIPELINE`. Only who can push here c
 ```sh
 git push origin HEAD:try/<name>
 glab ci run -b try/<name>                                          # verify's parts
-glab ci run -b try/<name> --variables-env TRY_WINDOWS:true         # and the game for Windows x64, its launcher tests
+glab ci run -b dry-run/<name> --variables-env TRY_WINDOWS:true     # and the game for Windows x64 (protected refs only)
 glab ci run -b try/<name> --variables-env TRY_ARM64:true,TRY_JFR:true
 glab ci view try/<name>                                             # follow it; artifacts: glab job artifact try/<name> try-windows-x64
 git push origin --delete try/<name>
@@ -207,20 +212,21 @@ git push origin --delete try/<name>
 - **Linux**: verify's parts on the checks runners, as for a push to main: the whole workspace's tests, clippy, the
   server build, the launcher, the Python tests and the history's tree check. Not the mod API comparison (merge
   requests only).
-- **Windows x64** (`TRY_WINDOWS=true`, on `horizon-windows`): the game as the Nightly builds it, kept as the job's
-  artifact for 3 days (`horizon-client.exe`, `horizon-ctl.exe`, `horizon-prepare.exe`, `horizon-server.exe`, the wasm
+- **Windows x64** (`TRY_WINDOWS=true`, on a protected branch such as `dry-run/<name>`, on `horizon-windows-main`):
+  the game as the Nightly builds it, kept as the job's artifact for 3 days (`horizon-client.exe`, `horizon-ctl.exe`, `horizon-prepare.exe`, `horizon-server.exe`, the wasm
   std member and DXC), then the Wasm cache and launcher tests. No exporters: point it at resources an installed
   Horizon already prepared (`--resources`). The project is public: anyone can download the artifact for its 3 days.
-- `TRY_ARM64=true` adds the Windows ARM64 job (about 90 minutes), `TRY_JFR=true` the JFR analysis on playhorizon.
+- `TRY_ARM64=true` adds the Windows ARM64 job (about 90 minutes, protected branches too), `TRY_JFR=true` the JFR
+  analysis on playhorizon.
 - No job of a try run holds a secret, and a try run of an unprotected branch never reaches the Mac (its runners are
   protected); a branch under `dry-run/` is protected and also runs macOS native clippy.
 
 ## When a runner is offline
 
 A job whose runner is offline waits in `pending`; nothing falls back to another machine. The Windows box doesn't exist
-yet. Its merge request and main jobs (native clippy, the wasm cache tests, the wasm std build and its comparison) run
-only when the project variable `WINDOWS_RUNNER` is `on`, so until then they don't hold up a merge; set it once the
-`windows` runner is online. The release legs have no such switch: the Nightly's and the launcher's Windows builds and
+yet. Its checks (native clippy, the wasm cache tests, the wasm std build and its comparison) run on main and the
+protected refs only, and only when the project variable `WINDOWS_RUNNER` is `on`; set it once the `windows-main`
+runner is online. The release legs have no such switch: the Nightly's and the launcher's Windows builds and
 `cargo-horizon-mod`'s Windows archive stay pending, so a Nightly or launcher release can't finish without the box.
 Check runners with each script's `status`, and in Settings > CI/CD > Runners.
 

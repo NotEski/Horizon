@@ -213,7 +213,7 @@ cd ~/horizon-ci-setup && sudo bash tools/ci/gitlab-runner-vps.sh install ~/runne
 ```
 
 It installs GitLab Runner, builds the checks image (several minutes), sets up the jobs' network and its firewall
-(jobs reach the internet, not the VPS or its private network), the two file systems and a weekly clean-up, and
+(jobs reach the internet over IPv4, not the VPS or its private network; `gitlab-runner` starts only with it in place), the two file systems and a weekly clean-up, and
 registers `vps-checks`, `vps-main`, `vps-light` and `vps-release-linux`.
 
 **playhorizon.** Install Docker the same way; it is the partner's server, so agree with them on the disk (Docker's
@@ -267,8 +267,8 @@ system service of `horizon-release` and runs without anyone logged in. The parit
 
 **Windows box.** Releases need it: the Nightly's, the launcher's and the SDK's Windows x64 and ARM64 builds run
 only here, and until it exists those pipelines wait in "pending" and never publish. An always-on Windows 11 or
-Windows Server 2022 machine or VM: 8 cores, 32 GB, 250 GB SSD. Until it's set up, merge requests skip the Windows
-jobs.
+Windows Server 2022 machine or VM: 8 cores, 32 GB, 250 GB SSD. Merge requests never run Windows jobs: only main and
+the protected refs do (docs/ci-runners.md).
 
 1. In PowerShell as an administrator, the tools every account uses:
 
@@ -281,25 +281,24 @@ jobs.
    winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --includeRecommended --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
    ```
 
-2. The three job accounts, standard users (not administrators), each with a long random password:
+2. The two job accounts, standard users (not administrators), each with a long random password:
 
    ```powershell
-   foreach ($a in 'horizon-ci', 'horizon-main', 'horizon-release') {
+   foreach ($a in 'horizon-main', 'horizon-release') {
      New-LocalUser $a -Password (Read-Host "password for $a" -AsSecureString) -PasswordNeverExpires
    }
    ```
 
    Then give each the right to run a service: **Local Security Policy** (`secpol.msc`) > Local Policies > User Rights
-   Assignment > **Log on as a service** > Add the three accounts.
+   Assignment > **Log on as a service** > Add the two accounts.
 3. Rust for each account, in its own profile so no account can change another's toolchain: sign in once as each
    account (Start > your name > Switch user), download and run `rustup-init.exe` from <https://rustup.rs> with the
    defaults, then sign out.
-4. On your computer (where `glab` is signed in), create the three runners:
+4. On your computer (where `glab` is signed in), create the two runners:
 
    ```sh
    mkdir -p -m 700 ~/runner-tokens/windows && cd ~/runner-tokens/windows
-   for r in windows:horizon-windows:not_protected windows-main:horizon-windows-main:ref_protected \
-            windows-release:horizon-windows-release:ref_protected; do
+   for r in windows-main:horizon-windows-main:ref_protected windows-release:horizon-windows-release:ref_protected; do
      IFS=: read -r name tag access <<< "$r"
      glab api --method POST user/runners -f runner_type=project_type -f project_id=89912221 -f description=$name \
        -f tag_list=$tag -f access_level=$access -f run_untagged=false -f locked=true \
@@ -307,18 +306,18 @@ jobs.
    done
    ```
 
-   Copy the three `.token` files to `C:\runner-tokens` on the box, and beside them three files `horizon-ci.password`,
-   `horizon-main.password` and `horizon-release.password` holding the accounts' passwords. Then, in PowerShell 7
-   (`pwsh`) as an administrator:
+   Copy the two `.token` files to `C:\runner-tokens` on the box, and beside them two files `horizon-main.password` and
+   `horizon-release.password` holding the accounts' passwords. Then, in PowerShell 7 (`pwsh`) as an administrator
+   (`install` refuses a file anyone else may read, so make the folder administrators-only first):
 
    ```powershell
    git clone --depth 1 --branch t3/migrate-ci-to-gitlab-runners https://gitlab.com/horizon-rust/horizon.git C:\horizon-ci-setup
+   icacls C:\runner-tokens /reset /T /Q; icacls C:\runner-tokens /inheritance:r /grant:r 'Administrators:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' /T /Q
    pwsh C:\horizon-ci-setup\tools\ci\gitlab-runner-windows.ps1 install -TokenDir C:\runner-tokens
    Remove-Item -Recurse -Force C:\runner-tokens
    ```
 
-5. Set the CI/CD variable `WINDOWS_RUNNER` to `on` (step 5). From then on merge requests wait for the Windows
-   checks too.
+5. Set the CI/CD variable `WINDOWS_RUNNER` to `on` (step 5). From then on main's pipelines run the Windows checks.
 
 Each script's `status` (`sudo bash tools/ci/gitlab-runner-vps.sh status`) lists its runners by name (never their
 tokens) and the free disk.

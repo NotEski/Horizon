@@ -4,7 +4,7 @@
 - Only the Mac mini holds secrets: every job that names a secret environment runs on one of its tags, and its runner
   is registered protected, so it takes protected branches and tags only.
 - A merge request's pipeline (a fork's too, when a maintainer runs it here) and a try run of an unprotected branch never
-  reach the Mac, the release runners of the VPS and the Windows box, or a secret environment.
+  reach the Mac, the release runners of the VPS, the Windows box at all, or a secret environment.
 - What players download is built on those protected runners only, so no merge request's code ran where it is built.
 - Main's and the other protected refs' checks run on runners of their own (vps-main, windows-main), never sharing a
   runner, its cache or its checkouts with a merge request's jobs: main's verdicts decide releases.
@@ -28,7 +28,8 @@ PROTECTED_RUNNERS = MAC | {"horizon-release-linux", "horizon-windows-release", "
                            "horizon-windows-main"}
 PARTNER_REACHABLE = {"horizon-game", "horizon-light"}
 # Runners that keep state between jobs (caches, checkouts) and take merge requests' jobs.
-MERGE_REQUEST_POOLS = {"horizon-checks", "horizon-windows", "horizon-game"}
+# No Windows runner takes them: a shell job could read its runner's token (tools/ci/gitlab-runner-windows.ps1).
+MERGE_REQUEST_POOLS = {"horizon-checks", "horizon-game"}
 RUNNERS = PROTECTED_RUNNERS | PARTNER_REACHABLE | MERGE_REQUEST_POOLS
 
 # Environments whose protected variables are secrets: signing keys, the GitHub release token, GitLab write tokens.
@@ -89,6 +90,8 @@ def untrusted_pipelines():
     # pack-bench/* is unprotected; launcher and launcher-* are protected, here as if someone forgot to.
     for branch in ("launcher", "pack-bench/x"):
         yield predefined("push", branch, protected=False), {}
+    # A release tag someone made where tags aren't protected.
+    yield predefined("push", "cargo-horizon-mod-v9.9.9", protected=False, tag_name="cargo-horizon-mod-v9.9.9"), {}
     for source, kind, dry in itertools.product(("web", "api", "schedule", "trigger", "pipeline"), PIPELINE_KINDS,
                                                ("true", "false")):
         yield predefined(source, "feature", protected=False), {"HORIZON_PIPELINE": kind, "DRY_RUN": dry,
@@ -114,9 +117,9 @@ def every_pipeline():
 
 
 def jobs_in(pipelines):
-    """(variables, name, job) for every job each pipeline holds."""
+    """(variables, name, job) for every job each pipeline holds, with the Windows box up (WINDOWS_RUNNER on)."""
     for given_predefined, given in pipelines:
-        variables = gitlab_ci.pipeline(given_predefined, given)
+        variables = gitlab_ci.pipeline(given_predefined, {"WINDOWS_RUNNER": "on", **given})
         if variables is None:
             continue
         for name, job in gitlab_ci.jobs().items():

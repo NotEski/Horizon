@@ -69,7 +69,7 @@ is offline waits in `pending` until it comes back. Settings → CI/CD → Runner
 | `horizon-checks`, `horizon-light` (CI VPS) | Every merge request's pipeline | Nothing merges until the VPS is back: tell the group owners |
 | `horizon-game` (playhorizon) | A merge request's own parity job, try runs' JFR analysis | The parity job runs only for harness changes and labels: remove the label and merge on `verify`, and label merge requests that touch gameplay `needs-proof` |
 | `horizon-parity-main`, `horizon-nightly`, `horizon-release`, `horizon-macos` (Mac mini) | parity-main, the Nightly, launcher releases, macOS builds | No Nightly or launcher release until the Mac is back; Nightlies wait for the last commit parity-main passed on |
-| `horizon-windows`, `horizon-windows-release` (Windows box) | Native clippy and the wasm cache tests on Windows, the Windows release builds | Until the box exists these stay pending: see [ci-runners.md](ci-runners.md#when-a-runner-is-offline) |
+| `horizon-windows-main`, `horizon-windows-release` (Windows box) | Native clippy and the wasm cache tests on Windows, the Windows release builds | Until the box exists these stay pending: see [ci-runners.md](ci-runners.md#when-a-runner-is-offline) |
 
 What keeps working without them: merging (once the VPS is up), labels and assignees, Kira, the website, the mods
 registry and its checks, the official server.

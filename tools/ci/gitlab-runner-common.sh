@@ -55,7 +55,7 @@ fresh_config() {
   local config=$1 concurrent=$2
   mkdir -p "$(dirname "$config")"
   umask 077  # the config and its previous copy hold tokens
-  [ ! -f "$config" ] || cp "$config" "$config.previous"
+  [ ! -f "$config" ] || { cp "$config" "$config.previous"; chmod 600 "$config.previous"; }
   printf 'concurrent = %s\ncheck_interval = 3\nshutdown_timeout = 0\n\n[session_server]\n  session_timeout = 1800\n' \
     "$concurrent" > "$config"
   chmod 600 "$config"
@@ -73,58 +73,125 @@ show_runners() {
 }
 
 # The Docker machines (the CI VPS, playhorizon). Jobs run on a network of their own, horizon-ci (bridge hzci0, no
-# traffic between containers), and the firewall below keeps them off the host and off every private network: they
-# reach the internet only. A systemd unit applies it again after each Docker start.
+# traffic between containers, no IPv6), and the firewall below keeps them off the host and off every private network:
+# they reach the internet over IPv4 only. Its rules are an nftables table of their own, inet horizon_ci, which neither
+# Docker, `iptables -F`/`iptables-restore`, ufw nor firewalld touches when they reload. gitlab-runner starts only after
+# `horizon-ci-firewall check` finds the table and the network as made here, and stops whenever the firewall unit does
+# (BindsTo): no job runs unfiltered.
 JOB_NETWORK=horizon-ci
 FIREWALL=/usr/local/sbin/horizon-ci-firewall
 job_network() {
+  command -v nft > /dev/null || apt-get install -y nftables > /dev/null
   docker network inspect "$JOB_NETWORK" > /dev/null 2>&1 \
-    || docker network create --driver bridge -o com.docker.network.bridge.name=hzci0 \
+    || docker network create --driver bridge --ipv6=false -o com.docker.network.bridge.name=hzci0 \
       -o com.docker.network.bridge.enable_icc=false "$JOB_NETWORK" > /dev/null
   cat > "$FIREWALL" <<'SH'
 #!/bin/sh
-# Jobs on hzci0 (the horizon-ci Docker network) reach the internet only: not the host, not a private address.
+# horizon-ci-firewall apply|check: jobs on hzci0 (the horizon-ci Docker network) reach the internet over IPv4 only:
+# not the host, not a private address, nothing over IPv6. A drop in this table is final, whatever Docker's own chains
+# accept. Both steps fail unless the network is the one gitlab-runner-common.sh made.
 set -e
-iptables -N HORIZON-CI 2> /dev/null || iptables -F HORIZON-CI
-iptables -A HORIZON-CI -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 224.0.0.0/4; do
-  iptables -A HORIZON-CI -d "$net" -j DROP
-done
-iptables -C DOCKER-USER -i hzci0 -j HORIZON-CI 2> /dev/null || iptables -I DOCKER-USER -i hzci0 -j HORIZON-CI
-iptables -C INPUT -i hzci0 -m conntrack --ctstate NEW -j DROP 2> /dev/null \
-  || iptables -I INPUT -i hzci0 -m conntrack --ctstate NEW -j DROP
+network=$(docker network inspect -f \
+  '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}} {{index .Options "com.docker.network.bridge.enable_icc"}} {{.EnableIPv6}}' \
+  horizon-ci)
+if [ "$network" != "bridge hzci0 false false" ]; then
+  echo "horizon-ci-firewall: the horizon-ci network is '$network', not 'bridge hzci0 false false':" \
+    "docker network rm horizon-ci, then run install again" >&2
+  exit 1
+fi
+case "$1" in
+  apply) nft -f - <<'NFT' ;;
+table inet horizon_ci
+delete table inet horizon_ci
+table inet horizon_ci {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "hzci0" meta nfproto ipv6 drop
+    iifname "hzci0" ct state established,related return
+    iifname "hzci0" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+                               192.168.0.0/16, 224.0.0.0/3 } drop
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "hzci0" meta nfproto ipv6 drop
+    iifname "hzci0" ct state new drop
+  }
+}
+NFT
+  check) nft list chain inet horizon_ci forward > /dev/null && nft list chain inet horizon_ci input > /dev/null ;;
+  *) echo "usage: $0 apply|check" >&2; exit 2 ;;
+esac
 SH
   chmod 755 "$FIREWALL"
+  # Applied again after each Docker start and nftables reload (whose `flush ruleset` would drop it).
   cat > /etc/systemd/system/horizon-ci-firewall.service <<UNIT
 [Unit]
 Description=Keep Horizon CI jobs off the host and private networks
-After=docker.service
+After=docker.service nftables.service
 Requires=docker.service
-PartOf=docker.service
+PartOf=docker.service nftables.service
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
-ExecStart=$FIREWALL
+RemainAfterExit=yes
+ExecStart=$FIREWALL apply
+ExecReload=$FIREWALL apply
 
 [Install]
 WantedBy=docker.service
 UNIT
+  mkdir -p /etc/systemd/system/gitlab-runner.service.d
+  cat > /etc/systemd/system/gitlab-runner.service.d/horizon-ci-firewall.conf <<UNIT
+[Unit]
+After=horizon-ci-firewall.service
+BindsTo=horizon-ci-firewall.service
+PartOf=horizon-ci-firewall.service
+
+[Service]
+ExecStartPre=$FIREWALL check
+UNIT
   systemctl daemon-reload
-  systemctl enable --now horizon-ci-firewall.service > /dev/null
+  systemctl enable horizon-ci-firewall.service > /dev/null
   systemctl restart horizon-ci-firewall.service
+  "$FIREWALL" check
+}
+
+# Whether FILE's blocks are all allocated on the host: a sparse or hole-punched image would fill the host's disk as
+# jobs write to it, instead of stopping at its own size.
+fully_allocated() {
+  [ "$(du -B1 "$1" | cut -f1)" -ge "$(stat -c %s "$1")" ]
 }
 
 # DIR on a file system of its own, SIZE big (a loop-mounted image beside it, in /etc/fstab): a job that fills it fills
-# only it, never the host's disk. Made once; an existing mount is kept as it is.
+# only it, never the host's disk. Made once. An existing mount is kept: a partition as it is, a loop image only while
+# it is still fully allocated. nodiscard: mkfs would otherwise hand the reserved blocks back to the host.
 bounded_dir() {
-  local dir=$1 size=$2 image="$1.img"
-  if mountpoint -q "$dir"; then return; fi
+  local dir=$1 size=$2 image="$1.img" source
+  if mountpoint -q "$dir"; then
+    source=$(findmnt -no SOURCE "$dir")
+    case "$source" in
+      /dev/loop*) source=$(losetup -nO BACK-FILE "$source") ;;
+      *) return ;;
+    esac
+    fully_allocated "$source" && return
+    echo "error: $dir sits on $source, which is sparse: its jobs could fill the host's disk" >&2
+    exit 1
+  fi
   if [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2> /dev/null)" ]; then
     echo "error: $dir holds files but is no mount of its own; move them, then run install again" >&2
     exit 1
   fi
   mkdir -p "$dir"
-  [ -f "$image" ] || { fallocate -l "$size" "$image"; chmod 600 "$image"; mkfs.ext4 -q -F "$image"; }
+  if [ ! -f "$image" ]; then
+    fallocate -l "$size" "$image"
+    chmod 600 "$image"
+    mkfs.ext4 -q -F -E nodiscard "$image"
+  fi
+  if ! fully_allocated "$image"; then
+    echo "error: $image is sparse: does $(dirname "$image")'s file system keep fallocate's blocks?" >&2
+    exit 1
+  fi
   grep -q "^$image " /etc/fstab || echo "$image $dir ext4 loop,nodev,nosuid 0 2" >> /etc/fstab
   mount "$dir"
 }

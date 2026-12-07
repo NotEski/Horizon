@@ -19,7 +19,7 @@ whole pipeline the check:
 | --- | --- | --- | --- |
 | `verify-*` (`.gitlab/ci/checks.yml`) | `horizon-checks` (the CI VPS) | One job per part, side by side: `verify-tree` (the public-tree check and the Python tests), `verify-lint` (rustfmt and clippy with warnings denied), `verify-server` (clippy of the server build), `verify-launcher`, `verify-test` (the Rust tests), `verify-mod-api` (the mod API against main). `verify-scope` decides first which parts have work (`tools/ci/rust_changes.py`); a part with nothing to do ends green at its first line (`tools/ci/gitlab/part.sh`). Each Rust part keeps its build folder between runs (`/cache` on the runner) | ~8 min |
 | `parity` (`.gitlab/ci/parity.yml`) | `horizon-game` (playhorizon) | Only for a change to a harness, an oracle, a probe or the runner, or with the `run-parity`, `frame-identity` or `full-parity` label: the vanilla harnesses the change can affect (`tools/parity.py --changed <base>`). Other merge requests skip it: [parity-main](#parity-on-main) checks them on main | seconds when nothing is affected; minutes per affected harness |
-| `native-clippy-windows`, `verify-windows-wasm-cache` | `horizon-windows` | Clippy and the wasm cache tests where they differ on Windows, when the scope says so | ~15 min |
+| `native-clippy-windows`, `verify-windows-wasm-cache` | `horizon-windows-main` | Clippy and the wasm cache tests where they differ on Windows, when the scope says so; main and protected refs only | ~15 min |
 
 Pushes to main run verify's parts and parity-main; the nightly audit covers main's harnesses each night.
 `verify-tree` reads only the merge request's own commits (`--range base..head`); a push to main reads the whole
@@ -308,7 +308,7 @@ An `#[ignore]`d test also runs when something else starts it:
   oracle's file the test panics.
 
 Run by no job: the other `#[ignore]`d tests (many are marked `daily`), the launcher's tests on Windows between
-the runs above (a try run with `TRY_WINDOWS=true` runs them on a branch), and `horizon-mod-package`'s tests on Windows
+the runs above (a try run with `TRY_WINDOWS=true` runs them on a protected branch), and `horizon-mod-package`'s tests on Windows
 with its `runtime-process` feature. Run them by hand when a change reaches them:
 
 - A crate's ignored tests: `cargo test -p <crate> -- --ignored`, naming the test to run one. In `launcher/`, a

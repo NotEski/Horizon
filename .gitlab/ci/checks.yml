@@ -64,7 +64,7 @@ verify-lint:
 native-clippy-windows:
   extends: [.windows, .native-clippy]
   rules:
-    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+    - if: $WINDOWS_RUNNER != "on" || $HORIZON_WINDOWS_TAG != "horizon-windows-main"  # .windows
       when: never
     - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
       when: never
@@ -168,7 +168,7 @@ verify-mod-api:
 verify-windows-wasm-cache:
   extends: .windows
   rules:
-    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+    - if: $WINDOWS_RUNNER != "on" || $HORIZON_WINDOWS_TAG != "horizon-windows-main"  # .windows
       when: never
     - !reference [.rules-mr, rules]
   stage: verify
@@ -191,6 +191,8 @@ try-windows-x64:
   needs: []
   timeout: 90m
   rules:
+    - if: $HORIZON_WINDOWS_TAG != "horizon-windows-main"  # .windows
+      when: never
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "" && $TRY_WINDOWS == "true"
   script:
     - bash tools/ci/gitlab/windows-try.sh
@@ -207,6 +209,8 @@ try-windows-arm64:
   needs: []
   timeout: 120m
   rules:
+    - if: $HORIZON_WINDOWS_TAG != "horizon-windows-main"  # .windows
+      when: never
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $HORIZON_PIPELINE == "" && $TRY_ARM64 == "true"
   script:
     - bash tools/ci/gitlab/windows-arm64.sh

@@ -83,7 +83,7 @@ wasm-std-linux:
 wasm-std-windows:
   extends: [.windows, .wasm-std-host]
   rules:
-    - if: $WINDOWS_RUNNER != "on"  # no Windows box yet: off until the project variable says it is up
+    - if: $WINDOWS_RUNNER != "on" || $HORIZON_WINDOWS_TAG != "horizon-windows-main"  # .windows
       when: never
     - !reference [.wasm-std-host, rules]
   script:
@@ -98,7 +98,7 @@ wasm-std-windows:
 wasm-std-compare:
   extends: [.light, .wasm-std-host]
   rules:  # compares with the Windows build, so only where it runs
-    - if: $WINDOWS_RUNNER != "on"
+    - if: $WINDOWS_RUNNER != "on" || $HORIZON_WINDOWS_TAG != "horizon-windows-main"
       when: never
     - !reference [.wasm-std-host, rules]
   needs: [wasm-std-linux, wasm-std-windows]
