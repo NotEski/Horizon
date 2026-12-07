@@ -1143,10 +1143,11 @@ pub fn goat_spawn(m: &mut Mob, r: &mut impl RandomSource) {
         m.extra.lost_horns[usize::from(!left)] = true;
     }
 }
-/// `SpawnEggItem.spawnsEntity`: the spawn egg is for the mob's own kind, so
-/// it is used on it (`Mob.checkAndHandleImportantInteractions`).
-pub fn spawn_egg_is_for(egg: &str, kind: &str) -> bool {
-    egg.strip_suffix("_spawn_egg") == Some(kind)
+/// `SpawnEggItem.spawnsEntity`: the egg's type (`getType`, its
+/// `entity_data` id) is the mob's own kind, so it is used on it
+/// (`Mob.checkAndHandleImportantInteractions`).
+pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
+    crate::block_entity_item::spawn_egg_type(egg).as_deref() == Some(kind)
 }
 
 /// `SpawnEggItem.spawnOffspringFromSpawnEgg`: the offspring of a spawn egg
@@ -1255,6 +1256,24 @@ pub fn item_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
         }
         Some(stack)
     })
+}
+/// The worn stacks `collectEquipmentChanges` compares, when the gear store
+/// adds to them: a hand or armour slot whose enchantments or trim live only
+/// there (a loot table's `equip_stack` keeps a plain item in `equipment`)
+/// reads as [`item_stack`] gives it. None when no slot needs it: `equipment`
+/// is what the mob wears.
+pub fn worn_equipment(m: &Mob) -> Option<horizon_items::equipment::Equipment> {
+    let g = gear::gear(m)?;
+    let overlaid =
+        |slot: usize| !g.slots[gear_slot(slot)].is_empty() || g.trims[gear_slot(slot)].is_some();
+    if !(MAINHAND..=HEAD).any(overlaid) {
+        return None;
+    }
+    let mut equipment = m.extra.equipment.clone();
+    for slot in (MAINHAND..=HEAD).filter(|&slot| overlaid(slot)) {
+        equipment.set(slot, item_stack(m, slot));
+    }
+    Some(equipment)
 }
 /// `LivingEntity.getItemBySlot` from the stacks a mob keeps: the hands and
 /// armour from `item_stack` (`EquipmentSlot` ordinals match these slots), the
@@ -2150,7 +2169,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             S::Camel | S::CamelHusk => {
                 let now = self.level.game_time();
                 m.extra.pose_change_tick = (now - 52 - 1).max(0);
-                super::camel::stand_up_instantly(m);
+                super::camel::reset_pose_to_full_stand(m);
                 self.horse(m, g)
             }
             S::Goat => {
@@ -2848,12 +2867,16 @@ mod tests {
         // It keeps the parent's variant.
         assert_eq!(child.extra.variant, 3);
         // The egg is for the mob's own kind.
-        assert!(spawn_egg_is_for("minecraft:cow_spawn_egg", "minecraft:cow"));
-        assert!(!spawn_egg_is_for(
-            "minecraft:pig_spawn_egg",
+        let stack = |item: &str| crate::items::ItemStack::new(item, 1);
+        assert!(spawn_egg_is_for(
+            &stack("minecraft:cow_spawn_egg"),
             "minecraft:cow"
         ));
-        assert!(!spawn_egg_is_for("minecraft:stick", "minecraft:cow"));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:pig_spawn_egg"),
+            "minecraft:cow"
+        ));
+        assert!(!spawn_egg_is_for(&stack("minecraft:stick"), "minecraft:cow"));
     }
     /// #7877: `/attribute <mob> <attr> modifier add` hands `add_modifier` an
     /// id typed at run time; it lands in the value, reads back, and goes.

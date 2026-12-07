@@ -353,16 +353,28 @@ impl MobWorld<'_> {
     }
 }
 impl Mob {
-    /// `Entity.refreshDimensions` after growing from `old_w` by `old_h`:
-    /// `fudgePositionAfterSizeChange` moves the mob to the free spot nearest
-    /// its old centre where the bigger box fits (`findFreePosition`), or
-    /// failing that, one that fits at the old height.
-    pub fn fudge_position_after_size_change(&mut self, w: &MobWorld, old_w: f64, old_h: f64) {
+    /// `Entity.refreshDimensions` after growing from `old_w` by `old_h`: past
+    /// its first tick, a small mob whose box grew is moved to a free spot
+    /// ([`fudge_position_after_size_change`](Self::fudge_position_after_size_change)).
+    pub fn refresh_dimensions_after(&mut self, w: &MobWorld, old_w: f64, old_h: f64) {
         let (new_w, new_h, _) = self.dims();
         let small = new_w <= 4.0 && new_h <= 4.0;
         if self.age == 0 || self.no_physics() || !small || !(new_w > old_w || new_h > old_h) {
             return;
         }
+        self.fudge_position_after_size_change(w, old_w, old_h);
+    }
+    /// `Entity.fudgePositionAfterSizeChange` from an `old_w` by `old_h` box:
+    /// moves the mob to the free spot nearest its old centre where its box
+    /// fits (`findFreePosition`), or failing that, one that fits at the old
+    /// height. False when neither is found; the mob stays where it was.
+    pub fn fudge_position_after_size_change(
+        &mut self,
+        w: &MobWorld,
+        old_w: f64,
+        old_h: f64,
+    ) -> bool {
+        let (new_w, new_h, _) = self.dims();
         let center = Vec3::new(
             self.position.x,
             self.position.y + old_h / 2.0,
@@ -377,7 +389,7 @@ impl Mob {
                 Vec3::new(p.x, p.y - new_h / 2.0, p.z),
                 w.section_writer.clone(),
             );
-            return;
+            return true;
         }
         if new_w > old_w
             && new_h > old_h
@@ -388,7 +400,9 @@ impl Mob {
                 Vec3::new(p.x, p.y - old_h / 2.0 + 1.0e-6, p.z),
                 w.section_writer.clone(),
             );
+            return true;
         }
+        false
     }
     fn no_physics(&self) -> bool {
         false
@@ -907,6 +921,10 @@ impl Mob {
     /// by that tick's drag, and the server shows the surface of one it is at the
     /// top of.
     pub fn apply_effects_from_blocks(&mut self, w: &MobWorld, events: &mut Vec<MobEvent>) {
+        // Entity.isAffectedByBlocks: a mob with noPhysics (a mod's setter) takes none.
+        if self.no_physics {
+            return;
+        }
         let mut tops = Vec::new();
         // Entity.applyEffectsFromBlocks walks the recorded move, so a mob
         // leaving a column sideways this tick still gets its last lift. The
@@ -990,13 +1008,18 @@ impl Mob {
             self.fall_distance = 0.0;
         }
     }
+    /// `LivingEntity.getAttributeValue(Attributes.SAFE_FALL_DISTANCE)`: the
+    /// mob's attribute store with Jump Boost's `+1` per level `ADD_VALUE`
+    /// modifier applied.
+    pub fn safe_fall_distance(&self) -> f64 {
+        super::armor::safe_fall_distance(self)
+    }
     /// The block particles `LivingEntity.checkFallDamage` sends up from the
     /// block a mob lands on, by the power of the fall.
     fn landing_dust(&self, w: &MobWorld, events: &mut Vec<MobEvent>) {
         let pos = self.block_on_legacy(w);
         let state = w.world.block(pos[0], pos[1], pos[2]);
-        let Some(count) = landing_dust_count(self.fall_distance, self.kind.safe_fall_distance)
-        else {
+        let Some(count) = landing_dust_count(self.fall_distance, self.safe_fall_distance()) else {
             return;
         };
         if w.facts.is_air(state) {
@@ -1457,7 +1480,7 @@ impl Mob {
             self.mod_block_fall(level, contact, landed, 0.0);
             return false;
         }
-        let power = distance + 1.0e-6 - self.kind.safe_fall_distance;
+        let power = distance + 1.0e-6 - self.safe_fall_distance();
         let mut damage = (power * f64::from(modifier) * self.kind.fall_damage_multiplier).floor();
         // Frog.calculateFallDamage: five points less than the base damage;
         // Goat.calculateFallDamage: ten, so a long jump down a ledge is safe.
@@ -1912,7 +1935,13 @@ impl Mob {
                 self.kind.water_slowdown
             };
             let mut speed = 0.02f32;
-            let mut efficiency = self.kind.water_efficiency as f32;
+            // `getAttributeValue(WATER_MOVEMENT_EFFICIENCY)`: Depth Strider
+            // boots add theirs (horizon-rust/horizon#20780).
+            let mut efficiency = self.live_attribute(
+                w.attributes,
+                "minecraft:water_movement_efficiency",
+                self.kind.water_efficiency,
+            ) as f32;
             if !self.on_ground {
                 efficiency *= 0.5;
             }
@@ -2044,7 +2073,7 @@ impl Mob {
         self.needs_sync = true;
         if self.species() == super::Species::Rabbit {
             super::rabbit::jump(self, w);
-            crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+            crate::motion::fire_living_jump(w.loop_context, self.id, &self.kind.id, self.velocity);
             return;
         }
         if matches!(
@@ -2052,7 +2081,7 @@ impl Mob {
             super::Species::Slime | super::Species::MagmaCube | super::Species::SulfurCube
         ) {
             super::cube::jump(self, w);
-            crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+            crate::motion::fire_living_jump(w.loop_context, self.id, &self.kind.id, self.velocity);
             return;
         }
         let power = self.jump_power(w);
@@ -2073,7 +2102,7 @@ impl Mob {
         {
             self.move_relative(0.1, Vec3::new(0.0, 0.0, 1.0));
         }
-        crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+        crate::motion::fire_living_jump(w.loop_context, self.id, &self.kind.id, self.velocity);
     }
     /// `LivingEntity.getJumpPower`: the jump power with a multiplier of 1.0.
     pub fn jump_power(&self, w: &MobWorld) -> f32 {
@@ -2757,6 +2786,7 @@ mod tests {
                 nearest_player: None,
                 others: &[],
                 dragon: None,
+                armor_stands: &[],
                 leash_boats: &[],
                 who_lookup: None,
                 foreign: None,
@@ -2891,6 +2921,7 @@ mod tests {
                 nearest_player: None,
                 others: &[],
                 dragon: None,
+                armor_stands: &[],
                 leash_boats: &[],
                 who_lookup: None,
                 foreign: None,
@@ -3026,6 +3057,7 @@ mod tests {
             nearest_player: None,
             others: &[],
             dragon: None,
+            armor_stands: &[],
             leash_boats: &[],
             who_lookup: None,
             foreign: None,
@@ -3172,6 +3204,7 @@ mod tests {
                 who_lookup: None,
                 foreign: None,
                 dragon: None,
+                armor_stands: &[],
                 leash_boats: &[],
                 others_grid: None,
                 others_index: None,
@@ -3938,6 +3971,112 @@ mod tests {
         m.extra.set_saddled(true);
         assert_eq!(m.flying_speed(context), 0.3_f32 * 0.1);
     }
+
+    #[test]
+    fn jump_boost_and_attribute_store_control_mob_safe_fall_distance() {
+        use horizon_world::attributes::{Modifier, Operation, entity::Catalog};
+        use std::sync::Arc;
+
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.id = "minecraft:pig".into();
+        ty.safe_fall_distance = 3.0;
+
+        // Without Jump Boost, a 4-block fall hurts by 1 and throws landing dust.
+        let mut plain = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+        plain.attrs.max_health = 10.0;
+        plain.health = 10.0;
+        let context = crate::test_resources::server_loop_context();
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let mut events = Vec::new();
+        assert_eq!(plain.safe_fall_distance(), 3.0);
+        assert!(landing_dust_count(4.0, plain.safe_fall_distance()).is_some());
+        assert!(plain.cause_fall_damage_at(
+            context,
+            level,
+            4.0,
+            1.0,
+            &mut events,
+            None,
+            super::super::DamageKind::Fall,
+        ));
+        assert_eq!(plain.health, 9.0);
+
+        // With Jump Boost I (amp 0, +1 safe_fall_distance), a 4-block fall is safe
+        // (no damage and no landing dust), while a 5-block fall hurts by 1.
+        let mut boosted = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+        boosted.attrs.max_health = 10.0;
+        boosted.health = 10.0;
+        boosted.add_effect("minecraft:jump_boost", 200, 0);
+        assert_eq!(boosted.safe_fall_distance(), 4.0);
+        assert!(landing_dust_count(4.0, boosted.safe_fall_distance()).is_none());
+        assert!(!boosted.cause_fall_damage_at(
+            context,
+            level,
+            4.0,
+            1.0,
+            &mut events,
+            None,
+            super::super::DamageKind::Fall,
+        ));
+        assert_eq!(boosted.health, 10.0);
+        assert!(boosted.cause_fall_damage_at(
+            context,
+            level,
+            5.0,
+            1.0,
+            &mut events,
+            None,
+            super::super::DamageKind::Fall,
+        ));
+        assert_eq!(boosted.health, 9.0);
+
+        // Attribute store base + multiplicative modifier combines with Jump Boost's
+        // ADD_VALUE bonus before multiplication: (5.0 + 2.0) * (1.0 + 0.5) = 10.5.
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = Arc::new(
+            Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [{
+                    "id": "minecraft:safe_fall_distance",
+                    "default": bits(3.0),
+                    "min": bits(-1024.0),
+                    "max": bits(1024.0),
+                    "syncable": true
+                }],
+                "entities": {"minecraft:pig": {"minecraft:safe_fall_distance": bits(3.0)}}
+            }))
+            .unwrap(),
+        );
+        let mut map = catalog.create("minecraft:pig").unwrap();
+        let key = catalog.id("minecraft:safe_fall_distance").unwrap();
+        map.edit(key, |value, observer| {
+            value.set_base_value(5.0, observer).unwrap();
+            value
+                .add_permanent(
+                    Modifier::new("test:mul", 0.5, Operation::AddMultipliedTotal).unwrap(),
+                    observer,
+                )
+                .unwrap();
+        });
+        let mut custom = Mob::new(3, kind, Vec3::ZERO, 0.0);
+        custom.attrs.max_health = 10.0;
+        custom.health = 10.0;
+        custom.extra.armor_attributes = Some(Box::new(map));
+        custom.add_effect("minecraft:jump_boost", 200, 1);
+        assert_eq!(custom.safe_fall_distance(), 10.5);
+        assert!(!custom.cause_fall_damage_at(
+            context,
+            level,
+            10.0,
+            1.0,
+            &mut events,
+            None,
+            super::super::DamageKind::Fall,
+        ));
+        assert_eq!(custom.health, 10.0);
+    }
 }
 
 #[path = "living/fluid_heights.rs"]
@@ -3961,6 +4100,9 @@ mod climbable_player_push_tests;
 #[cfg(test)]
 #[path = "living_climbable_tests.rs"]
 mod climbable_tests;
+#[cfg(test)]
+#[path = "egg_chick_fudge_tests.rs"]
+mod egg_chick_fudge_tests;
 #[cfg(test)]
 #[path = "horse_fall_sound_tests.rs"]
 mod horse_fall_sound_tests;
