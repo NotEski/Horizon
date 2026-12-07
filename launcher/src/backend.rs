@@ -4380,14 +4380,20 @@ pub fn place_staged(staged: &Staged) -> Result<(), String> {
         return Ok(());
     }
     match app_bundle(exe_path()) {
-        Some(app) if new.extension().is_some_and(|e| e == "app") => replace_bundle(new, app)?,
-        _ => replace_binary(new, exe_path()).map_err(|e| {
-            format!(
-                "Could not replace the launcher at {}: {e}",
-                exe_path().display()
-            )
-        })?,
+        Some(app) if new.extension().is_some_and(|e| e == "app") => replace_bundle(new, app),
+        _ => place_staged_at(staged, exe_path()),
     }
+}
+
+/// Puts a staged launcher binary at `target`: this launcher's own file, or the one a mirror
+/// launcher's window named ([`crate::update_handoff`]'s bridge).
+pub(crate) fn place_staged_at(staged: &Staged, target: &Path) -> Result<(), String> {
+    replace_binary(&staged.payload, target).map_err(|e| {
+        format!(
+            "Could not replace the launcher at {}: {e}",
+            target.display()
+        )
+    })?;
     // An installed launcher's Uninstall entry names the new version (installer.rs).
     #[cfg(windows)]
     crate::installer::after_update(launcher_version(&staged.tag).unwrap_or(VERSION));
