@@ -120,7 +120,12 @@ fn starting_roles_in(state: &Path, anchor: &Anchor) -> Result<(Roles, u64), Stri
         )
     })?;
     let epoch = stored.epoch;
-    Ok((if epoch > built_in.epoch { stored } else { built_in }, epoch))
+    let start = if epoch > built_in.epoch {
+        stored
+    } else {
+        built_in
+    };
+    Ok((start, epoch))
 }
 
 /// The stored state one operation uses from start to end.
