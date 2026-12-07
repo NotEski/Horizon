@@ -128,6 +128,8 @@ impl Game<'_> {
         self.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
         r.predictions.clear();
+        r.last_input = 0;
+        r.was_sprinting = false;
         self.set_mode_id(spawn.game_type);
         // handleLogin / handleRespawn: `MultiPlayerGameMode.setLocalMode(gameType,
         // previousGameType.orElse(null))` takes the server's previous mode as it is,
