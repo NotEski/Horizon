@@ -485,17 +485,35 @@ impl Game<'_> {
 
     /// `LevelChunk.setBlockState`: finish sculk placement before a command
     /// or `BlockItem.updateCustomBlockEntityTag` loads saved entity fields.
-    pub(super) fn sculk_place_entity(&mut self, state: BlockStateId) -> bool {
-        self.sculk_prepare();
+    /// Call `sculk_prepare` before the block write so it is recorded.
+    pub(super) fn sculk_place_entity(&mut self, key: (i32, i32, i32), state: BlockStateId) -> bool {
         if self.kind_of_state(state.0) == 0 {
             return false;
         }
-        self.sculk_sync_writes();
+        self.sculk_sync_writes_at(Some(key));
         true
     }
 
     fn sculk_sync_writes(&mut self) {
-        let writes = std::mem::take(&mut self.world.watched_writes);
+        self.sculk_sync_writes_at(None);
+    }
+
+    fn sculk_sync_writes_at(&mut self, only: Option<(i32, i32, i32)>) {
+        let writes = match only {
+            None => std::mem::take(&mut self.world.watched_writes),
+            Some(target) => {
+                let mut matched = Vec::new();
+                self.world.watched_writes.retain(|write| {
+                    if write.0 == target {
+                        matched.push(*write);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                matched
+            }
+        };
         for (key, old, new) in writes {
             let (old_kind, new_kind) = (self.kind_of_state(old), self.kind_of_state(new));
             if old_kind == new_kind {
@@ -913,6 +931,21 @@ impl Game<'_> {
         if let Some(at) = at {
             self.post_game_event_with(event, at, |g| g.who_context(Some(who), None));
         }
+    }
+    /// `Entity.gameEvent` of the ender dragon, a living entity kept outside
+    /// `mobs`: `GameEvent.Context.of(dragon)` with no block state.
+    pub(in crate::game) fn post_dragon_event(
+        &mut self,
+        event: &'static str,
+        id: u32,
+        at: [f64; 3],
+    ) {
+        let ctx = Context {
+            source: Some(EventSource::Entity(id)),
+            living: true,
+            ..Context::default()
+        };
+        self.post_game_event(event, at, ctx);
     }
     /// `LevelEvent::GameEvent` from the block behaviour library. The acting player is its
     /// source unless vanilla posts it with none: a lever-powered note block's
@@ -1975,13 +2008,25 @@ impl Game<'_> {
         owner: Option<Who>,
         at: [f64; 3],
     ) {
+        self.projectile_source_event("minecraft:projectile_land", id, owner, at);
+    }
+    /// An event of the projectile `id` itself (`Context.of(this)`): the
+    /// projectile is its source and the shooter its owner, also once the
+    /// projectile has been discarded (`ShulkerBullet.destroy`).
+    pub(in crate::game) fn projectile_source_event(
+        &mut self,
+        event: &'static str,
+        id: u32,
+        owner: Option<Who>,
+        at: [f64; 3],
+    ) {
         let ctx = Context {
             source: (id != 0).then_some(EventSource::Entity(id)),
             owner,
             player: owner == Some(Who::Player) || self.rides_player(owner),
             ..Context::default()
         };
-        self.post_game_event("minecraft:projectile_land", at, ctx);
+        self.post_game_event(event, at, ctx);
     }
     /// A projectile's own event (`gameEvent(event)`, `Context.of(this, state)`):
     /// its owner as the projectile's owner, `state` the affected state. A
