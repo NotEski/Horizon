@@ -674,8 +674,27 @@ mod tests {
         // Another dependency's bundled copy, by its file name or by its soname.
         for file in [staged("libfake.so.1"), staged("libbundled.so")] {
             let error = shadows(&[mod_library.clone(), file], game_alone).unwrap_err();
-            assert!(error.contains("libfake.so.1"), "{error}");
+            assert!(error.contains("would stand in for libfake.so.1"), "{error}");
         }
+        // The loader maps segments, not sections: an intact ELF header whose section table
+        // `object` can't read still loads. A reserved name is refused whatever the contents, and
+        // any other such file is refused as unreadable.
+        let unreadable = |name: &str| {
+            let file = staged(name);
+            let mut bytes = fs::read(&file).unwrap();
+            bytes[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes()); // e_shoff
+            fs::write(&file, bytes).unwrap();
+            assert!(elf_dynamic(&file).is_err());
+            file
+        };
+        let error = shadows(&[unreadable("libfake.so.1")], game_alone).unwrap_err();
+        assert!(error.contains("would stand in for libfake.so.1"), "{error}");
+        let error = shadows(&[unreadable("libother.so")], game_alone).unwrap_err();
+        assert!(error.contains("unreadable native library"), "{error}");
+        // A file that isn't ELF can't be loaded as a library.
+        let text = fake.root.join("staged/libtext.so");
+        fs::write(&text, "INPUT(-lfake)").unwrap();
+        shadows(&[text], game_alone).unwrap();
         // The SDK ships that file itself: the game loads it from beside the executable anyway.
         let sdk = fake.root.join("sdk");
         fs::create_dir_all(&sdk).unwrap();
