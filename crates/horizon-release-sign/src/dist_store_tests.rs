@@ -337,3 +337,69 @@ fn the_built_in_bases_keep_their_tries() {
         vec![PRIMARY.to_string()]
     );
 }
+
+#[test]
+fn the_highest_copy_the_bases_serve_is_stored() {
+    let chain = Chain::new();
+    let dir = folder("highest");
+    let embedded = chain.roles(1, 0);
+    let mut hosts = Hosts::default();
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 3, "three", &[PRIMARY]),
+    );
+    hosts.put(
+        SECOND,
+        "releases.json",
+        chain.releases(1, 5, "five", &[PRIMARY]),
+    );
+    let done = refresh(
+        &dir,
+        Some(&embedded),
+        &built_in(&[PRIMARY, SECOND]),
+        hosts.fetch(),
+    )
+    .unwrap();
+    assert_eq!(title(&done.snapshot), "five");
+}
+
+#[test]
+fn every_fetch_is_capped_at_an_envelope() {
+    let chain = Chain::new();
+    let dir = folder("cap");
+    let embedded = chain.roles(1, 0);
+    let mut caps = Vec::new();
+    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), |_, cap| {
+        caps.push(cap);
+        Err("404".into())
+    })
+    .unwrap();
+    assert!(!caps.is_empty());
+    assert!(
+        caps.iter().all(|&cap| cap == dist::MAX_ENVELOPE),
+        "{caps:?}"
+    );
+}
+
+#[test]
+fn a_refresh_holds_the_folders_lock() {
+    let chain = Chain::new();
+    let dir = folder("lock");
+    let embedded = chain.roles(1, 0);
+    let mut held = Vec::new();
+    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), |_, _| {
+        let other = fs::File::open(dir.join(LOCK_FILE)).unwrap();
+        held.push(other.try_lock().is_err());
+        Err("404".into())
+    })
+    .unwrap();
+    assert!(!held.is_empty() && held.iter().all(|&h| h), "{held:?}");
+    // Released once the refresh is done.
+    assert!(
+        fs::File::open(dir.join(LOCK_FILE))
+            .unwrap()
+            .try_lock()
+            .is_ok()
+    );
+}
