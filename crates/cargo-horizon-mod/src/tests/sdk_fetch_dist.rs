@@ -491,6 +491,18 @@ fn markers(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A swap that can't put its entry in place, with no old entry to put back, fails and asks for a
+/// rerun: whatever another call may have put there meanwhile is never taken.
+#[test]
+fn a_swap_with_nothing_to_put_back_fails_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    let error = publish(&dir.with_file_name(".gone"), &dir).unwrap_err();
+    assert!(error.contains("run this again"), "{error}");
+    assert!(!dir.exists());
+}
+
 /// An entry that can't be moved aside stays where it is, without a marker.
 #[test]
 fn an_entry_that_cant_move_aside_keeps_no_marker() {
