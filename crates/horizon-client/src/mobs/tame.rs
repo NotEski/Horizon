@@ -168,6 +168,10 @@ impl NonTameTarget {
                 Who::Player => false,
                 Who::Mob(id) => w.seen(id).is_some_and(f),
             },
+            Prey::PlayerOrSpecies(list) => match who {
+                Who::Player => true,
+                Who::Mob(id) => w.seen(id).is_some_and(|s| list.contains(&s.species)),
+            },
         }
     }
 }
@@ -199,7 +203,7 @@ impl Goal for NonTameTarget {
     }
 }
 /// `Turtle.BABY_ON_LAND_SELECTOR`: a baby turtle out of water.
-fn baby_turtle_on_land(s: &super::Seen) -> bool {
+pub(super) fn baby_turtle_on_land(s: &super::Seen) -> bool {
     s.species == Species::Turtle && s.baby && !s.in_water
 }
 /// `Wolf.PREY_SELECTOR`: sheep, rabbits and foxes.

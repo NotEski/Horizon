@@ -264,7 +264,7 @@ impl Game<'_> {
                         };
                         let play = host.play.entry(conn).or_default();
                         play.digging = Some((pos, face));
-                        play.dig_start = host.hub.ticks;
+                        play.dig_start = play.game_ticks;
                         play.last_progress = -1;
                         // The pause between blocks is the client's destroyDelay.
                         play.destroy_delay = 0;
@@ -296,7 +296,24 @@ impl Game<'_> {
                         }
                     }
                 }
-                1 => {}
+                1 => {
+                    // ServerPlayerGameMode.handleBlockBreakAction CHANGE_DESTROY_DIRECTION:
+                    // past the reach check, the dig's face becomes the one the client is
+                    // hitting now, so tick's 2019/2020 events crack off that face.
+                    let Some(host) = self.lan.as_mut() else {
+                        return;
+                    };
+                    host.hub.ack(conn, a.sequence);
+                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
+                        return;
+                    }
+                    let face = crate::game::hit::direction(i32::from(a.direction));
+                    if let Some((_, dig_face)) =
+                        host.play.get_mut(&conn).and_then(|p| p.digging.as_mut())
+                    {
+                        *dig_face = face;
+                    }
+                }
                 3 => {
                     let Some(host) = self.lan.as_mut() else {
                         return;
@@ -1299,6 +1316,10 @@ impl Game<'_> {
                 });
             return;
         }
+        let (uuid, name, from, dimension) = {
+            let g = &host.hub.guests[gi];
+            (g.uuid, g.name.clone(), g.position, g.dimension.clone())
+        };
         host.hub.guests.update(gi, |g| {
             (g.yaw, g.pitch) = (yaw, pitch);
             // A new body there: no fall distance or motion carried over, but the
@@ -1306,6 +1327,14 @@ impl Game<'_> {
             g.new_body(true);
         });
         host.hub.teleport(gi, Some(at));
+        self.native_player_teleport_cause(mod_api::__private::PlayerTeleportCauseCall {
+            player: uuid,
+            name: &name,
+            from,
+            to: at,
+            dimension: &dimension,
+            cause: "spectate",
+        });
     }
 }
 
