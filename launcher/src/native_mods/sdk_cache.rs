@@ -242,14 +242,18 @@ pub fn known_name(commit: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Base {
     from: Source,
-    /// The current roles' release keys (and the debug build's extra key): none before there are
-    /// roles past the built-in root.
+    /// The current roles' release keys while their releases list is current (and the debug build's
+    /// extra key): what a new download is checked by.
     keys: Vec<PublicKey>,
+    /// The current roles' release keys whatever their list's state (and the debug build's extra
+    /// key): what checks an entry kept from before. A damaged or superseded list authorises no new
+    /// download, but today's roles still say which kept entries hold.
+    kept_keys: Vec<PublicKey>,
     /// The current releases list's tags: what it names is taken at its pins.
     listed: Vec<horizon_release_sign::dist::Tag>,
-    /// Whether roles past the built-in root are readable, with or without a current list: then
-    /// what is kept is used only while that list or today's release keys still vouch for it;
-    /// without them, as it is.
+    /// False only for the bare built-in root, read without error: then what is kept is used as it
+    /// is. Otherwise (roles past the root, or records that can't be read) it is used only while
+    /// today's list or roles still vouch for it.
     checked: bool,
 }
 
@@ -427,15 +431,16 @@ pub(super) fn reader() -> Base {
             Err(why) if !matches!(from, Source::Folder(_)) => Source::Refused(why),
             _ => from,
         },
-        keys: keys_from(snapshot),
+        keys: keys_from(snapshot.filter(|s| s.releases().is_ok())),
+        kept_keys: keys_from(snapshot),
         listed: releases.map(|r| r.tags.clone()).unwrap_or_default(),
-        // A superseded or damaged list still has readable roles: their keys check what is kept.
-        checked: snapshot.is_some_and(|s| s.roles.epoch > 0),
+        // Records that can't be read leave no keys, so nothing kept can be vouched for.
+        checked: snapshot.is_none_or(|s| s.roles.epoch > 0),
     }
 }
 
-/// The keys an SDK's checksums must be signed by: the current roles' `releases` keys, whatever
-/// their releases list's state, plus the debug build's extra key.
+/// The keys an SDK's checksums must be signed by: `snapshot`'s roles' `releases` keys, plus the
+/// debug build's extra key.
 fn keys_from(snapshot: Option<&crate::dist::Snapshot>) -> Vec<PublicKey> {
     let built_in = horizon_release_sign::trusted_keys_for(crate::backend::REPO);
     let mut keys = snapshot
@@ -552,7 +557,7 @@ fn vouched(base: &Base, commit: &str, dir: &Path, bytes: &[u8]) -> bool {
         INDEX,
         read(SUMS).as_deref(),
         signature.as_deref(),
-        &base.keys,
+        &base.kept_keys,
     )
     .is_ok_and(|signed| signed == sha256(bytes))
 }
@@ -714,8 +719,8 @@ fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(parts(a)?.cmp(&parts(b)?))
 }
 
-/// The surface of `sdk`'s build: the kept copy, else fetched from `base` and checked against the
-/// index, then kept. Small (under 1.5 MB) and kept, so a fit is told offline once a build was seen.
+/// The surface of `sdk`'s build: the kept copy while the index still lists exactly it, else
+/// fetched from `base` and checked against the index, then kept. Small (under 1.5 MB) and kept, so a fit is told offline once a build was seen.
 pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Refusal> {
     const NAME: &str = "surface.json";
     let build = sdk.shown();
@@ -730,7 +735,7 @@ pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Re
     }
     let bytes = match fs::read(&kept) {
         // Kept only once verified; a size that changed since is fetched again.
-        Ok(bytes) if bytes.len() as u64 == listed.size => bytes,
+        Ok(bytes) if sdk.index.verify(NAME, bytes.as_slice()).is_ok() => bytes,
         _ => {
             if !base.checked {
                 trusted(sdk, base, NAME)?;
@@ -1276,10 +1281,17 @@ fn kept_vouched(
     let signature = read(signature_of(channel)).map(|b| String::from_utf8_lossy(&b).into_owned());
     let (sums, signature) = (sums.as_deref(), signature.as_deref());
     match channel {
-        Some(channel) => {
-            horizon_release_sign::build_digest(channel, version, INDEX, sums, signature, &base.keys)
+        Some(channel) => horizon_release_sign::build_digest(
+            channel,
+            version,
+            INDEX,
+            sums,
+            signature,
+            &base.kept_keys,
+        ),
+        None => {
+            horizon_release_sign::signed_digest(version, INDEX, sums, signature, &base.kept_keys)
         }
-        None => horizon_release_sign::signed_digest(version, INDEX, sums, signature, &base.keys),
     }
     .is_ok_and(|signed| signed == sha256(&bytes))
 }

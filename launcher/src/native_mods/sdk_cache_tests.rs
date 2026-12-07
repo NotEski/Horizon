@@ -122,6 +122,7 @@ impl Fixture {
         Base {
             from: Source::Folder(self.scratch.path().join("base")),
             keys: self.keys().to_vec(),
+            kept_keys: self.keys().to_vec(),
             listed: Vec::new(),
             checked: false,
         }
@@ -158,6 +159,7 @@ fn served(template: String) -> Base {
     Base {
         from: Source::Listed(vec![template]),
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         listed: Vec::new(),
         checked: false,
     }
@@ -876,15 +878,12 @@ fn kept_entries_follow_todays_roles_without_a_current_list() {
         keys,
         ..fixture.base()
     };
-    let ok = build_of_in(&kept, version, &signed_by(vec![roles.releases.public()]));
-    assert_eq!(ok.unwrap(), COMMIT);
-    fs::remove_dir_all(&base_dir).unwrap();
-    // The reader under `snapshot`, reading from the fixture's folder.
-    let read_under = |snapshot: crate::dist::Snapshot| {
-        let _held = super::super::Operation::with(Ok(snapshot));
+    // The reader under `lists`, reading from the fixture's folder (a `HORIZON_SDK_BASE` one).
+    let read_in = |kept: &Path, lists: Result<crate::dist::Snapshot, String>| {
+        let _held = super::super::Operation::with(lists);
         let base = reader();
         build_of_in(
-            &kept,
+            kept,
             version,
             &Base {
                 from: fixture.base().from,
@@ -893,11 +892,23 @@ fn kept_entries_follow_todays_roles_without_a_current_list() {
         )
         .map(|commit| (base, commit))
     };
-    let mut superseded = roles.snapshot(serde_json::json!([]));
-    superseded.releases = Some(Record::Superseded { epoch: 0 });
-    let (base, commit) = read_under(superseded).unwrap();
-    assert!(base.checked && base.listed.is_empty());
+    let superseded = || {
+        let mut snapshot = roles.snapshot(serde_json::json!([]));
+        snapshot.releases = Some(Record::Superseded { epoch: 0 });
+        snapshot
+    };
+    // A superseded list authorises no new download, though today's keys signed it.
+    let fresh = fixture.scratch.path().join("fresh");
+    assert!(read_in(&fresh, Ok(superseded())).is_err());
+    let ok = build_of_in(&kept, version, &signed_by(vec![roles.releases.public()]));
+    assert_eq!(ok.unwrap(), COMMIT);
+    fs::remove_dir_all(&base_dir).unwrap();
+    let read_under = |snapshot| read_in(&kept, Ok(snapshot));
+    let (base, commit) = read_under(superseded()).unwrap();
+    assert!(base.checked && base.listed.is_empty() && base.keys.is_empty());
     assert_eq!(commit, COMMIT);
+    // Records that can't be read: nothing to check by, so nothing kept is used.
+    assert!(read_in(&kept, Err("roles.json is damaged".into())).is_err());
     let mut damaged = roles.snapshot(serde_json::json!([]));
     damaged.releases = Some(Record::Damaged("test".into()));
     assert_eq!(read_under(damaged).unwrap().1, COMMIT);
@@ -1175,8 +1186,9 @@ fn a_kept_build_id_follows_the_current_list() {
     );
     // Offline from here.
     fs::remove_dir_all(&base_dir).unwrap();
-    let current = |listed, keys| Base {
+    let current = |listed, keys: Vec<PublicKey>| Base {
         listed,
+        kept_keys: keys.clone(),
         keys,
         checked: true,
         ..fixture.base()
@@ -1196,9 +1208,62 @@ fn a_kept_build_id_follows_the_current_list() {
     // No current list: as it always was.
     let none = Base {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         ..fixture.base()
     };
     assert_eq!(read(&none).unwrap(), COMMIT);
+}
+
+/// A kept surface whose bytes the index no longer lists is fetched again, even at the same size.
+#[test]
+fn a_kept_surface_must_be_the_one_the_index_lists() {
+    let fixture = Fixture::new();
+    let surface_of = |hash: &str| {
+        serde_json::json!({"schema": mod_surface::SCHEMA, "hash": hash, "functions": []})
+            .to_string()
+            .into_bytes()
+    };
+    let (listed, other) = (surface_of("a"), surface_of("b"));
+    assert_eq!(listed.len(), other.len());
+    let sdk = fixture.sdk(&[("surface.json", &listed)]).unwrap();
+    let folder = fixture.scratch.path().join("base").join(tag(COMMIT));
+    fs::write(folder.join("surface.json"), &listed).unwrap();
+    fs::write(sdk.dir.join("surface.json"), &other).unwrap();
+    let read = surface(&sdk, &fixture.base()).unwrap();
+    assert_eq!(read.hash, "a");
+    assert_eq!(fs::read(sdk.dir.join("surface.json")).unwrap(), listed);
+}
+
+/// Records that can't be read check what is kept as strictly as roles do: with no keys to check
+/// by, stamped slices are not used.
+#[test]
+fn unreadable_records_use_nothing_kept() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    let prebuilt = fixture.scratch.path().join("prebuilt");
+    let fetch = |base: &Base| {
+        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
+        slices_in(
+            &prebuilt,
+            &sdk,
+            base,
+            Route::Api,
+            TRIPLE,
+            Side::Client,
+            &|_| {},
+            &|| Ok(()),
+        )
+    };
+    fetch(&fixture.base()).unwrap();
+    drop(sdk);
+    fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
+    let _held = super::super::Operation::with(Err("roles.json is damaged".into()));
+    let base = Base {
+        from: fixture.base().from,
+        ..reader()
+    };
+    assert!(base.checked && base.kept_keys.is_empty());
+    assert!(fetch(&base).is_err());
 }
 
 /// With a current list, stamped slices are used only while that list and today's keys still
@@ -1222,8 +1287,9 @@ fn stamped_slices_follow_the_current_list() {
         )
     };
     fetch(&fixture.base()).unwrap();
-    let current = |listed, keys| Base {
+    let current = |listed, keys: Vec<PublicKey>| Base {
         listed,
+        kept_keys: keys.clone(),
         keys,
         checked: true,
         ..fixture.base()
@@ -1245,6 +1311,7 @@ fn stamped_slices_follow_the_current_list() {
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
     let none = Base {
         keys: Vec::new(),
+        kept_keys: Vec::new(),
         ..fixture.base()
     };
     assert!(fetch(&none).is_ok());
