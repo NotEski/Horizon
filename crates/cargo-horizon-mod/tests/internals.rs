@@ -1,4 +1,6 @@
 //! Exercise both commands without downloads, using each pin's cached build data.
+mod kept_sdk;
+
 use horizon_mod_package::{Manifest, manifest::MANIFEST};
 use std::{
     fs,
@@ -32,7 +34,7 @@ impl Project {
         let build = self.dir.join(".horizon/cache").join(revision);
         let dir = build.join("build-data");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(build.join("build"), revision).unwrap();
+        kept_sdk::keep_index(&build, revision);
         // A bare entry list gets the build-data header of `revision`.
         let text = if text.trim_start().starts_with('[') {
             format!(r#"{{"schema":1,"build":{{"commit":"{revision}"}},"internals":{text}}}"#)

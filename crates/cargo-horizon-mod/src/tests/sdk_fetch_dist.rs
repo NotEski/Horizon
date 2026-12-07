@@ -560,3 +560,133 @@ fn an_entry_that_cant_move_aside_keeps_no_marker() {
     assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
     assert!(markers(&dir).is_empty(), "{:?}", markers(&dir));
 }
+
+/// A kept SDK is used only while it still checks under today's trust: its `sdk.json` under today's
+/// keys or list, its surface the one that index lists, and the list's pins for its surface and API
+/// source that index's own. Otherwise it is fetched again (here from nowhere, so refused).
+#[test]
+fn a_kept_sdk_is_used_only_while_it_still_checks() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(DIR);
+    fetch(
+        &Base::Folder(base.path().to_owned()),
+        &trusting(key),
+        BUILD,
+        &dir,
+        true,
+    )
+    .unwrap();
+    let gone = Base::Folder(project.path().join("nowhere"));
+    let reuse = |trust: &Trust| fetch(&gone, trust, BUILD, &dir, true).map(|sdk| sdk.build);
+    assert_eq!(reuse(&trusting(key)).unwrap(), BUILD);
+    let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
+    assert!(reuse(&trusting(rotated)).is_err());
+    // A surface of the same size with other bytes.
+    let surface = fs::read(dir.join(SURFACE)).unwrap();
+    let mut other = surface.clone();
+    let at = other.len() - 3;
+    other[at] ^= 1;
+    fs::write(dir.join(SURFACE), &other).unwrap();
+    assert!(reuse(&trusting(key)).is_err());
+    fs::write(dir.join(SURFACE), &surface).unwrap();
+    let tag = format!("sdk-{BUILD}");
+    let listed = |moved: Option<&str>| {
+        let mut list = listing(base.path(), &[&tag]);
+        if let Some(name) = moved {
+            let pin = list.tags[0].files.iter_mut();
+            pin.filter(|f| f.name == name)
+                .for_each(|f| f.sha256 = "00".repeat(32));
+        }
+        Trust {
+            keys: Vec::new(),
+            list: Some(list),
+        }
+    };
+    assert_eq!(reuse(&listed(None)).unwrap(), BUILD);
+    for name in [SURFACE, API_SOURCE] {
+        assert!(reuse(&listed(Some(name))).is_err(), "{name}");
+    }
+}
+
+/// Records with roles past the built-in root, or that can't be read, leave no stored roles bare.
+fn damage_records(records: &Path) {
+    let state = dist_store::state_dir(records, &Anchor::built_in());
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join(".lock"), "").unwrap();
+    fs::write(state.join("roles.json"), "damaged").unwrap();
+}
+
+/// The pinned SDK is used as it is, offline, only under the bare built-in root read without
+/// error: records that can't be read check it as roles would, and here refuse it.
+#[test]
+fn a_pinned_sdk_alone_serves_only_the_bare_root() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    fs::write(
+        project.path().join(MANIFEST),
+        format!(
+            "id='example'\nname='Example'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n\
+             [native]\ngame='26.3'\nhorizon='{BUILD}'\nmixins='{}'\n",
+            "b".repeat(40)
+        ),
+    )
+    .unwrap();
+    let dir = project.path().join(DIR);
+    fetch(
+        &Base::Folder(base.path().to_owned()),
+        &trusting(key),
+        BUILD,
+        &dir,
+        true,
+    )
+    .unwrap();
+    let records = project.path().join("records");
+    let offline = Base::Dist {
+        bases: Vec::new(),
+        records: records.clone(),
+    };
+    assert!(Trust::bare(&offline));
+    assert_eq!(
+        ensure_sdk_from(&offline, project.path()).unwrap().build,
+        BUILD
+    );
+    damage_records(&records);
+    assert!(!Trust::bare(&offline));
+    assert!(ensure_sdk_from(&offline, project.path()).is_err());
+}
+
+/// Unpacked build data is used only when its stamp names the archive the index in use lists:
+/// build data from another archive is unpacked again where that archive can be fetched, and
+/// refused where it can't, under the bare root too.
+#[test]
+fn unpacked_build_data_is_bound_to_its_archive() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    let stamp = into.with_file_name(BUILD_DATA_STAMP);
+    let archive = base
+        .path()
+        .join(format!("sdk-{BUILD}"))
+        .join(build_data::ARCHIVE);
+    let sha = format!("{:x}", Sha256::digest(fs::read(archive).unwrap()));
+    assert_eq!(fs::read_to_string(&stamp).unwrap(), sha);
+    let offline = Base::Dist {
+        bases: Vec::new(),
+        records: project.path().join("records"),
+    };
+    assert_eq!(
+        build_data_with(&offline, project.path(), BUILD).unwrap(),
+        into
+    );
+    fs::write(&stamp, "00".repeat(32)).unwrap();
+    fs::write(into.join("stale"), "").unwrap();
+    assert!(build_data_with(&offline, project.path(), BUILD).is_err());
+    let gone = Base::Folder(project.path().join("nowhere"));
+    assert!(build_data_from(&gone, &trusting(key), project.path(), BUILD).is_err());
+    let again = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    assert_eq!(again, into);
+    assert!(!into.join("stale").exists() && into.join("deps/a.rmeta").is_file());
+    assert_eq!(fs::read_to_string(&stamp).unwrap(), sha);
+}

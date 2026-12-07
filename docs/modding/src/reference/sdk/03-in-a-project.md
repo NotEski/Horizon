@@ -47,7 +47,10 @@ that has one.
 In a code mod, `new`, `build`, `build --wasm`, `check`, `hooks`, `fits` and `update` fetch the pinned build's SDK
 into `.horizon/sdk/` when the folder is missing or holds another build, after the [checks](01-release.md#how-a-download-is-checked).
 It holds `sdk.json`, `surface.json`, the unpacked API source under `api/`, and `build`, a file naming the build. That
-file is written last, so a fetch that stopped partway is fetched again by the next command.
+file is written last, so a fetch that stopped partway is fetched again by the next command. A folder already there is
+used only while it still checks under Horizon's signed lists as they are now: its `sdk.json` as a download's is, and
+its `surface.json` against that `sdk.json`. Otherwise it is fetched again. Before there are roles past the built-in
+root, nothing can check it, and it is used as it is.
 
 `fits` and `update` fetch no SDK for a mod made for exactly one build: its manifest says so before one is needed. Any of these commands makes a fresh clone of a mod work, `check` included, since it fetches before Cargo
 reads the path. An editor needs that first command too: until it runs, `horizon-mod-api`'s path does not exist.
@@ -72,4 +75,6 @@ Every SDK base is checked the same way, against Horizon's signature. The launche
 The internals commands (`internals add`, and `update` on a mod with an `internals` list) read `internals.json`
 from the pinned build's signed SDK, through the
 same fetch and `HORIZON_SDK_BASE`: its `build-data.tar.xz` is unpacked once into
-`.horizon/cache/<build id>/build-data/`. A build with no SDK release is refused by name.
+`.horizon/cache/<build id>/build-data/`. Beside it, `build-data.sha256` names the archive it came from, and is
+written last. The folder is used only while that is the archive the build's checked `sdk.json` lists; otherwise it
+is unpacked again. A build with no SDK release is refused by name.

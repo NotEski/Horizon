@@ -1,3 +1,5 @@
+mod kept_sdk;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -120,7 +122,7 @@ fn bounded_catalog_commands() {
         let cache = f.0.join(".horizon/cache");
         let current = cache.join("a".repeat(40)).join("build-data");
         fs::create_dir_all(&current).unwrap();
-        fs::write(cache.join("a".repeat(40)).join("build"), "a".repeat(40)).unwrap();
+        kept_sdk::keep_index(&cache.join("a".repeat(40)), &"a".repeat(40));
         let header = r#""schema":1,"build":{"commit":"c"}"#;
         fs::write(
             current.join("internals.json"),

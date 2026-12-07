@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod kept_sdk;
+
 use horizon_mod_package::{Manifest, internals::ListedInternal};
 use std::{
     fs,
@@ -43,7 +45,7 @@ impl Fixture {
         });
         fs::create_dir_all(&catalog).unwrap();
         if !modules {
-            fs::write(catalog.parent().unwrap().join("build"), "a".repeat(40)).unwrap();
+            kept_sdk::keep_index(catalog.parent().unwrap(), &"a".repeat(40));
         }
         let build = serde_json::json!({"commit": "a".repeat(40)});
         fs::write(catalog.join("internals.json"), serde_json::json!({"schema": 1, "build": build, "internals": [{
