@@ -67,6 +67,47 @@ impl Game<'_> {
             self.with_lan_lifted(|game, host| game.guest_tempban_command(host, conn, &words));
             return;
         }
+        // `/plugins` and `/pl`: the loaded mods, as Paper lists its plugins, for every player
+        // (administration/plugin_list.rs). A mod's own command of the same name wins.
+        if crate::game::plugin_list::PLUGIN_COMMANDS.contains(&words[0])
+            && self.native_commands.level(command).is_none()
+        {
+            if let Some(host) = self.lan.as_ref() {
+                for line in crate::game::plugin_list::loaded_plugin_lines() {
+                    host.hub.send_to(
+                        conn,
+                        &C::SystemChat(play::SystemChat {
+                            content: horizon_client::lan::data::component_nbt(&line.component()),
+                            overlay: false,
+                        }),
+                    );
+                }
+            }
+            return;
+        }
+        // `/version [plugin]` and `/tps`, as Paper answers them (administration/server_info.rs). A mod's
+        // own command of the same name wins.
+        if crate::game::server_info::INFO_COMMANDS.contains(&words[0])
+            && self.native_commands.level(words[0]).is_none()
+        {
+            let lines = crate::game::server_info::answer(
+                words[0],
+                &words[1..],
+                self.clock.average_nanos(),
+            );
+            if let Some(host) = self.lan.as_ref() {
+                for line in lines {
+                    host.hub.send_to(
+                        conn,
+                        &C::SystemChat(play::SystemChat {
+                            content: horizon_client::lan::data::component_nbt(&line.component()),
+                            overlay: false,
+                        }),
+                    );
+                }
+            }
+            return;
+        }
         // A native mod's command, for every player its level allows,
         // whether the world allows commands or not (game/modding/native_server.rs).
         let allowed = self.options.dedicated.is_some() || self.allow_commands();

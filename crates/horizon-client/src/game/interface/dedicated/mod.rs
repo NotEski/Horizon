@@ -1850,6 +1850,8 @@ impl Game<'_> {
             }
             // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
             self.clock.record(tick_start.elapsed());
+            // `/tps` and `/mspt`: the rates, tick times and CPU samples (server_load).
+            super::server_load::record(tick_start.elapsed());
             state.perf.tick(
                 state.perf_epoch.elapsed().as_secs_f64(),
                 tick_start.elapsed().as_secs_f32() * 1000.0,
@@ -2324,6 +2326,24 @@ impl Game<'_> {
                     for reply in replies {
                         self.console_reply(reply.text());
                     }
+                }
+            }
+            // Paper's `/plugins`: the loaded mods (game/administration/plugin_list.rs).
+            command
+                if super::plugin_list::PLUGIN_COMMANDS.contains(&command)
+                    && self.native_commands.level(command).is_none() =>
+            {
+                for line in super::plugin_list::loaded_plugin_lines() {
+                    self.console_reply(line);
+                }
+            }
+            // Paper's `/version` and `/tps` (game/administration/server_info.rs).
+            command
+                if super::server_info::INFO_COMMANDS.contains(&command)
+                    && self.native_commands.level(command).is_none() =>
+            {
+                for line in super::server_info::answer(command, &rest, self.clock.average_nanos()) {
+                    self.console_reply(line);
                 }
             }
             "ban-ip" if !rest.is_empty() => {
