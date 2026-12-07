@@ -32,11 +32,15 @@ struct Chain {
 }
 
 impl Chain {
+    /// A chain whose root this test thread's client builds in.
     fn new() -> Self {
-        Self {
+        let chain = Self {
             root: key(),
             releases: key(),
-        }
+        };
+        let root = Root::new(vec![chain.root.public()], 1).unwrap();
+        TEST_ROOT.with(|r| *r.borrow_mut() = Some(root));
+        chain
     }
 
     fn roles(&self, epoch: u64, floor: u64) -> Vec<u8> {
@@ -207,18 +211,18 @@ fn a_damaged_roles_checkpoint_fails_closed() {
 }
 
 #[test]
-fn a_checkpoint_older_than_the_built_in_roles_is_passed_over() {
+fn a_stored_checkpoint_is_where_the_roles_start() {
     let chain = Chain::new();
-    let dir = folder("older-checkpoint");
+    let dir = folder("stored-checkpoint");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("roles.json"), chain.roles(1, 0)).unwrap();
+    fs::write(dir.join("roles.json"), chain.roles(3, 0)).unwrap();
     assert_eq!(
-        starting_roles(&dir, Some(&chain.roles(3, 0)))
+        starting_roles(&dir, Some(&chain.roles(1, 0)))
             .unwrap()
             .epoch,
         3
     );
-    assert_eq!(starting_roles(&dir, None).unwrap().epoch, 1);
+    assert_eq!(starting_roles(&dir, None).unwrap().epoch, 3);
 }
 
 #[test]
@@ -397,4 +401,16 @@ fn a_refresh_holds_the_folders_lock() {
             .try_lock()
             .is_ok()
     );
+}
+
+#[test]
+fn embedded_roles_signed_by_another_root_are_refused() {
+    let other = Chain::new();
+    let chain = Chain::new();
+    let dir = folder("other-root");
+    let forged = other.roles(1, 0);
+    let error = starting_roles(&dir, Some(&forged)).unwrap_err();
+    assert!(error.contains("the built-in roles"), "{error}");
+    assert!(snapshot(&dir, Some(&forged)).is_err());
+    assert_eq!(starting_roles(&dir, Some(&chain.roles(1, 0))).unwrap().epoch, 1);
 }

@@ -27,17 +27,37 @@ pub fn root() -> Root {
     Root::parse(ROOT_KEYS).expect("root-keys.txt parses (a test checks it)")
 }
 
+/// The root `embedded` roles must be signed by: [`root`], or in tests the one this thread set.
+#[cfg(not(test))]
+fn trusted_root() -> Root {
+    root()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOT: std::cell::RefCell<Option<Root>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn trusted_root() -> Root {
+    TEST_ROOT.with(|r| r.borrow().clone()).unwrap_or_else(root)
+}
+
 fn record_file(kind: Kind) -> String {
     format!("{}.json", kind.name())
 }
 
-/// The roles an operation starts from: the stored checkpoint when it is intact and not older
-/// than the built-in roles (`embedded`, signed roles bytes a client builds in, else the built-in
-/// root at epoch 0). A checkpoint that is there but no longer verifies fails closed.
+/// The roles an operation starts from: the stored checkpoint when there is one, else the built-in
+/// roles (`embedded`, the signed `roles-1.json` a client builds in, which the built-in root must
+/// have signed; else the built-in root at epoch 0). A checkpoint that is there but no longer
+/// verifies fails closed, and so do embedded roles the built-in root didn't sign.
 pub fn starting_roles(dir: &Path, embedded: Option<&[u8]>) -> Result<Roles, String> {
+    let root = Roles::from_root(trusted_root());
     let built_in = match embedded {
-        Some(bytes) => Roles::checkpoint(bytes).map_err(|e| format!("the built-in roles: {e}"))?,
-        None => Roles::from_root(root()),
+        Some(bytes) => root
+            .next(bytes)
+            .map_err(|e| format!("the built-in roles: {e}"))?,
+        None => root,
     };
     let path = dir.join(ROLES_FILE);
     let stored = match fs::read(&path) {
@@ -51,11 +71,8 @@ pub fn starting_roles(dir: &Path, embedded: Option<&[u8]>) -> Result<Roles, Stri
             path.display()
         )
     })?;
-    Ok(if stored.epoch >= built_in.epoch {
-        stored
-    } else {
-        built_in
-    })
+    // The embedded roles are epoch 1, and a stored checkpoint is always 1 or later.
+    Ok(stored)
 }
 
 /// The stored state one operation uses from start to end.
