@@ -103,7 +103,8 @@ impl Envelope {
         bytes
     }
 
-    /// How many of `keys` (each counted once) signed `kind`'s message over the payload.
+    /// How many of `keys` signed `kind`'s message over the payload: a key counts once however
+    /// many of its signatures there are, and a root never lists a key twice ([`Root::new`]).
     fn signers(&self, kind: Kind, payload: &[u8], keys: &[PublicKey]) -> usize {
         let message = kind.message(payload);
         let signatures: Vec<Vec<u8>> = self
@@ -111,13 +112,9 @@ impl Envelope {
             .iter()
             .filter_map(|s| STANDARD.decode(s).ok())
             .collect();
-        let mut seen: Vec<&PublicKey> = Vec::new();
-        for key in keys {
-            if !seen.contains(&key) && signatures.iter().any(|s| signed_by(key, &message, s)) {
-                seen.push(key);
-            }
-        }
-        seen.len()
+        keys.iter()
+            .filter(|key| signatures.iter().any(|s| signed_by(key, &message, s)))
+            .count()
     }
 }
 
