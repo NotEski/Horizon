@@ -1529,3 +1529,320 @@ fn an_old_native_path_that_is_not_a_file_is_left_alone() {
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// The registry list's bases in these tests: every test that verifies a list names the same ones, as
+/// [`list::listed_host`] is one for the whole launcher.
+const BASES: [&str; 2] = [
+    "https://dl.playhorizon.dev/{tag}/{file}",
+    "https://second.example.org/r/{tag}/{file}",
+];
+
+fn registry_list(seq: u64, text: &str) -> horizon_release_sign::dist::List {
+    use horizon_release_sign::dist;
+    dist::List {
+        epoch: 1,
+        seq,
+        digest: String::new(),
+        issued_at: None,
+        body: dist::Body::Registry(dist::Registry {
+            index: dist::Pin {
+                sha256: horizon_release_sign::sha256_hex(text.as_bytes()),
+                size: text.len() as u64,
+            },
+            bases: BASES.iter().map(|b| b.to_string()).collect(),
+        }),
+        bytes: Vec::new(),
+    }
+}
+
+fn object_url(base: &str, text: &str) -> String {
+    horizon_release_sign::dist::fill(
+        base,
+        "objects",
+        &horizon_release_sign::sha256_hex(text.as_bytes()),
+    )
+}
+
+#[test]
+fn the_index_comes_by_the_lists_pin_and_is_kept_by_digest() {
+    let home = tempfile::tempdir().unwrap();
+    let text = fs::read_to_string(fixtures().join("index-v1.json")).unwrap();
+    let list = registry_list(4, &text);
+    let asked = Mutex::new(Vec::new());
+    let get = |url: &str, max: u64| {
+        asked.lock().unwrap().push((url.to_owned(), max));
+        Ok(text.clone().into_bytes())
+    };
+    assert_eq!(list::index_from(home.path(), &list, &get).unwrap(), text);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(object_url(BASES[0], &text), text.len() as u64)]
+    );
+    // The game's read, and the old path written for older games.
+    assert_eq!(index::record::read(home.path(), None).unwrap(), text);
+    assert_eq!(fs::read_to_string(home.path().join(CACHE)).unwrap(), text);
+    // Kept: no second fetch.
+    let offline = |_: &str, _: u64| -> Result<Vec<u8>, String> { panic!("fetched again") };
+    assert_eq!(
+        list::index_from(home.path(), &list, &offline).unwrap(),
+        text
+    );
+}
+
+#[test]
+fn other_bytes_from_a_base_are_refused_and_the_next_base_tried() {
+    let home = tempfile::tempdir().unwrap();
+    let text = String::from("{\"projects\": []}");
+    let list = registry_list(1, &text);
+    let second = object_url(BASES[1], &text);
+    let get = |url: &str, _: u64| match url == second {
+        true => Ok(text.clone().into_bytes()),
+        false => Ok(text.replace('[', "(").into_bytes()),
+    };
+    assert_eq!(list::index_from(home.path(), &list, &get).unwrap(), text);
+    let bad = tempfile::tempdir().unwrap();
+    let wrong = |_: &str, _: u64| Ok(b"{\"projects\": [1]}".to_vec());
+    let e = list::index_from(bad.path(), &list, &wrong).unwrap_err();
+    assert!(e.contains("serves another file"), "{e}");
+    assert!(index::record::read(bad.path(), None).is_err());
+    assert!(!bad.path().join(CACHE).exists());
+}
+
+#[test]
+fn the_old_cache_is_never_read() {
+    let home = tempfile::tempdir().unwrap();
+    let text = String::from("{\"projects\": []}");
+    fs::create_dir_all(home.path().join("mod-browser")).unwrap();
+    fs::write(home.path().join(CACHE), &text).unwrap();
+    let down = |url: &str, _: u64| -> Result<Vec<u8>, String> { Err(format!("{url} is down")) };
+    let e = list::index_from(home.path(), &registry_list(1, &text), &down).unwrap_err();
+    assert!(e.contains("is down"), "{e}");
+}
+
+#[test]
+fn an_index_larger_than_the_cap_is_never_fetched() {
+    let home = tempfile::tempdir().unwrap();
+    let mut list = registry_list(1, "{}");
+    if let horizon_release_sign::dist::Body::Registry(r) = &mut list.body {
+        r.index.size = index::record::MAX_INDEX + 1;
+    }
+    let never = |_: &str, _: u64| -> Result<Vec<u8>, String> { panic!("fetched") };
+    assert!(list::index_from(home.path(), &list, &never)
+        .unwrap_err()
+        .contains("larger"));
+}
+
+#[test]
+fn files_and_images_may_come_from_the_lists_hosts_only() {
+    let home = tempfile::tempdir().unwrap();
+    let text = String::from("{\"projects\": []}");
+    let get = |_: &str, _: u64| Ok(text.clone().into_bytes());
+    list::index_from(home.path(), &registry_list(1, &text), &get).unwrap();
+    let file = |url: &str| FileRef {
+        url: url.into(),
+        name: "a.hmod".into(),
+        size: 3,
+        sha512: None,
+        sha256: Some("ab".into()),
+        sha1: None,
+        primary: true,
+    };
+    assert_eq!(
+        download::refuse(&file("https://dl.playhorizon.dev/mods/releases/a/a.hmod")),
+        None
+    );
+    assert_eq!(
+        download::refuse(&file("https://second.example.org/x/a.hmod")),
+        None
+    );
+    for bad in [
+        "https://dl.playhorizon.dev.evil.example/a.hmod",
+        "http://dl.playhorizon.dev/mods/a.hmod",
+        "https://playhorizon.dev/a.hmod",
+    ] {
+        assert!(download::refuse(&file(bad)).is_some(), "{bad}");
+    }
+    assert!(
+        super::super::images::refuse("https://dl.playhorizon.dev/mods/pages/icons/a.png").is_none()
+    );
+    assert!(super::super::images::refuse(
+        "https://horizon-rust.github.io/horizon-mods/icons/a.png"
+    )
+    .is_none());
+    assert!(
+        super::super::images::refuse("https://ludovic111.github.io/horizon-mods/icons/a.png")
+            .is_some()
+    );
+    assert!(
+        super::super::images::refuse("https://dl.playhorizon.dev.evil.example/a.png").is_some()
+    );
+}
+
+/// A test root and its registry key, and the signed files a base serves for them: `roles-1.json` and a registry list
+/// pinning `text` (the index), by URL.
+struct Served {
+    anchor: horizon_release_sign::dist_store::Anchor<'static>,
+    files: HashMap<String, Vec<u8>>,
+}
+
+fn served(text: &str) -> Served {
+    use horizon_release_sign::{dist, dist_store, SigningKey};
+    let (root, _) = SigningKey::generate().unwrap();
+    let (registry, _) = SigningKey::generate().unwrap();
+    let roles = serde_json::json!({
+        "root": {"keys": [root.public_base64()], "threshold": 1},
+        "releases": [], "launcher": [], "registry": [registry.public_base64()],
+        "floors": {"releases": 0, "registry": 0},
+    });
+    let list = serde_json::json!({
+        "index": {"sha256": horizon_release_sign::sha256_hex(text.as_bytes()), "size": text.len()},
+        "bases": BASES,
+    });
+    let envelope = |kind: dist::Kind, body: serde_json::Value, key: &SigningKey| {
+        let payload =
+            dist::make_payload(kind, 1, 1, "2026-12-07", body.to_string().as_bytes()).unwrap();
+        let mut envelope = dist::Envelope::new(&payload);
+        envelope.sign(kind, key).unwrap();
+        envelope.to_bytes()
+    };
+    let at = |file: &str| dist::fill(BASES[0], "dist", file);
+    let files = HashMap::from([
+        (
+            at("roles-1.json"),
+            envelope(dist::Kind::Roles, roles, &root),
+        ),
+        (
+            at("registry.json"),
+            envelope(dist::Kind::Registry, list, &registry),
+        ),
+        (object_url(BASES[0], text), text.as_bytes().to_vec()),
+    ]);
+    let anchor = dist_store::Anchor {
+        root: dist::Root::new(vec![root.public()], 1).unwrap(),
+        chain: &[],
+    };
+    Served { anchor, files }
+}
+
+impl Served {
+    /// The bases' answer to `url`, within its cap, and whether an index was asked for.
+    fn get<'a>(
+        &'a self,
+        objects: &'a Mutex<usize>,
+    ) -> impl Fn(&str, u64) -> Result<Vec<u8>, String> + 'a {
+        move |url, cap| {
+            if url.contains("/objects/") {
+                *objects.lock().unwrap() += 1;
+            }
+            match self.files.get(url) {
+                Some(bytes) if bytes.len() as u64 <= cap => Ok(bytes.clone()),
+                Some(_) => Err(format!("{url} is over its cap")),
+                None => Err(format!("{url} answered 404")),
+            }
+        }
+    }
+}
+
+fn built_in() -> Vec<String> {
+    vec![BASES[0].to_owned()]
+}
+
+#[test]
+fn the_index_comes_through_the_refreshed_store() {
+    let (records, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let text = String::from("{\"projects\": []}");
+    let s = served(&text);
+    let objects = Mutex::new(0);
+    let got = list::index_in(
+        records.path(),
+        &s.anchor,
+        &built_in(),
+        home.path(),
+        &s.get(&objects),
+    );
+    assert_eq!(got.unwrap(), text);
+    assert_eq!(*objects.lock().unwrap(), 1);
+    assert_eq!(
+        list::kept_in(records.path(), &s.anchor, home.path()).unwrap(),
+        text
+    );
+    assert_eq!(index::record::read(home.path(), None).unwrap(), text);
+}
+
+/// No verified list: nothing is fetched or read, whatever the game folder holds (a copy, the old cache).
+#[test]
+fn without_a_verified_list_nothing_is_read_or_fetched() {
+    let (records, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let text = String::from("{\"projects\": []}");
+    let mut s = served(&text);
+    s.files.retain(|url, _| url.contains("/objects/"));
+    let copy = index::record::Record {
+        epoch: 1,
+        seq: 1,
+        index: index::record::Pin {
+            sha256: horizon_release_sign::sha256_hex(text.as_bytes()),
+            size: text.len() as u64,
+        },
+    };
+    index::record::store(home.path(), &copy, text.as_bytes()).unwrap();
+    fs::write(home.path().join(CACHE), &text).unwrap();
+    let objects = Mutex::new(0);
+    assert!(list::index_in(
+        records.path(),
+        &s.anchor,
+        &built_in(),
+        home.path(),
+        &s.get(&objects)
+    )
+    .is_err());
+    assert!(list::kept_in(records.path(), &s.anchor, home.path()).is_err());
+    assert_eq!(*objects.lock().unwrap(), 0);
+}
+
+/// A registry record that verified once and is damaged now blocks the index, offline and after a refresh.
+#[test]
+fn a_damaged_registry_record_fails_closed() {
+    let (records, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let text = String::from("{\"projects\": []}");
+    let s = served(&text);
+    let objects = Mutex::new(0);
+    list::index_in(
+        records.path(),
+        &s.anchor,
+        &built_in(),
+        home.path(),
+        &s.get(&objects),
+    )
+    .unwrap();
+    let state = horizon_release_sign::dist_store::state_dir(records.path(), &s.anchor);
+    fs::write(
+        state.join("registry.json"),
+        "{\"payload\": \"\", \"signatures\": []}",
+    )
+    .unwrap();
+    let e = list::kept_in(records.path(), &s.anchor, home.path()).unwrap_err();
+    assert!(e.contains("registry"), "{e}");
+    assert!(list::index_in(
+        records.path(),
+        &s.anchor,
+        &built_in(),
+        home.path(),
+        &s.get(&objects)
+    )
+    .is_err());
+    assert_eq!(*objects.lock().unwrap(), 1);
+}
+
+/// What `before_play` turns files off by: never the old cache.
+#[test]
+fn before_play_reads_no_old_cache() {
+    let home = crate::backend::game_home();
+    fs::create_dir_all(home.join("mod-browser")).unwrap();
+    fs::write(
+        home.join(CACHE),
+        fs::read_to_string(fixtures().join("index-v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(kept_index().is_none());
+    fs::remove_file(home.join(CACHE)).unwrap();
+}

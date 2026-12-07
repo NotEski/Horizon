@@ -44,10 +44,11 @@ impl Jobs {
         let (send, receive) = channel();
         self.running = Some(receive);
         spawn("mod-browser-index", move || {
-            let read = mod_registry::load_index(&home, &mod_registry::location()).map(|index| {
-                let listings = mod_registry::listings(&index, &home);
-                (Arc::new(index), listings)
-            });
+            let read =
+                mod_registry::load_index(&home, mod_registry::location().as_deref()).map(|index| {
+                    let listings = mod_registry::listings(&index, &home);
+                    (Arc::new(index), listings)
+                });
             let _ = send.send(Finished::Index(read));
         });
     }

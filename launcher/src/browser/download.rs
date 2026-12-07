@@ -8,14 +8,12 @@ use std::path::{Path, PathBuf};
 
 /// Hosts a file may come from: Modrinth's and CurseForge's file servers, and the release assets
 /// of Horizon's registry (and, see [`github_release_asset`], of the repository a registry entry
-/// names).
-const HOSTS: [&str; 5] = [
+/// names), besides the hosts Horizon's signed registry list names.
+const HOSTS: [&str; 4] = [
     "https://cdn.modrinth.com/",
     "https://edge.forgecdn.net/",
     "https://mediafilez.forgecdn.net/",
     horizon_platform::mod_package::index::FILE_HOST,
-    // The registry's files at their address before the move to horizon-rust (GitHub redirects it).
-    "https://github.com/ludovic111/horizon-mods/releases/download/",
 ];
 /// `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: a release asset of a mod's
 /// own repository, which the registry's index lists once its release passed the registry's checks
@@ -66,7 +64,10 @@ pub(super) fn agent(url: &str) -> ureq::Agent {
 
 /// Why a file can't be downloaded at all, before any byte is read.
 pub fn refuse(file: &FileRef) -> Option<String> {
-    if !HOSTS.iter().any(|h| file.url.starts_with(h)) && !github_release_asset(&file.url) {
+    if !HOSTS.iter().any(|h| file.url.starts_with(h))
+        && !super::horizon::list::listed_host(&file.url)
+        && !github_release_asset(&file.url)
+    {
         return Some(format!(
             "{} isn't on Modrinth's, CurseForge's or Horizon's file servers, or a GitHub release.",
             file.url

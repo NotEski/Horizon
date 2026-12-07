@@ -2,7 +2,8 @@
 //! Horizon, reviewed as pull requests in horizon-rust/horizon-mods. One file lists them all,
 //! `index.json`; every download is checked against it before it reaches the game folder
 //! (`horizon_platform::mod_package::index::check_file`: size, SHA-256, the author's signature, the file's own
-//! manifest), and files the index says were taken down are refused and turned off.
+//! manifest), and files the index says were taken down are refused and turned off. The index itself is the one
+//! Horizon's signed registry list pins ([`list`]).
 use super::{
     details::{Details, GitHub, Link},
     download, installed, java, FileRef, Kind, Project, Query, Source, SourceId, Version, GAME,
@@ -15,8 +16,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Where the registry publishes its index (GitHub Pages of horizon-rust/horizon-mods).
-pub const INDEX_URL: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
 /// The registry's pages on the website, `<SITE>/<id>`.
 const SITE: &str = "https://playhorizon.dev/mods";
 /// The report form of a project.
@@ -25,9 +24,9 @@ const REPORT: &str = "https://github.com/horizon-rust/horizon-mods/issues/new?te
 pub const LOADER: &str = "horizon";
 /// How long a fetched index is used before it is fetched again.
 const FRESH: Duration = Duration::from_secs(600);
-/// Larger than any index should be.
-const MAX_INDEX: u64 = 16 << 20;
-/// The last index fetched, kept in the game folder for when the registry can't be reached.
+/// Larger than any index (or ratings file) should be.
+const MAX_INDEX: u64 = index::record::MAX_INDEX;
+/// Where games from before the signed registry list read the index: written for them, never read.
 const CACHE: &str = "mod-browser/horizon-index.json";
 /// Players' ratings of every project (the registry service, crates/horizon-mod-registry).
 const RATINGS_URL: &str = "https://playhorizon.dev/api/mods/ratings";
@@ -35,19 +34,18 @@ const RATINGS_URL: &str = "https://playhorizon.dev/api/mods/ratings";
 /// The launcher has no GitHub account of its own.
 const RATE: &str = "https://playhorizon.dev/api/mods/auth/login?back=/mods/";
 
-/// Where the index comes from: `HORIZON_MOD_INDEX` (a file or an `https://` address, for a
-/// test registry), else [`INDEX_URL`].
-fn location() -> String {
+/// `HORIZON_MOD_INDEX` (a file or an `https://` address, for a test registry); None for
+/// Horizon's registry.
+fn location() -> Option<String> {
     std::env::var("HORIZON_MOD_INDEX")
         .ok()
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| INDEX_URL.to_owned())
 }
 
 /// True when the index is a local file: its files may then be local too (`file://`), for
 /// trying a registry out before it is published.
 pub fn local() -> bool {
-    !location().starts_with("https://")
+    location().is_some_and(|at| !at.starts_with("https://"))
 }
 
 static LOADED: Mutex<Option<(Instant, Arc<Index>)>> = Mutex::new(None);
@@ -103,42 +101,28 @@ pub fn github_stars(id: &str) -> Option<u64> {
     (p.stars > 0 && github_repo(&p.source).is_some()).then_some(p.stars)
 }
 
-/// The index: the one fetched in the last ten minutes, else fetched again (and kept in the game
-/// folder), else the copy kept last time.
+/// The index: the one read in the last ten minutes, else the one the verified registry list pins
+/// (kept in the game folder, else fetched), or a test registry's.
 pub fn index() -> Result<Arc<Index>, String> {
     if let Some((at, index)) = LOADED.lock().unwrap().as_ref() {
         if at.elapsed() < FRESH {
             return Ok(index.clone());
         }
     }
-    let cache = crate::backend::game_home().join(CACHE);
-    let index = match fetch_index() {
-        Ok((index, text)) => {
-            if let Some(dir) = cache.parent() {
-                let _ = fs::create_dir_all(dir);
-            }
-            let _ = fs::write(&cache, text);
-            index
-        }
-        Err(e) => {
-            let kept = fs::read_to_string(&cache).map_err(|_| e.clone())?;
-            match local() {
-                true => Index::parse_local(&kept),
-                false => Index::parse(&kept),
-            }
-            .map_err(|_| e)?
-        }
+    let index = match location() {
+        Some(at) => fetch_index(&at)?,
+        None => Index::parse(&list::index(&crate::backend::game_home())?)?,
     };
     let index = Arc::new(index);
     *LOADED.lock().unwrap() = Some((Instant::now(), index.clone()));
     Ok(index)
 }
 
-fn fetch_index() -> Result<(Index, String), String> {
+/// A test registry's index, at `at`.
+fn fetch_index(at: &str) -> Result<Index, String> {
     use std::io::Read;
-    let at = location();
     let text = if at.starts_with("https://") {
-        let response = download::agent(&at).get(&at).call().map_err(|e| match e {
+        let response = download::agent(at).get(at).call().map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("The mod registry answered {code}."),
             ureq::Error::Transport(t) => format!("The mod registry can't be reached: {t}"),
         })?;
@@ -150,13 +134,12 @@ fn fetch_index() -> Result<(Index, String), String> {
             .map_err(|e| e.to_string())?;
         text
     } else {
-        fs::read_to_string(&at).map_err(|e| format!("{at}: {e}"))?
+        fs::read_to_string(at).map_err(|e| format!("{at}: {e}"))?
     };
-    let index = match local() {
-        true => Index::parse_local(&text)?,
-        false => Index::parse(&text)?,
-    };
-    Ok((index, text))
+    match local() {
+        true => Index::parse_local(&text),
+        false => Index::parse(&text),
+    }
 }
 
 /// A project's ratings: 1 to 5 stars, their mean and how many.
@@ -1347,9 +1330,17 @@ pub fn turn_off_revoked(index: &Index, home: &Path) -> Vec<String> {
     out
 }
 
-/// Before the game starts: registry files taken down are turned off, by the index kept last
-/// time (no waiting on the network), and the index is fetched again in the background for the
-/// next start. Nothing happens when nothing came from the registry.
+/// The index the verified registry list pins, as kept in the game folder; None for a test
+/// registry, and when there is none.
+fn kept_index() -> Option<Index> {
+    let home = crate::backend::game_home();
+    let text = location().is_none().then(|| list::kept(&home).ok())??;
+    Index::parse(&text).ok()
+}
+
+/// Before the game starts: registry files taken down are turned off, by the index the verified
+/// list pins as kept (no waiting on the network), and the index is fetched again in the
+/// background for the next start. Nothing happens when nothing came from the registry.
 pub fn before_play(home: &Path) {
     let from_registry = installed::Installed::load(home)
         .entries
@@ -1358,12 +1349,7 @@ pub fn before_play(home: &Path) {
     if !from_registry {
         return;
     }
-    let kept = fs::read_to_string(crate::backend::game_home().join(CACHE)).ok();
-    let parse = |t: String| match local() {
-        true => Index::parse_local(&t).ok(),
-        false => Index::parse(&t).ok(),
-    };
-    if let Some(index) = kept.and_then(parse) {
+    if let Some(index) = kept_index() {
         for line in turn_off_revoked(&index, home) {
             eprintln!("{line}");
         }
@@ -1377,6 +1363,7 @@ pub fn before_play(home: &Path) {
 }
 
 pub mod auto;
+pub(super) mod list;
 pub mod pack;
 #[cfg(test)]
 mod tests;
