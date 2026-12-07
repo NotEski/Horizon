@@ -18,6 +18,9 @@ use horizon_protocol::entity_data::PositionSource;
 #[cfg(test)]
 #[path = "allay_liked_player_tests.rs"]
 mod allay_liked_player_tests;
+#[cfg(test)]
+#[path = "allay_stroll_tests.rs"]
+mod allay_stroll_tests;
 pub mod interaction;
 
 // Allay state: `main_hand` the held filter; `State::inventory` the fetched stack,
@@ -242,7 +245,8 @@ pub fn register(m: &mut Mob) {
     g.add(1, Fetch);
     g.add(2, Deliver);
     g.add(3, StayClose);
-    g.add(4, Stroll::flying(1.0));
+    // AllayAi's RandomStroll.fly(1.0F): getTargetFlyPos, 10 by 7.
+    g.add(4, Stroll::fly(1.0));
     g.add(5, LookAtPlayer::new(6.0));
     g.add(6, RandomLookAround::default());
 }
@@ -714,11 +718,19 @@ mod allay_parity_tests {
         mob.no_ai = false;
         set_jukebox_playing(&mut mob, [0, 64, 0], true);
         assert!(mob.extra.flag, "AI");
-        // A burning allay panics: it does not start dancing.
+        // A panicking allay does not start dancing. Burning is not a panic:
+        // `isOnFire` only picks the water a panicking mob runs to.
         let mut burning = test_allay();
         burning.fire_ticks = 20;
         set_jukebox_playing(&mut burning, [0, 64, 0], true);
-        assert!(!burning.extra.flag);
+        assert!(burning.extra.flag, "burning is not panicking");
+        let mut panicking = test_allay();
+        panicking.last_damage = Some((
+            crate::mobs::Damage::of(crate::mobs::DamageKind::MobAttack),
+            i64::from(panicking.age),
+        ));
+        set_jukebox_playing(&mut panicking, [0, 64, 0], true);
+        assert!(!panicking.extra.flag, "panicking");
     }
 
     fn test_allay() -> Mob {

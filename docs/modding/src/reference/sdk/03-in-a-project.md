@@ -7,7 +7,7 @@ A code mod's project names the mod API by the path where `cargo horizon-mod` kee
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 ```
 
-`horizon-mod-points` and `horizon-internals` are named the same way, by `.horizon/sdk/api/crates/<package>`. The
+`horizon-internals` is named the same way, by `.horizon/sdk/api/crates/<package>`. The
 SDK carries no `horizon-internals` crate yet: a mod that names game internals builds through the launcher, which
 puts the mod's own generated facade in its place, and not with a plain `cargo check`. Features
 (`features = ["testing"]` on a dev-dependency) are kept.
@@ -29,15 +29,15 @@ The build a mod is made for is its pin, always a full commit sha in the file:
 - a native mod: `[native] horizon` in `horizon-mod.toml`;
 - a wasm mod: `sdk` under `[package.metadata.horizon]` in `Cargo.toml`.
 
-`cargo horizon-mod new` writes the current Nightly's build, or `--horizon`'s. `cargo horizon-mod update` moves a
-native mod's pin. Wherever a build is given, these forms are accepted:
+`cargo horizon-mod new` writes the current Nightly's build, or `--horizon`'s. `cargo horizon-mod update` moves either
+pin. Wherever a build is given, these forms are accepted:
 
 | Written | Means |
 |---|---|
 | `nightly` | The current Nightly's build. |
 | `nightly-YYYY-MM-DD` | That day's Nightly's build. |
 | 40 hex digits | That build. |
-| 7 to 39 hex digits | The one SDK whose build id starts with them, among the releases listed: this repository's 100 newest on GitHub, or a folder base's entries. Another URL base takes the full sha only. |
+| 7 to 39 hex digits | The one SDK whose build id starts with them, among the releases listed: this repository's 100 newest on GitLab, or a folder base's entries. Another URL base takes the full sha only. |
 
 A Nightly name is read from `<base>/<name>/sdk.json`. A Nightly whose build has no SDK says so, and asks for a build
 that has one.
@@ -69,7 +69,7 @@ launcher or sent to a registry.
 Every SDK base is checked the same way, against Horizon's signature. The launcher's own copies are described in
 [Cache and disk](../../how-to/native-mods/10-cache-and-disk.md).
 
-The internals commands (`internals add`, `inject add`, `inject update`, and `update` on a mod with an `internals`
-list or `[[inject]]` rows) read `internals.json` and `points.json` from the pinned build's signed SDK, through the
+The internals commands (`internals add`, and `update` on a mod with an `internals` list) read `internals.json`
+from the pinned build's signed SDK, through the
 same fetch and `HORIZON_SDK_BASE`: its `build-data.tar.xz` is unpacked once into
 `.horizon/cache/<build id>/build-data/`. A build with no SDK release is refused by name.

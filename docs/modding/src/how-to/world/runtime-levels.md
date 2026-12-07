@@ -68,9 +68,12 @@ while a player, or an arrival that has not landed, is in the level, both when it
 when it is applied: move the players out first with `entity.teleport_to_level`. `NotOpen` is the
 answer for a level that is not open (or still waiting to open). The idle close the game gives
 every level without players applies too, as to any other level: a runtime level nobody is in and
-no forced chunk holds is saved and dropped from memory after 300 ticks (`level_unload` fires), but
-it stays open: `is_open` still says true, and the level opens again from its folder, with
-`level_load`, when a player or a mod enters it. Only `unload` or `delete` closes it for good.
+no forced chunk holds is saved after 300 ticks, and once that save is on disk it is dropped from
+memory and `level_unload` fires, but it stays open: `is_open` still says true, and the level opens
+again from its folder, with `level_load`, when a player or a mod enters it. A write to the level
+while that save waits for the disk — from another level's save hook, for example — cancels the
+close: the level is not dropped, and the write goes with its next save. Only `unload` or
+`delete` closes it for good.
 
 ## Deleting
 
@@ -119,6 +122,14 @@ A second `delete` of the id finishes the removal, and only then can it be opened
 
 A handle from before the delete reads as stale, as after an `unload`.
 
+## Resetting the vanilla levels
+
+`reset_vanilla(seed)` regenerates the Overworld, the Nether and the End with a new seed, once the server tick's levels
+have ticked. It needs `level_reset` in the manifest's `[native]` section ([manifest](../../reference/manifest.md)), and a
+runtime level the mod has open to hold the server's active level meanwhile; players must be out of the three levels
+first (`PlayersInside`). `levels_reset` fires once the old terrain is gone (not when a removal failed, which is logged); the levels open from
+the new seed when somebody next enters them. Maps, the world border and the players' files are kept.
+
 ## Players and clients
 
 A player goes into a runtime level and out of it as into any level, with
@@ -140,6 +151,6 @@ of it; the areas stay, and show the level again once it is open again.
 A server keeps at most 64 runtime levels open or waiting, whichever mods opened them: the
 65th `open` is `CapReached`. A server sets another number with `horizon-max-runtime-levels` in
 `server.properties`; a server run by `horizon-server` sets it under `[properties]` in `server.toml`
-([hosting](https://github.com/horizon-rust/horizon/blob/main/docs/hosting.md)). An unloaded or deleted level frees its place when the request is applied; the idle close does not free it.
+([hosting](https://gitlab.com/horizon-rust/horizon/-/blob/main/docs/hosting.md)). An unloaded or deleted level frees its place when the request is applied; the idle close does not free it.
 
 Every refusal is also logged with the name of the mod that asked.

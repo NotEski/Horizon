@@ -186,7 +186,9 @@ impl Game<'_> {
             };
             let taken = before.saturating_sub(left.count);
             if taken > 0 {
-                self.award_stat("picked_up", &kind, taken as i32);
+                // `ItemEntity.playerTouch` awards the count the stack had
+                // before `Inventory.add`, not the amount that fit.
+                self.award_stat("picked_up", &kind, before as i32);
                 if let Some(thrower) = thrower {
                     self.trigger_thrown_picked_up_by_player(&left, thrower);
                 }
@@ -206,7 +208,7 @@ impl Game<'_> {
         // handleTakeItemEntity: the random pitch of a full pickup.
         // `ClientPacketListener.random`, the listener's own stream, never the level's.
         let mut random = horizon_client::random_source::create();
-        let pitch = ((random.next_float() - random.next_float()) * 0.7 + 1.0) * 2.0;
+        let pitch = (random.next_float() - random.next_float()) * 1.4 + 2.0;
         self.audio
             .play("minecraft:entity.item.pickup", Some(feet), 0.2, pitch);
     }

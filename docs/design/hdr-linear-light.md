@@ -1,8 +1,8 @@
 # Linear light for HDR and shader packs (shader API 0.2)
 
 A design note, before any code: what a colour means to a shader pack from API 0.2 on, how the frame stores the
-picture, and how HDR output stops reading light from the frame's alpha. Part of [#3125](https://github.com/horizon-rust/horizon/issues/3125)
-and [#1441](https://github.com/horizon-rust/horizon/issues/1441). The shader API is experimental, which needs a
+picture, and how HDR output stops reading light from the frame's alpha. Part of [#3125](https://gitlab.com/horizon-rust/horizon/-/issues/3125)
+and [#1441](https://gitlab.com/horizon-rust/horizon/-/issues/1441). The shader API was experimental when this was written, which needs a
 design note for a new line ([api/stability.md](../api/stability.md)); this is that note.
 
 ## Why
@@ -61,8 +61,8 @@ below); where HDR's settings live (a later note).
   multiplicative, vanilla's lit colour `albedo * tint * lightmap` is the same in linear: decoding the product is the
   product of the decoded terms.
 - **What converts:** `MaterialInput` `albedo`, `tint`, `lightmap` and `colored_light`; `SkyInput.color`;
-  `WeatherInput.color`; `Frame` `sky_color` and `fog_color`; `block_texture` and `block_texture_level`; every
-  colour texture a stage samples (`scene_color`, `previous`, `history`, pack targets, `opaque_color`, `reflection`,
+  `WeatherInput.color`; `Frame` `sky_color` and `fog_color`; `block_texture` and `block_texture_level`; every colour
+  texture a stage samples (`scene_color`, `previous`, pack targets and kept resources, `opaque_color`, `reflection`,
   `shadow_color`, `block_light_colors`). Data stays data: depth, normals, `light` levels, `emission`, and every
   channel of the LabPBR maps (`block_normal_map`, `block_specular_map` and their `_level` forms).
 - **Alpha is coverage only.** The rule to return `input.color.a` goes; a 0.2 post pass's alpha is ignored.
@@ -168,7 +168,7 @@ Each shader that marks the frame today writes the light instead:
   below), so it needs no mark.
 
 The target look for HDR on without a pack is today's, at Auto (203 and 1000 nits), with two kinds of difference
-allowed, shown in each pull request's screenshots:
+allowed, shown in each merge request's screenshots:
 
 - **Rounding**: half floats and 8-bit steps round apart. Nothing is tuned to match them.
 - **Light behaving as light** wherever something is drawn over it, as the sun under clouds already does (see Why gamma
@@ -178,7 +178,7 @@ allowed, shown in each pull request's screenshots:
 
 Artifacts are not allowed: light showing through the HUD or a menu, light lost or lifted twice where a marked draw
 meets written light, anti-aliasing or TAA history smearing or sparkling around it. Any other change of look is a
-separate pull request, with screenshots.
+separate merge request, with screenshots.
 
 Under a 0.2 pack Horizon lifts nothing: the pack gets vanilla's picture in linear light whatever the display, reads
 `emission` in its material stage, and writes what shines. (Telling post stages which pixels are light sources is a
@@ -236,12 +236,12 @@ inputs and gamma values, and the marks its stages passed on in alpha. It is reti
 - Golden Hour's 0.2 port replaced it as the example and test pack;
 - the changelog says so.
 
-The shader API is experimental: it may change in any release without notice, with no deprecation window
+The shader API was experimental then: it could change in any release without notice, with no deprecation window
 ([api/stability.md](../api/stability.md)). Serving 0.1 for longer would have kept its shim, the pipeline variants
 that write marks and the HDR pass's lift from them, only for packs that can move to 0.2.
 
-Later lines follow the same rule while the API is experimental: a line is served until the next one is on by default.
-From preview on, stability.md's deprecation windows apply.
+0.2 is final, at the preview level (2026-11-18): from now stability.md's deprecation windows apply, and a line is
+served beside the next one through its deprecation.
 
 ## `shaders/`-format packs
 
@@ -258,7 +258,7 @@ step 7 makes it one a pack could have written: its numbers and its maths in one 
 API 0.2's public inputs.
 
 **Not yet a pack that runs by default.** The goal, approved in
-[#16126](https://github.com/horizon-rust/horizon/issues/16126), is that the look becomes a bundled pack that runs by
+[#16126](https://gitlab.com/horizon-rust/horizon/-/issues/16126), is that the look becomes a bundled pack that runs by
 default and the engine carries none of it. Today a 0.2 pack, whatever its stages, turns off what the default path
 has and its own doesn't yet: the compact solid terrain layout (the world is meshed again), TAA, FXAA, upscaling and
 sharpening (`world_post`), frame generation, Improved Transparency and GPU posing of entities. Its bytes can't be
@@ -270,7 +270,8 @@ pack path keeps those features; #16126 lists each as its own step, and the flip 
 
 **One look file, two users.** `hdr_look.wgsl` holds the look's constants (the tiers' windows and gains,
 `HDR_SCENE_PEAK`, `HDR_SUN_CAP`) and pure functions (brightness, the lift's window and gain, `hdr_unshade`, the sun's
-peak from the headroom, the tone curve), with no engine name in it.
+peak from the headroom, the tone curve), with no engine name in it. There is one copy, in the pack's folder
+(`packs/horizon_hdr/hdr_look.wgsl`), which the renderer reads from there.
 
 - Until the flip, the default pipelines compile it in: today's bytes and cost. The compiled-in copy is removed at the
   flip (step 16 of #16126); the file survives in the pack. The display reaches it as `Frame.headroom` does a
@@ -278,16 +279,19 @@ peak from the headroom, the tone curve), with no engine name in it.
   windows and gains, and the duplicated functions in `terrain.wgsl` and `entity.wgsl`, go.
 - `packs/horizon_hdr` (in `horizon-shader-api`, beside Golden Hour) is a real 0.2 pack that lists the same file as
   its shared source: a material stage, an entity stage and a `[tonemap]` with the scene's peak. It is the proof
-  that the API suffices, and the example to copy from. The frame identity harness draws it and holds it to the
-  default path's picture within a stated tolerance (decode and encode rounding, glint).
+  that the API suffices, and the example to copy from. Render tests hold its material and entity stages to the
+  default path's shaders (`gfx/look_pack_tests.rs`); the frame identity harness draws it in the game and holds it to
+  the default path's picture within a step of 255 and two of 1023 (`look_gates`).
 
-**What the API gains**, none of it breaking a 0.2 pack:
+**What the API gained**, none of it breaking a 0.2 pack (each declared only for a pack whose files name it):
 
 | Name | Meaning |
 | --- | --- |
-| `MaterialInput.emission_threshold: f32` | The brightness a texel must reach to be the part that shines (a torch's flame, not its handle); 0 where the whole sprite shines. |
-| `EntityInput.light_source: f32` | The thing's own kind of light, on `MaterialInput.emission`'s scale: light-giving particles, glowing items and sign text, eyes. `emission` stays "drawn at full light". |
-| `Frame.full_light: vec3<f32>` | Vanilla's light colour at full light this frame: white unless Darkness or a wither's bar dims all light. What `hdr_unshade` scales to. |
+| `MaterialInput.light_source_tier: u32`, `light_source_whole: bool` | The look's tier of the block (0 none, 1 low to 4 very bright), from the vertex, and whether the whole sprite shines (a froglight) or only its bright texels. |
+| `MaterialInput.light_source_threshold: f32` | The brightness a texel must reach to be the part that shines (a torch's flame, not its handle), measured from the sprite. |
+| `EntityInput.light_source_tier: u32` | The tier of what an entity or block entity draws (eyes, a magma cube, glowing sign text). |
+| `Frame.full_lightmap: vec3<f32>` | Vanilla's light colour at full light this frame: white unless Darkness or a wither's bar dims all light. What `hdr_unshade` scales to. |
+| `MaterialInput.shaded_tint: vec4<f32>` | The vertex colour with the face's shade and ambient occlusion in it, as vanilla multiplies it, without reading the terrain's looks. |
 
 An `[environment]` stage, for what adds light and is no lit surface (the sun, moon, stars, clouds, lightning,
 additive particles, beams), by `kind`, is step 9 of #16126 (it replaces the earlier `[glow]` idea, and settles that
@@ -297,10 +301,10 @@ windows, gains and peaks need no route: they are the look's constants.
 **Fog.** Light sources lift before fog on both paths. Today the lift multiplies the fogged pixel, with
 the fog factor inside it; a stage runs before fog and can't. Lifting first takes fog out of the look, so the pack
 and the default path agree. It changes how a light source looks in fog: step 11 of #16126, after the pack covers
-the sky and the light sources' overlays (its steps 9 and 10), a pull request of its own, with captures.
+the sky and the light sources' overlays (its steps 9 and 10), a merge request of its own, with captures.
 
 **The lift's 8-bit steps** (`hdr_quantized_mark`) stay until step 11 of #16126, so every step until then is
-byte-identical, and then go in the same pull request as the fog change, with captures: a change of rounding too.
+byte-identical, and then go in the same merge request as the fog change, with captures: a change of rounding too.
 
 **A pack owns the look.** A player's 0.2 pack and Horizon's lift don't compose: under a pack Horizon lifts
 nothing, as above, and a pack that wants Horizon's light copies it from `packs/horizon_hdr`.
@@ -323,7 +327,7 @@ clipped before a later blend (Why gamma storage); it stays as the one flag the e
 
 They read the frame as it is stored and have no marks to keep, which fixes the alpha problems
 above. Native upscaling
-([#1403](https://github.com/horizon-rust/horizon/issues/1403)) should take the float frame. Horizon's TAA
+([#1403](https://gitlab.com/horizon-rust/horizon/-/issues/1403)) should take the float frame. Horizon's TAA
 blends the gamma-stored frame as it is; a tone-weighted resolve is for passes that accumulate linear light (a 0.2
 pack's post chain, or the frame under linear storage), where bright pixels would otherwise sparkle. Frame generation
 interpolates the float frame's light before the tone curve, and the made frame goes through the tone curve, the HUD's
@@ -336,13 +340,13 @@ The rules such a pass keeps now are in [hdr-passes.md](../hdr-passes.md).
    `frame_format` and the pipelines' targets). A screenshot test pins the picture: pictures of the game hold
    Minecraft's textures and can't be committed, so it is differential. A runner with a copy of Minecraft and Mesa's
    software Vulkan builds main and the change, captures fixed scenes offscreen with `HORIZON_STILL=1` (repeatable
-   frames, [#9398](https://github.com/horizon-rust/horizon/pull/9398), in review), and requires identical PNGs, also
+   frames, [#9398](https://gitlab.com/horizon-rust/horizon/-/merge_requests/9398), in review), and requires identical PNGs, also
    after turning HDR on and off, and picking and dropping a 0.2 pack.
 2. **Golden Hour against main**: the same capture in SDR, and the offscreen HDR capture in HDR, identical.
-3. **HDR on, the Vanilla look, against SDR**: the offscreen HDR capture ([#8947](https://github.com/horizon-rust/horizon/pull/8947)),
+3. **HDR on, the Vanilla look, against SDR**: the offscreen HDR capture ([#8947](https://gitlab.com/horizon-rust/horizon/-/merge_requests/8947)),
    within one 8-bit step outside the spots vanilla clips.
 4. **HDR look against today**: the same captures within a tolerance, with the differences allowed above (Light above
-   white without marks) shown, and screenshots in the pull request,
+   white without marks) shown, and screenshots in the merge request,
    including the vignette and the world border's red warning over bright light, the crosshair, chat over a torch,
    a blurred menu, and translucent black and coloured HUD at UI Brightness 50% and 100%. Once light is written, also
    blended draws over lit terrain (a particle, glass, water, a held torch in front of it), and a short sequence of
@@ -353,7 +357,7 @@ The rules such a pass keeps now are in [hdr-passes.md](../hdr-passes.md).
 
 ## Steps
 
-Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
+Behind `HORIZON_HDR_FRAME=float` until step 5, each a small merge request:
 
 1. This note.
 2. Shader API 0.2 in `horizon-shader-api`: the rule, the `Frame` fields, `[tonemap]`, `[frame] blend`, both lines
@@ -370,10 +374,10 @@ Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
    marks the frame writes its light instead on the default path (one function, shared with the display pass, turns
    each mark into light), alpha 1 where opaque and coverage where blended, without the passes that only write marks,
    and with anti-aliasing and TAA taking light above white; then Improved Transparency (OIT) and the visibility
-   buffer, a pull request each. Then no float frame holds marks, a 0.2 pack's included, and the pass from step 3
+   buffer, a merge request each. Then no float frame holds marks, a 0.2 pack's included, and the pass from step 3
    goes. Without the HUD's layer, HDR without a pack keeps the compatibility frame, and its marks, until step 5.
 5. On by default and the switch removed, and 0.1 no longer served (see 0.1 packs). The shim goes with it: the
-   pipeline variants that write marks and the HDR pass's lift from them, in a pull request of its own.
+   pipeline variants that write marks and the HDR pass's lift from them, in a merge request of its own.
    - 5a (done): the float frame is HDR's frame with no pack or a 0.2 one, and 0.2 packs are drawn, without the
      switch, which is gone. HDR is offered only on devices that draw the float frame and keep the HUD on a layer of
      its own: the compatibility frame no longer stands in for it there. It stays, with its marks, for HDR under a
@@ -415,7 +419,7 @@ Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
      made for a world lifted up to 3 times and now only darkened: white came out at 230 of 255. A knee just below
      white (0.9) keeps no more of a light source's shape in captures, and still darkens a noon sky.
 
-7. Horizon's look as a look file and a 0.2 pack (see Horizon's look). Each pull request keeps HDR off
+7. Horizon's look as a look file and a 0.2 pack (see Horizon's look). Each merge request keeps HDR off
    byte-identical and, unless it says otherwise, the HDR picture too:
    - 7a: the Look row in place of HDR Lighting, and `hdrLook`.
    - 7b (done): the lift's numbers and maths in `hdr_look.wgsl`, which the renderer's own shaders start with. The
@@ -428,12 +432,16 @@ Behind `HORIZON_HDR_FRAME=float` until step 5, each a small pull request:
      where a stage takes linear light and returns it, through a decode and an encode. The curve for light of
      unknown range stays in the same function, and the scene's peak reaches it as a run-time value: DX12's compiler
      rounds a split curve, and a constant peak, a step apart in a few pixels.
-   - 7d: `emission_threshold`, `light_source` and `full_light` in the API and its reference, then wired into the
-     material and entity stages.
-   - 7f: `packs/horizon_hdr`, and its session in the frame identity harness, held to the default path. The gate
-     widens as inputs arrive: terrain and entities first, items and particles with the entity stage's later
-     steps, the sky with `[environment]`.
-   - 7e and 7g, in one pull request: light sources lift before fog on both paths, and the lift's 8-bit steps go.
+   - 7d (done, #18410): `light_source_tier`, `light_source_whole`, `light_source_threshold`,
+     `EntityInput.light_source_tier` and `full_lightmap` in the API and its reference, wired into the material and
+     entity stages; the pack draws vanilla's colour from `shaded_tint`.
+   - 7f: `packs/horizon_hdr`, and its session in the frame identity harness, held to the default path. The pack
+     is in (the SDK's, as Golden Hour is: the game doesn't ship or pick it), the look file moved into its folder
+     and the renderer reads it there; render tests hold its material and entity stages to the default path's
+     shaders, and the frame identity harness's sessions to the default path's picture. The gate widens as inputs
+     arrive: terrain and entities first, items and particles with the entity stage's later steps, the sky with
+     `[environment]`.
+   - 7e and 7g, in one merge request: light sources lift before fog on both paths, and the lift's 8-bit steps go.
      A change of look and of rounding, with captures. It is step 11 of #16126, after the pack steps 9 and 10.
    - 7b and 7c put the look in `hdr_look.wgsl`, compiled into the engine as preparation; that copy goes at the flip
      (step 16 of #16126), when the pack runs by default.
@@ -442,7 +450,7 @@ The HUD's layer and the tone curve come before light is written: once a shader w
 frame, nothing at the end can take it back out from under the HUD (`shows_world` only skips lifting a mark), and
 without the tone curve it would clip at the peak instead of easing into it.
 
-Later, each its own note or pull request: values for `shaders/` packs. (The `[environment]` stage and running
+Later, each its own note or merge request: values for `shaders/` packs. (The `[environment]` stage and running
 `packs/horizon_hdr` by default are steps 9 and 16 of #16126, approved.) Additions to 0.2 that break no pack, so
 they can wait: telling post stages which
 pixels are light sources, and a full-screen peak for displays that dim large bright areas below `peak` (Windows

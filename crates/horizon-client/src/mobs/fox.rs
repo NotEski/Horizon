@@ -270,7 +270,11 @@ pub fn register(m: &mut Mob) {
     g.add(0, Wrap::new(Float).on_start(clear_states));
     g.add(0, ClimbOnTopOfPowderSnow);
     g.add(1, Faceplant { countdown: 0 });
-    g.add(2, Panic::new(2.2));
+    // FoxPanicGoal.shouldPanic: !isDefending() && super.shouldPanic().
+    g.add(
+        2,
+        Wrap::new(Panic::new(2.2)).when(|m| !flag(m, DEFENDING), false),
+    );
     g.add(3, Wrap::new(Breed::new(1.0)).on_start(clear_states));
     // AVOID_PLAYERS: not a sneaking player.
     g.add(
@@ -1278,8 +1282,9 @@ impl Goal for Pounce {
                 let y = v.y * bias;
                 let len = (horizontal * horizontal + y * y).sqrt();
                 if len > f64::from(1.0e-5f32) {
-                    let pitch = signum(-y) * jmath::acos(horizontal / len) * 180.0
-                        / f64::from(std::f32::consts::PI);
+                    let pitch = signum(-y)
+                        * jmath::acos(horizontal / len)
+                        * f64::from(horizon_core::geometry::trig::RAD_TO_DEG);
                     m.head_pitch = (pitch as f32 % 360.0).clamp(-90.0, 90.0);
                 }
             }
@@ -1574,6 +1579,10 @@ pub fn pose(m: &Mob, partial: f32) -> super::body_anim::Fox {
         leg_motion_pos: (m.age as f32 + partial) * 0.67 * 3.0,
     }
 }
+
+#[cfg(test)]
+#[path = "fox_bite_tests.rs"]
+mod fox_bite_tests;
 
 #[cfg(test)]
 mod trust_tests {

@@ -31,9 +31,15 @@ pub const WEBSITE: &str = "https://playhorizon.dev";
 pub const MINECRAFT_WEBSITE: &str = "https://minecraft.net";
 pub const MINECRAFT_ISSUES: &str = "https://bugs.mojang.com";
 
+/// The GitHub repository whose main branch is trusted for prebuilt native-mod base commits.
+pub const HORIZON_GITHUB_REPO: &str = "horizon-rust/horizon";
+
 /// Horizon's license and issue tracker, offered by the official build's Mods screen.
-pub const LICENSE: &str = "https://github.com/horizon-rust/horizon/blob/main/LICENSE";
-pub const ISSUES: &str = "https://github.com/horizon-rust/horizon/issues";
+pub const LICENSE: &str = "https://gitlab.com/horizon-rust/horizon/-/blob/main/LICENSE";
+pub const ISSUES: &str = "https://gitlab.com/horizon-rust/horizon/-/issues";
+/// The launcher's README, linked from its settings.
+pub const LAUNCHER_README: &str =
+    "https://gitlab.com/horizon-rust/horizon/-/blob/main/launcher/README.md";
 
 /// Modpack file hosts, including GitHub's release redirects and the loader's Maven repository.
 /// The launcher and porting CLI pass this policy to the platform's checked downloader.
@@ -67,7 +73,7 @@ pub const STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.l.google.c
 
 /// Play with Friends' troubleshooting page, shown to hosts nobody can reach.
 pub const FRIENDS_HELP: &str =
-    "https://github.com/horizon-rust/horizon/blob/main/docs/play-with-friends.md#troubleshooting";
+    "https://gitlab.com/horizon-rust/horizon/-/blob/main/docs/play-with-friends.md#troubleshooting";
 
 /// Horizon community invite used by launcher defaults.
 pub const COMMUNITY_DISCORD: &str = "https://discord.gg/playhorizon";
@@ -78,15 +84,14 @@ pub const HOSTING_PARTNER: &str = "https://my.sculkhosting.com/ref/horizon";
 /// The official cosmetics shop.
 pub const SHOP: &str = "https://playhorizon.dev/shop";
 
-/// The GitHub profile of who made the launcher's look, credited in Settings' About (its picture is
-/// `<this>.png`).
-pub const LAUNCHER_LOOK_CREDIT: &str = "https://github.com/Xmilon";
-
 /// The official launcher installer's product home.
 pub const LAUNCHER_ABOUT: &str = "https://playhorizon.dev";
 
 /// Cargo's canonical source identity for the crates.io registry.
 pub const CARGO_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// The horizon-mixins repository, which `cargo install --git` builds the mixins tool from.
+pub const HORIZON_MIXINS_GIT: &str = "https://gitlab.com/horizon-rust/horizon-mixins";
 
 /// The pinned horizon-mixins archive the launcher downloads for `[[native.mixin]]` builds.
 pub const HORIZON_MIXINS_SOURCE: &str =

@@ -140,6 +140,15 @@ impl Zip {
     /// Reads the central directory, not the entries: opening a pack of many
     /// gigabytes for its `pack.mcmeta` costs what opening a small one does.
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false)
+    }
+    /// The archive as written, without `normalize_end`'s correction: the bytes and the `zip`
+    /// crate a mod package's checks read, so exactly the entries they saw. Refuses an archive the
+    /// corrected view would list more of (an entry past the END record's count).
+    pub fn open_exact(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, true)
+    }
+    fn open_with(path: &Path, exact: bool) -> io::Result<Self> {
         let file = fs::File::open(path)?;
         let len = file.metadata()?.len();
         let mut tail_at = len.saturating_sub((END_HEADER + u16::MAX as usize) as u64);
@@ -153,13 +162,31 @@ impl Zip {
                 tail = read_range(&file, tail_at, len)?;
             }
         }
-        normalize_end(&mut tail);
-        Self::new(Reader {
-            file: Some(Arc::new(file)),
+        let written = exact.then(|| tail.clone());
+        let corrected = normalize_end(&mut tail);
+        let file = Arc::new(file);
+        let reader = |tail: Vec<u8>| Reader {
+            file: Some(file.clone()),
             tail: Arc::from(tail),
             tail_at,
             position: 0,
-        })
+        };
+        let Some(written) = written else {
+            return Self::new(reader(tail));
+        };
+        let zip = Self::new(reader(written))?;
+        // The corrected view can also be poorer (a Zip64 record between the directory and the
+        // END record moves the recount's start): only a name it adds tells of a hidden entry.
+        if corrected
+            && let Ok(lenient) = Self::new(reader(tail))
+            && (lenient.entries.keys().any(|n| !zip.entries.contains_key(n))
+                || lenient.folders.keys().any(|n| !zip.folders.contains_key(n)))
+        {
+            return Err(invalid(
+                "the archive's END record does not list all of its directory's entries",
+            ));
+        }
+        Ok(zip)
     }
     pub fn from_bytes(mut data: Vec<u8>) -> io::Result<Self> {
         normalize_end(&mut data);
@@ -196,6 +223,15 @@ impl Zip {
     /// and checksum, so what changes with the archive's content.
     pub fn directory(&self) -> Arc<[u8]> {
         self.archive.clone().into_inner().tail
+    }
+    /// A reader of the bytes this archive was opened from, at their start: the same file
+    /// and the same tail every entry above was indexed from. A caller that checks those
+    /// entries and then mounts this archive checks what it mounts; reopening the pathname
+    /// instead could check a package written since.
+    pub fn reader(&self) -> impl Read + Seek + 'static {
+        let mut reader = self.archive.clone().into_inner();
+        reader.position = 0;
+        reader
     }
     /// The files, as `FilePackResources.listResources` lists them (folder
     /// entries skipped).
@@ -359,6 +395,17 @@ fn find_end(data: &[u8]) -> Option<usize> {
     })
 }
 
+/// The total entry count of the Zip64 end record that `end`'s locator points at, if that record is there.
+fn zip64_total_entries(data: &[u8], end: usize) -> Option<u64> {
+    let at = u64::from_le_bytes(data.get(end - 12..end - 4)?.try_into().ok()?) as usize;
+    if data.get(at..at + 4)? != [0x50, 0x4b, 0x06, 0x06] {
+        return None;
+    }
+    Some(u64::from_le_bytes(
+        data.get(at + 32..at + 40)?.try_into().ok()?,
+    ))
+}
+
 /// Java's `ZipFile` ignores the END record's disk numbers and file counts,
 /// reading the central directory from `cenpos` to `cenpos + cenlen` whatever
 /// they say; the `zip` crate insists the record agrees with the directory.
@@ -366,9 +413,23 @@ fn find_end(data: &[u8]) -> Option<usize> {
 /// leave every file's local header a stub and the END counts and disk number
 /// at 0 and 0xFFFF: archives Java opens but the crate refuses. Count the real
 /// directory entries and normalize the record so it does not look multi-disk
-/// or empty.
-fn normalize_end(data: &mut [u8]) {
-    let Some(end) = find_end(data) else { return };
+/// or empty. Whether it changed the record.
+fn normalize_end(data: &mut [u8]) -> bool {
+    let Some(end) = find_end(data) else {
+        return false;
+    };
+    // A Zip64 archive (more than 65535 entries, as CraftEngine's packs are) has its Zip64 record and
+    // locator between the directory and the END record, and its END length leaves them out, so the recount
+    // below starts inside the directory. Its Zip64 record holds the real counts, read here before any recount
+    // (entry comments are free bytes that can fake a directory header, so the recount can't be trusted alone).
+    let zip64_total = if end >= 20 && data[end - 20..end - 16] == [0x50, 0x4b, 0x06, 0x07] {
+        match zip64_total_entries(data, end) {
+            Some(total) => Some(total),
+            None => return false,
+        }
+    } else {
+        None
+    };
     // The directory's real position and length, as Java derives them; the
     // recorded offset is relative to the archive's start.
     let cenlen = u32_at(data, end + 12) as usize;
@@ -382,6 +443,11 @@ fn normalize_end(data: &mut [u8]) {
             + u16_at(data, p + 30) as usize
             + u16_at(data, p + 32) as usize;
     }
+    // A recount that finds no more entries than the Zip64 record counts leaves the record as it is; one that
+    // finds more is the view that lists hidden entries, as before.
+    if zip64_total.is_some_and(|total| u64::from(count) <= total) {
+        return false;
+    }
     let disk = u16_at(data, end + 4);
     let with_directory = u16_at(data, end + 6);
     if disk == 0
@@ -389,11 +455,12 @@ fn normalize_end(data: &mut [u8]) {
         && u16_at(data, end + 8) == count
         && u16_at(data, end + 10) == count
     {
-        return;
+        return false;
     }
     data[end + 4..end + 10].fill(0);
     data[end + 8..end + 10].copy_from_slice(&count.to_le_bytes());
     data[end + 10..end + 12].copy_from_slice(&count.to_le_bytes());
+    true
 }
 
 #[cfg(test)]
@@ -443,6 +510,156 @@ mod tests {
         bytes[end + 8..end + 12].fill(0);
         let zip = opened("end-counts", &bytes).unwrap();
         assert_eq!(zip.read("a/b.txt").unwrap(), b"hello hello hello hello");
+    }
+    #[test]
+    fn an_exact_open_refuses_entries_past_the_end_count() {
+        let path =
+            std::env::temp_dir().join(format!("horizon-zip-{}-exact.zip", std::process::id()));
+        let mut bytes = archive_of(&[("a.txt", b"a", false), ("hidden.txt", b"b", false)]);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(Zip::open_exact(&path).unwrap().names().count(), 2);
+        // The END record lists one entry; the directory holds two.
+        let end = bytes.len() - END_HEADER;
+        bytes[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
+        fs::write(&path, &bytes).unwrap();
+        assert!(Zip::open(&path).unwrap().contains("hidden.txt"));
+        assert!(Zip::open_exact(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+    /// A package of more entries than the ZIP32 record counts carries a Zip64 one; the exact
+    /// open reads it as the `zip` crate does.
+    #[test]
+    fn an_exact_open_reads_a_zip64_archive() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..65_537 {
+            writer
+                .start_file(format!("data/ruby/{i}.json"), options)
+                .unwrap();
+        }
+        writer.start_file("data/ruby/last.json", options).unwrap();
+        writer.write_all(b"{}").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let path =
+            std::env::temp_dir().join(format!("horizon-zip-{}-zip64.zip", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let zip = Zip::open_exact(&path).unwrap();
+        assert_eq!(zip.names().count(), 65_538);
+        assert_eq!(zip.read("data/ruby/last.json").unwrap(), b"{}");
+        let _ = fs::remove_file(&path);
+    }
+    /// A pack of more entries than the ZIP32 record counts (CraftEngine's, with its many generated
+    /// files) opens as an archive of its entries, not an empty one: `pack.mcmeta` is read.
+    #[test]
+    fn a_zip64_archive_opens_with_all_its_entries() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("pack.mcmeta", options).unwrap();
+        writer.write_all(b"{\"pack\":{}}").unwrap();
+        for i in 0..65_537 {
+            writer
+                .start_file(format!("assets/ruby/{i}.json"), options)
+                .unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        // As Java's `ZipOutputStream` writes the END record of a Zip64 archive: the directory's real
+        // size and offset (the `zip` crate writes all ones there), the counts all ones.
+        let end = bytes.len() - END_HEADER;
+        let record = end - 76;
+        assert_eq!(bytes[record..record + 4], [0x50, 0x4b, 0x06, 0x06]);
+        let (size, offset) = (
+            bytes[record + 40..record + 48].to_vec(),
+            bytes[record + 48..record + 56].to_vec(),
+        );
+        bytes[end + 12..end + 16].copy_from_slice(&size[..4]);
+        bytes[end + 16..end + 20].copy_from_slice(&offset[..4]);
+        let zip = opened("zip64-open", &bytes).unwrap();
+        assert_eq!(zip.names().count(), 65_538);
+        assert_eq!(zip.read("pack.mcmeta").unwrap(), b"{\"pack\":{}}");
+        let zip = Zip::from_bytes(bytes).unwrap();
+        assert_eq!(zip.read("pack.mcmeta").unwrap(), b"{\"pack\":{}}");
+    }
+    /// A Zip64 record that counts one entry fewer than the directory holds, under a ZIP32
+    /// record whose length reaches the directory: the recount would list the last entry.
+    #[test]
+    fn an_exact_open_refuses_an_entry_a_zip64_record_leaves_out() {
+        let bytes = archive_of(&[
+            ("a.txt", b"a", false),
+            ("b.txt", b"b", false),
+            ("hidden.txt", b"c", false),
+        ]);
+        let end = bytes.len() - END_HEADER;
+        let (size, offset) = (u32_at(&bytes, end + 12), u32_at(&bytes, end + 16));
+        let mut out = bytes[..end].to_vec();
+        out.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&2u64.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        out.extend_from_slice(&u64::from(size).to_le_bytes());
+        out.extend_from_slice(&u64::from(offset).to_le_bytes());
+        out.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0]);
+        out.extend_from_slice(&(end as u64).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        let at = out.len();
+        out.extend_from_slice(&bytes[end..]);
+        out[at + 8..at + 12].fill(0xFF);
+        out[at + 12..at + 16].copy_from_slice(&(size + 76).to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "horizon-zip-{}-zip64-hidden.zip",
+            std::process::id()
+        ));
+        fs::write(&path, &out).unwrap();
+        // As written, the crate reads the Zip64 record's two entries.
+        let file = fs::File::open(&path).unwrap();
+        assert_eq!(ZipArchive::new(file).unwrap().len(), 2);
+        assert!(Zip::open(&path).unwrap().contains("hidden.txt"));
+        assert!(Zip::open_exact(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+    /// A Zip64 archive whose misaligned recount would find an entry (a fake directory header planted in a
+    /// long entry comment, at `END - cenlen`) still opens with all its entries: its counts are not rewritten.
+    #[test]
+    fn a_zip64_archive_is_not_rewritten_by_a_faked_directory_header() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        // A long entry comment, where the planted header sits: comments are free bytes no reader parses.
+        let commented = zip::write::FullFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .with_file_comment("c".repeat(200));
+        writer.start_file("pack.mcmeta", commented).unwrap();
+        writer.write_all(b"{\"pack\":{}}").unwrap();
+        for i in 0..65_537 {
+            writer
+                .start_file(format!("assets/ruby/{i}.json"), options)
+                .unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let end = bytes.len() - END_HEADER;
+        let record = end - 76;
+        let size = u64::from_le_bytes(bytes[record + 40..record + 48].try_into().unwrap()) as usize;
+        let offset =
+            u64::from_le_bytes(bytes[record + 48..record + 56].try_into().unwrap()) as usize;
+        // As Java writes the END record: the directory's real size and offset, counts all ones.
+        bytes[end + 12..end + 16].copy_from_slice(&(size as u32).to_le_bytes());
+        bytes[end + 16..end + 20].copy_from_slice(&(offset as u32).to_le_bytes());
+        // `END - cenlen`, where the misaligned recount starts: a fake header there, with no fields after it.
+        let planted = end - size;
+        assert!(
+            planted > offset + 57 && planted + 46 < offset + 57 + 200,
+            "planted in the comment"
+        );
+        bytes[planted..planted + 46].fill(0);
+        bytes[planted..planted + 4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        let zip = Zip::from_bytes(bytes).unwrap();
+        assert_eq!(zip.names().count(), 65_538);
+        assert_eq!(zip.read("pack.mcmeta").unwrap(), b"{\"pack\":{}}");
     }
     #[test]
     fn a_file_is_opened_with_equal_nonzero_disk_numbers() {
