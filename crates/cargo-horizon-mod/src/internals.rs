@@ -137,7 +137,7 @@ pub(crate) fn catalog_directory(dir: &Path, manifest: &Manifest) -> Result<PathB
         .as_ref()
         .ok_or("catalog needs a native mod")?;
     if native.module.is_empty() {
-        return crate::sdk_fetch::build_data(dir, &native.horizon).map_err(String::from);
+        return crate::sdk_fetch::build_data(dir, &native.horizon);
     }
     let launcher =
         std::env::var_os("HORIZON_LAUNCHER").unwrap_or_else(|| "horizon-launcher".into());
@@ -442,13 +442,14 @@ pub fn load(dir: &Path, revision: &str) -> Result<Vec<ListedInternal>, String> {
     read_catalog(&crate::sdk_fetch::build_data(dir, revision)?)
 }
 
-/// The internals of the build a mod moves away from, or None when its kept build data can't be
-/// checked any more and its release can't be fetched again: nothing of it is read, and the move
-/// goes on without comparing. A catalog that is read and refused still fails.
-pub fn load_old(dir: &Path, revision: &str) -> Result<Option<Vec<ListedInternal>>, String> {
-    match crate::sdk_fetch::build_data(dir, revision) {
-        Ok(data) => read_catalog(&data).map(Some),
-        Err(crate::sdk_fetch::BuildDataError::MovedOn(_)) => Ok(None),
+/// The internals of the build a mod moves away from, or why they aren't compared: its kept build
+/// data can't be used as it is, and every host answered that its release is gone. Nothing of that
+/// build data is read, and the move goes on without comparing. Any other refusal, a catalog that
+/// is read and refused among them, still fails.
+pub fn load_old(dir: &Path, revision: &str) -> Result<Result<Vec<ListedInternal>, String>, String> {
+    match crate::sdk_fetch::old_build_data(dir, revision) {
+        Ok(data) => read_catalog(&data).map(Ok),
+        Err(crate::sdk_fetch::BuildDataError::MovedOn(why)) => Ok(Err(why)),
         Err(error) => Err(error.into()),
     }
 }

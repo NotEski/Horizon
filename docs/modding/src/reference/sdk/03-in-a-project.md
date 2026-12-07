@@ -50,7 +50,8 @@ It holds `sdk.json`, `surface.json`, the unpacked API source under `api/`, and `
 file is written last, so a fetch that stopped partway is fetched again by the next command. A folder already there is
 used only while it still checks under Horizon's signed lists as they are now: its `sdk.json` as a download's is, and
 its `surface.json` against that `sdk.json`. Otherwise it is fetched again. Offline, a kept SDK works while the current
-releases list pins it or the release key built into the tool signed it; any other is fetched again once you are online.
+releases list pins it or a release key of the current roles signed it: the roles built into the tool, or newer ones
+fetched since. Any other is fetched again once you are online.
 
 `fits` and `update` fetch no SDK for a mod made for exactly one build: its manifest says so before one is needed. Any of these commands makes a fresh clone of a mod work, `check` included, since it fetches before Cargo
 reads the path. An editor needs that first command too: until it runs, `horizon-mod-api`'s path does not exist.

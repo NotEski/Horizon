@@ -169,11 +169,14 @@ SDK release is refused by name; there is no other source. No game or mod code is
 modules, and keep the discovery catalog under `target/horizon-mod/catalog-snapshots/`; the game and the mod do not
 run. Each build's data is kept in
 `.horizon/cache/<build id>/build-data-<archive>/`, so `update` can show the old signatures after that release expires, while
-the build's kept `sdk.json` still checks under today's release keys. Build data kept from before its archive stamp
-(`.archive.sha256`) is refused once its release is gone; the error names a newer build to move to. `update` itself
-moves past such an old catalog: it reads nothing from it, takes the new build's signatures, and reports each
-declaration as `not compared`. If the new catalog is neither cached nor downloadable, or an old one that is read is
-refused, the command fails without changing the pin or declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
+the build's kept `sdk.json` still checks under today's release keys. Kept build data that can't be used as it is
+(kept from before its archive stamp, `.archive.sha256`, or no longer vouched for) is refused once every host answers
+that its release is gone; the error names a newer build to move to. `update` itself moves past such an old catalog:
+it says why once and reads nothing from it. Each declaration the new catalog resolves is reported as `not compared`,
+and its pinned fingerprint is refreshed; one the new catalog lacks is reported as `missing`. An old release that is
+still served but fails its checks, or hosts that can't be reached, stop the command instead. If the new catalog is
+neither cached nor downloadable, or an old one that is read is refused, the command fails without changing the pin or
+declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
 Rust lifetimes or other shell metacharacters, for example:
 
 ```sh

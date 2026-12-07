@@ -724,9 +724,12 @@ fn unstamped_build_data_is_unpacked_again_or_refused() {
         list: Some(listing(hosts.path(), &tags)),
     };
     let moved = Base::Folder(hosts.path().to_owned());
-    let error = build_data_from(&moved, &trust, project.path(), BUILD)
-        .unwrap_err()
-        .to_string();
+    let BuildDataError::MovedOn(why) =
+        build_data_from(&moved, &trust, project.path(), BUILD).unwrap_err()
+    else {
+        panic!("the release every host lacks has moved on");
+    };
+    let error = moved_on(&moved, &trust, BUILD, why);
     assert!(
         error.contains(&format!("update --horizon {newer}")),
         "{error}"
@@ -905,4 +908,60 @@ fn a_first_read_with_no_list_stored_refreshes() {
         horizon_release_sign::parse_keys("m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw=").unwrap();
     assert!(trust.kept_keys.contains(&release_key[0]));
     assert!(!trust.keys.contains(&release_key[0]));
+}
+
+/// Kept build data that can't be used as it is has moved on only when every host answers that its
+/// release is gone: a base folder without it, an HTTP 404. A release that is served but fails its
+/// checks, a host that can't be reached or answers with a server error, and a base folder that
+/// isn't there all stay errors, so a mod is never moved past a release that may still be there.
+#[test]
+fn only_a_release_every_host_lacks_has_moved_on() {
+    use std::io::Write;
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let source = Base::Folder(base.path().to_owned());
+    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    // Without its kept signature, nothing vouches for the entry: each read fetches it again.
+    let dir = project.path().join(CACHE).join(BUILD);
+    fs::remove_file(dir.join(horizon_release_sign::SIGNATURE)).unwrap();
+    let read = |base: &Base, trust: &Trust| build_data_from(base, trust, project.path(), BUILD);
+    let http = |ports: &[u16]| Base::Dist {
+        bases: (ports.iter())
+            .map(|port| format!("http://127.0.0.1:{port}/0/{{tag}}/{{file}}"))
+            .collect(),
+        records: PathBuf::new(),
+    };
+    let other =
+        |error: BuildDataError| assert!(matches!(error, BuildDataError::Other(_)), "{error:?}");
+    // Served, but signed with a key that isn't trusted.
+    let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
+    other(read(&source, &trusting(rotated)).unwrap_err());
+    // No connection: port 0 is never listened on.
+    other(read(&http(&[0]), &trusting(key)).unwrap_err());
+    // A server error.
+    let failing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let failing_port = failing.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in failing.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    other(read(&http(&[failing_port]), &trusting(key)).unwrap_err());
+    // One host lacks it, the other fails: not every host said it is gone.
+    let empty = tempfile::tempdir().unwrap();
+    let lacking = serve(vec![empty.path().to_owned()]);
+    other(read(&http(&[lacking, 0]), &trusting(key)).unwrap_err());
+    other(read(&http(&[lacking, failing_port]), &trusting(key)).unwrap_err());
+    // A base folder that isn't there says nothing about the release.
+    let nowhere = Base::Folder(project.path().join("nowhere"));
+    other(read(&nowhere, &trusting(key)).unwrap_err());
+    // Every host lacks it: an HTTP 404, a base folder without it.
+    let error = read(&http(&[lacking]), &trusting(key)).unwrap_err();
+    assert!(matches!(error, BuildDataError::MovedOn(_)), "{error:?}");
+    let error = read(&Base::Folder(empty.path().to_owned()), &trusting(key)).unwrap_err();
+    assert!(matches!(error, BuildDataError::MovedOn(_)), "{error:?}");
+    assert!(into.join("deps/a.rmeta").is_file());
 }

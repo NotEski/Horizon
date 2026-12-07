@@ -215,7 +215,7 @@ pub(crate) fn resolve(base: &Base, trust: &Trust, text: &str) -> Result<String, 
     }
     if nightly {
         let bytes = first(&base.hosts(trust), |host| {
-            host.read(text, sdk::INDEX, SMALL)
+            Ok(host.read(text, sdk::INDEX, SMALL)?)
         })
         .map_err(|e| {
             format!(
@@ -463,7 +463,7 @@ impl Host<'_> {
         }
     }
 
-    fn open(&self, release: &str, file: &str) -> Result<Box<dyn Read>, String> {
+    fn open(&self, release: &str, file: &str) -> Result<Box<dyn Read>, Unread> {
         let url = self.url(release, file);
         let agent = match self {
             // Tests serve plain http on the loopback.
@@ -471,25 +471,79 @@ impl Host<'_> {
             Self::Url(_) => horizon_port_pack::net::agent(&url),
             Self::Folder(base) => {
                 let path = base.join(release).join(file);
-                let file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                // A base folder that isn't there (mistyped, unmounted) answers nothing.
+                let file = fs::File::open(&path).map_err(|e| Unread {
+                    missing: e.kind() == std::io::ErrorKind::NotFound && base.is_dir(),
+                    why: format!("{}: {e}", path.display()),
+                })?;
                 return Ok(Box::new(file));
             }
         };
-        let response = agent.get(&url).call().map_err(|e| format!("{url}: {e}"))?;
+        let response = agent.get(&url).call().map_err(|e| Unread {
+            missing: matches!(e, ureq::Error::Status(404, _)),
+            why: format!("{url}: {e}"),
+        })?;
         Ok(Box::new(response.into_reader()))
     }
 
     /// The release's file, refused past `limit` bytes.
-    fn read(&self, release: &str, file: &str, limit: u64) -> Result<Vec<u8>, String> {
-        capped(self.open(release, file)?, &self.url(release, file), limit)
+    fn read(&self, release: &str, file: &str, limit: u64) -> Result<Vec<u8>, Unread> {
+        Ok(capped(
+            self.open(release, file)?,
+            &self.url(release, file),
+            limit,
+        )?)
     }
 
     /// The release's file the releases list pins: exactly its size and SHA-256.
-    fn read_pinned(&self, release: &str, pin: &dist::File) -> Result<Vec<u8>, String> {
+    fn read_pinned(&self, release: &str, pin: &dist::File) -> Result<Vec<u8>, Unread> {
         let bytes = self.read(release, &pin.name, pin.size)?;
         matches_pin(release, pin, &bytes)?;
         Ok(bytes)
     }
+}
+
+/// Why a release's file wasn't read. `missing` when the host answered that it has no such file (a
+/// base folder without it, an HTTP 404): never for a base folder that isn't there, a failed
+/// connection, a server error or a wrong copy.
+#[derive(Debug)]
+pub(crate) struct Unread {
+    why: String,
+    missing: bool,
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            missing: false,
+        }
+    }
+}
+
+impl From<Unread> for String {
+    fn from(unread: Unread) -> Self {
+        unread.why
+    }
+}
+
+/// [`first`] for the file that opens a release: `missing` only when every host answered it has
+/// none, so one host that failed otherwise, or no host at all, keeps it an error.
+fn first_of_release<T>(
+    hosts: &[Host],
+    mut attempt: impl FnMut(&Host) -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    let mut missing = 0;
+    first(hosts, |host| {
+        attempt(host).map_err(|e| {
+            missing += usize::from(e.missing);
+            e.why
+        })
+    })
+    .map_err(|why| Unread {
+        missing: !hosts.is_empty() && missing == hosts.len(),
+        why,
+    })
 }
 
 fn matches_pin(release: &str, pin: &dist::File, bytes: &[u8]) -> Result<(), String> {
@@ -612,7 +666,7 @@ pub(crate) fn fetch(
 /// `build`'s SDK fetched whole into a staging folder of this call's own, checked there, and only
 /// then swapped in for the entry `dir`: the index it verified. Every SDK fetch takes this one path,
 /// and nothing else writes or deletes a cache entry.
-fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Result<Index, String> {
+fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Result<Index, Unread> {
     let staging = claim_staging(dir, build)?;
     let fetched = fetch_into(base, trust, build, &staging, api).and_then(|index| {
         publish(&staging, dir)?;
@@ -622,18 +676,20 @@ fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Resu
     fetched
 }
 
-/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index.
+/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index. `missing` when
+/// every host answered it has no such release: no `sdk.json` where the releases list pins one, else
+/// no `SHA256SUMS` to fetch it by name.
 fn fetch_into(
     base: &Base,
     trust: &Trust,
     build: &str,
     dir: &Path,
     api: bool,
-) -> Result<Index, String> {
+) -> Result<Index, Unread> {
     let tag = format!("sdk-{build}");
     let hosts = base.hosts(trust);
     let listed = trust.list.as_ref().and_then(|list| list.tag(&tag));
-    let (bytes, index, proof) = first(&hosts, |host| {
+    let (bytes, index, proof) = first_of_release(&hosts, |host| {
         let (bytes, proof) = match listed {
             Some(entry) => {
                 let pin = entry.file(sdk::INDEX).ok_or_else(|| {
@@ -667,7 +723,7 @@ fn fetch_into(
     write(SURFACE, &surface)?;
     if api {
         agrees(listed, &index, API_SOURCE)?;
-        unpack(&hosts, &index, API_SOURCE, dir, "api", API_LIMIT)?;
+        unpack(&hosts, &index, API_SOURCE, dir, "api", API_LIMIT).map_err(String::from)?;
     }
     if let Some((sums, signature)) = proof {
         // Kept so a later download for this SDK checks it again under the roles of that day.
@@ -680,17 +736,23 @@ fn fetch_into(
 }
 
 /// An unlisted SDK's `sdk.json` from `host`, with the `SHA256SUMS` and signature that vouch for it.
+/// `missing` only when the host has no `SHA256SUMS`.
 fn by_name(
     host: &Host,
     trust: &Trust,
     build: &str,
     tag: &str,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
-    let sums = host
-        .read(tag, horizon_release_sign::SUMS, MAX_SUMS)
-        .map_err(|e| format!("game build {build} has no signed SDK (release {tag}): {e}"))?;
-    let signature = host.read(tag, horizon_release_sign::SIGNATURE, MAX_SUMS)?;
-    let bytes = host.read(tag, sdk::INDEX, SMALL)?;
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Unread> {
+    let sums = (host.read(tag, horizon_release_sign::SUMS, MAX_SUMS)).map_err(|e| Unread {
+        why: format!(
+            "game build {build} has no signed SDK (release {tag}): {}",
+            e.why
+        ),
+        ..e
+    })?;
+    let signature = host.read(tag, horizon_release_sign::SIGNATURE, MAX_SUMS);
+    let signature = signature.map_err(String::from)?;
+    let bytes = host.read(tag, sdk::INDEX, SMALL).map_err(String::from)?;
     signed_index(trust, false, tag, &sums, &signature, &bytes)?;
     Ok((bytes, sums, signature))
 }
@@ -770,7 +832,8 @@ fn still_trusted(
 
 /// Downloads the archive `name` that `index` lists into `dir`, as `<into>.<name>`, and unpacks it,
 /// verified, into `dir`'s folder `into`: with `into` a name of the call's own, no other call writes
-/// the bytes it verified. A host's copy is removed before the next host is tried.
+/// the bytes it verified. A host's copy is removed before the next host is tried. `missing` when
+/// every host answered it has no such archive.
 fn unpack(
     hosts: &[Host],
     index: &Index,
@@ -778,12 +841,12 @@ fn unpack(
     dir: &Path,
     into: &str,
     limit: u64,
-) -> Result<(), String> {
+) -> Result<(), Unread> {
     let tag = format!("sdk-{}", index.build.commit);
     let archive = dir.join(format!("{into}.{name}"));
     let size = index.asset(name).map_err(|e| format!("{tag}: {e}"))?.size;
-    first(hosts, |host| {
-        let result = (|| {
+    first_of_release(hosts, |host| {
+        let result = (|| -> Result<(), Unread> {
             // One byte past the listed size is enough to refuse it.
             let mut body = host.open(&tag, name)?.take(size.saturating_add(1));
             let mut file =
@@ -795,10 +858,11 @@ fn unpack(
                 return Err(format!(
                     "{tag}: {name} is {copied} bytes, not the {size} its {} lists",
                     sdk::INDEX
-                ));
+                )
+                .into());
             }
             sdk::unpack(index, name, &archive, &dir.join(into), limit)
-                .map_err(|e| format!("{tag}: {e}"))
+                .map_err(|e| format!("{tag}: {e}").into())
         })();
         let _ = fs::remove_file(&archive);
         result
@@ -834,17 +898,29 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
 /// once into `.horizon/cache/<build>/build-data-<sha>/`. A build with no SDK release is refused by name;
 /// nothing else is read. Each build's folder stays after a repin, so an update can still show the
 /// old pin's signatures once its release is gone, while its kept `sdk.json` still checks.
-pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, BuildDataError> {
+pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
+    let base = Base::from_env();
+    let trust = Trust::read(&base, false)?;
+    build_data_from(&base, &trust, project, build).map_err(|error| match error {
+        BuildDataError::MovedOn(why) => moved_on(&base, &trust, build, why),
+        BuildDataError::Other(why) => why,
+    })
+}
+
+/// [`build_data`] for the build a mod moves away from: a [`BuildDataError::MovedOn`] holds only
+/// why, with no newer build looked up to name.
+pub(crate) fn old_build_data(project: &Path, build: &str) -> Result<PathBuf, BuildDataError> {
     let base = Base::from_env();
     build_data_from(&base, &Trust::read(&base, false)?, project, build)
 }
 
-/// Why [`build_data`] refused.
+/// Why build data was refused.
 #[derive(Debug)]
 pub(crate) enum BuildDataError {
-    /// Build data is kept for the build, but nothing current vouches for it and its release can't
-    /// be fetched again: the mod moves to a newer build ([`moved_on`]).
+    /// Build data is kept for the build, but it can't be used as it is, and every host answered
+    /// that the release is gone: why. The mod moves to a newer build ([`moved_on`]).
     MovedOn(String),
+    /// Any other refusal, a failed connection or a copy that fails its checks among them.
     Other(String),
 }
 
@@ -920,11 +996,12 @@ fn build_data_from(
     build: &str,
 ) -> Result<PathBuf, BuildDataError> {
     let dir = project.join(CACHE).join(build);
-    // Build data kept on disk that can't be checked or fetched again is refused, naming a build to
-    // move to: its folder stays for a later check, unless a fetch replaced the entry around it.
-    let refused = |why: String| match data_folders(&dir).next().is_some() {
-        true => BuildDataError::MovedOn(moved_on(base, trust, build, why)),
-        false => BuildDataError::Other(why),
+    // Build data kept on disk that can't be used as it is, whose release every host answers is
+    // gone, has moved on: its folder stays for a later check. A failed connection or a copy that
+    // fails its checks stays an error, so the mod isn't moved over a release that is still there.
+    let refused = |e: Unread| match e.missing && data_folders(&dir).next().is_some() {
+        true => BuildDataError::MovedOn(e.why),
+        false => BuildDataError::Other(e.why),
     };
     // A cached `sdk.json` authorizes no new download by itself: it is used only while the entry
     // checks under today's roles or releases list ([`kept`]). Otherwise the SDK is fetched again,
@@ -949,7 +1026,7 @@ fn build_data_from(
     // A miss downloads new bytes: like any new download that needs the current list, so the index
     // must be at its pin or signed by its keys. Today's roles alone vouch only for what is kept.
     let bytes = fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{DIR}: {e}"))?;
-    still_trusted(trust, false, build, &dir, &bytes).map_err(refused)?;
+    still_trusted(trust, false, build, &dir, &bytes)?;
     let archive = (index.asset(build_data::ARCHIVE)).map_err(|e| format!("sdk-{build}: {e}"))?;
     let into = data_folder(&dir, &archive.sha256).ok_or_else(|| {
         format!(

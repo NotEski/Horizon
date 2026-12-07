@@ -514,13 +514,20 @@ fn update(dir: &Path, horizon: Option<&str>) -> Result<(), String> {
     let horizon = pin(horizon)?;
     if !manifest.internals.is_empty() {
         // arismoko/horizon#2593: these become the pinned catalogs with the mod's own modules applied.
-        // Build data that nothing current vouches for any more, with no release left to fetch it
-        // from, doesn't hold the move back: the declarations follow the new catalog, uncompared.
+        // Kept build data that can't be used as it is, whose release every host answers is gone,
+        // doesn't hold the move back: the declarations follow the new catalog, uncompared, after
+        // the reason is shown once.
         let old = internals::load_old(dir, &native.horizon)?;
         let new = internals::load(dir, &horizon)?;
+        if let Err(why) = &old {
+            println!(
+                "Not compared with Horizon {}: its kept build data can't be used as it is, and                  its release can't be fetched again ({why})",
+                native.horizon
+            );
+        }
         print!(
             "{}",
-            internals::refresh(&manifest, &mut doc, old.as_deref(), &new)?
+            internals::refresh(&manifest, &mut doc, old.as_deref().ok(), &new)?
         );
     }
     internals::set_string(
