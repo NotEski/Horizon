@@ -141,7 +141,7 @@ fn dimension_color(level: &str) -> u32 {
 }
 
 /// English text of the status keys `UpgradeStatusTranslator` returns.
-fn status_fallback(key: &str) -> &'static str {
+pub fn status_fallback(key: &str) -> &'static str {
     match key {
         "optimizeWorld.stage.failed" => "Failed! :(",
         "optimizeWorld.stage.upgrading.chunks" => "Upgrading all chunks...",
@@ -600,18 +600,11 @@ impl Button {
     }
 }
 
-/// Java String.hashCode for text seeds (WorldOptions.parseSeed).
+/// `WorldOptions.parseSeed`, as `WorldCreationUiState.updateSeed` calls it: `String.trim`
+/// (chars `<= ' '` only), `Long.parseLong` (any Unicode decimal digit), else the text's
+/// `String.hashCode`. The same function reads `server.properties`' `level-seed`.
 pub fn parse_seed(text: &str) -> Option<i64> {
-    let t = text.trim();
-    if t.is_empty() {
-        return None;
-    }
-    Some(t.parse::<i64>().unwrap_or_else(|_| {
-        i64::from(
-            t.encode_utf16()
-                .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c))),
-        )
-    }))
+    horizon_server_files::properties::parse_seed(text)
 }
 pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
     let mut worlds: Vec<WorldEntry> = std::fs::read_dir(saves)
@@ -1229,26 +1222,6 @@ impl Title {
         }
         if let Mode::Create { options, .. } = &mut self.mode {
             options.refresh_presets(&self.resources, self.preset_data.as_deref());
-        }
-    }
-    /// `PackSelectionScreen.onFilesDrop`: a pack dropped on the window joins
-    /// the Create New World screen's data packs (the screen's watcher lists
-    /// it within a second).
-    pub fn drop_file(&mut self, path: std::path::PathBuf) {
-        let Mode::Create { options, .. } = &mut self.mode else {
-            return;
-        };
-        if options.pack_dir.is_none() {
-            options.pack_dir = crate::datapack::temp_folder().ok();
-        }
-        let Some(dir) = options.pack_dir.clone() else {
-            return;
-        };
-        if !crate::datapack::copy_pack(&path, &dir) {
-            log::warn!(
-                "Horizon: {} is not a data pack that could be copied",
-                path.display()
-            );
         }
     }
     /// The world's data pack selection, for the game to reoffer.
