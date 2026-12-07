@@ -1235,7 +1235,10 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Dispensed> {
-        let (kind, _) = horizon_client::block_entity_item::spawn_egg_on_spawner(&stack, false);
+        // `SpawnEggItem.getType` null (`[!entity_data]`): the stack stays.
+        let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
+            return Ok((Some(stack), CLICK));
+        };
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
             return Ok((Some(stack), CLICK));
@@ -2192,13 +2195,8 @@ impl Game<'_> {
                     .play("minecraft:entity.sulfur_cube.eject", sound_at, 1.0, 1.0);
             }
             Species::Sheep if !m.extra.sheared && !m.is_baby() => {
-                let color =
-                    horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
-                self.play_bound_sound(
-                    shear_sound("minecraft:entity.sheep.shear"),
-                    entity_id,
-                    None,
-                );
+                let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
+                self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
                 let drops = self.sequence_loot(
                     "minecraft:shearing/sheep",
                     &format!("minecraft:shearing/sheep/{color}"),

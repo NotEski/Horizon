@@ -601,9 +601,10 @@ impl NamedDamage {
     pub const IS_EXPLOSION: u32 = 1 << 8;
     pub const IS_FALL: u32 = 1 << 9;
     pub const BYPASSES_ENCHANTMENTS: u32 = 1 << 10;
+    pub const SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO: u32 = 1 << 11;
 
     /// Each flag with the damage tag it stands for.
-    const TAG_FLAGS: [(u32, &'static str); 11] = [
+    const TAG_FLAGS: [(u32, &'static str); 12] = [
         (Self::IS_FIRE, "minecraft:is_fire"),
         (Self::BYPASSES_ARMOR, "minecraft:bypasses_armor"),
         (Self::NO_KNOCKBACK, "minecraft:no_knockback"),
@@ -620,6 +621,10 @@ impl NamedDamage {
         (
             Self::BYPASSES_ENCHANTMENTS,
             "minecraft:bypasses_enchantments",
+        ),
+        (
+            Self::SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO,
+            "minecraft:sulfur_cube_with_block_immune_to",
         ),
     ];
 
@@ -668,6 +673,9 @@ pub enum DamageKind {
     /// `mob_attack_no_aggro`: a goat's ram, the one type in `#no_anger`.
     MobAttackNoAggro,
     Arrow,
+    /// `trident`: a thrown trident's hit (`DamageSources.trident`), which keeps
+    /// its own `death.attack.trident` ("impaled by").
+    Trident,
     Thrown,
     Fireball,
     Explosion,
@@ -777,12 +785,7 @@ pub struct Damage {
 }
 impl Damage {
     pub fn fall() -> Self {
-        Self {
-            kind: DamageKind::Fall,
-            attacker: None,
-            from: None,
-            attacker_species: None,
-        }
+        Self::of(DamageKind::Fall)
     }
     pub fn of(kind: DamageKind) -> Self {
         Self {
@@ -962,10 +965,45 @@ impl Damage {
         matches!(
             self.kind,
             DamageKind::Arrow
+                | DamageKind::Trident
                 | DamageKind::Thrown
                 | DamageKind::Fireball
                 | DamageKind::WindCharge
                 | DamageKind::WitherSkull
+        )
+    }
+    /// `#sulfur_cube_with_block_immune_to`: the damage a cube with a block
+    /// shrugs off and is only knocked about by.
+    pub fn sulfur_cube_with_block_immune_to(&self) -> bool {
+        if let DamageKind::Named(named) = self.kind {
+            return named.has(NamedDamage::SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO);
+        }
+        matches!(
+            self.kind,
+            DamageKind::PlayerAttack
+                | DamageKind::MaceSmash
+                | DamageKind::Spear
+                | DamageKind::MobAttack
+                | DamageKind::MobAttackNoAggro
+                | DamageKind::Arrow
+                | DamageKind::Trident
+                | DamageKind::Thrown
+                | DamageKind::Explosion
+                | DamageKind::Fireworks
+                | DamageKind::Fall
+                | DamageKind::Sting
+                | DamageKind::Cactus
+                | DamageKind::Freeze
+                | DamageKind::SweetBerryBush
+                | DamageKind::HotFloor
+                | DamageKind::FallingAnvil
+                | DamageKind::FallingBlock
+                | DamageKind::FallingStalactite
+                | DamageKind::DryOut
+                | DamageKind::Spit
+                | DamageKind::Stalagmite
+                | DamageKind::SulfurCubeHot
+                | DamageKind::WindCharge
         )
     }
 }
@@ -1585,6 +1623,11 @@ pub struct Mob {
     /// being dealt (`Projectile.calculateHorizontalHurtKnockbackDirection`): the knock goes the
     /// way it was travelling. None for any other direct entity.
     pub projectile_motion: Option<[f64; 2]>,
+    /// `!DamageSource.isDirect()` of the blast being dealt, which its damage kind does not
+    /// tell: the entity that exploded (a primed TNT, a fireball, a wither skull, an end
+    /// crystal) is not the blast's causing entity, as it is for a creeper's own blast. Set by
+    /// the explosion that deals the blow and cleared once it is dealt.
+    pub indirect_blast: bool,
     pub climbing: bool,
     /// `LivingEntity.onClimbable` as of the last mob tick, for `isPushable`
     /// checks made outside the mob world (minecarts, boats).
@@ -1602,12 +1645,17 @@ pub struct Mob {
     /// Tenths of absorbed damage a player's hit dealt, which the attack awards as
     /// `Stats.DAMAGE_DEALT_ABSORBED` to the player whose turn it is (see [`Mob::soak_hit`]).
     pub dealt_absorbed: i32,
+    /// Tenths of damage this mob's Resistance took off a player's hit, which the attack
+    /// awards as `Stats.DAMAGE_DEALT_RESISTED` the same way (`getDamageAfterMagicAbsorb`).
+    pub dealt_resisted: i32,
     pub last_damage: Option<(Damage, i64)>,
     pub accepted_hit: Option<std::sync::Arc<crate::health::AcceptedHit>>,
     pub death_canceled: bool,
     /// `DamageSource.getDirectEntity` of `last_damage` when [`Damage`] cannot name it (a
-    /// thrown potion, an area effect cloud): its entity type.
-    pub last_direct: Option<&'static str>,
+    /// thrown potion, an area effect cloud, a command's explicit direct entity): its entity
+    /// type, `Some(None)` for an explicitly absent direct entity, and `None` when the damage
+    /// type itself names the projectile.
+    pub last_direct: Option<Option<String>>,
     /// `LivingEntity.combatTracker`: the hits taken lately.
     pub combat: combat::Tracker,
     /// Set by `remove`: the mob disappears without dying (conversion, despawn, pickup).
@@ -2112,6 +2160,15 @@ pub enum MobEvent {
         source: Damage,
         apply_blocking: Option<f32>,
     },
+    /// `LivingEntity.knockback(power, x, z, source, damage)` of the armor stand
+    /// `stand` (`RamTarget.tick`): a mob's hurt never breaks it, the push moves it.
+    KnockbackArmorStand {
+        stand: u32,
+        power: f64,
+        x: f64,
+        z: f64,
+        source: Damage,
+    },
     /// Set another mob's attack target (`HurtByTargetGoal.alertOthers`,
     /// `PiglinAi.broadcastAngerTarget`): `mob` takes the alerting mob's attacker.
     /// For a `Who::Player` target, `player` is the connection the alerting mob
@@ -2123,6 +2180,16 @@ pub enum MobEvent {
         player: Option<u32>,
     },
     PiglinAlertTarget(undead::PiglinAlert),
+    /// `PiglinAi.maybeRetaliate` under the `universal_anger` rule: piglin `mob`
+    /// was hit by a player; it and each of `piglins` (its `NEARBY_ADULT_PIGLINS`)
+    /// take their own nearest visible attackable player, `mob` the attacker
+    /// when it sees none. `player` is the attacker's connection (`None`: the
+    /// host), which the mob's tick fills in.
+    PiglinUniversalAnger {
+        mob: u32,
+        piglins: Vec<u32>,
+        player: Option<u32>,
+    },
     /// `HoglinAi.broadcastAttackTarget`: receiver and source player connection.
     HoglinAttackTarget {
         mob: u32,
@@ -2614,7 +2681,8 @@ impl MobEvent {
             | Self::DamagePlayer { .. }
             | Self::EffectPlayer { .. }
             | Self::AxolotlSupportPlayer { .. }
-            | Self::ParrotToShoulder { .. } => true,
+            | Self::ParrotToShoulder { .. }
+            | Self::PiglinUniversalAnger { .. } => true,
             Self::SonicBoom { target, .. }
             | Self::Push { target, .. }
             | Self::Knockback { target, .. }
@@ -2885,6 +2953,7 @@ impl Mob {
             ridden: m.rider.is_some() || m.extra.rider.is_some() || m.extra.mount.is_some(),
             is_vehicle: equine::is_vehicle(m),
             still: m.species() == Species::HappyGhast && happy_ghast::on_still_timeout(m),
+            armadillo_scared: m.species() == Species::Armadillo && armadillo::scared(m),
             carrying: m.rider.is_some() || m.extra.rider.is_some(),
             collisions: 0,
             knockback_resistance: m.attrs.knockback_resistance,
@@ -3199,6 +3268,8 @@ pub struct PlayerView {
     pub bounds: Aabb,
     pub eye: [f64; 3],
     pub alive: bool,
+    /// `LivingEntity.getHealth`, which `Witch.performRangedAttack` picks Poison or Harming by.
+    pub health: f32,
     /// The `invulnerable` ability, the `Invulnerable` flag or its window,
     /// which `asValidTarget` refuses a target by (arismoko/horizon#1175, arismoko/horizon#916): a
     /// valid-target rule a goal tick's view asks.
@@ -3335,6 +3406,11 @@ pub struct MobWorld<'a> {
     pub live_mobs: Option<&'a dyn LiveMobs>,
     /// The separately simulated dragon, visible to revenge and melee goals.
     pub dragon: Option<(u32, TargetInfo)>,
+    /// The level's armor stands a living-entity search can pick
+    /// (`ArmorStand.canBeSeenByAnyone`: neither invisible nor a marker), by
+    /// id, for the goals that choose any `LivingEntity` (a goat's ram). Empty
+    /// where the caller keeps none.
+    pub armor_stands: &'a [(u32, TargetInfo)],
     /// The boats and rafts a lead can hang on (`Holder::Boat`): id and state.
     pub leash_boats: &'a [(u32, leash::HolderState)],
     /// `others` by position, when the caller keeps one (the mob ticks).
@@ -3728,6 +3804,7 @@ impl Mob {
             attacker_aim: None,
             creative_attacker: false,
             projectile_motion: None,
+            indirect_blast: false,
             climbing: false,
             on_climbable: false,
             fire_ticks: 0,
@@ -3738,6 +3815,7 @@ impl Mob {
             last_hurt: 0.0,
             absorption: 0.0,
             dealt_absorbed: 0,
+            dealt_resisted: 0,
             last_damage: None,
             accepted_hit: None,
             death_canceled: false,
@@ -4137,8 +4215,18 @@ impl Mob {
                 .find(|e| e.id == "minecraft:resistance")
         {
             let remainder = 25i32.wrapping_sub(amp.wrapping_add(1).wrapping_mul(5));
+            let before = amount;
             amount = (amount * remainder as f32 / 25.0).max(0.0);
             resisted = true;
+            // ... and a `ServerPlayer` causing entity is credited with what it took, in
+            // tenths (`Stats.DAMAGE_DEALT_RESISTED`).
+            let taken = before - amount;
+            if taken > 0.0 && taken < 3.402_823_5e37 && matches!(source.attacker, Some(Who::Player))
+            {
+                self.dealt_resisted = self
+                    .dealt_resisted
+                    .saturating_add((taken * 10.0).round() as i32);
+            }
             // actuallyHurt is void: zero health damage still lets hurtServer set hurt state.
         }
         amount = container.reduce(
@@ -4190,6 +4278,7 @@ impl Mob {
             amount,
             witch,
         );
+        camel::actually_hurt(self);
         // Wolf.actuallyHurt: wolf armor takes the damage instead of the wolf.
         let absorbed = wolf::armor_absorbs(self, &source);
         let mut knock = true;
@@ -4283,7 +4372,7 @@ impl Mob {
             };
             self.knockback(level, f64::from(0.4f32), dx, dz, &source, amount);
         }
-        ai::after_hurt(self, &source);
+        ai::after_hurt(self, &source, level.attack());
         if self.health <= 0.0 {
             self.health = 0.0;
             // `LivingEntity.hurtServer`: a killing blow is taken by a
@@ -4394,7 +4483,7 @@ impl Mob {
         }
 
         if hurt {
-            self.last_direct = Some(direct);
+            self.last_direct = Some(Some(direct.to_owned()));
         }
         hurt
     }
@@ -6019,6 +6108,7 @@ mod magic_absorb_tests {
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
                 None,
+                |_| {},
             );
         }
         assert_eq!(
@@ -6053,6 +6143,7 @@ mod magic_absorb_tests {
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
                 None,
+                |_| {},
             );
         }
         assert!(m.extra.effects.is_empty(), "{:?}", m.extra.effects);
@@ -6069,6 +6160,7 @@ mod magic_absorb_tests {
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
                 None,
+                |_| {},
             );
         }
         assert_eq!(
@@ -6093,6 +6185,7 @@ mod magic_absorb_tests {
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
                 None,
+                |_| {},
             );
         }
         let restored = &m.extra.effects[0];
@@ -6113,6 +6206,7 @@ mod magic_absorb_tests {
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
                 None,
+                |_| {},
             );
         }
         assert_eq!(
@@ -6234,7 +6328,10 @@ mod magic_absorb_tests {
         let mut m = Mob::new(1, kind(), Vec3::ZERO, 0.0);
         let thrown = Damage::indirect_magic(Some(Who::Player), [0.0, 1.0, 0.0]);
         assert!(m.damage_by(level, 1.0, thrown, "minecraft:splash_potion"));
-        assert_eq!(m.last_direct, Some("minecraft:splash_potion"));
+        assert_eq!(
+            m.last_direct.as_ref().and_then(|d| d.as_deref()),
+            Some("minecraft:splash_potion")
+        );
         let (last, _) = m.last_damage.unwrap();
         assert_eq!(last.kind, DamageKind::IndirectMagic);
         assert_eq!(last.attacker, Some(Who::Player));
@@ -6246,7 +6343,10 @@ mod magic_absorb_tests {
         let mut m = Mob::new(1, kind(), Vec3::ZERO, 0.0);
         let dispensed = Damage::indirect_magic(None, [0.0, 1.0, 0.0]);
         assert!(m.damage_by(level, 1.0, dispensed, "minecraft:area_effect_cloud"));
-        assert_eq!(m.last_direct, Some("minecraft:area_effect_cloud"));
+        assert_eq!(
+            m.last_direct.as_ref().and_then(|d| d.as_deref()),
+            Some("minecraft:area_effect_cloud")
+        );
         assert_eq!(m.ai.last_hurt_by_player, 0);
     }
 
