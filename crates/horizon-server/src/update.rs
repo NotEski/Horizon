@@ -1340,6 +1340,16 @@ mod tests {
         snapshot.releases = Some(dist::Record::Damaged("bad".into()));
         let error = choose(&snapshot, &[], None, &[SERVER], offline).unwrap_err();
         assert!(error.contains("damaged"), "{error}");
+        // A list whose only archives for this computer are under SDK or launcher tags offers no build.
+        let others = listing(
+            &[
+                ("sdk-0123456789012345678901234567890123456789", &[SERVER]),
+                ("launcher@0.2.109", &[SERVER]),
+            ],
+            &key,
+        );
+        let error = choose(&others, &[], None, &[SERVER], offline).unwrap_err();
+        assert!(error.contains("no build for this computer"), "{error}");
     }
 
     #[test]

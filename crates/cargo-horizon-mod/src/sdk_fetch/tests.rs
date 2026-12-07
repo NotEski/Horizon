@@ -358,3 +358,42 @@ fn a_nightly_or_short_sha_is_found_in_the_releases_list() {
         "fedcba9876543210fedcba9876543210fedcba98"
     );
 }
+
+/// Horizon's hosts are tried in order: a host without the file is passed over for the next.
+#[test]
+fn a_file_comes_from_the_first_host_that_has_it() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() > 2 {
+                header.clear();
+            }
+            let answer: &[u8] = if line.contains(" /two/") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsums"
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            stream.write_all(answer).unwrap();
+            asked.push(line);
+        }
+        asked
+    });
+    let base = Base::Dist {
+        bases: ["one", "two"]
+            .map(|host| format!("http://127.0.0.1:{port}/{host}/{{tag}}/{{file}}"))
+            .to_vec(),
+        records: PathBuf::from("unused"),
+    };
+    assert_eq!(base.read("sdk-x", "SHA256SUMS", 64).unwrap(), b"sums");
+    let asked = server.join().unwrap();
+    assert!(asked[0].starts_with("GET /one/sdk-x/SHA256SUMS "), "{asked:?}");
+    assert!(asked[1].starts_with("GET /two/sdk-x/SHA256SUMS "), "{asked:?}");
+}
