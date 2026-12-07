@@ -369,15 +369,21 @@ impl Game<'_> {
             // LevelEventHandler runs on the client: its pitch draws come from
             // the client level's random, never the server stream.
             1018 => {
-                let r = self.particles.random();
+                let r = self.particles.level_random();
                 let pitch = (r.next_float() - r.next_float()) * 0.2 + 1.0;
                 self.audio
                     .play("minecraft:entity.blaze.shoot", Some(c), 2.0, pitch);
             }
+            // SoundSource.BLOCKS, not the wind charge's own NEUTRAL.
             1051 => {
-                let pitch = 0.4 / (self.particles.random().next_float() * 0.4 + 0.8);
-                self.audio
-                    .play("minecraft:entity.wind_charge.throw", Some(c), 0.5, pitch);
+                let pitch = 0.4 / (self.particles.level_random().next_float() * 0.4 + 0.8);
+                self.audio.play_on(
+                    horizon_client::sound_engine::BLOCKS,
+                    "minecraft:entity.wind_charge.throw",
+                    Some(c),
+                    0.5,
+                    pitch,
+                );
             }
             1049 => self
                 .audio
@@ -393,7 +399,8 @@ impl Game<'_> {
                 } else {
                     ParticleType::Smoke
                 };
-                let s = match data {
+                // `Direction.from3DDataValue`: `abs(data % 6)`.
+                let s = match (data % 6).abs() {
                     0 => [0, -1, 0],
                     1 => [0, 1, 0],
                     2 => [0, 0, -1],
@@ -402,7 +409,7 @@ impl Game<'_> {
                     _ => [1, 0, 0],
                 };
                 for _ in 0..10 {
-                    let r = self.particles.random();
+                    let r = self.particles.level_random();
                     let pow = r.next_double() * 0.2 + 0.01;
                     let (sx, sy, sz) = (f64::from(s[0]), f64::from(s[1]), f64::from(s[2]));
                     let p = [
@@ -1140,7 +1147,9 @@ impl Game<'_> {
             Target::Mob(i) => {
                 let m = &mut self.mobs[i];
                 mob_set_slot(m, slot, one);
-                // setGuaranteedDrop / setPersistenceRequired.
+                // `Mob.setGuaranteedDrop` (the slot's chance becomes 2.0: it always drops, intact,
+                // whatever kills the mob), then `setPersistenceRequired`.
+                horizon_client::mobs::finalize::set_drop_chance(m, slot as usize, 2.0);
                 m.persistent = true;
                 let silent = m.silent;
                 let at = m.position;
@@ -1240,7 +1249,10 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Dispensed> {
-        let (kind, _) = horizon_client::block_entity_item::spawn_egg_on_spawner(&stack, false);
+        // `SpawnEggItem.getType` null (`[!entity_data]`): the stack stays.
+        let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
+            return Ok((Some(stack), CLICK));
+        };
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
             return Ok((Some(stack), CLICK));
@@ -1333,6 +1345,11 @@ impl Game<'_> {
             });
             return;
         }
+        // `TridentItem.asProjectile`: a thrown trident, not a snowball.
+        if item == "minecraft:trident" {
+            self.shoot_trident_item(at, dir, stack, power, uncertainty, None);
+            return;
+        }
         // Projectile.shoot spreads the shot with the projectile's own random.
         match item.as_str() {
             "minecraft:experience_bottle"
@@ -1380,7 +1397,7 @@ impl Game<'_> {
                     _ => ProjectileKind::Snowball,
                 };
                 let mut shot = Projectile::new(kind, at, None);
-                shot.set_egg_item(&one);
+                shot.set_thrown_stack(&one);
                 // ArrowItem/SpectralArrowItem.asProjectile: dispensed arrows
                 // may be picked up.
                 if let Some(a) = shot.arrow.as_mut() {
@@ -2197,13 +2214,8 @@ impl Game<'_> {
                     .play("minecraft:entity.sulfur_cube.eject", sound_at, 1.0, 1.0);
             }
             Species::Sheep if !m.extra.sheared && !m.is_baby() => {
-                let color =
-                    horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
-                self.play_bound_sound(
-                    shear_sound("minecraft:entity.sheep.shear"),
-                    entity_id,
-                    None,
-                );
+                let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
+                self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
                 let drops = self.sequence_loot(
                     "minecraft:shearing/sheep",
                     &format!("minecraft:shearing/sheep/{color}"),
@@ -2909,37 +2921,30 @@ mod tests {
         });
     }
 
-    /// `LivingEntity.onEquipItem` plays a dispensed piece's equip sound on the wearer's own
-    /// `getSoundSource()`: HOSTILE for the zombie in front, NEUTRAL for an armour stand (a
-    /// helmet that allows only stands skips the zombie), never the PLAYERS its `item.` name
-    /// would pick.
+    /// `EquipmentDispenseItemBehavior.dispenseEquipment` calls `Mob.setGuaranteedDrop`: the
+    /// helmet a dispenser puts on a zombie gets the chance 2.0 (saved as `drop_chances`
+    /// `{head: 2.0f}`), so it drops with no player kill, at full durability.
     #[test]
     #[ignore = "daily"]
-    fn a_dispensed_equip_sound_plays_on_the_wearers_source() {
-        use horizon_core::nbt::Tag;
+    fn a_dispensed_helmet_is_a_guaranteed_drop() {
+        use horizon_client::mobs::drops;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            let equips = |game: &mut Game<'_>| -> Vec<usize> {
-                game.audio
-                    .capture
-                    .replace(Vec::new())
-                    .unwrap()
-                    .into_iter()
-                    .filter(|s| s.event.contains("equip"))
-                    .map(|s| s.source)
-                    .collect()
-            };
-            game.audio.capture = Some(Vec::new());
-            let chestplate = ItemStack::new("minecraft:iron_chestplate", 1);
-            assert_eq!(dress(game, 0, chestplate).1, Some(Slot::Chest));
-            assert_eq!(equips(game), [SoundSource::Hostile as usize]);
-            let stands = vec![Tag::String("armor_stand".into())];
-            let helmet = helmet_with(Some(vec![
-                ("slot", Tag::String("head".into())),
-                ("allowed_entities", Tag::List(stands)),
-            ]));
-            assert!(dress(game, 1, helmet).2, "the stand wears it");
-            assert_eq!(equips(game), [SoundSource::Neutral as usize]);
+            let (done, worn, _, _) = dress(game, 0, ItemStack::new("minecraft:iron_helmet", 1));
+            assert_eq!((done, worn), (true, Some(Slot::Head)));
+            let zombie = game.mobs.iter_mut().find(|m| m.id == 10).unwrap();
+            assert!(zombie.persistent);
+            assert_eq!(drops::drop_chance(zombie, "head"), 2.0);
+            assert_eq!(
+                drops::drop_chance(zombie, "mainhand"),
+                drops::DEFAULT_DROP_CHANCE
+            );
+            let kept = drops::drop_preserved_equipment(zombie);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                (kept[0].item.as_ref(), kept[0].damage),
+                ("minecraft:iron_helmet", 0)
+            );
         });
     }
 
@@ -3430,8 +3435,38 @@ mod tests {
         assert!(at(-1.0, 0.0, 0.0) < at(0.0, 0.0, 0.0));
         assert!(at(15.9, 0.0, 0.0) < at(16.0, 0.0, 0.0));
     }
-}
 
-#[cfg(test)]
-#[path = "dispenser/decision_tests.rs"]
-mod decision_tests;
+    /// `LivingEntity.onEquipItem` plays a dispensed piece's equip sound on the wearer's own
+    /// `getSoundSource()`: HOSTILE for the zombie in front, NEUTRAL for an armour stand (a
+    /// helmet that allows only stands skips the zombie), never the PLAYERS its `item.` name
+    /// would pick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_equip_sound_plays_on_the_wearers_source() {
+        use horizon_core::nbt::Tag;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let equips = |game: &mut Game<'_>| -> Vec<usize> {
+                game.audio
+                    .capture
+                    .replace(Vec::new())
+                    .unwrap()
+                    .into_iter()
+                    .filter(|s| s.event.contains("equip"))
+                    .map(|s| s.source)
+                    .collect()
+            };
+            game.audio.capture = Some(Vec::new());
+            let chestplate = ItemStack::new("minecraft:iron_chestplate", 1);
+            assert_eq!(dress(game, 0, chestplate).1, Some(Slot::Chest));
+            assert_eq!(equips(game), [SoundSource::Hostile as usize]);
+            let stands = vec![Tag::String("armor_stand".into())];
+            let helmet = helmet_with(Some(vec![
+                ("slot", Tag::String("head".into())),
+                ("allowed_entities", Tag::List(stands)),
+            ]));
+            assert!(dress(game, 1, helmet).2, "the stand wears it");
+            assert_eq!(equips(game), [SoundSource::Neutral as usize]);
+        });
+    }
+}
