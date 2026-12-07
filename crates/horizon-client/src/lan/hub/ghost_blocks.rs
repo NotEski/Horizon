@@ -61,9 +61,9 @@ pub(in crate::lan) struct ClaimBlocks {
     /// The last send for a claim that stood with nothing around the body (an edge step, or with
     /// `ground` off): it begins no repair.
     floating: Option<Sent>,
-    /// The hub tick of the last send of either: one a tick, so a burst of moves heard in one
-    /// tick is not told a set of cells each.
-    last: Option<u64>,
+    /// The hub tick of the last send of either, and whether it was for a refused claim: one a
+    /// tick, so a burst of moves heard in one tick is not told a set of cells each.
+    last: Option<(u64, bool)>,
 }
 
 impl Hub {
@@ -79,10 +79,11 @@ impl Hub {
 
     /// Guest `i` claimed the ground at `to`, and `ground` refused it (`refused`), or it stood with
     /// nothing around the body: it is told the blocks under that spot and the layer below (which a
-    /// fence or a wall reaches up out of), inside the world's height, and, moving, those under its
-    /// box a block and two ahead, in chunks it tracks; each as its terrain view shows it. The same
-    /// cells no sooner than a second after, so a client hovering for good is not told them with
-    /// every move. Its own timer: `force_send_player_support_blocks` keeps the game's.
+    /// fence or a wall reaches up out of), and, moving, those under its box a block and two ahead;
+    /// only inside the world's height and in chunks it tracks that the server holds, each as its
+    /// terrain view shows it. Cells all told in the last second not again, so a client hovering
+    /// for good is not told them with every move. Its own timer:
+    /// `force_send_player_support_blocks` keeps the game's.
     pub(in crate::lan) fn send_blocks_under_claim(
         &mut self,
         i: usize,
@@ -91,7 +92,10 @@ impl Hub {
         ctx: &TickCtx,
     ) {
         let (g, tick) = (&self.guests[i], self.ticks);
-        if g.claim_blocks.last == Some(tick) {
+        // One send a tick, but a refused claim still goes out after a floating one: in a lagged
+        // burst it would get neither its cells nor its repair.
+        let sent_now = |(t, was_refused): (u64, bool)| t == tick && (was_refused || !refused);
+        if g.claim_blocks.last.is_some_and(sent_now) {
             return;
         }
         let mut top = self.support_cells(i, to);
@@ -100,18 +104,23 @@ impl Hub {
         if moved > 1.0e-3 {
             for k in AHEAD {
                 let at = [to[0] + dx / moved * k, to[1], to[2] + dz / moved * k];
-                for &cell @ [x, _, z] in self.support_cells(i, at).as_slice() {
-                    if g.sent_chunks.contains(&(x >> 4, z >> 4)) {
-                        top.push(cell);
-                    }
+                for &cell in self.support_cells(i, at).as_slice() {
+                    top.push(cell);
                 }
             }
         }
+        // A column the client wasn't sent would show it blocks outside its view; one it was sent
+        // that the server doesn't hold (a saved far column) reads as air.
         let shape = &ctx.world.shape;
+        let shown = |x: i32, y: i32, z: i32| {
+            (shape.min_y..shape.min_y + shape.height).contains(&y)
+                && g.tracks_chunk(&g.dimension, (x >> 4, z >> 4))
+                && ctx.world.loaded(x, z)
+        };
         let mut cells = Cells::default();
         for dy in [0, -1] {
             for &[x, y, z] in top.as_slice() {
-                if (shape.min_y..shape.min_y + shape.height).contains(&(y + dy)) {
+                if shown(x, y + dy, z) {
                     cells.push([x, y + dy, z]);
                 }
             }
@@ -122,7 +131,14 @@ impl Hub {
         } else {
             claims.floating
         };
-        if cells.len == 0 || before.is_some_and(|s| tick < s.tick + RESEND && s.cells == cells) {
+        let told = |s: Sent| {
+            let all = cells
+                .as_slice()
+                .iter()
+                .all(|c| s.cells.as_slice().contains(c));
+            tick < s.tick + RESEND && all
+        };
+        if cells.len == 0 || before.is_some_and(told) {
             return;
         }
         let conn = g.conn;
@@ -134,7 +150,7 @@ impl Hub {
         });
         self.guests.update(i, |g| {
             let claims = &mut g.claim_blocks;
-            claims.last = Some(tick);
+            claims.last = Some((tick, refused));
             if !refused {
                 claims.floating = sent;
                 return;

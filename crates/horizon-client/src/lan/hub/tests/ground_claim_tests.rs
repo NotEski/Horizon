@@ -80,16 +80,22 @@ fn on_the_ground() -> S {
 /// Guest 0 of `hub` sends `claims` after the packets already in its inbox, in a world of air around
 /// `(0, 64, 0)`: the `ground` level it ends with.
 fn claim_the_ground(hub: &mut Hub, claims: Vec<S>) -> f32 {
+    claim_the_ground_in(hub, claims, &AROUND)
+}
+
+/// The chunks around `(0, 64, 0)`.
+const AROUND: [(i32, i32); 4] = [(-1, -1), (-1, 0), (0, -1), (0, 0)];
+
+/// `claim_the_ground` with only the chunks `held` in the server's world.
+fn claim_the_ground_in(hub: &mut Hub, claims: Vec<S>, held: &[(i32, i32)]) -> f32 {
     let (registry, table) = air_only();
     let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
     let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
     let mut world = World::new(BlockStateId(0), 0);
-    for x in -1..=0 {
-        for z in -1..=0 {
-            world
-                .chunks
-                .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
-        }
+    for &(x, z) in held {
+        world
+            .chunks
+            .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
     }
     hub.guests.update(0, |g| {
         g.inbox
@@ -187,7 +193,7 @@ fn corrected(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<[i32; 3]> {
         .collect()
 }
 
-/// `standing(false, inbox)` keeping guest 0's packets.
+/// `standing(false, inbox)` keeping guest 0's packets, placed with the chunks around it sent.
 fn standing_heard(inbox: Vec<S>) -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
     let (mut hub, rx) = hub_with_a_guest();
     hub.ticks = 10;
@@ -199,6 +205,9 @@ fn standing_heard(inbox: Vec<S>) -> (Hub, std::sync::mpsc::Receiver<crate::lan::
         g.pitch = 0.0;
         g.last_reported = (g.position, [0.0, 0.0]);
         g.ticks = 1;
+        g.placed = true;
+        g.center = Some((0, 0));
+        g.sent_chunks.extend(AROUND);
         g.inbox.extend(inbox.into_iter().map(InboxItem::uncredited));
     });
     (hub, rx)
@@ -234,14 +243,6 @@ fn under(y: i32) -> Vec<[i32; 3]> {
         .collect()
 }
 
-/// The cells under a player at `(x, y, 0)`, `x` in `(0.3, 0.7)`, and the layer below them.
-fn under_x(y: i32) -> Vec<[i32; 3]> {
-    [y, y - 1]
-        .into_iter()
-        .flat_map(|y| [[0, y, -1], [0, y, 0]])
-        .collect()
-}
-
 #[test]
 fn a_refused_ground_claim_is_told_the_blocks_under_the_claimed_spot() {
     // A client on a block the server doesn't have (a ghost block): its claim is dropped, and it is
@@ -262,8 +263,8 @@ fn a_refused_ground_claim_is_told_the_blocks_under_the_claimed_spot() {
     assert_eq!(corrected(&rx), under(62));
 
     // Until the blocks arrive the client stands on what it has, walking the floor it sees, and its
-    // claims go on: dropped, not flagged, for the first second; new cells told, the same ones not
-    // again.
+    // claims go on: dropped, not flagged, for the first second; new cells told, with those ahead
+    // of the move, and not again from where it stands.
     next_tick(&mut hub, 1);
     let again = claim_the_ground(&mut hub, vec![moved_to(0.5, 63.0, 1)]);
     next_tick(&mut hub, 1);
@@ -273,7 +274,11 @@ fn a_refused_ground_claim_is_told_the_blocks_under_the_claimed_spot() {
         "not flagged again: {level} {again} {still}"
     );
     assert!(!hub.guests[0].on_ground);
-    assert_eq!(corrected(&rx), under_x(62));
+    let ahead: Vec<[i32; 3]> = [62, 61]
+        .into_iter()
+        .flat_map(|y| (0..=2).flat_map(move |x| [[x, y, -1], [x, y, 0]]))
+        .collect();
+    assert_eq!(corrected(&rx), ahead);
 
     // After that second, still claiming: the same repair, flagged.
     next_tick(&mut hub, 20);
@@ -317,13 +322,18 @@ fn a_floating_ground_claim_is_told_the_blocks_under_it() {
 #[test]
 fn a_moving_refused_claim_is_told_the_blocks_ahead_in_chunks_it_tracks() {
     // Walking a floor the server doesn't have, a sprinting client is on the next cell before its
-    // correction arrives: the blocks a block and two ahead are told with those under it. Ahead
-    // in a chunk the client doesn't track: none.
-    for (x, told) in [(0.5, vec![0, 1, 2]), (-0.5, vec![-1])] {
+    // correction arrives: the blocks a block and two ahead are told with those under it. In a
+    // chunk the client doesn't track, under it or ahead: none.
+    let east = [(0, 0), (0, -1)];
+    for (x, tracked, told) in [
+        (0.5, &east[..], vec![0, 1, 2]),
+        (-0.5, &AROUND[..], vec![-3, -2, -1]),
+        (-0.5, &east[..], vec![]),
+    ] {
         let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
         hub.set_anticheat(quiet());
         hub.guests
-            .update(0, |g| g.sent_chunks.extend([(0, 0), (0, -1)]));
+            .update(0, |g| g.sent_chunks = tracked.iter().copied().collect());
         claim_the_ground(&mut hub, Vec::new());
         let _ = sent(&rx);
         next_tick(&mut hub, 1);
@@ -336,6 +346,22 @@ fn a_moving_refused_claim_is_told_the_blocks_ahead_in_chunks_it_tracks() {
         assert_eq!(xs, told, "moving {x}: {cells:?}");
         assert!(cells.iter().all(|c| [62, 61].contains(&c[1])), "{cells:?}");
     }
+}
+
+#[test]
+fn a_column_the_server_does_not_hold_is_not_told() {
+    // A far column the client was sent, which the server doesn't hold, reads as air: telling it
+    // could take a block from the client.
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    hub.set_anticheat(quiet());
+    let held = [(-1, 0), (0, 0)];
+    claim_the_ground_in(&mut hub, Vec::new(), &held);
+    let _ = sent(&rx);
+    next_tick(&mut hub, 1);
+    let level = claim_the_ground_in(&mut hub, vec![to(63.0, 1)], &held);
+    assert!(level > 0.9, "refused: {level}");
+    let held_cells: Vec<_> = under(62).into_iter().filter(|c| c[2] == 0).collect();
+    assert_eq!(corrected(&rx), held_cells);
 }
 
 #[test]
@@ -386,4 +412,20 @@ fn a_burst_of_refused_claims_is_told_once_a_tick() {
     next_tick(&mut hub, 1);
     claim_the_ground(&mut hub, vec![to(60.0, 1)]);
     assert_eq!(corrected(&rx), under(59));
+}
+
+#[test]
+fn a_refused_claim_after_a_floating_one_in_a_tick_is_told() {
+    // A lagged burst: a claim that stood with nothing around the body, then one refused lower.
+    // The refused one is told its cells too, and begins its repair.
+    let (mut hub, rx) = standing_heard(Vec::new());
+    hub.set_anticheat(quiet());
+    hub.guests.update(0, |g| g.loading = false);
+    let first = claim_the_ground(&mut hub, vec![on_the_ground(), to(63.0, 1)]);
+    assert!(first > 0.9, "refused: {first}");
+    let both: Vec<_> = under(63).into_iter().chain(under(62)).collect();
+    assert_eq!(corrected(&rx), both);
+    next_tick(&mut hub, 1);
+    let again = claim_the_ground(&mut hub, vec![moved_to(0.5, 63.0, 1)]);
+    assert!(again <= first, "in its repair's grace: {first} {again}");
 }
