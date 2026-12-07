@@ -58,6 +58,23 @@ pub fn native_living_jump(context: &LoopContext, entity: u32, kind: &str) {
     crate::native_client_hooks::living_jump(context, entity, kind);
 }
 
+/// A living entity jumped (`LivingEvent.LivingJumpEvent`), with its post-write jump velocity.
+#[inline(never)]
+pub fn native_living_jump_velocity(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    velocity: [f64; 3],
+) {
+    crate::native_client_hooks::living_jump_velocity(context, entity, kind, velocity);
+}
+
+/// Notify both `living_jump` and `living_jump_velocity` after a living entity writes its jump velocity.
+pub(crate) fn fire_living_jump(context: &LoopContext, entity: u32, kind: &str, velocity: Vec3) {
+    native_living_jump(context, entity, kind);
+    native_living_jump_velocity(context, entity, kind, [velocity.x, velocity.y, velocity.z]);
+}
+
 /// A living entity's jump power is about to be used (beyond NeoForge: there is no counterpart).
 /// Mods may change it. Fires on replayed ticks too, so a listener must be a pure function of its inputs.
 #[inline(never)]
@@ -152,7 +169,8 @@ pub mod ladder;
 pub mod surface;
 pub use fluids::{
     BubbleColumn, FluidResources, FluidTags, LAVA, PlayerFluids, RiddenBoat, WATER,
-    bubble_column_at, bubble_column_push, bubble_column_push_over, bubble_column_surfaces,
+    bubble_column_at, bubble_column_at_fluids, bubble_column_push, bubble_column_push_over,
+    bubble_column_surfaces,
 };
 pub(crate) use surface::ModBlockFactors;
 pub use surface::{
@@ -635,6 +653,9 @@ impl PlayerMotion {
                 .and_then(|t| crate::save::number(t.get("invulnerable_time")))
                 .unwrap_or(0) as i32;
             self.fall_distance = level.fall_distance;
+            // LivingEntity.readAdditionalSaveData: the impulse context, so a launch
+            // saved mid-air still measures its fall from the impact point.
+            self.impulse = crate::save::saved_impulse(extra);
             // LivingEntity.readAdditionalSaveData applies the saved attributes
             // before it reads the health (a raised max_health keeps its hearts).
             self.apply_saved_attributes(extra.and_then(|t| t.get("attributes")))?;
@@ -1262,7 +1283,22 @@ impl MotionWorld<'_, '_, '_> {
         keys: crate::sprint::Keys,
         sprint_window: i32,
     ) -> Result<()> {
-        self.local_tick(keys, |world, keys, in_water| {
+        self.local_tick(keys, false, |world, keys, in_water| {
+            let conditions = world
+                .player
+                .sprint_conditions_for_swim(in_water, world.eyes_in_swimmable_fluid());
+            world
+                .player
+                .run_sprint_tick(keys, conditions, sprint_window)
+        })
+    }
+    /// Local controller override that retains the analog shape, with the same gameplay multipliers.
+    pub fn controlled_simulation_tick_with_linear_stick(
+        &mut self,
+        keys: crate::sprint::Keys,
+        sprint_window: i32,
+    ) -> Result<()> {
+        self.local_tick(keys, true, |world, keys, in_water| {
             let conditions = world
                 .player
                 .sprint_conditions_for_swim(in_water, world.eyes_in_swimmable_fluid());
@@ -1278,7 +1314,7 @@ impl MotionWorld<'_, '_, '_> {
         self.player.replaying = true;
         let result = match self.try_fast_stationary_replayed_tick(keys, sprinting) {
             Ok(true) => Ok(()),
-            Ok(false) => self.local_tick(keys, |world, _, _| {
+            Ok(false) => self.local_tick(keys, false, |world, _, _| {
                 if world.player.sprinting == sprinting {
                     Ok(())
                 } else {
@@ -1612,6 +1648,7 @@ impl MotionWorld<'_, '_, '_> {
     fn local_tick(
         &mut self,
         keys: crate::sprint::Keys,
+        linear_stick: bool,
         sprint: impl FnOnce(&mut Self, crate::sprint::Keys, bool) -> Result<()>,
     ) -> Result<()> {
         // The base tick (fluids, swimming) precedes LocalPlayer.aiStep.
@@ -1638,7 +1675,11 @@ impl MotionWorld<'_, '_, '_> {
         } else {
             None
         };
-        let modified = crate::input::modify_input(direction, self.player.item_use_speed, sneak);
+        let modified = if linear_stick {
+            crate::input::modify_input_linear(direction, self.player.item_use_speed, sneak)
+        } else {
+            crate::input::modify_input(direction, self.player.item_use_speed, sneak)
+        };
         self.player.applied_input = modified;
         self.simulation_tick_with_fluids(modified, keys.jump)
     }
@@ -2399,10 +2440,11 @@ impl MotionWorld<'_, '_, '_> {
     pub fn jump_from_ground(&mut self) -> Result<()> {
         living_motion::jump_from_ground(self)?;
         if !self.player.replaying {
-            native_living_jump(
+            fire_living_jump(
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
+                self.player.velocity,
             );
         }
         self.player
