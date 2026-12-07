@@ -598,7 +598,10 @@ fn http_installation_matches_the_existing_layout_and_runtime() {
             std::fs::read(concurrent.path().join(path)).unwrap()
         );
     }
-    let platform = crate::mojang::java_platform().unwrap();
+    // Mojang has no Java runtime for Linux on ARM: the runtime half of this check has nothing to download there.
+    let Some(platform) = crate::mojang::java_platform() else {
+        return;
+    };
     let runtime_manifest=serde_json::json!({"files":{"bin/java":{"type":"file","executable":true,"downloads":{"raw":file("/java")}}}}).to_string();
     let index=serde_json::json!({platform:{"test-runtime":[{"version":{"name":"test"},"manifest":{"url":"https://manifest.test/runtime","sha1":format!("{:x}",Sha1::digest(runtime_manifest.as_bytes()))}}]}}).to_string();
     let runtime_fetch = |url: &str| {
