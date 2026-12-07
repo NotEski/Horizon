@@ -13,7 +13,7 @@ All of it lives in this repo. Single player's integrated server, LAN, `--dedicat
 download home, for people who want a standalone server.
 
 Contents: the measured baseline (section 1), the targets (2), where the work goes (3), the design of each part
-with the measured cost it removes (4 to 8), the plan (9), and what each open PR on the theme brings
+with the measured cost it removes (4 to 8), the plan (9), and what each open MR on the theme brings
 (appendix A).
 
 What [server.md](server.md) and [hosting.md](hosting.md) already decide and mostly build is not repeated here:
@@ -127,7 +127,7 @@ machine), with `mixed` bots, view distance 10, and a pre-generated world plus a 
 | Bandwidth, walking Horizon client | — | **−50 %** against vanilla clients on the same server | the fast path (8) |
 | Join to spawn, p99 | 43 ms p50, 494 ms max (4.1 s at 50) | **< 300 ms** on loopback, **< 2 s** for a full view | 5.2 |
 | Start to ready (status ping answered) | 0.1–0.2 s | **< 0.1 s**, fresh or existing world | nothing heavy before the listener opens (7) |
-| Vanilla parity | not checked | **every harness that covers server code passes** on every server PR | 4.3 |
+| Vanilla parity | not checked | **every harness that covers server code passes** on every server MR | 4.3 |
 
 The 200-player target fits within one tick: at 100 bots, the tick thread's CPU time per tick was 31 ms
 (with #3815 and #3834). That leaves 8 cores × 50 ms = 400 core-ms per tick for 200 players,
@@ -137,7 +137,7 @@ if most of the work moves to parallel phases.
 
 ### 3.1 One server, in this repo
 
-Single player runs on the server thread (`game/integrated.rs`, since #1514), so the integrated server, LAN
+Single player runs on the server thread (`game/world/integrated.rs`, since arismoko/horizon#1514), so the integrated server, LAN
 hosts and `--dedicated` share every line of server code: the tick, the levels, the hub, the entity tracker,
 saving. A separate server repo would fork that code or pin it across repos, and either way two copies would
 drift. Gameplay is about 420 000 lines (`game/` 133 k, `mobs/` 62 k, `lan/` 15 k, the flat lib 90 k, and
@@ -145,12 +145,12 @@ drift. Gameplay is about 420 000 lines (`game/` 133 k, `mobs/` 62 k, `lan/` 15 k
 
 | Part | Where | Shared by |
 |---|---|---|
-| Parallel tick (section 4) | `game/levels.rs`, `game/integrated.rs`, `game/dedicated.rs`, and the scheduler as a new module beside them | integrated server, LAN, dedicated |
+| Parallel tick (section 4) | `game/world/levels.rs`, `game/world/integrated.rs`, `game/interface/dedicated/mod.rs`, and the scheduler as a new module beside them | integrated server, LAN, dedicated |
 | Network front (5) | the hub, `lan/` (`conn.rs`, `hub.rs`, `chunks.rs`, `tracking.rs`); framing in `horizon-protocol` | LAN, Play with Friends, dedicated, the integrated server's memory connection where it applies |
-| Saving and light off the tick thread (5.5) | `game/saving.rs`, `save.rs`, `horizon-world` | everyone |
+| Saving and light off the tick thread (5.5) | `game/world/saving.rs`, `save.rs`, `horizon-world` | everyone |
 | Fast path (8) | `horizon-protocol` (the `horizon:hello` payloads), `lan/conn.rs` (server), `net.rs` and `game/remote*.rs` (client) | every Horizon client against every Horizon server |
 | Operations (9.2) | `crates/horizon-server` (supervisor, panel, control API, MCP), `crates/horizon-server-files` | dedicated |
-| Plugin API (W9) | `crates/horizon-mods` and the server hooks from #3706 and #3878 | integrated server, LAN, dedicated |
+| Plugin API (W9) | `crates/horizon-mod-package` and the server hooks from arismoko/horizon#3706 and arismoko/horizon#3878 | integrated server, LAN, dedicated |
 | Bench (W0) | `tools/server_bench.py`, `crates/horizon-bots`, `benchmarks/` | — |
 
 What changes for single player: it gets the exact parallel phases (4.1, 4.2 `tick = "vanilla"`), the cheaper
@@ -182,7 +182,7 @@ connections). Inside a level it ticks in a fixed order:
 6. entities, in list order;
 7. block entities, in list order.
 
-Horizon follows the same order (`game/levels.rs` `tick_server`, which swaps each level into the one `Game`).
+Horizon follows the same order (`game/world/levels.rs` `tick_server`, which swaps each level into the one `Game`).
 
 ### 4.1 Levels in parallel (exact)
 
@@ -292,7 +292,7 @@ per server start and sent as prepared frames. The first chunks around the spawn 
 ### 5.4 Entity tracking as deltas
 
 - Today the tracker rebuilds each tracked entity's state per tick (`lan/entity.rs` `Entities::tick`,
-  `game/lan.rs` `mob_meta` ~3 % of the tick thread).
+  `game/network/lan/mod.rs` `mob_meta` ~3 % of the tick thread).
 - Instead, the engine writes a change log as it changes an entity (position, rotation, metadata index, equipment,
   passengers). The tracker turns each changed entity into packets once, and sends them to every player who
   sees it.
@@ -337,7 +337,7 @@ allow = "any"        # "any" (vanilla Java and Horizon) or "horizon" (Horizon cl
 Today Horizon idles at 760 MB, and a fresh world is ready in 9–14 s. Pumpkin idles at 32 MB and is ready in
 0.1–0.2 s. The targets are **idle RSS < 32 MB** and **ready < 0.1 s**, on a fresh world and on an existing one.
 
-Each step below is one or more PRs. Each one is measured with the bench on three numbers:
+Each step below is one or more MRs. Each one is measured with the bench on three numbers:
 - RSS 10 s after ready, with nobody on;
 - the time from exec to the first answered status ping, timed the same way for Pumpkin;
 - a per-component memory table: `vmmap` summary, plus the engine's own counters for chunks, registries and
@@ -366,9 +366,14 @@ Each step below is one or more PRs. Each one is measured with the bench on three
    shrink back after the last one leaves. Their stacks are sized to what they use.
 6. **Give memory back.** After the last player leaves, unloaded chunks and caches are freed, and the allocator
    returns pages to the OS. The bench checks that RSS drops back under the target 60 s after the last leave.
+   - Done: 5 s and 30 s after the last player leaves, the chunk send caches are dropped and every pool thread
+     (terrain workers, chunk encoders, network threads, save compressors) hands its heap's free pages back. After
+     ten bots explored for two minutes, an empty server holds 506 MB instead of 659 MB; a fresh one holds 356-369 MB.
+   - Left: the structure starts the generator keeps (they also hold starts read from saved chunks, about 25 MB)
+     and pages the allocator can't return while a few small allocations still use them (about 75 MB).
 7. **Start < 0.1 s.** With steps 1 to 4, nothing heavy runs before the listener opens: read `server.properties`
    and the lists, map `server.pack`, read `level.dat`, bind. A startup span log times each step, and the bench
-   fails a PR that makes any of them slower.
+   fails an MR that makes any of them slower.
 
 With players on, the target is **< 1 GB at 100 players** (Pumpkin: 1.42 GB). Every per-player and per-chunk
 structure gets a measured size in the bench report: bytes per loaded chunk, per tracked entity, per player.
@@ -400,7 +405,7 @@ negotiation, so a Horizon client still plays on every vanilla server.
 
 ## 9. Plan
 
-### 9.1 Workstreams (in order; each is a few PRs under ~500 lines, with its target and bench)
+### 9.1 Workstreams (in order; each is a few MRs under ~500 lines, with its target and bench)
 
 | # | Workstream | Target | Proof |
 |---|---|---|---|
@@ -415,7 +420,7 @@ negotiation, so a Horizon client still plays on every vanilla server.
 | W8 | **Downloads**: a workflow in horizon-rust/horizon-server repacks the engine and supervisor from this repo's release tags | one archive per OS, the same checksums as horizon's release | the release |
 | W9 | **Plugin API**: server-side mods on `horizon-mods`, with events, commands, permissions and a scheduler, on the server hooks (#3706, #3878). Led by levzzz5154, who leads modding; roadmap item `server-mods` | a plugin can do what bunchy7s asks for, measured per-tick cost under 0.1 ms with no plugin loaded | mod harness on the integrated server and `--dedicated` |
 
-W0 comes first: without a bench that repeats within 5 %, no tick PR can show its gain. W1, W2 and W4 can run
+W0 comes first: without a bench that repeats within 5 %, no tick MR can show its gain. W1, W2 and W4 can run
 side by side. W3 waits for W0. W9 follows levzzz5154's plan.
 
 ### 9.2 The official server
@@ -430,4 +435,4 @@ the supervisor (a missing feature, or no need), so that the supervisor covers wh
 
 ### 9.3 Issues anyone can take
 
-Open issues on the server's theme: `gh issue list --search 'is:open server in:title no:assignee'`.
+Open issues on the server's theme: `glab issue list --search server --in title --assignee=@none`.
