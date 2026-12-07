@@ -13,11 +13,12 @@ pub struct NativeLink {
     pub library: String,
 }
 
-/// The SDK's own crates.io provider of a native library, compiled again for the mod.
+/// The SDK's own crates.io provider of a native library, compiled again for the mod, and the
+/// refusal its build gets unless the mod and the game share its library.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Provider {
     pub id: String,
-    pub label: String,
+    pub refusal: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,16 +348,14 @@ impl Metadata {
                 .filter(|_| runtime.contains(package.id.as_str()))
             {
                 if let Some(existing) = links.iter().find(|claim| &claim.library == library) {
-                    // The SDK's own crates.io provider, compiled again: a second Rust copy of a
-                    // binding to a system library links beside the game's. The build's own
-                    // record must then prove it compiled or bundled no native code
-                    // (`registry_runtime::Outputs::system_providers`).
+                    // On Linux, the SDK's own crates.io provider, compiled again: a second Rust
+                    // copy of a binding to a shared system library links beside the game's. The
+                    // built ELF libraries must then prove that the mod and the game need the same
+                    // shared library (`registry_runtime::Outputs::system_providers`).
                     let crates_io = horizon_addresses::CARGO_CRATES_IO_SOURCE;
-                    let label = format!(
-                        "Native library {library}: mod package {} {}",
-                        package.name, package.version
-                    );
-                    if existing.name != package.name
+                    let refusal = format!("Native library {library}: mod package {} {} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider", package.name, package.version, existing.name, existing.version);
+                    if !cfg!(target_os = "linux")
+                        || existing.name != package.name
                         || existing.version != package.version
                         || package.source.as_deref() != Some(crates_io)
                         || !sdk.packages.keys().any(|id| {
@@ -365,11 +364,11 @@ impl Metadata {
                                 && id.source == crates_io
                         })
                     {
-                        return Err(format!("{label} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider", existing.name, existing.version));
+                        return Err(refusal);
                     }
                     providers.push(Provider {
                         id: package.id.clone(),
-                        label,
+                        refusal,
                     });
                 }
             }
@@ -636,6 +635,7 @@ checksum='{}'
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_sdks_exact_crates_io_provider_is_compiled_again_for_a_system_only_check() {
         let (inventory, providers) = metadata()
@@ -649,7 +649,7 @@ checksum='{}'
             providers,
             [Provider {
                 id: "script".into(),
-                label: "Native library example: mod package native-sys 2.0.0".into(),
+                refusal: "Native library example: mod package native-sys 2.0.0 would compile a second provider of SDK package native-sys 2.0.0; the prebuilt game cannot be relinked with a different provider".into(),
             }]
         );
         // The consent prompt still counts the mod's own copy.
@@ -665,6 +665,15 @@ checksum='{}'
             &[link("native-sys", "2.0.0")],
             &sdk_lock(""),
         );
+        // Outside Linux the exception is off: there is no ELF proof of a shared library.
+        #[cfg(not(target_os = "linux"))]
+        metadata()
+            .inventory(
+                &RegistryLock::default(),
+                &[link("native-sys", "2.0.0")],
+                &sdk_lock(&crates_io()),
+            )
+            .unwrap_err();
         // The SDK's provider is another crates.io version.
         let mut metadata = metadata();
         metadata.packages[1].version = "2.0.1".into();

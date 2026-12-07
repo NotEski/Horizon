@@ -50,6 +50,33 @@ fn dynamic(path: &Path) -> bool {
         || name.contains(".so.")
 }
 
+/// An ELF library's needed sonames (`DT_NEEDED`) and search paths (`DT_RPATH`, `DT_RUNPATH`).
+fn elf_dynamic(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let error = |e: object::read::Error| format!("{}: {e}", path.display());
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = object::read::elf::ElfFile64::<object::Endianness>::parse(bytes.as_slice())
+        .map_err(error)?;
+    let table = file
+        .elf_section_table()
+        .dynamic_table(file.endian(), file.data())
+        .map_err(error)?;
+    let (mut needed, mut paths) = (Vec::new(), Vec::new());
+    for entry in &table {
+        let list = match u32::try_from(entry.tag) {
+            Ok(object::elf::DT_NEEDED) => &mut needed,
+            Ok(object::elf::DT_RPATH | object::elf::DT_RUNPATH) => &mut paths,
+            _ => continue,
+        };
+        list.push(String::from_utf8_lossy(table.string(entry).map_err(error)?).into_owned());
+    }
+    Ok((needed, paths))
+}
+
+/// `path` resolved where it exists.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// This build's target folder and Cargo's home, which hold everything a registry build compiled
 /// or unpacked: anything else a build script names is the system's.
 fn managed_roots(target: &Path) -> Result<Vec<PathBuf>, String> {
@@ -169,17 +196,21 @@ impl Outputs {
         Ok(files.into_values().collect())
     }
 
-    /// The mod's copies of SDK native providers link system libraries only. A static library,
-    /// or a search path into this build or Cargo's sources, is native code of the provider's own,
-    /// a second copy beside the prebuilt game's: refused, as is a provider with no build record.
+    /// The mod's copies of SDK native providers share the game's shared libraries. A static
+    /// library, or a search path into this build or Cargo's sources, is native code of the
+    /// provider's own: refused, as is a provider with no build record. Cargo's record can't show
+    /// what the linker took for a bare `-lname`, so the ELF files decide: the libraries this build
+    /// linked (`built`) must need a `libname.so*` soname that the prebuilt game (`game`) needs too,
+    /// and must not search a folder the provider named. A record naming no library passes.
     pub fn system_providers(
         &self,
         providers: &[super::registry_inventory::Provider],
         target: &Path,
-        _built: &[PathBuf],
-        _game: &[PathBuf],
+        built: &[PathBuf],
+        game: &[PathBuf],
     ) -> Result<(), String> {
         let roots = managed_roots(target)?;
+        let mut linked = Vec::new();
         for provider in providers {
             let scripts: Vec<_> = self
                 .scripts
@@ -188,8 +219,8 @@ impl Outputs {
                 .collect();
             if scripts.is_empty() {
                 return Err(format!(
-                    "{}: Cargo reported no build script output for it",
-                    provider.label
+                    "{} (Cargo reported no build script output for it)",
+                    provider.refusal
                 ));
             }
             for (_, libraries, paths) in scripts {
@@ -214,8 +245,76 @@ impl Outputs {
                         })
                     });
                 if let Some(own) = own {
-                    return Err(format!("{} builds or bundles its own native code ({own}); the prebuilt game cannot be relinked with a second provider", provider.label));
+                    return Err(format!(
+                        "{} ({own} is native code of its own)",
+                        provider.refusal
+                    ));
                 }
+                for library in libraries {
+                    // `[KIND[:MODIFIERS]=]NAME[:RENAME]`: the linker gets the last name.
+                    let name = library
+                        .split_once('=')
+                        .map_or(library.as_str(), |(_, name)| name);
+                    let name = name.rsplit(':').next().unwrap_or(name);
+                    linked.push((provider, name, paths));
+                }
+            }
+        }
+        if linked.is_empty() {
+            return Ok(());
+        }
+        let read = |files: &[PathBuf]| {
+            files
+                .iter()
+                .map(|file| elf_dynamic(file))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (built, game) = (read(built)?, read(game)?);
+        for (provider, name, paths) in linked {
+            let soname = |needed: &&String| {
+                *needed == &format!("lib{name}.so") || needed.starts_with(&format!("lib{name}.so."))
+            };
+            let needed: Vec<_> = built
+                .iter()
+                .flat_map(|(needed, _)| needed)
+                .filter(soname)
+                .collect();
+            if needed.is_empty() {
+                return Err(format!("{} (the mod's libraries need no shared lib{name}.so: the linker took a static or bundled copy)", provider.refusal));
+            }
+            if let Some(missing) = needed
+                .iter()
+                .find(|needed| !game.iter().any(|(game, _)| game.contains(*needed)))
+            {
+                return Err(format!(
+                    "{} (the prebuilt game doesn't need {missing}: it has its own copy)",
+                    provider.refusal
+                ));
+            }
+            let folders: Vec<_> = paths
+                .iter()
+                .map(|search| {
+                    resolved(Path::new(
+                        search
+                            .split_once('=')
+                            .map_or(search.as_str(), |(_, path)| path),
+                    ))
+                })
+                .collect();
+            if let Some(entry) = built
+                .iter()
+                .flat_map(|(_, runpaths)| runpaths)
+                .flat_map(|runpath| runpath.split(':'))
+                .find(|entry| {
+                    folders
+                        .iter()
+                        .any(|folder| resolved(Path::new(entry)).starts_with(folder))
+                })
+            {
+                return Err(format!(
+                    "{} (the mod's library search path {entry} is a folder its provider named)",
+                    provider.refusal
+                ));
             }
         }
         Ok(())
@@ -305,7 +404,7 @@ mod tests {
         fs::create_dir_all(&system).unwrap();
         let provider = super::super::registry_inventory::Provider {
             id: "alsa-sys".into(),
-            label: "Native library alsa: mod package alsa-sys 0.3.1".into(),
+            refusal: "Native library alsa: mod package alsa-sys 0.3.1 would compile a second provider of SDK package alsa-sys 0.3.1".into(),
         };
         let check = |libraries: &[&str], paths: &[&Path]| {
             Outputs {
@@ -322,9 +421,9 @@ mod tests {
             }
             .system_providers(std::slice::from_ref(&provider), &target, &[], &[])
         };
-        // pkg-config's `-lasound`, from a system folder or none.
-        check(&["asound"], &[]).unwrap();
-        check(&["dylib=asound"], &[&system]).unwrap();
+        // No library: nothing for the ELF check (below) to share.
+        check(&[], &[]).unwrap();
+        check(&[], &[&system]).unwrap();
         // A library it compiles, or ships in its own source, is a second copy of the game's.
         for error in [
             check(&["static=ring_core"], &[]),
@@ -333,7 +432,7 @@ mod tests {
         ] {
             let error = error.unwrap_err();
             assert!(
-                error.contains("alsa-sys 0.3.1 builds or bundles its own native code"),
+                error.contains("second provider of SDK package alsa-sys 0.3.1"),
                 "{error}"
             );
         }
@@ -419,7 +518,7 @@ int user(void) { return fake(); }
         );
         let provider = super::super::registry_inventory::Provider {
             id: "fake-sys".into(),
-            label: "Native library fake: mod package fake-sys 1.0.0".into(),
+            refusal: "Native library fake: mod package fake-sys 1.0.0 would compile a second provider of SDK package fake-sys 1.0.0".into(),
         };
         let check = |libraries: &[&str], search: &str, built: &Path, game: &Path| {
             Outputs {
