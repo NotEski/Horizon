@@ -1,7 +1,7 @@
 //! The anticheat's `ground` check on a claim that carries no new position (a status-only move): it
 //! is not judged while the server has the player at rest, and judged like any other claim while the
 //! server has the player falling, since accepting it would end the fall.
-use super::pending_move_tests::{InboxItem, standing, turned, walking};
+use super::pending_move_tests::{InboxItem, standing, turned, walking, with_input_context};
 use super::*;
 use horizon_core::geometry::{Axis, VoxelShape};
 use horizon_core::nbt::Tag;
@@ -604,6 +604,88 @@ fn a_claim_in_another_level_has_no_grace() {
     next_tick(&mut hub, 20);
     let later = claim_the_ground(&mut hub, vec![moved_to(0.1, 62.5, 1)]);
     assert!(later <= there, "in its own grace: {there} {later}");
+}
+
+#[test]
+fn a_trip_to_another_level_and_back_forgets_the_repair() {
+    // To the Nether and back right after a repair, with no block used or claim there. Back at the
+    // same spot, its claim over the same cells is told them again, and a block placed there begins
+    // a grace, as for a guest that never had that repair.
+    let (mut hub, rx, _) = repaired();
+    for dimension in ["minecraft:the_nether", "minecraft:overworld"] {
+        hub.config.dimension = dimension.into();
+        with_input_context(|ctx| hub.change_level(0, [0.0, 63.0, 0.0], 0.0, None, false, 0, ctx));
+    }
+    hub.guests.update(0, |g| {
+        g.sent_chunks.extend(AROUND);
+        g.center = Some((0, 0));
+    });
+    next_tick(&mut hub, 1);
+    let (id, [x, y, z]) = hub.guests[0].awaiting_teleport.expect("a teleport waits");
+    let accepted = S::AcceptTeleportation(play::AcceptTeleportation {
+        id,
+        x,
+        y,
+        z,
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+    claim_the_ground(&mut hub, vec![accepted, placed()]);
+    let _ = sent(&rx);
+    next_tick(&mut hub, 1);
+    let before = claim_the_ground(&mut hub, Vec::new());
+    let back = claim_the_ground(&mut hub, vec![to(62.5, 1)]);
+    assert!(back > before, "flagged: {before} {back}");
+    assert_eq!(corrected(&rx), under(62), "told again");
+    next_tick(&mut hub, 1);
+    let on = claim_the_ground(&mut hub, vec![moved_to(0.1, 62.5, 1)]);
+    assert!(on <= back, "in its grace: {back} {on}");
+}
+
+#[test]
+fn a_block_use_whose_claim_had_nothing_to_tell_begins_no_grace() {
+    // A block used, then its refused claim in chunks the client doesn't track: nothing to tell,
+    // and no grace. A refused claim five blocks east after that is no ghost block of that use:
+    // flagged, and so is the next.
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0), placed()]);
+    hub.set_anticheat(quiet());
+    hub.guests.update(0, |g| g.sent_chunks.clear());
+    claim_the_ground(&mut hub, Vec::new());
+    next_tick(&mut hub, 1);
+    let first = claim_the_ground(&mut hub, vec![to(63.0, 1)]);
+    assert!(first > 0.9, "refused: {first}");
+    assert!(corrected(&rx).is_empty(), "nothing to tell");
+    hub.guests.update(0, |g| g.sent_chunks.extend(AROUND));
+    next_tick(&mut hub, 1);
+    let away = claim_the_ground(&mut hub, vec![moved_to(5.0, 63.0, 1)]);
+    assert!(!corrected(&rx).is_empty(), "told there");
+    next_tick(&mut hub, 1);
+    let on = claim_the_ground(&mut hub, vec![moved_to(5.1, 63.0, 1)]);
+    assert!(away > first && on > away, "flagged: {first} {away} {on}");
+}
+
+#[test]
+fn a_block_used_out_of_reach_begins_no_grace() {
+    // A use six blocks east, out of the player's reach, then claims over that block's cells.
+    let far = S::UseItemOn(play::UseItemOn {
+        hand: 0,
+        pos: [6, 61, 0],
+        face: 1,
+        cursor: [0.5, 1.0, 0.5],
+        inside: false,
+        world_border: false,
+        sequence: 1,
+    });
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0), far]);
+    hub.set_anticheat(quiet());
+    claim_the_ground(&mut hub, Vec::new());
+    next_tick(&mut hub, 1);
+    let first = claim_the_ground(&mut hub, vec![moved_to(5.0, 63.0, 1)]);
+    assert!(first > 0.9, "refused: {first}");
+    assert!(!corrected(&rx).is_empty(), "told");
+    next_tick(&mut hub, 1);
+    let on = claim_the_ground(&mut hub, vec![moved_to(5.1, 63.0, 1)]);
+    assert!(on > first, "flagged: {first} {on}");
 }
 
 #[test]

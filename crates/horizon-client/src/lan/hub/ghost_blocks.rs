@@ -91,7 +91,17 @@ pub(in crate::lan) struct ClaimBlocks {
 }
 
 impl ClaimBlocks {
-    /// These in level `level`: what another level's were is forgotten.
+    /// None yet, for a guest that just entered level `dimension` (a level change or a respawn):
+    /// what it was told in the level it left, its repair and its block use are forgotten.
+    pub(in crate::lan) fn entered(dimension: &str) -> Self {
+        Self {
+            level: level_of(dimension),
+            ..Self::default()
+        }
+    }
+
+    /// These in level `level`: what another level's were is forgotten. A guard behind `entered`,
+    /// for a guest whose level was set some other way.
     fn in_level(&mut self, level: u64) -> &mut Self {
         if self.level != level {
             *self = Self {
@@ -163,9 +173,10 @@ impl Hub {
     /// for good is not told them with every move. Its own timer:
     /// `force_send_player_support_blocks` keeps the game's.
     ///
-    /// A refused claim on or beside the cells of a block use in the last [`CAUSE`] ticks begins a
-    /// repair's grace, once a use, and only [`REPAIR_GAP`] ticks after the last refused claim's
-    /// send: a claim alone begins none.
+    /// A refused claim's send whose cells are on or beside those of a block use in the last
+    /// [`CAUSE`] ticks begins a repair's grace, once a use, and only [`REPAIR_GAP`] ticks after the
+    /// last refused claim's send: a claim alone begins none, and neither does one with no cells to
+    /// tell.
     pub(in crate::lan) fn send_blocks_under_claim(
         &mut self,
         i: usize,
@@ -175,24 +186,8 @@ impl Hub {
     ) {
         let tick = self.ticks;
         let level = level_of(&self.guests[i].dimension);
-        let claimed = self.support_cells(i, to);
         self.guests.update(i, |g| {
-            let claims = g.claim_blocks.in_level(level);
-            let caused = claims.cause.is_some_and(|(t, used)| {
-                tick <= t + CAUSE
-                    && used.iter().any(|u| {
-                        claimed.as_slice().iter().any(|c| {
-                            (c[0] - u[0]).abs() <= NEAR_TOLD
-                                && (c[1] - u[1]).abs() <= 1
-                                && (c[2] - u[2]).abs() <= NEAR_TOLD
-                        })
-                    })
-            });
-            let quiet = !claims.refused.is_some_and(|s| tick <= s.tick + REPAIR_GAP);
-            if refused && caused && quiet {
-                claims.repair = Some(tick);
-                claims.cause = None;
-            }
+            g.claim_blocks.in_level(level);
         });
         let g = &self.guests[i];
         // One send a tick, but a refused claim still goes out after a floating one: in a lagged
@@ -266,11 +261,26 @@ impl Hub {
         self.guests.update(i, |g| {
             let claims = &mut g.claim_blocks;
             claims.last = Some((tick, refused));
-            if refused {
-                claims.refused = sent;
-            } else {
+            if !refused {
                 claims.floating = sent;
+                return;
             }
+            let quiet = !claims.refused.is_some_and(|s| tick <= s.tick + REPAIR_GAP);
+            let caused = claims.cause.is_some_and(|(t, used)| {
+                tick <= t + CAUSE
+                    && used.iter().any(|u| {
+                        cells.as_slice().iter().any(|c| {
+                            (c[0] - u[0]).abs() <= NEAR_TOLD
+                                && (c[1] - u[1]).abs() <= 1
+                                && (c[2] - u[2]).abs() <= NEAR_TOLD
+                        })
+                    })
+            });
+            if caused && quiet {
+                claims.repair = Some(tick);
+                claims.cause = None;
+            }
+            claims.refused = sent;
         });
     }
 
