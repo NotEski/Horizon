@@ -12,6 +12,7 @@ use std::{
 enum CargoEvent {
     BuildScriptExecuted {
         package_id: String,
+        linked_libs: Vec<String>,
         linked_paths: Vec<String>,
     },
     CompilerArtifact {
@@ -35,7 +36,8 @@ struct Diagnostic {
 }
 
 pub(super) struct Outputs {
-    scripts: Vec<(String, Vec<String>)>,
+    /// Each build script's package, linked libraries and search paths.
+    scripts: Vec<(String, Vec<String>, Vec<String>)>,
     libraries: Vec<(String, Vec<PathBuf>)>,
     pub errors: Vec<String>,
 }
@@ -46,6 +48,16 @@ fn dynamic(path: &Path) -> bool {
         .iter()
         .any(|suffix| name.ends_with(suffix))
         || name.contains(".so.")
+}
+
+/// This build's target folder and Cargo's home, which hold everything a registry build compiled
+/// or unpacked: anything else a build script names is the system's.
+fn managed_roots(target: &Path) -> Result<Vec<PathBuf>, String> {
+    [target.to_path_buf(), crate::rust_toolchain::cargo_home()]
+        .into_iter()
+        .filter(|root| root.exists())
+        .map(|root| root.canonicalize().map_err(|e| e.to_string()))
+        .collect()
 }
 
 impl Outputs {
@@ -63,8 +75,11 @@ impl Outputs {
             match serde_json::from_str(&line).map_err(|e| format!("Cargo build messages: {e}"))? {
                 CargoEvent::BuildScriptExecuted {
                     package_id,
+                    linked_libs,
                     linked_paths,
-                } => outputs.scripts.push((package_id, linked_paths)),
+                } => outputs
+                    .scripts
+                    .push((package_id, linked_libs, linked_paths)),
                 CargoEvent::CompilerArtifact {
                     package_id,
                     filenames,
@@ -88,18 +103,14 @@ impl Outputs {
         runtime: &BTreeSet<String>,
         target: &Path,
     ) -> Result<Vec<PathBuf>, String> {
-        let roots = [target.to_path_buf(), crate::rust_toolchain::cargo_home()]
-            .into_iter()
-            .filter(|root| root.exists())
-            .map(|root| root.canonicalize().map_err(|e| e.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let roots = managed_roots(target)?;
         let mut candidates = Vec::new();
         for (id, files) in &self.libraries {
             if runtime.contains(id) {
                 candidates.extend(files.iter().filter(|file| dynamic(file)).cloned());
             }
         }
-        for (_, paths) in self.scripts.iter().filter(|(id, _)| runtime.contains(id)) {
+        for (_, _, paths) in self.scripts.iter().filter(|(id, ..)| runtime.contains(id)) {
             for search in paths {
                 let (kind, path) = search.split_once('=').unwrap_or(("native", search));
                 let path = Path::new(path);
@@ -157,6 +168,56 @@ impl Outputs {
         }
         Ok(files.into_values().collect())
     }
+
+    /// The mod's copies of SDK native providers link system libraries only. A static library,
+    /// or a search path into this build or Cargo's sources, is native code of the provider's own,
+    /// a second copy beside the prebuilt game's: refused, as is a provider with no build record.
+    pub fn system_providers(
+        &self,
+        providers: &[super::registry_inventory::Provider],
+        target: &Path,
+    ) -> Result<(), String> {
+        let roots = managed_roots(target)?;
+        for provider in providers {
+            let scripts: Vec<_> = self
+                .scripts
+                .iter()
+                .filter(|(id, ..)| *id == provider.id)
+                .collect();
+            if scripts.is_empty() {
+                return Err(format!(
+                    "{}: Cargo reported no build script output for it",
+                    provider.label
+                ));
+            }
+            for (_, libraries, paths) in scripts {
+                let own = libraries
+                    .iter()
+                    .find(|library| {
+                        library
+                            .split_once('=')
+                            .is_some_and(|(kind, _)| kind.starts_with("static"))
+                    })
+                    .or_else(|| {
+                        paths.iter().find(|search| {
+                            let path = Path::new(
+                                search
+                                    .split_once('=')
+                                    .map_or(search.as_str(), |(_, path)| path),
+                            );
+                            !path.is_absolute()
+                                || path.canonicalize().ok().is_none_or(|path| {
+                                    roots.iter().any(|root| path.starts_with(root))
+                                })
+                        })
+                    });
+                if let Some(own) = own {
+                    return Err(format!("{} builds or bundles its own native code ({own}); the prebuilt game cannot be relinked with a second provider", provider.label));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -178,7 +239,7 @@ mod tests {
         fs::write(&host, b"host").unwrap();
         let messages = dir.path().join("messages");
         let rows = [
-            serde_json::json!({"reason":"build-script-executed","package_id":"runtime","linked_paths":[format!("native={}",target.display())]}),
+            serde_json::json!({"reason":"build-script-executed","package_id":"runtime","linked_libs":[],"linked_paths":[format!("native={}",target.display())]}),
             serde_json::json!({"reason":"compiler-artifact","package_id":"host","filenames":[host],"target":{"kind":["proc-macro"]}}),
         ];
         fs::write(
@@ -225,10 +286,63 @@ mod tests {
             .unwrap_err()
             .contains("escapes"));
         outputs.libraries.clear();
-        outputs.scripts = vec![("runtime".into(), vec!["native=relative".into()])];
+        outputs.scripts = vec![("runtime".into(), vec![], vec!["native=relative".into()])];
         assert!(outputs
             .runtime(&runtime, &target)
             .unwrap_err()
             .contains("relative"));
+    }
+
+    #[test]
+    fn an_sdk_provider_copy_must_link_system_libraries_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let out = target.join("build/out");
+        let system = dir.path().join("system");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        let provider = super::super::registry_inventory::Provider {
+            id: "alsa-sys".into(),
+            label: "Native library alsa: mod package alsa-sys 0.3.1".into(),
+        };
+        let check = |libraries: &[&str], paths: &[&Path]| {
+            Outputs {
+                scripts: vec![(
+                    "alsa-sys".into(),
+                    libraries.iter().map(|&library| library.into()).collect(),
+                    paths
+                        .iter()
+                        .map(|path| format!("native={}", path.display()))
+                        .collect(),
+                )],
+                libraries: vec![],
+                errors: vec![],
+            }
+            .system_providers(std::slice::from_ref(&provider), &target)
+        };
+        // pkg-config's `-lasound`, from a system folder or none.
+        check(&["asound"], &[]).unwrap();
+        check(&["dylib=asound"], &[&system]).unwrap();
+        // A library it compiles, or ships in its own source, is a second copy of the game's.
+        for error in [
+            check(&["static=ring_core"], &[]),
+            check(&["static:+whole-archive=ring_core"], &[]),
+            check(&["asound"], &[&out]),
+        ] {
+            let error = error.unwrap_err();
+            assert!(
+                error.contains("alsa-sys 0.3.1 builds or bundles its own native code"),
+                "{error}"
+            );
+        }
+        let none = Outputs {
+            scripts: vec![],
+            libraries: vec![],
+            errors: vec![],
+        };
+        assert!(none
+            .system_providers(&[provider], &target)
+            .unwrap_err()
+            .contains("no build script output"));
     }
 }

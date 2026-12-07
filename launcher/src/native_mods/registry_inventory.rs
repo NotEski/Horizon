@@ -328,14 +328,14 @@ impl Metadata {
         &self,
         game: &super::registry_lock::RegistryLock,
         links: &[NativeLink],
-        _sdk: &super::registry_lock::RegistryLock,
+        sdk: &super::registry_lock::RegistryLock,
     ) -> Result<(Inventory, Vec<Provider>), String> {
         let reachable = self.reachable(false)?;
         let runtime = self.reachable(true)?;
         let mut scripts = BTreeSet::new();
         let mut macros = BTreeSet::new();
         let mut added = BTreeSet::new();
-        let providers = Vec::new();
+        let mut providers = Vec::new();
         for package in &self.packages {
             if package.source.is_none() || !reachable.contains(package.id.as_str()) {
                 continue;
@@ -347,7 +347,30 @@ impl Metadata {
                 .filter(|_| runtime.contains(package.id.as_str()))
             {
                 if let Some(existing) = links.iter().find(|claim| &claim.library == library) {
-                    return Err(format!("Native library {library}: mod package {} {} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider", package.name, package.version, existing.name, existing.version));
+                    // The SDK's own crates.io provider, compiled again: a second Rust copy of a
+                    // binding to a system library links beside the game's. The build's own
+                    // record must then prove it compiled or bundled no native code
+                    // (`registry_runtime::Outputs::system_providers`).
+                    let crates_io = horizon_addresses::CARGO_CRATES_IO_SOURCE;
+                    let label = format!(
+                        "Native library {library}: mod package {} {}",
+                        package.name, package.version
+                    );
+                    if existing.name != package.name
+                        || existing.version != package.version
+                        || package.source.as_deref() != Some(crates_io)
+                        || !sdk.packages.keys().any(|id| {
+                            id.name == package.name
+                                && id.version.to_string() == package.version
+                                && id.source == crates_io
+                        })
+                    {
+                        return Err(format!("{label} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider", existing.name, existing.version));
+                    }
+                    providers.push(Provider {
+                        id: package.id.clone(),
+                        label,
+                    });
                 }
             }
             if game
@@ -652,7 +675,10 @@ checksum='{}'
         );
         for result in [local, version] {
             let error = result.unwrap_err();
-            assert!(error.contains("second provider of SDK package native-sys 2.0.0"), "{error}");
+            assert!(
+                error.contains("second provider of SDK package native-sys 2.0.0"),
+                "{error}"
+            );
         }
     }
 }

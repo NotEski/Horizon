@@ -36,7 +36,8 @@ Only after this fetch does the launcher resolve the actual staged workspace **of
 The game's locked packages, checksums and dependency graph stay immutable. A different mod-owned
 version may coexist where Cargo permits it. If a requested version would replace a game version,
 the build refuses it rather than updating the game. A native library with conflicting providers
-cannot be silently substituted. The mod compiles its own copy of every registry package it uses,
+cannot be silently substituted: only the SDK's own provider, at its exact crates.io version, may
+provide it again. The mod compiles its own copy of every registry package it uses,
 so its features may differ from the game's: the edges they add must be in the mod's lock, and they
 must not introduce unpinned packages or move a locked version.
 
@@ -68,7 +69,10 @@ Runtime native libraries emitted by registry builds are collected only from mana
 Cargo directories. Host-only build tools and proc macros are not packaged into the game. Conflicting
 native providers or output filenames, escaping outputs, relative native search paths, and bundled
 framework outputs are refused explicitly. System libraries remain system dependencies. These
-restrictions do not trigger a source fallback.
+restrictions do not trigger a source fallback. The mod's copy of the SDK's own provider (for
+example `alsa-sys`, which links the system's `libasound`) is kept only if its build links system
+libraries alone: a provider that compiles or bundles a native library, such as `ring`, would be a
+second copy of the game's and is refused after compiling.
 
 ## Local crates
 

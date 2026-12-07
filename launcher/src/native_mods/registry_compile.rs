@@ -536,7 +536,7 @@ pub(super) fn compile(
         }
     }
     super::crates::check_game_graph_names(out, &lock, &game_names)?;
-    let (inventory, _providers) = metadata.inventory(
+    let (inventory, providers) = metadata.inventory(
         &super::registry_lock::RegistryLock::default(),
         links,
         &plan.game,
@@ -632,6 +632,7 @@ pub(super) fn compile(
         }
         return Err(error);
     }
+    outputs.system_providers(&providers, target_dir)?;
     let binary = game.join("bin").join(if cfg!(windows) {
         "horizon-client.exe"
     } else {
