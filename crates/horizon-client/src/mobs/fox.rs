@@ -270,7 +270,11 @@ pub fn register(m: &mut Mob) {
     g.add(0, Wrap::new(Float).on_start(clear_states));
     g.add(0, ClimbOnTopOfPowderSnow);
     g.add(1, Faceplant { countdown: 0 });
-    g.add(2, Panic::new(2.2));
+    // FoxPanicGoal.shouldPanic: !isDefending() && super.shouldPanic().
+    g.add(
+        2,
+        Wrap::new(Panic::new(2.2)).when(|m| !flag(m, DEFENDING), false),
+    );
     g.add(3, Wrap::new(Breed::new(1.0)).on_start(clear_states));
     // AVOID_PLAYERS: not a sneaking player.
     g.add(
@@ -513,7 +517,7 @@ pub fn ai_step_until_consumption(
             }
         } else if eaten > 560 && m.random.next_float() < 0.1 {
             let at = [m.position.x, m.position.y, m.position.z];
-            events.push(MobEvent::Sound("entity.fox.eat", at, 1.0, 1.0));
+            events.extend(m.play_sound("entity.fox.eat", 1.0, 1.0));
             // Fox.handleEntityEvent 45: the clients throw the crumbs of the food.
             events.push(MobEvent::EntityEvent {
                 mob: m.id,
