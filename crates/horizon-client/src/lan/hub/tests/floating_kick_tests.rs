@@ -152,8 +152,14 @@ fn a_client_that_never_says_it_loaded_is_kicked_once_its_loading_grace_ends() {
 #[test]
 fn a_joined_client_that_never_says_it_loaded_is_kicked_once_its_loading_grace_ends() {
     in_air(|ctx| {
+        // In the middle of the chunk at (0, 0), its box clear of the chunks the server doesn't hold.
         let mut hub = standing(false, vec![]);
-        hub.guests.update(0, |g| g.placed = false);
+        hub.guests.update(0, |g| {
+            g.placed = false;
+            g.position = [0.5, 64.0, 0.5];
+            g.first_good = g.position;
+            g.last_reported = (g.position, [0.0, 0.0]);
+        });
         let conn = hub.guests[0].conn;
         hub.place_new_player(conn, ctx);
         let at = hub.ticks;
