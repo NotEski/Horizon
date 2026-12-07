@@ -35,9 +35,7 @@ fn observer(conn: u32, position: [f64; 3], dimension: &str) -> (Guest, mpsc::Rec
     (guest, rx)
 }
 
-/// The packets a guest was sent. A crack packet must decode; other packets that don't are
-/// skipped.
-fn received(rx: &mpsc::Receiver<Out>) -> Vec<C> {
+fn cracks(rx: &mpsc::Receiver<Out>) -> Vec<(i32, [i32; 3], u8)> {
     let mut result = Vec::new();
     for out in rx.try_iter() {
         let bodies = match out {
@@ -48,44 +46,20 @@ fn received(rx: &mpsc::Receiver<Out>) -> Vec<C> {
         for body in bodies {
             let mut reader = horizon_protocol::buf::Reader::new(&body);
             let id = reader.varint().unwrap();
-            if id == horizon_protocol::ids::play::clientbound::BLOCK_DESTRUCTION {
-                result.push(C::decode(id, reader.rest()).unwrap());
-            } else if let Ok(packet) = C::decode(id, reader.rest()) {
-                result.push(packet);
+            if let C::BlockDestruction(packet) = C::decode(id, reader.rest()).unwrap() {
+                result.push((packet.id, packet.pos, packet.progress));
             }
         }
     }
     result
 }
 
-/// The crack stages a guest was sent.
-fn cracks(rx: &mpsc::Receiver<Out>) -> Vec<(i32, [i32; 3], u8)> {
-    received(rx)
-        .into_iter()
-        .filter_map(|packet| match packet {
-            C::BlockDestruction(p) => Some((p.id, p.pos, p.progress)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The positions of the digging's level events (2019, 2020) the guests' ticks queued for the
-/// players around, taken from the queue.
-fn dig_events(game: &mut Game<'_>) -> Vec<[i32; 3]> {
-    std::mem::take(&mut game.lan_events)
-        .into_iter()
-        .filter(|e| matches!(e.kind, 2019 | 2020))
-        .map(|e| e.pos)
-        .collect()
-}
-
-/// A host whose world holds one empty chunk at 0, 0, with `guests` (placed, loaded, on the
-/// ground) at these positions and dimensions, as connections 1, 2, ...; `f` gets it, the
-/// guests' packets and stone. The scratch world folder goes afterwards.
-fn with_crack_host(
+/// A LAN host with a stone block at `[0, 100, 0]` and `guests` joined (conn 1 first), its
+/// world in a scratch folder removed afterwards.
+fn with_dig_game(
     name: &str,
     guests: &[([f64; 3], &str)],
-    f: impl FnOnce(&mut Game<'_>, &[mpsc::Receiver<Out>], BlockStateId),
+    test: impl FnOnce(&mut Game<'_>, &[mpsc::Receiver<Out>], [i32; 3], BlockStateId),
 ) {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let settings = Settings::default();
@@ -117,12 +91,16 @@ fn with_crack_host(
         None,
     )
     .unwrap();
-    let scratch = std::env::temp_dir().join(format!("horizon-{name}-{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-crack-feedback-{name}-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&scratch).unwrap();
     game.world_root = scratch.clone();
     game.world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    let pos = [0, 100, 0];
     let stone = BlockStateId(
         game.res
             .facts()
@@ -131,6 +109,7 @@ fn with_crack_host(
             .position(|f| &*f.name == "minecraft:stone")
             .unwrap() as u32,
     );
+    game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
     game.lan_host(
         super::super::lan::LanSettings {
             port: 0,
@@ -165,7 +144,7 @@ fn with_crack_host(
         game.lan.as_mut().unwrap().hub.guests.push(guest);
         receivers.push(rx);
     }
-    f(&mut game, &receivers, stone);
+    test(&mut game, &receivers, pos, stone);
     drop(game);
     std::fs::remove_dir_all(scratch).unwrap();
 }
@@ -175,8 +154,8 @@ fn with_crack_host(
 #[test]
 #[ignore = "daily"]
 fn crack_packets_follow_start_clock_and_strict_observer_radius() {
-    with_crack_host(
-        "crack-feedback",
+    with_dig_game(
+        "observers",
         &[
             ([0.5, 100.0, 0.5], "minecraft:overworld"),
             ([31.999, 100.0, 0.0], "minecraft:overworld"),
@@ -184,9 +163,7 @@ fn crack_packets_follow_start_clock_and_strict_observer_radius() {
             ([40.0, 100.0, 0.0], "minecraft:overworld"),
             ([0.0, 100.0, 0.0], "minecraft:the_nether"),
         ],
-        |game, receivers, stone| {
-            let pos = [0, 100, 0];
-            game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+        |game, receivers, pos, stone| {
             let action = |action| {
                 S::PlayerAction(play::PlayerAction {
                     action,
@@ -195,24 +172,12 @@ fn crack_packets_follow_start_clock_and_strict_observer_radius() {
                     sequence: 1,
                 })
             };
-            game.lan
-                .as_mut()
-                .unwrap()
-                .play
-                .entry(1)
-                .or_default()
-                .game_ticks = 100;
+            game.lan.as_mut().unwrap().hub.ticks = 100;
             game.lan_guest_packet(1, action(0));
             let mut trace = cracks(&receivers[1]);
             assert_eq!(trace, [(1, pos, 0)], "START sends stage zero immediately");
             for tick in 101..=103 {
-                game.lan
-                    .as_mut()
-                    .unwrap()
-                    .play
-                    .entry(1)
-                    .or_default()
-                    .game_ticks = tick;
+                game.lan.as_mut().unwrap().hub.ticks = tick;
                 game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
                     g.inventory[0] =
                         (tick != 102).then(|| ItemStack::new("minecraft:diamond_pickaxe", 1))
@@ -320,6 +285,197 @@ fn crack_packets_follow_start_clock_and_strict_observer_radius() {
             }
         },
     );
+}
+
+/// The face each 2019/2020 level event names, for one receiver.
+fn dig_event_faces(rx: &mpsc::Receiver<Out>) -> Vec<i32> {
+    let mut result = Vec::new();
+    for out in rx.try_iter() {
+        let bodies = match out {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(_) => panic!("unexpected disconnect"),
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::LevelEvent(packet) = C::decode(id, reader.rest()).unwrap()
+                && matches!(packet.kind, 2019 | 2020)
+            {
+                result.push(packet.data);
+            }
+        }
+    }
+    result
+}
+
+/// #20765: `ServerPlayerGameMode.handleBlockBreakAction` takes CHANGE_DESTROY_DIRECTION's face
+/// as the dig's `destroyDirection`, and `tick` names it in every 2019/2020 event; one from
+/// out of reach changes nothing.
+#[test]
+#[ignore = "daily"]
+fn a_dig_cracks_off_the_face_the_client_turned_to() {
+    with_dig_game(
+        "direction",
+        &[
+            ([0.5, 101.0, 0.5], "minecraft:overworld"),
+            ([20.0, 100.0, 0.0], "minecraft:overworld"),
+        ],
+        |game, receivers, pos, _| {
+            let action = |action, pos, direction| {
+                S::PlayerAction(play::PlayerAction {
+                    action,
+                    pos,
+                    direction,
+                    sequence: 0,
+                })
+            };
+            let tick = |game: &mut Game<'_>| {
+                let host = game.lan.as_mut().unwrap();
+                host.hub.ticks += 1;
+                game.tick_guests();
+                game.lan_flush_effects();
+            };
+            // Bare-handed stone: 100 ticks of digging, far more than this test runs.
+            game.lan.as_mut().unwrap().hub.ticks = 100;
+            game.lan_guest_packet(1, action(0, pos, 1));
+            tick(game);
+            assert_eq!(dig_event_faces(&receivers[1]), [1], "START's face: up");
+            game.lan_guest_packet(1, action(1, pos, 2));
+            tick(game);
+            tick(game);
+            assert_eq!(dig_event_faces(&receivers[1]), [2, 2], "turned north");
+            assert_eq!(dig_event_faces(&receivers[0]), [1, 2, 2], "the digger too");
+            // Out of reach: handleBlockBreakAction returns before the switch.
+            game.lan_guest_packet(1, action(1, [0, 100, 40], 5));
+            tick(game);
+            assert_eq!(dig_event_faces(&receivers[1]), [2]);
+        },
+    );
+}
+
+/// The packets a guest was sent. A crack packet must decode; other packets that don't are
+/// skipped.
+fn received(rx: &mpsc::Receiver<Out>) -> Vec<C> {
+    let mut result = Vec::new();
+    for out in rx.try_iter() {
+        let bodies = match out {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(_) => panic!("unexpected disconnect"),
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if id == horizon_protocol::ids::play::clientbound::BLOCK_DESTRUCTION {
+                result.push(C::decode(id, reader.rest()).unwrap());
+            } else if let Ok(packet) = C::decode(id, reader.rest()) {
+                result.push(packet);
+            }
+        }
+    }
+    result
+}
+
+/// The positions of the digging's level events (2019, 2020) the guests' ticks queued for the
+/// players around, taken from the queue.
+fn dig_events(game: &mut Game<'_>) -> Vec<[i32; 3]> {
+    std::mem::take(&mut game.lan_events)
+        .into_iter()
+        .filter(|e| matches!(e.kind, 2019 | 2020))
+        .map(|e| e.pos)
+        .collect()
+}
+
+/// A host whose world holds one empty chunk at 0, 0, with `guests` (placed, loaded, on the
+/// ground) at these positions and dimensions, as connections 1, 2, ...; `f` gets it, the
+/// guests' packets and stone. The scratch world folder goes afterwards.
+fn with_crack_host(
+    name: &str,
+    guests: &[([f64; 3], &str)],
+    f: impl FnOnce(&mut Game<'_>, &[mpsc::Receiver<Out>], BlockStateId),
+) {
+    let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let settings = Settings::default();
+    let loaded = load_resources(
+        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        std::time::Instant::now(),
+        false,
+        crate::game::execution_role::ExecutionRole::IntegratedServer,
+        &Progress::new(),
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap();
+    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+    options.resources = root.clone();
+    options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+    let mut game = Game::new(
+        &loaded.resources,
+        loaded.pack,
+        loaded.gui.unwrap(),
+        options,
+        settings,
+        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        )),
+        None,
+    )
+    .unwrap();
+    let scratch = std::env::temp_dir().join(format!("horizon-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    game.world_root = scratch.clone();
+    game.world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    let stone = BlockStateId(
+        game.res
+            .facts()
+            .states
+            .iter()
+            .position(|f| &*f.name == "minecraft:stone")
+            .unwrap() as u32,
+    );
+    game.lan_host(
+        super::super::lan::LanSettings {
+            port: 0,
+            guest_commands: true,
+            force_game_mode: false,
+        },
+        NetConfig {
+            listen: false,
+            announce: false,
+            ..NetConfig::loopback(0, "crack-test".into(), 6)
+        },
+        HubConfig {
+            default_game_mode: 0,
+            guest_commands: true,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 2,
+            simulation_distance: 2,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 6,
+            integrated: false,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        },
+    )
+    .unwrap();
+    let mut receivers = Vec::new();
+    for (index, &(position, dimension)) in guests.iter().enumerate() {
+        let (guest, rx) = observer(index as u32 + 1, position, dimension);
+        game.lan.as_mut().unwrap().hub.guests.push(guest);
+        receivers.push(rx);
+    }
+    f(&mut game, &receivers, stone);
+    drop(game);
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 /// horizon-rust/horizon#20790: 26.3's delayed destroy (`ServerPlayerGameMode.tick`) measures its

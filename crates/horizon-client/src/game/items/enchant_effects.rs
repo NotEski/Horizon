@@ -601,6 +601,7 @@ impl Game<'_> {
             let (new, entity) = (!m.has_effect(id), m.id as i32);
             m.add_effect(id, ticks, amplifier);
             self.mod_effect_added(id, Some(entity), amplifier, new);
+            self.effect_added_detail(id, Some(entity), amplifier, ticks, new, "unknown");
         }
     }
     /// `minecraft:post_attack` explode effects on the attacker (wind burst):
@@ -668,11 +669,21 @@ impl Game<'_> {
                 source: attributed.then_some(wielder),
                 owner: attributed.then_some(wielder),
             };
+            // The wielder the effect is attributed to sets the burst off
+            // (`ExplodeEffect`'s `level.explode(entity, ...)`).
+            let event = crate::game::sculk::BlastEventSource {
+                source: attributed.then_some(horizon_client_core::who::EventSource::Player),
+                owner: None,
+                guest: self.lan_acting.filter(|_| attributed),
+                exploding: false,
+            };
             let _ = self.wind_burst(
                 feet,
                 radius,
                 knockback,
-                super::wind::Source::WIND_BURST.with_cause(cause),
+                super::wind::Source::WIND_BURST
+                    .with_cause(cause)
+                    .with_event(event),
             );
         }
     }

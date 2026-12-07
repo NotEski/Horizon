@@ -160,6 +160,10 @@ impl Game<'_> {
                 }
                 self.using = None;
                 self.end_mod_use();
+                // handleRespawn's new LocalPlayer has an empty `ItemCooldowns`: the hotbar
+                // draws no cooldown left from before, on a death or a change of level.
+                self.cooldowns = Default::default();
+                self.shield_cooldown = 0;
                 // After a death (no KEEP_ENTITY_DATA) the new LocalPlayer
                 // rides nothing: the server pairs a vehicle again with its
                 // passengers. A dimension change keeps the vehicle it travels in.
@@ -1298,13 +1302,7 @@ impl Game<'_> {
             }
             C::UpdateAttributes(p) => self.remote_mob_attributes(p.id, &p.values),
             C::UpdateMobEffect(p) => self.remote_effect(&p),
-            C::RemoveMobEffect(p) => {
-                if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id)
-                    && let Some(id) = self.remote_effect_id(p.effect)
-                {
-                    self.potions.effects.list.retain(|e| e.id != id);
-                }
-            }
+            C::RemoveMobEffect(p) => self.remote_remove_effect(&p),
             C::ChangeDifficulty(p) => {
                 self.ui.difficulty = p.difficulty.clamp(0, 3) as u8;
                 self.level.difficulty_locked = p.locked;

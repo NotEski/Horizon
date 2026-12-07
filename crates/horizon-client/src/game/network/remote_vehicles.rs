@@ -15,7 +15,7 @@
 //! moves on the server with the rider's input, and the rider sits in it.
 use super::{Game, Keys, ray_box};
 use crate::Result;
-use horizon_client::mobs::{Mob, equine, happy_ghast};
+use horizon_client::mobs::{Mob, MobEvent, equine, happy_ghast};
 use horizon_client::{keybinds, text::Text};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Serverbound as S};
@@ -333,13 +333,7 @@ impl Game<'_> {
         // client has: the window's player and the tracked ones.
         let listed: Vec<u32> = passengers
             .iter()
-            .filter(|&&p| {
-                p == me
-                    || self
-                        .remote
-                        .as_ref()
-                        .is_some_and(|r| r.tracked(p).is_some())
-            })
+            .filter(|&&p| p == me || self.remote.as_ref().is_some_and(|r| r.tracked(p).is_some()))
             .map(|&p| p as u32)
             .collect();
         if let Some(i) = self.boats.iter().position(|b| b.id == vehicle_id) {
@@ -386,9 +380,7 @@ impl Game<'_> {
             }
         }
         let aboard = riders.contains(&me);
-        if aboard
-            && let Some(r) = self.remote.as_mut()
-        {
+        if aboard && let Some(r) = self.remote.as_mut() {
             r.first_passenger = passengers.first() == Some(&me);
             r.passenger_index = passengers.iter().position(|&p| p == me).unwrap_or(0);
         }
@@ -728,7 +720,7 @@ impl Game<'_> {
             self.boats.update(i, super::boats::Boat::tick_bubble_wobble);
             if !driven {
                 self.boats
-                    .update(i, |b| Self::tick_boat_paddles(b, &mut self.audio));
+                    .update(i, |b| Self::tick_boat_paddles(b, &mut self.audio, false));
             }
         }
     }
@@ -840,9 +832,32 @@ impl Game<'_> {
             sneak: keys.shift,
             client: false,
         });
-        // #4821: footstep, gallop, breathe, splash and landing sounds from mob.tick
+        // What the mount's tick shows on this client: its particles and its
+        // local sounds. Its footsteps, gallops, breaths and splashes are the
+        // server's (#20784).
+        events.retain(heard_on_client);
         let _ = self.handle_mob_events(events);
     }
+}
+
+/// Whether an event of the mount this client moves takes effect on this
+/// client. `Entity.playSound` is `level().playSound(null, ...)`, and
+/// `ClientLevel.playSeededSound` plays only what excludes the local player,
+/// so a `null` one is silent here: the rider hears the copy the server
+/// broadcasts from its own `vehicle.move` (`handleMoveVehicle`).
+/// `ClientLevel.gameEvent` does nothing. Particles (`addParticle`),
+/// `playLocalSound` and level events stay.
+fn heard_on_client(e: &MobEvent) -> bool {
+    !matches!(
+        e,
+        MobEvent::Sound(..)
+            | MobEvent::SourcedSound(..)
+            | MobEvent::SoundId(..)
+            | MobEvent::ProfessionWorkSound(..)
+            | MobEvent::BoundSound { .. }
+            | MobEvent::GameEvent { .. }
+            | MobEvent::LandingGameEvent { .. }
+    )
 }
 
 /// Whether a player's client moves `m`, the mount it rides
@@ -851,7 +866,10 @@ impl Game<'_> {
 /// or a harnessed adult Happy Ghast it is the first passenger of
 /// (`HappyGhast.getControllingPassenger`: wearing body armor, player on
 /// top, not on a still timeout — the rider steers it with `travelRidden`
-/// on their own client, and the mount goes to the server as `MoveVehicle`).
+/// on their own client, and the mount goes to the server as `MoveVehicle`),
+/// or a saddled nautilus it is the first passenger of
+/// (`AbstractNautilus.getControllingPassenger`: a vanilla server zeroes its
+/// own copy's motion and waits for those moves).
 fn client_moves(m: &Mob, first_passenger: bool, steer: bool) -> bool {
     if !first_passenger || !m.alive() {
         return false;
@@ -861,6 +879,9 @@ fn client_moves(m: &Mob, first_passenger: bool, steer: bool) -> bool {
             m.species(),
             horizon_client::mobs::Species::Pig | horizon_client::mobs::Species::Strider
         ) || steer;
+    }
+    if horizon_client::mobs::nautilus::is_nautilus(m.species()) {
+        return m.extra.saddled();
     }
     m.species() == horizon_client::mobs::Species::HappyGhast
         && happy_ghast::harnessed_adult(m)
@@ -1063,9 +1084,13 @@ mod tests {
 
     /// A mob of the prepared resources' type `kind` (None without them).
     fn mob(kind: &str) -> Option<Mob> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
         let types = MobTypes::load(&root).ok()?;
         let t = std::sync::Arc::new(types.types.get(kind)?.clone());
         Some(Mob::new(7, t, Vec3::new(1.5, 64.0, -2.5), 0.0))
@@ -1109,6 +1134,26 @@ mod tests {
         assert!(!client_moves(&m, false, false), "behind another rider");
         m.extra.age = -1;
         assert!(!client_moves(&m, true, false), "baby ghast");
+    }
+
+    /// #20756: on a vanilla server the rider's client moves a saddled
+    /// nautilus or zombie nautilus (`AbstractNautilus.getControllingPassenger`);
+    /// the server zeroes its own copy and waits for `MoveVehicle`. An
+    /// unsaddled one or a second passenger's ride is the server's.
+    #[test]
+    fn the_rider_moves_a_saddled_nautilus_on_its_client() {
+        for kind in ["minecraft:nautilus", "minecraft:zombie_nautilus"] {
+            let Some(mut m) = mob(kind) else {
+                return;
+            };
+            assert!(!client_moves(&m, true, false), "{kind} without a saddle");
+            m.extra.set_saddled(true);
+            assert!(client_moves(&m, true, false), "saddled {kind}");
+            assert!(
+                !client_moves(&m, false, false),
+                "{kind} behind another rider"
+            );
+        }
     }
 
     /// The mount ticks before its rider (`ClientLevel.tickNonPassenger`): it
@@ -1180,6 +1225,97 @@ mod tests {
             "the release waits a tick"
         );
         assert_eq!(zza(&mut game, Keys::default()), 0.0);
+    }
+
+    /// The rider's client walks its horse (`Entity.move` runs there too, as
+    /// it is authoritative), but `AbstractHorse.playStepSound` is
+    /// `level().playSound(null, ...)`, which `ClientLevel.playSeededSound`
+    /// leaves silent: the steps the rider hears are the server's (#20784).
+    #[test]
+    #[ignore = "daily"]
+    fn a_driven_horse_leaves_its_steps_to_the_server() {
+        use super::super::{
+            Audio, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
+        };
+        use horizon_client::{items::ItemStack, motion::PlayerMotion};
+        use horizon_protocol::connection::Pipe;
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!("no menu handoff"),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.execution_role = ExecutionRole::Client;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "StepTest").unwrap();
+        game.remote.as_mut().unwrap().joined = true;
+        game.remote.as_mut().unwrap().first_passenger = true;
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap()
+            .0;
+        let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set(x, 63, z, stone);
+            }
+        }
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+        let start = Vec3::new(0.5, 64.0, 0.5);
+        game.player = Some(PlayerMotion::new(game.motion, start).unwrap());
+        let types = MobTypes::load(&root).unwrap();
+        let t = std::sync::Arc::new(types.types["minecraft:horse"].clone());
+        let mut horse = Mob::new(7, t, start, 0.0);
+        horse.set_saddle(Some(ItemStack::new("minecraft:saddle", 1)));
+        horse.on_ground = true;
+        game.mobs.push(horse);
+        game.riding = Some(7);
+        // Facing +z (yaw 0), the horse walks south along the chunk.
+        game.yaw = 0.0;
+        game.audio.heard.clear();
+        let forward = Keys {
+            forward: true,
+            ..Keys::default()
+        };
+        for _ in 0..30 {
+            assert!(game.remote_ride(forward, 0).unwrap());
+        }
+        let walked = game.mobs[0].position.z - start.z;
+        assert!(walked > 2.0, "the client walks the horse: {walked}");
+        assert!(game.mobs[0].ai.steps.move_dist > 1.5, "it walked steps");
+        let heard: Vec<_> = game
+            .audio
+            .heard
+            .keys()
+            .filter(|k| k.starts_with("minecraft:entity.horse."))
+            .collect();
+        assert!(heard.is_empty(), "the client plays no step: {heard:?}");
     }
 
     /// #2920: the client reports where it moved the mount, and a released
