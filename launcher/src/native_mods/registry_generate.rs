@@ -413,9 +413,10 @@ mod tests {
         write_helper(
             "api={package='horizon-mod-api',path='../../../.horizon/sdk/api/crates/horizon-mod-api',optional=true}\n[features]\nwith-api=['dep:api']",
         );
-        let error = rewrite("src/crates/helper").0.unwrap_err();
-        // The crate's path as written, joined to `Cargo.toml` with the platform's separator.
-        let manifest = Path::new("src/crates/helper").join("Cargo.toml");
+        // Named as staging names it: the crate's folder with the platform's separators.
+        let crate_dir: PathBuf = ["src", "crates", "helper"].iter().collect();
+        let error = rewrite(crate_dir.to_str().unwrap()).0.unwrap_err();
+        let manifest = crate_dir.join("Cargo.toml");
         assert_eq!(
             error,
             format!(
