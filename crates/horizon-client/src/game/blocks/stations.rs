@@ -68,6 +68,7 @@ use horizon_client::{
     stations::{self, AnvilResult, EnchantOffers},
     text::Text,
 };
+use horizon_core::identifier::Identifier;
 use horizon_core::random::{LegacyRandom, RandomSource};
 use mod_api::{TooltipElement, TooltipImage};
 
@@ -375,6 +376,16 @@ impl Station {
     pub(super) fn new_kind(kind: Kind, pos: [i32; 3]) -> Self {
         Self::new(kind, pos)
     }
+    /// `Game::relist_stonecutter` on this station: only the list changes,
+    /// never a slot.
+    fn relist_stonecutter(&mut self, env: &horizon_client::menu::Env) {
+        if self.kind != Kind::Stonecutter || !self.stone.relists(env) {
+            return;
+        }
+        self.stone = horizon_client::menu::Stonecutter::listed(env, self.inputs[0].as_ref());
+        self.selected = None;
+        self.stonecutter_changed();
+    }
     /// `StonecutterScreen.containerChanged`: a changed input puts the list back at the top.
     pub(super) fn stonecutter_changed(&mut self) {
         self.start = 0;
@@ -505,6 +516,28 @@ fn argb(c: i32) -> u32 {
 fn rgb_of(rgba: u32) -> u32 {
     (rgba & 0xFF) << 16 | (rgba >> 8 & 0xFF) << 8 | (rgba >> 16 & 0xFF)
 }
+/// The custom statistic a workstation's `useWithoutItem` awards after
+/// `openMenu`: `AbstractFurnaceBlock.openContainer` and
+/// `BrewingStandBlock.useWithoutItem` award it even when `createMenu` refused
+/// a lock, so the refused open calls this too.
+pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "minecraft:crafting_table" => "interact_with_crafting_table",
+        "minecraft:furnace" => "interact_with_furnace",
+        "minecraft:blast_furnace" => "interact_with_blast_furnace",
+        "minecraft:smoker" => "interact_with_smoker",
+        "minecraft:brewing_stand" => "interact_with_brewingstand",
+        "minecraft:beacon" => "interact_with_beacon",
+        "minecraft:grindstone" => "interact_with_grindstone",
+        "minecraft:smithing_table" => "interact_with_smithing_table",
+        "minecraft:stonecutter" => "interact_with_stonecutter",
+        "minecraft:loom" => "interact_with_loom",
+        "minecraft:cartography_table" => "interact_with_cartography_table",
+        n if n.ends_with("anvil") => "interact_with_anvil",
+        _ => return None,
+    })
+}
+
 impl Game<'_> {
     /// `EnchantmentScreen.containerTick`'s `tickBook` for an open enchanting table.
     pub(super) fn tick_enchanting_book(&mut self) {
@@ -533,22 +566,7 @@ impl Game<'_> {
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        let stat = match name {
-            "minecraft:crafting_table" => "interact_with_crafting_table",
-            "minecraft:furnace" => "interact_with_furnace",
-            "minecraft:blast_furnace" => "interact_with_blast_furnace",
-            "minecraft:smoker" => "interact_with_smoker",
-            "minecraft:brewing_stand" => "interact_with_brewingstand",
-            "minecraft:beacon" => "interact_with_beacon",
-            "minecraft:grindstone" => "interact_with_grindstone",
-            "minecraft:smithing_table" => "interact_with_smithing_table",
-            "minecraft:stonecutter" => "interact_with_stonecutter",
-            "minecraft:loom" => "interact_with_loom",
-            "minecraft:cartography_table" => "interact_with_cartography_table",
-            n if n.ends_with("anvil") => "interact_with_anvil",
-            _ => "",
-        };
-        if !stat.is_empty() {
+        if let Some(stat) = station_open_stat(name) {
             self.award_custom_stat(stat, 1);
         }
         true
@@ -1245,7 +1263,7 @@ impl Game<'_> {
             });
             if taken {
                 self.audio
-                    .play("minecraft:ui.stonecutter.select_recipe", None, 1.0, 1.0);
+                    .play("minecraft:ui.stonecutter.select_recipe", None, 0.25, 1.0);
                 self.remote_station_button(index as i32);
                 return true;
             }
@@ -1712,6 +1730,12 @@ impl Game<'_> {
                 );
             }
         }
+        details.start("minecraft:pot_decorations", lines.len());
+        // PotDecorations.addToTooltip.
+        for text in horizon_client::item_tooltip::pot_decoration_lines(stack, &display, &translate)
+        {
+            push(&mut lines, text, gray);
+        }
         details.start("minecraft:written_book_content", lines.len());
         // WrittenBookContent.addToTooltip.
         for text in horizon_client::item_tooltip::written_book_lines(stack, &display, &translate) {
@@ -1861,6 +1885,13 @@ impl Game<'_> {
             let text = horizon_client::text::Text::legacy(&text);
             lines.push((if italic { text.italic() } else { text }, gray));
         }
+        details.start("minecraft:profile", lines.len());
+        // ResolvableProfile.Dynamic.addToTooltip.
+        if let Some(text) =
+            horizon_client::item_tooltip::dynamic_profile_line(stack, &display, &translate)
+        {
+            push(&mut lines, text, gray);
+        }
         details.start("minecraft:lore", lines.len());
         // ItemLore.addToTooltip: after the enchantments, before the attributes
         // (ItemStack.addDetailsToTooltip).
@@ -1868,6 +1899,13 @@ impl Game<'_> {
             for text in horizon_client::item_tooltip::lore_texts(stack) {
                 lines.push((text, u32::MAX));
             }
+        }
+        details.start("minecraft:sulfur_cube_content", lines.len());
+        // SulfurCubeContent.addToTooltip.
+        if let Some(text) =
+            horizon_client::item_tooltip::sulfur_cube_line(stack, &display, &translate)
+        {
+            lines.push((text, u32::MAX));
         }
         details.start("minecraft:attribute_modifiers", lines.len());
         let shown = display.shows("minecraft:attribute_modifiers");
@@ -1877,12 +1915,29 @@ impl Game<'_> {
             push(&mut lines, text, c);
         }
         lines.extend(added);
+        details.start("minecraft:intangible_projectile", lines.len());
+        // ItemStack.INTANGIBLE_TOOLTIP.
+        if let Some(text) =
+            horizon_client::item_tooltip::intangible_line(stack, &display, &translate)
+        {
+            push(&mut lines, text, gray);
+        }
         details.start("minecraft:unbreakable", lines.len());
         // ItemStack.UNBREAKABLE_TOOLTIP.
         if let Some(text) =
             horizon_client::item_tooltip::unbreakable_line(stack, &display, &translate)
         {
             push(&mut lines, text, rgba(85, 85, 255, 255));
+        }
+        // SignText.FRONT_TEXT and BACK_TEXT.
+        for (component, title) in [
+            ("minecraft:sign_text_front", "sign.front_text"),
+            ("minecraft:sign_text_back", "sign.back_text"),
+        ] {
+            details.start(component, lines.len());
+            lines.extend(horizon_client::item_tooltip::sign_text_lines(
+                stack, component, title, &display, &translate,
+            ));
         }
         details.start("minecraft:ominous_bottle_amplifier", lines.len());
         // OminousBottleAmplifier.addToTooltip.
@@ -2087,6 +2142,16 @@ impl Game<'_> {
         }
         lines
     }
+    /// An open stonecutter that listed before the server's table was
+    /// complete lists again from it now, from the input it holds, with none
+    /// selected (`Stonecutter::relists`). Its slots stay as the server set them.
+    pub(in crate::game) fn relist_stonecutter(&mut self) {
+        let Some(mut s) = self.station.take() else {
+            return;
+        };
+        s.relist_stonecutter(&self.menu_env());
+        self.station = Some(s);
+    }
     /// Menu state for the control socket.
     pub(super) fn station_info(&self) -> serde_json::Value {
         let Some(s) = self.station.as_ref() else {
@@ -2097,14 +2162,14 @@ impl Game<'_> {
                 _ => serde_json::Value::Null,
             };
         };
-        let recipes = &self.stations().recipes.stonecutting;
         serde_json::json!({
             "costs": s.offers.costs,
             "clues": s.offers.clues.iter().map(|c| c.as_ref().map(|(e, l)| format!("{e} {l}"))).collect::<Vec<_>>(),
             "bookcases": s.bookcases,
             "anvil_cost": s.anvil.cost,
             "result": s.result.as_ref().map(|r| format!("{} x{}", r.item, r.count)),
-            "recipes": s.stone.recipes.iter().map(|&i| recipes[i].id.clone()).collect::<Vec<_>>(),
+            // A server's choice has no recipe id: its result item stands in.
+            "recipes": s.stone.recipes.iter().map(|r| if r.id.is_empty() { r.result.item.to_string() } else { r.id.clone() }).collect::<Vec<_>>(),
             "selected": s.selected,
         })
     }
@@ -2190,7 +2255,12 @@ impl Game<'_> {
             &mut border_top,
             &mut border_bottom,
         );
-        if let Some(style) = &texture {
+        // `AbstractContainerScreen`: without a mod's style, the stack's own
+        // `minecraft:tooltip_style` component names it.
+        let component_style = stack
+            .and_then(|stack| stack.tooltip_style())
+            .and_then(|style| Identifier::parse(&style).ok());
+        if let Some(style) = texture.as_ref().or(component_style.as_ref()) {
             let [background, frame] =
                 horizon_client::ui::tooltip_style_sprites(style.namespace(), style.path());
             let sprites = [background.as_str(), frame.as_str()];
@@ -3143,14 +3213,84 @@ mod tests {
     fn stonecutter_wheel_moves_one_row() {
         let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
         s.inputs[0] = Some(ItemStack::new("minecraft:stone", 1));
-        s.stone.recipes = (0..26).collect();
+        let cut = horizon_client::stations::Stonecutting {
+            id: String::new(),
+            input: horizon_client::crafting::Ingredient::of(Vec::new()),
+            result: ItemStack::new("minecraft:stone", 1),
+            waiting: false,
+        };
+        s.stone.recipes = std::iter::repeat_n(cut.clone(), 26).collect();
         assert!(s.stonecutter_scrolls());
         s.stonecutter_scroll_to(s.scroll + 1.0 / 4.0);
         assert_eq!(s.start, 4);
         s.stonecutter_scroll_to(s.scroll + 5.0);
         assert_eq!((s.scroll, s.start), (1.0, 16));
-        s.stone.recipes.truncate(12);
+        s.stone.recipes = std::iter::repeat_n(cut, 12).collect();
         assert!(!s.stonecutter_scrolls());
+    }
+
+    /// A relist when the server's table is complete (#21322) lists from the
+    /// input the server set, even one above this client's stack limit, and
+    /// leaves that input as it is.
+    #[test]
+    fn a_relist_leaves_the_servers_input_as_it_is() {
+        use horizon_client::{
+            banner::Banners,
+            brewing::Brewing,
+            crafting::Recipes,
+            menu::Env,
+            stations::{StationRecipes, Stonecutting},
+        };
+        let root = std::env::temp_dir().join(format!("horizon-relist-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let none = &horizon_world::loot::PackOverlay::NONE;
+        let items = horizon_client::items::Items::for_tests(Default::default());
+        let load = crate::game::test_server_load();
+        let recipes = Recipes::load(&root, &items, none, &load).unwrap();
+        let brewing = Brewing::load(&root, &items, none);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), StationRecipes::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let table: std::sync::Arc<[Stonecutting]> = [Stonecutting {
+            id: String::new(),
+            input: horizon_client::crafting::Ingredient::of(vec!["minecraft:stone".into()]),
+            result: ItemStack::new("minecraft:stone_bricks", 1),
+            waiting: false,
+        }]
+        .into();
+        let context = load.loop_context(horizon_world::native_load_context::LoopSide::Client, []);
+        let env = Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &context,
+            can_equip: None,
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: Some(&table),
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            known_recipes: None,
+            slot_rules: None,
+        };
+        let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
+        let input = ItemStack::new("minecraft:stone", 99);
+        s.inputs[0] = Some(input.clone());
+        s.relist_stonecutter(&env);
+        assert_eq!(s.inputs[0], Some(input));
+        let listed: Vec<_> = s
+            .stone
+            .recipes
+            .iter()
+            .map(|r| r.result.item.to_string())
+            .collect();
+        assert_eq!(listed, ["minecraft:stone_bricks"]);
     }
 }
 
