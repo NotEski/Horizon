@@ -569,3 +569,24 @@ fn a_wrong_copy_on_one_host_falls_over_to_the_next() {
     assert!(dist_agent(&url, true).get(&url).call().is_err());
     assert!(dist_agent(&url, false).get(&url).call().is_ok());
 }
+
+/// Horizon's hosts are the releases list's bases once there is one, and the built-in ones before.
+#[test]
+fn the_hosts_are_the_lists_bases_once_there_is_one() {
+    let base = Base::Dist {
+        bases: vec!["https://built.in/{tag}/{file}".into()],
+        records: PathBuf::new(),
+    };
+    let urls = |trust: &Trust| -> Vec<String> {
+        base.hosts(trust).iter().map(|host| host.url("t", "f")).collect()
+    };
+    let mut trust = Trust {
+        keys: Vec::new(),
+        list: None,
+    };
+    assert_eq!(urls(&trust), ["https://built.in/t/f"]);
+    let mut list = listing(Path::new("nowhere"), &[]);
+    list.bases = vec!["https://moved.to/{tag}/{file}".into()];
+    trust.list = Some(list);
+    assert_eq!(urls(&trust), ["https://moved.to/t/f"]);
+}
