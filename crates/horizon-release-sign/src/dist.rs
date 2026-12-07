@@ -363,11 +363,19 @@ pub fn walk(trusted: Roles, mut fetch: impl FnMut(u64) -> Vec<Vec<u8>>) -> Walk 
     let mut roles = trusted;
     for steps in 0..MAX_STEPS {
         let Some(epoch) = roles.epoch.checked_add(1) else {
-            return Walk { roles, steps, end: WalkEnd::Current };
+            return Walk {
+                roles,
+                steps,
+                end: WalkEnd::Current,
+            };
         };
         let copies = fetch(epoch);
         if copies.is_empty() {
-            return Walk { roles, steps, end: WalkEnd::Current };
+            return Walk {
+                roles,
+                steps,
+                end: WalkEnd::Current,
+            };
         }
         let mut why = String::new();
         match copies.iter().find_map(|bytes| match roles.next(bytes) {
@@ -384,7 +392,11 @@ pub fn walk(trusted: Roles, mut fetch: impl FnMut(u64) -> Vec<Vec<u8>>) -> Walk 
             }
         }
     }
-    Walk { roles, steps: MAX_STEPS, end: WalkEnd::Capped }
+    Walk {
+        roles,
+        steps: MAX_STEPS,
+        end: WalkEnd::Capped,
+    }
 }
 
 /// A verified list, which is also its record: `(epoch, seq, digest)` and the bytes.
@@ -463,7 +475,10 @@ pub struct Pin {
 }
 
 fn is_sha256(hex: &str) -> bool {
-    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A base is an https URL template naming `{tag}` and `{file}`.
@@ -472,7 +487,9 @@ fn check_bases(bases: &[String]) -> Result<(), String> {
         .iter()
         .find(|b| !b.starts_with("https://") || !b.contains("{tag}") || !b.contains("{file}"))
     {
-        Some(base) => Err(format!("{base:?} is not an https base with {{tag}} and {{file}}")),
+        Some(base) => Err(format!(
+            "{base:?} is not an https base with {{tag}} and {{file}}"
+        )),
         None => Ok(()),
     }
 }
@@ -536,7 +553,11 @@ impl Tag {
         if sha256_hex(sums) == self.sums {
             Ok(())
         } else {
-            Err(format!("{}'s {} is not the one listed", self.tag, crate::SUMS))
+            Err(format!(
+                "{}'s {} is not the one listed",
+                self.tag,
+                crate::SUMS
+            ))
         }
     }
 
@@ -628,7 +649,9 @@ pub enum Record {
     Current(List),
     /// Intact but signed under an older epoch: it authorises nothing until a list of the current
     /// epoch is accepted, which any list of the current epoch outranks.
-    Superseded { epoch: u64 },
+    Superseded {
+        epoch: u64,
+    },
     /// It existed and no longer verifies: new downloads fail closed.
     Damaged(String),
 }
