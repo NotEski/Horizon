@@ -56,14 +56,22 @@ fn shape_tag(shape: &VoxelShape) -> Tag {
 
 /// A block registry of air alone, and its (empty) collision table.
 fn air_only() -> (BlockRegistry, Tag) {
-    shapeless(&["minecraft:air"])
+    shapeless(&[("minecraft:air", &[])])
 }
 
-/// A block registry of `blocks`, one state each (the first the default), none with a shape.
-fn shapeless(blocks: &[&str]) -> (BlockRegistry, Tag) {
+/// A block registry of `blocks` with their properties, one state each (the first the default),
+/// none with a shape.
+fn shapeless(blocks: &[(&str, &[(&str, &str)])]) -> (BlockRegistry, Tag) {
     let states: Vec<_> = blocks
         .iter()
-        .map(|&id| Tag::compound([("id", Tag::String(id.into()))]))
+        .map(|&(id, properties)| {
+            let mut state = vec![("id", Tag::String(id.into()))];
+            if !properties.is_empty() {
+                let properties = properties.iter().map(|&(k, v)| (k, Tag::String(v.into())));
+                state.push(("properties", Tag::compound(properties)));
+            }
+            Tag::compound(state)
+        })
         .collect();
     let registry = BlockRegistry::from_nbt(&Tag::compound([
         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
@@ -74,7 +82,7 @@ fn shapeless(blocks: &[&str]) -> (BlockRegistry, Tag) {
                 blocks
                     .iter()
                     .enumerate()
-                    .map(|(k, &id)| (id, Tag::Int(k as i32))),
+                    .map(|(k, &(id, _))| (id, Tag::Int(k as i32))),
             ),
         ),
     ]))
@@ -114,7 +122,10 @@ fn claim_the_ground_over(
     held: &[(i32, i32)],
     water: &[[i32; 3]],
 ) -> f32 {
-    let (registry, table) = shapeless(&["minecraft:air", "minecraft:water"]);
+    let (registry, table) = shapeless(&[
+        ("minecraft:air", &[]),
+        ("minecraft:water", &[("level", "0")]),
+    ]);
     let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
     let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
     let mut world = World::new(BlockStateId(0), 0);
