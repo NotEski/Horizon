@@ -609,14 +609,14 @@ mod tests {
     #[test]
     fn a_file_that_cant_be_put_back_stays_kept_and_named() {
         let dir = scratch("kept");
-        let overrides = [OPTIONS[0], ("config/cozy/settings.json", "{}")];
+        let overrides = [OPTIONS[0], ("resourcepacks/Cozy Look.zip", "zip")];
         let _ = registry_with(&dir, "1.0.0", true, "", &overrides);
         let path = dir.join("cozy-1.0.0.hpack");
         let work = dir.join("cozy");
         let home = home(&work);
-        fs::create_dir_all(home.join("config/cozy")).unwrap();
+        fs::create_dir_all(home.join("resourcepacks")).unwrap();
         fs::write(home.join("options.txt"), "the player's").unwrap();
-        fs::write(home.join("config/cozy/settings.json"), "the player's too").unwrap();
+        fs::write(home.join("resourcepacks/Cozy Look.zip"), "the player's too").unwrap();
         let put = Overrides::put_in(&path, &Modpack::read(&path).unwrap(), &work, &home).unwrap();
         fs::remove_file(home.join("options.txt")).unwrap();
         fs::create_dir_all(home.join("options.txt/in the way")).unwrap();
@@ -639,7 +639,7 @@ mod tests {
             "the player's"
         );
         assert_eq!(
-            fs::read_to_string(home.join("config/cozy/settings.json")).unwrap(),
+            fs::read_to_string(home.join("resourcepacks/Cozy Look.zip")).unwrap(),
             "the player's too"
         );
         fs::remove_dir_all(&dir).unwrap();
