@@ -17,6 +17,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
 pub mod dist;
+pub mod dist_store;
 pub mod native_build;
 
 /// The checksum list's asset name.
