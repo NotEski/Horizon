@@ -3,6 +3,8 @@ use crate::SigningKey;
 use crate::dist::Envelope;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 const PRIMARY: &str = "https://primary.test/{tag}/{file}";
 const SECOND: &str = "https://second.test/{tag}/{file}";
@@ -407,25 +409,124 @@ fn every_fetch_is_capped_at_an_envelope() {
 }
 
 #[test]
-fn a_refresh_holds_the_folders_lock() {
+fn a_refresh_fetches_unlocked_and_commits_under_the_lock() {
     let chain = Chain::new();
     let dir = folder("lock");
     let anchor = chain.anchor(&[chain.roles(1, 0)]);
-    let mut held = Vec::new();
+    let mut hosts = Hosts::default();
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 5, "five", &[PRIMARY]),
+    );
+    let lock_path = chain.state(&dir).join(LOCK_FILE);
+    let mut fetch = hosts.fetch();
+    let mut holder = None;
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), |url, cap| {
+        if holder.is_none() {
+            // Nothing holds the lock while fetching: take it, and give it back a little later.
+            let other = fs::File::open(&lock_path).unwrap();
+            other.try_lock().unwrap();
+            holder = Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let released = Instant::now();
+                drop(other);
+                released
+            }));
+        }
+        fetch(url, cap)
+    })
+    .unwrap();
+    let committed = Instant::now();
+    let released = holder.unwrap().join().unwrap();
+    assert!(committed > released, "the commit didn't wait for the lock");
+    assert_eq!(title(&snapshot(&dir, &anchor).unwrap()), "five");
+}
+
+#[test]
+fn a_snapshot_during_a_slow_fetch_returns_at_once() {
+    let chain = Chain::new();
+    let dir = folder("slow-fetch");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let mut asked = false;
     refresh(&dir, &anchor, &built_in(&[PRIMARY]), |_, _| {
-        let other = fs::File::open(chain.state(&dir).join(LOCK_FILE)).unwrap();
-        held.push(other.try_lock().is_err());
+        if !asked {
+            asked = true;
+            let (sent, read) = mpsc::channel();
+            let (dir, anchor) = (dir.clone(), anchor.clone());
+            std::thread::spawn(move || sent.send(snapshot(&dir, &anchor).is_ok()).unwrap());
+            assert_eq!(read.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
         Err("404".into())
     })
     .unwrap();
-    assert!(!held.is_empty() && held.iter().all(|&h| h), "{held:?}");
-    // Released once the refresh is done.
-    assert!(
-        fs::File::open(chain.state(&dir).join(LOCK_FILE))
-            .unwrap()
-            .try_lock()
-            .is_ok()
+    assert!(asked);
+}
+
+#[test]
+fn a_refresh_never_lowers_a_record_stored_while_it_fetched() {
+    let chain = Chain::new();
+    let dir = folder("race");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let mut low = Hosts::default();
+    low.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 5, "five", &[PRIMARY]),
     );
+    let mut high = Hosts::default();
+    high.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 9, "nine", &[PRIMARY]),
+    );
+    let high = std::sync::Arc::new(high);
+    let mut fetch = low.fetch();
+    let mut raced = false;
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), |url, cap| {
+        if !raced {
+            raced = true;
+            // Another refresh runs to the end while this one fetches.
+            let (sent, read) = mpsc::channel();
+            let (dir, anchor, high) = (dir.clone(), anchor.clone(), high.clone());
+            std::thread::spawn(move || {
+                let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), high.fetch());
+                sent.send(done.is_ok()).unwrap();
+            });
+            assert_eq!(read.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
+        fetch(url, cap)
+    })
+    .unwrap();
+    assert_eq!(title(&snapshot(&dir, &anchor).unwrap()), "nine");
+}
+
+#[test]
+fn a_snapshot_only_reads() {
+    let chain = Chain::new();
+    let dir = folder("read-only");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    // Before any refresh: an empty state, and no folder made.
+    let empty = snapshot(&dir, &anchor).unwrap();
+    assert_eq!((empty.roles.epoch, empty.releases.is_none()), (1, true));
+    assert!(!chain.state(&dir).exists());
+    let mut hosts = Hosts::default();
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 5, "five", &[PRIMARY]),
+    );
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    // A lock file that can't be written to still takes a shared lock.
+    let lock = chain.state(&dir).join(LOCK_FILE);
+    let mut permissions = fs::metadata(&lock).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&lock, permissions.clone()).unwrap();
+    let read = snapshot(&dir, &anchor);
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&lock, permissions).unwrap();
+    assert_eq!(title(&read.unwrap()), "five");
 }
 
 #[test]

@@ -15,6 +15,7 @@
 //! anchor on every read.
 
 use crate::dist::{self, Kind, List, Record, Registry, Releases, Roles, Root, WalkEnd};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -189,8 +190,8 @@ fn read_record(state: &Path, kind: Kind, roles: &Roles) -> Result<Option<Record>
         .map(|bytes| dist::read_record(kind, &bytes, roles)))
 }
 
-/// The anchor's state folder, created, with its lock file open. The file is never truncated, so
-/// opening it doesn't disturb a lock another process holds.
+/// The anchor's state folder, created, with its lock file open for writing. Only `refresh` calls
+/// this. The file is never truncated, so opening it doesn't disturb a lock another process holds.
 fn lock_file(state: &Path) -> Result<fs::File, String> {
     let created = !state.is_dir();
     fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
@@ -225,12 +226,21 @@ fn load(state: &Path, anchor: &Anchor) -> Result<Snapshot, String> {
 }
 
 /// The stored state as it is now, read once at the start of an operation, under the folder's lock
-/// so it never mixes files from before and after a refresh.
+/// so it never mixes files from before and after a refresh's commit. It only reads: a missing
+/// folder is an empty state, and `.lock` is opened read-only, so a read-only data folder works.
 pub fn snapshot(dir: &Path, anchor: &Anchor) -> Result<Snapshot, String> {
     let state = anchor.folder(dir);
-    let lock = lock_file(&state)?;
-    lock.lock_shared()
-        .map_err(|e| format!("{}: {e}", state.join(LOCK_FILE).display()))?;
+    let path = state.join(LOCK_FILE);
+    let lock = match fs::File::open(&path) {
+        Ok(lock) => Some(lock),
+        // No refresh has made the folder yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if let Some(lock) = &lock {
+        lock.lock_shared()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     load(&state, anchor)
 }
 
@@ -287,6 +297,10 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// body, or an error for a base without it; it must refuse a body past `cap` bytes. A refused copy
 /// keeps the record and is named in [`Refreshed::refused`]; a damaged record is left for its owner
 /// to repair. The folder is created if it is missing.
+///
+/// The lock is held only to read the starting state and to commit: fetching happens unlocked, so a
+/// snapshot never waits on the network. The commit reads the state again and checks the fetched
+/// copies against it, so a refresh that finished meanwhile is never undone.
 pub fn refresh(
     dir: &Path,
     anchor: &Anchor,
@@ -295,13 +309,10 @@ pub fn refresh(
 ) -> Result<Refreshed, String> {
     let state = anchor.folder(dir);
     let lock = lock_file(&state)?;
-    lock.lock()
-        .map_err(|e| format!("{}: {e}", state.join(LOCK_FILE).display()))?;
+    let lock_error = |e: std::io::Error| format!("{}: {e}", state.join(LOCK_FILE).display());
 
+    lock.lock_shared().map_err(lock_error)?;
     let before = load(&state, anchor)?;
-    // The checkpoint's own epoch: a built-in chain that ends above it is stored too, before any list,
-    // so clients with a shorter chain and old lists in this folder catch up.
-    let (_, stored) = starting_roles_in(&state, anchor)?;
     // Bases are transport only: what they serve is verified under the current roles. So a list
     // the roles have superseded still points at hosts worth trying.
     let mut named: Vec<String> = Vec::new();
@@ -318,17 +329,31 @@ pub fn refresh(
             _ => {}
         }
     }
-    let bases = tried_bases(built_in, &named.iter().collect::<Vec<_>>());
-    let mut copies = |name: &str| -> Vec<Vec<u8>> {
-        bases
-            .iter()
-            .filter_map(|base| fetch(&dist::fill(base, "dist", name), dist::MAX_ENVELOPE).ok())
-            .collect()
-    };
+    lock.unlock().map_err(lock_error)?;
 
-    let walk = dist::walk(before.roles.clone(), |epoch| {
-        copies(&format!("roles-{epoch}.json"))
-    });
+    // Every copy the bases serve, by file name, fetched with no lock held.
+    let bases = tried_bases(built_in, &named.iter().collect::<Vec<_>>());
+    let mut fetched: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    let mut copies = |name: String| -> Vec<Vec<u8>> {
+        let served = bases
+            .iter()
+            .filter_map(|base| fetch(&dist::fill(base, "dist", &name), dist::MAX_ENVELOPE).ok())
+            .collect::<Vec<_>>();
+        fetched.insert(name, served.clone());
+        served
+    };
+    dist::walk(before.roles, |epoch| copies(format!("roles-{epoch}.json")));
+    for kind in [Kind::Releases, Kind::Registry] {
+        copies(record_file(kind));
+    }
+    let cached = |name: &str| fetched.get(name).cloned().unwrap_or_default();
+
+    // The commit: the state as it is now, raised by the fetched copies only.
+    lock.lock().map_err(lock_error)?;
+    let (start, stored) = starting_roles_in(&state, anchor)?;
+    let walk = dist::walk(start, |epoch| cached(&format!("roles-{epoch}.json")));
+    // A built-in chain that ends above the stored checkpoint is stored too, before any list, so
+    // clients with a shorter chain and old lists in this folder catch up.
     if walk.roles.epoch > stored {
         store(&state.join(ROLES_FILE), &walk.roles.bytes)?;
     }
@@ -342,7 +367,7 @@ pub fn refresh(
             Some(Record::Superseded { .. }) | None => None,
         };
         let mut best: Option<List> = None;
-        for bytes in copies(&record_file(kind)) {
+        for bytes in cached(&record_file(kind)) {
             match dist::accept(kind, &bytes, &roles, record.as_ref()) {
                 Ok(list)
                     if best
