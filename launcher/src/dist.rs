@@ -169,6 +169,20 @@ pub fn snapshot() -> Result<Snapshot, String> {
     snapshot_in(&record_dir())
 }
 
+/// [`snapshot`], with `then` run on it under the records' shared lock
+/// ([`dist_store::with_snapshot`]): no refresh commits until `then` returns.
+pub fn with_snapshot<T>(then: impl FnOnce(Result<Snapshot, String>) -> T) -> T {
+    let dir = record_dir();
+    let ready = built_in_bases().and_then(|_| match dir.exists() {
+        true => private_dir(&dir),
+        false => Ok(()),
+    });
+    match ready {
+        Ok(()) => dist_store::with_snapshot(&dir, &Anchor::built_in(), then),
+        Err(e) => then(Err(e)),
+    }
+}
+
 /// The records in `dir`, read only: a missing `dir` is the empty state ([`refresh`] makes it).
 fn snapshot_in(dir: &Path) -> Result<Snapshot, String> {
     if dir.exists() {

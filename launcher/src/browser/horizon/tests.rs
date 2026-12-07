@@ -1570,7 +1570,8 @@ fn index_from(
     get: &list::Get<'_>,
 ) -> Result<String, String> {
     let list = list::Verified::of(list)?;
-    list::text(home, &list, get, &|| Ok(list.clone()))
+    let now = holds(|| Ok(list.clone()));
+    list::text(home, &list, get, &now)
 }
 
 /// An operation's read after a refresh, into `home`.
@@ -1588,16 +1589,27 @@ fn index_in(
         })
         .map(drop)
     };
-    let now = || store_now(records, anchor);
+    let now = store(records, anchor);
     list::current_in(&refresh, &now, home, fresh).and_then(|v| list::text(home, &v, get, &now))
 }
 
-/// The registry list the store in `records` holds now.
-fn store_now(
-    records: &Path,
-    anchor: &horizon_release_sign::dist_store::Anchor,
-) -> Result<list::Verified, String> {
-    list::Verified::in_snapshot(horizon_release_sign::dist_store::snapshot(records, anchor))
+/// The registry list the store in `records` holds, given under its shared lock, as the launcher's own store gives it.
+fn store<'a>(
+    records: &'a Path,
+    anchor: &'a horizon_release_sign::dist_store::Anchor,
+) -> impl Fn(&mut dyn FnMut(Result<list::Verified, String>)) + 'a {
+    move |then| {
+        horizon_release_sign::dist_store::with_snapshot(records, anchor, |snapshot| {
+            then(list::Verified::in_snapshot(snapshot))
+        })
+    }
+}
+
+/// A store that holds what `read` gives, each time it is read.
+fn holds(
+    read: impl Fn() -> Result<list::Verified, String>,
+) -> impl Fn(&mut dyn FnMut(Result<list::Verified, String>)) {
+    move |then| then(read())
 }
 
 /// What `before_play` reads for `home`, without the network.
@@ -1606,7 +1618,7 @@ fn kept_in(
     anchor: &horizon_release_sign::dist_store::Anchor,
     home: &Path,
 ) -> Result<String, String> {
-    list::sync_in(&|| store_now(records, anchor), home, home).map(|(_, text)| text)
+    list::sync_in(&store(records, anchor), home, home).map(|(_, text)| text)
 }
 
 fn object_url(base: &str, text: &str) -> String {
@@ -1960,8 +1972,8 @@ fn a_warm_index_follows_the_store_at_the_next_operation() {
     let operation = |s: &Served| {
         from_list(
             &slot,
-            list::verified(store_now(records, &s.anchor), home),
-            |l| list::text(home, l, &s.get(&objects), &|| store_now(records, &s.anchor)),
+            list::verified(home, &store(records, &s.anchor)),
+            |l| list::text(home, l, &s.get(&objects), &store(records, &s.anchor)),
         )
     };
     let refresh = |s: &Served| {
@@ -2020,7 +2032,7 @@ fn every_game_folder_gets_the_verified_copy() {
     };
     index::record::store(old.path(), &copy, before.as_bytes()).unwrap();
     for home in [fresh.path(), old.path()] {
-        let verify = || store_now(records.path(), &s.anchor);
+        let verify = store(records.path(), &s.anchor);
         let (_, got) = list::sync_in(&verify, main.path(), home).unwrap();
         assert_eq!(got, text);
         assert_eq!(index::record::read(home, None).unwrap(), text);
@@ -2045,21 +2057,21 @@ fn a_pruned_pin_is_tried_once_more_on_a_fresh_snapshot() {
     };
     index::record::store(main.path(), &record, new.as_bytes()).unwrap();
     let reads = std::cell::Cell::new(0);
-    let verify = || {
+    let verify = holds(|| {
         reads.set(reads.get() + 1);
         Ok(match reads.get() {
             1 => verified_list(1, &old),
             _ => newer.clone(),
         })
-    };
+    });
     let (got, text) = list::sync_in(&verify, main.path(), home.path()).unwrap();
     // The second read, and the store read again before the copy is written.
     assert_eq!((got, text, reads.get()), (newer.clone(), new.clone(), 3));
     fs::write(home.path().join(CACHE), &old).unwrap();
-    let gone = || Ok(verified_list(1, &old));
+    let gone = holds(|| Ok(verified_list(1, &old)));
     assert!(list::sync_in(&gone, main.path(), home.path()).is_err());
     assert!(index::record::read(home.path(), None).is_err());
-    let none = || Err("no list".to_string());
+    let none = holds(|| Err("no list".to_string()));
     assert!(list::sync_in(&none, main.path(), home.path()).is_err());
 }
 
@@ -2090,7 +2102,7 @@ fn an_older_operation_never_writes_its_list_back() {
         let bytes = text.clone().into_bytes();
         move |_: &str, _: u64| Ok(bytes.clone())
     };
-    let store_holds_newer = || Ok(newer.clone());
+    let store_holds_newer = holds(|| Ok(newer.clone()));
     // Another launcher stored the newer list, and its copy.
     list::text(home, &newer, &serve(&new), &store_holds_newer).unwrap();
     // This operation still holds the older list: it reads it, and leaves the copy at the store's record.
@@ -2098,10 +2110,75 @@ fn an_older_operation_never_writes_its_list_back() {
     assert_eq!(got, old);
     assert_eq!(index::record::read(home, None).unwrap(), new);
     // The store holds nothing now (superseded, or taken down): the copy goes, and the older list isn't written.
-    let refused = || Err("superseded".to_string());
+    let refused = holds(|| Err("superseded".to_string()));
     list::text(home, &older, &serve(&old), &refused).unwrap();
     assert!(index::record::read(home, None).is_err());
     // Over no copy, the older list still isn't written.
     list::text(home, &older, &serve(&old), &store_holds_newer).unwrap();
     assert!(index::record::read(home, None).is_err());
+    // An older operation that can't fetch its index leaves the store's record in place: a clear goes by the same check.
+    list::text(home, &newer, &serve(&new), &store_holds_newer).unwrap();
+    let offline = |_: &str, _: u64| Err("offline".to_string());
+    assert!(list::text(home, &older, &offline, &store_holds_newer).is_err());
+    assert_eq!(index::record::read(home, None).unwrap(), new);
+}
+
+/// The store's shared lock is held from the read under the game folder's lock until the copy is written: a refresh
+/// meanwhile commits only after it, and the next operation moves the copy on.
+#[test]
+fn a_refresh_commits_only_after_the_copy_is_written() {
+    let (records, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (records, home) = (records.path(), home.path());
+    let keys = keys();
+    let (old, new) = (
+        String::from("{\"projects\": []}"),
+        String::from("{\"projects\":[]}"),
+    );
+    let (one, two) = (served_by(&keys, 1, &old), served_by(&keys, 2, &new));
+    let objects = Mutex::new(0);
+    let refresh = |s: &Served| {
+        horizon_release_sign::dist_store::refresh(records, &s.anchor, &built_in(), |url, cap| {
+            s.get(&objects)(url, cap as u64)
+        })
+        .map(drop)
+    };
+    refresh(&one).unwrap();
+    let first = list::verified(home, &store(records, &one.anchor)).unwrap();
+    let (landed, waited) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (started, held, two) = (
+            std::cell::Cell::new(false),
+            store(records, &one.anchor),
+            &two,
+        );
+        let writing = |then: &mut dyn FnMut(Result<list::Verified, String>)| {
+            held(&mut |list| {
+                if !started.replace(true) {
+                    let landed = landed.clone();
+                    scope.spawn(move || landed.send(refresh(two)).unwrap());
+                    let early = waited.recv_timeout(Duration::from_millis(500));
+                    assert!(
+                        early.is_err(),
+                        "a refresh committed while the copy was written"
+                    );
+                }
+                then(list)
+            })
+        };
+        list::text(home, &first, &one.get(&objects), &writing).unwrap();
+        assert!(started.get());
+        assert_eq!(index::record::read(home, None).unwrap(), old);
+        waited
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+    });
+    let now = store(records, &two.anchor);
+    let second = list::verified(home, &now).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(
+        list::text(home, &second, &two.get(&objects), &now).unwrap(),
+        new
+    );
+    assert_eq!(index::record::read(home, None).unwrap(), new);
 }

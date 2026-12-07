@@ -83,31 +83,38 @@ impl Verified {
     }
 }
 
-/// The registry list the launcher's store holds now ([`crate::dist::snapshot`]), never the network.
-pub(super) fn now() -> Result<Verified, String> {
-    Verified::in_snapshot(crate::dist::snapshot())
+/// Runs `then` with the registry list the launcher's store holds now, never the network, under the store's shared
+/// lock ([`crate::dist::with_snapshot`]): no refresh commits until `then` returns.
+pub(super) fn now(then: &mut dyn FnMut(Result<Verified, String>)) {
+    crate::dist::with_snapshot(|snapshot| then(Verified::in_snapshot(snapshot)))
 }
 
-/// What the store holds now: [`now`], or a test's store.
-pub(super) type Now<'a> = dyn Fn() -> Result<Verified, String> + 'a;
+/// What the store holds now, given to a callback under its lock: [`now`], or a test's store.
+pub(super) type Now<'a> = dyn Fn(&mut dyn FnMut(Result<Verified, String>)) + 'a;
 
-/// `list`, the one the store holds for an operation. When there is none (never fetched, superseded, damaged),
-/// `home`'s copy is cleared too, so the game stops reading the last one.
-pub(super) fn verified(list: Result<Verified, String>, home: &Path) -> Result<Verified, String> {
+/// The list `now` gives, read once.
+fn read_now(now: &Now<'_>) -> Result<Verified, String> {
+    let mut read = Err("the registry list wasn't read".to_string());
+    now(&mut |list| read = list);
+    read
+}
+
+/// The list the store holds for an operation (`now`). When there is none (never fetched, superseded, damaged),
+/// `home`'s copy is cleared too ([`withdraw`]), so the game stops reading the last one.
+pub(super) fn verified(home: &Path, now: &Now<'_>) -> Result<Verified, String> {
+    let list = read_now(now);
     if list.is_err() {
-        withdraw(home);
+        withdraw(home, now);
     }
     list
 }
 
-/// Removes `home`'s copy, so the game reads none. Looked for without the install lock first: until the registry
-/// list is published there is none, and an operation shouldn't wait on an install for nothing.
-fn withdraw(home: &Path) {
-    if matches!(record::stored(home), Ok(None)) {
-        return;
-    }
-    if let Err(e) = record::clear(home) {
-        eprintln!("Horizon: the game folder's registry record wasn't cleared: {e}");
+/// Removes `home`'s copy, so the game reads none, by the same check as [`follow`]: a copy another operation made
+/// the store's record meanwhile stays. Looked for without the install lock first: until the registry list is
+/// published there is none, and an operation shouldn't wait on an install for nothing.
+fn withdraw(home: &Path, now: &Now<'_>) {
+    if !matches!(record::stored(home), Ok(None)) {
+        publish(home, None, now);
     }
 }
 
@@ -137,7 +144,7 @@ pub(super) fn current_in(
         due
     };
     let refreshed = !due || refresh().is_ok();
-    let list = verified(now(), home);
+    let list = verified(home, now);
     // Offline with nothing verified yet: the next operation tries the network again.
     if !refreshed && list.is_err() {
         *REFRESHED.lock().unwrap() = None;
@@ -168,7 +175,7 @@ pub(super) fn text(
     let text = match own.or_else(|_| fetch(list, get)) {
         Ok(text) => text,
         Err(e) => {
-            withdraw(home);
+            withdraw(home, now);
             return Err(e);
         }
     };
@@ -201,31 +208,46 @@ fn fetch(list: &Verified, get: &Get<'_>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "The registry index isn't text.".to_string())
 }
 
-/// Makes `home`'s copy `list`'s, unless `kept` (`text` is `home`'s own file) and its record names this list
-/// already. Under the folder's install lock the store is read again (`now`, no network), and only the record it
-/// holds then is written: an operation that read its list before another launcher stored a newer one, or a
-/// takedown, never writes its older list back. When the store holds another record (or none), the copy is cleared,
-/// unless it is that record already; the next operation fills it. A failure is logged, not returned: the verified
-/// bytes are in hand, and the game reads no copy rather than a wrong one.
-///
-/// Lock order: the game folder's lock, then the store's (`now` takes it shared). A store refresh holds its own lock
-/// and never takes a game folder's.
+/// Makes `home`'s copy `list`'s ([`publish`]), unless `kept` (`text` is `home`'s own file) and its record names this
+/// list already.
 fn follow(home: &Path, list: &Verified, text: &str, kept: bool, now: &Now<'_>) {
     let record = list.record();
-    if kept && record::stored(home).ok().flatten() == Some(record.clone()) {
+    if kept && record::stored(home).ok().flatten() == Some(record) {
         return;
     }
-    let written = crate::browser::lock_home(home)
-        .map_err(|e| format!("{}: {e}", home.display()))
-        .and_then(|_lock| match now().map(|now| now.record()) {
-            Ok(now) if now == record => record::store(home, &record, text.as_bytes())
-                // For games from before v2, which read only this path.
-                .map(|()| drop(fs::write(home.join(super::CACHE), text))),
-            Ok(now) if record::stored(home).ok().flatten().as_ref() == Some(&now) => Ok(()),
-            _ => record::clear(home),
-        });
+    publish(home, Some((list, text)), now);
+}
+
+/// The one path that writes or clears `home`'s copy. Under the folder's install lock the store is read again (`now`,
+/// no network), and its shared lock is held until the copy is written: no refresh commits in between. Only the
+/// record the store holds then is written (`ours`, when it is that record): an operation that read its list before
+/// another launcher stored a newer one, or a takedown, never writes its older list back. Otherwise the copy is
+/// cleared, unless it is the store's record already; the next operation fills it. A failure is logged, not
+/// returned: the verified bytes are in hand, and the game reads no copy rather than a wrong one.
+///
+/// Lock order: the game folder's lock, then the store's (shared). A store refresh takes only the store's lock, and
+/// never a game folder's.
+fn publish(home: &Path, ours: Option<(&Verified, &str)>, now: &Now<'_>) {
+    let mut written = Err("the registry list wasn't read".to_string());
+    match crate::browser::lock_home(home) {
+        Err(e) => written = Err(format!("{}: {e}", home.display())),
+        Ok(_lock) => now(&mut |list| {
+            let held = list.map(|list| list.record());
+            written = match (held, ours) {
+                (Ok(held), Some((list, text))) if held == list.record() => {
+                    record::store(home, &held, text.as_bytes())
+                        // For games from before v2, which read only this path.
+                        .map(|()| drop(fs::write(home.join(super::CACHE), text)))
+                }
+                (Ok(held), _) if record::stored(home).ok().flatten().as_ref() == Some(&held) => {
+                    Ok(())
+                }
+                _ => record::clear(home),
+            };
+        }),
+    }
     if let Err(e) = written {
-        eprintln!("Horizon: the game folder's registry index wasn't written: {e}");
+        eprintln!("Horizon: the game folder's registry copy wasn't updated: {e}");
     }
 }
 
@@ -244,7 +266,7 @@ pub(super) fn sync_in(
 ) -> Result<(Verified, String), String> {
     let mut retried = false;
     loop {
-        let list = verified(now(), home)?;
+        let list = verified(home, now)?;
         let own = record::read(home, Some(&list.pin));
         let kept = own.is_ok();
         match own.or_else(|_| record::read(main, Some(&list.pin))) {
@@ -253,7 +275,7 @@ pub(super) fn sync_in(
                 return Ok((list, text));
             }
             Err(e) if retried => {
-                withdraw(home);
+                withdraw(home, now);
                 return Err(e);
             }
             Err(_) => retried = true,
