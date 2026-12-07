@@ -122,10 +122,14 @@ fn claim_the_ground_over(
     held: &[(i32, i32)],
     water: &[[i32; 3]],
 ) -> f32 {
-    let (registry, table) = shapeless(&[
-        ("minecraft:air", &[]),
-        ("minecraft:water", &[("level", "0")]),
-    ]);
+    let (registry, table) = if water.is_empty() {
+        air_only()
+    } else {
+        shapeless(&[
+            ("minecraft:air", &[]),
+            ("minecraft:water", &[("level", "0")]),
+        ])
+    };
     let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
     let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
     let mut world = World::new(BlockStateId(0), 0);
