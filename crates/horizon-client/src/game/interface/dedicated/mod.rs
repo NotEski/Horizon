@@ -9,7 +9,7 @@
 //! console on standard input.
 use super::{Game, Options, lan::LanSettings, world_loading::WorldRequest};
 use horizon_client::{
-    Result,
+    Result, control,
     lan::{
         LoginGate, NetConfig, NetLog, OnlineMode, hub::HubConfig, viewed_levels::areas as viewed,
     },
@@ -41,12 +41,106 @@ use std::{
 
 mod biome_regions;
 mod missing_mods;
+mod safe_mode;
 pub(crate) use missing_mods::is_missing_mods_refusal;
 pub(super) mod events;
 mod management;
 pub(super) mod report;
 mod status;
 mod transfer;
+
+/// Records one of the management protocol's world-upgrade events for the supervisor to forward.
+pub(in crate::game) fn record_world_upgrade(kind: &str, fields: serde_json::Value) {
+    events::record_server(kind, fields);
+}
+
+/// Serves the event poll while the dedicated server is still preparing its first world. The
+/// normal control loop cannot run until the first game tick, but the supervisor polls this endpoint
+/// during `Starting` so it can forward upgrade progress as it happens.
+struct StartupControl {
+    stop: Arc<AtomicBool>,
+    returned: mpsc::Receiver<control::Server>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The supervisor polls every 250 ms. Keep the temporary endpoint alive long enough for a final
+/// failed-upgrade event to be observed before startup returns without entering the tick loop.
+const STARTUP_FAILURE_EVENT_DRAIN: Duration = Duration::from_millis(350);
+
+impl StartupControl {
+    fn start(server: control::Server) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (return_server, returned) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("dedicated-startup-control".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    let Some(request) = server.try_recv() else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let reply = match request.line.trim().split_once(' ') {
+                        Some(("server-events", since)) => {
+                            events::since(since.trim().parse().unwrap_or(0)).to_string()
+                        }
+                        _ => serde_json::json!({
+                            "error": "the dedicated server is still starting"
+                        })
+                        .to_string(),
+                    };
+                    let _ = request.reply.send(reply);
+                }
+                let _ = return_server.send(server);
+            })?;
+        Ok(Self {
+            stop,
+            returned,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self, drain_failure_event: bool) -> Option<control::Server> {
+        if drain_failure_event {
+            std::thread::sleep(STARTUP_FAILURE_EVENT_DRAIN);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.returned.recv().ok()
+    }
+}
+
+impl Drop for StartupControl {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            // An error can return before the tick loop takes over. Give the supervisor's
+            // 250 ms poller one last chance to fetch the event that ended startup.
+            std::thread::sleep(STARTUP_FAILURE_EVENT_DRAIN);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+            let _ = self.returned.recv();
+        }
+    }
+}
+
+/// Ensures the progress watcher stops if the world fixer panics before the normal join path.
+pub(in crate::game) struct StopUpgradeWatcher<'a>(pub(in crate::game) &'a AtomicBool);
+
+impl<'a> StopUpgradeWatcher<'a> {
+    pub(in crate::game) fn new(stop: &'a AtomicBool) -> Self {
+        Self(stop)
+    }
+}
+
+impl Drop for StopUpgradeWatcher<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// What the tick loop tells `ServerWatchdog`: when the tick in progress was
 /// due (`getNextTickTime`), how long a tick is, and whether the server runs.
@@ -164,6 +258,8 @@ struct Setup {
     started: Instant,
     /// `--allowMissingMods`: open a world whose saved mods are missing (`missing_mods`).
     allow_missing_mods: bool,
+    /// `--safeMode`: load the world with the vanilla data pack only (`safe_mode`).
+    safe_mode: bool,
     /// `--bonusChest`: a new world gets the spawn bonus chest (`Main.createNewWorldData`).
     bonus_chest: bool,
 }
@@ -445,6 +541,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
     let mut port = None;
     let mut init_settings = false;
     let mut allow_missing_mods = false;
+    let mut safe_mode = false;
     let mut bonus_chest = false;
     for argument in crate::entry::dedicated_arguments::parse(&args) {
         let (name, value) = argument?;
@@ -454,10 +551,10 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
             | "forceUpgrade"
             | "eraseCache"
             | "recreateRegionFiles"
-            | "safeMode"
             | "jfrProfile"
             | "game-tests" => {}
             "initSettings" => init_settings = true,
+            "safeMode" => safe_mode = true,
             "bonusChest" => bonus_chest = true,
             name if name == horizon_client::save::level_mods::ALLOW_FLAG => {
                 allow_missing_mods = true
@@ -467,7 +564,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
                     horizon_client::lang::get("horizon.missing_mods.server.help")
                 });
                 eprintln!(
-                    "Option                Description\n------                -----------\n--allowMissingMods    {allow}\n--help\n--game-tests          Enables test-only mod content (or HORIZON_GAME_TESTS=1/true)\n--initSettings        Initializes 'server.properties' and 'eula.txt', then quits\n--nogui\n--port <Integer>      (default: -1)\n--universe <String>   (default: .)\n--world <String>"
+                    "Option                Description\n------                -----------\n--allowMissingMods    {allow}\n--help\n--game-tests          Enables test-only mod content (or HORIZON_GAME_TESTS=1/true)\n--initSettings        Initializes 'server.properties' and 'eula.txt', then quits\n--nogui\n--port <Integer>      (default: -1)\n--safeMode            Loads level with vanilla datapack only\n--universe <String>   (default: .)\n--world <String>"
                 );
                 return Ok(false);
             }
@@ -557,6 +654,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
             port,
             started,
             allow_missing_mods,
+            safe_mode,
             bonus_chest,
         });
     Ok(true)
@@ -1086,6 +1184,7 @@ impl Game<'_> {
             port,
             started,
             allow_missing_mods,
+            safe_mode,
             bonus_chest,
         } = SETUP
             .get()
@@ -1101,6 +1200,10 @@ impl Game<'_> {
             // Before anything writes the world: a refusal leaves it as it was saved.
             self.check_missing_mods(&world_dir, allow_missing_mods)?;
         }
+        // Main.main: the warning, then the safe selection the world loads with (`safe_mode`).
+        let safe_mode = safe_mode
+            .then(|| self.begin_safe_mode(&world_dir))
+            .transpose()?;
         // The console thread starts first, as in initServer.
         let (tx, console) = mpsc::channel();
         std::thread::Builder::new()
@@ -1190,6 +1293,23 @@ impl Game<'_> {
                 "To change this, set \"online-mode\" to \"true\" in the server.properties file.",
             );
         }
+        // DedicatedServer.initServer's OldUsersConverter.convertOldUsers, in
+        // its order: user ban list, IP ban list, op list, whitelist. A failure
+        // leaves the old file for the next start, as vanilla's retries do
+        // (Horizon tries once).
+        use horizon_server_files::old_users;
+        if !old_users::convert_user_banlist(props.online_mode) {
+            log("WARN", "Could not convert banned-players.txt");
+        }
+        if !old_users::convert_ip_banlist() {
+            log("WARN", "Could not convert banned-ips.txt");
+        }
+        if !old_users::convert_ops_list(props.online_mode, props.op_permission_level) {
+            log("WARN", "Could not convert ops.txt");
+        }
+        if !old_users::convert_white_list(props.online_mode) {
+            log("WARN", "Could not convert white-list.txt");
+        }
         let mut lists = Lists::load();
         lists.use_whitelist = props.white_list;
         lists.enforce_whitelist = props.enforce_whitelist;
@@ -1210,6 +1330,7 @@ impl Game<'_> {
         // `max-world-size` limits every level's border (`MinecraftServer.createLevels`): set before
         // the world's levels read their borders.
         self.levels.set_absolute_max_size(props.max_world_size);
+        let startup_control = self.control.take().map(StartupControl::start).transpose()?;
         let prepared = self.prepare_world_and_rules(WorldRequest::new(
             &folder,
             Some(&level_name),
@@ -1227,6 +1348,10 @@ impl Game<'_> {
         // `finish_open_world` loads the data packs, which admits the reloadable registries (WorldLoader)
         // before the server listens or reports Ready.
         self.finish_open_world(prepared)?;
+        // Main.main's `access.saveDataTag`: the packs loaded, so their selection is the world's.
+        if let Some(safe_mode) = safe_mode {
+            safe_mode.keep(self.fns.enabled());
+        }
         if new_world {
             self.level.hardcore = props.hardcore;
         }
@@ -1252,8 +1377,11 @@ impl Game<'_> {
                 self.game_rule_changed("minecraft:show_advancement_messages", value, None);
             }
         }
+        // ChunkMap.setServerViewDistance clamps the view distance to 2..32; the simulation
+        // distance goes to PlayerList and the DistanceManager as written, so 0 or 1 tick less
+        // than 2 (the tickets floor their level at 0).
         self.settings.render_distance = props.view_distance.clamp(2, 32);
-        self.settings.simulation_distance = props.simulation_distance.clamp(2, 32);
+        self.settings.simulation_distance = props.simulation_distance;
         // Nothing is kept around the spawn while nobody is on.
         self.streaming.radius = -1;
         self.settle_spawn()?;
@@ -1369,7 +1497,7 @@ impl Game<'_> {
             force_game_mode: props.force_game_mode,
             hardcore: self.level.hardcore,
             view_distance: props.view_distance.clamp(2, 32),
-            simulation_distance: props.simulation_distance.clamp(2, 32),
+            simulation_distance: props.simulation_distance,
             dimension: self.dim.id().to_owned(),
             levels: self.level_shapes,
             level_seeds: self.levels.runtime.seeds(),
@@ -1505,7 +1633,7 @@ impl Game<'_> {
             compression: props.network_compression_threshold,
             view: (
                 props.view_distance.clamp(2, 32) as u32,
-                props.simulation_distance.clamp(2, 32) as u32,
+                props.simulation_distance.max(0) as u32,
             ),
             max_players: props.max_players.max(0) as usize,
         };
@@ -1522,6 +1650,11 @@ impl Game<'_> {
                     sampler: Default::default(),
                 },
             );
+        }
+        // Keep answering server-events until every startup stage (including the listen attempt)
+        // is complete; the first tick can then take over the same endpoint.
+        if let Some(startup) = startup_control {
+            self.control = startup.finish(false);
         }
         let mut next = Instant::now();
         // The panic that ended the tick loop, when one did.
@@ -1982,11 +2115,26 @@ impl Game<'_> {
         out
     }
 
+    /// `ServerCommandEvent` / `RemoteServerCommandEvent`: the mods hear a console or RCON line
+    /// (the slash dropped) before it is read; false when one canceled it.
+    fn console_line_allowed(&mut self, line: &str) -> bool {
+        let mut canceled = false;
+        self.native_console_command(mod_api::__private::ConsoleCommandCall {
+            line,
+            source: if self.rcon_source { "rcon" } else { "console" },
+            canceled: &mut canceled,
+        });
+        !canceled
+    }
+
     /// DedicatedServer.handleConsoleInputs: one console line, run as the
     /// server (permission level 4). The dedicated-only commands are here;
     /// everything else goes to the game's dispatcher.
     fn console_command(&mut self, state: &mut ServerState, line: &str) {
         let line = line.strip_prefix('/').unwrap_or(line);
+        if !self.console_line_allowed(line) {
+            return;
+        }
         let mut words = line.split_whitespace();
         let Some(command) = words.next() else {
             return;
@@ -2340,11 +2488,10 @@ impl Game<'_> {
                     }
                 }
             }
-            "kick" if !rest.is_empty() => {
-                let Some(user) = self.online_player(rest[0]) else {
-                    self.console_reply(Text::translate("argument.entity.notfound.player", &[]));
-                    return;
-                };
+            // A selector's players are the dispatcher's
+            // (`EntityArgument.getPlayers`): this arm is a single online name.
+            "kick" if !rest.is_empty() && self.online_player(rest[0]).is_some() => {
+                let user = self.online_player(rest[0]).expect("the guard found them");
                 let reason = if rest.len() > 1 {
                     Tag::String(JavaString::from(rest[1..].join(" ").as_str()))
                 } else {
@@ -2420,10 +2567,12 @@ impl Game<'_> {
             let parse = dispatcher.parse(line, &g.ui.registries);
             match parse.executable() {
                 Ok((ctx, _)) => match ctx.get("message") {
-                    Some(horizon_client::command::Arg::Str(s)) => {
-                        Ok(g.expand_selectors(s).plain())
-                    }
-                    _ => Ok(line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")),
+                    Some(horizon_client::command::Arg::Str(s)) => Ok(g.expand_selectors(s).plain()),
+                    _ => Ok(line
+                        .split_whitespace()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" ")),
                 },
                 Err(e) => {
                     g.chat_capture = Some(Vec::new());
@@ -2570,10 +2719,14 @@ impl Game<'_> {
     /// DedicatedServerSettings.update: change one key and store the file.
     pub(super) fn store_property(&mut self, key: &str, value: String) {
         let path = PathBuf::from("server.properties");
-        if let Ok(p) = ServerProperties::from_file(&path, &mut SystemEntropy::default())
-            && let Ok(p) = p.update(key, value)
-        {
-            let _ = p.store(&path);
+        let result = ServerProperties::from_file(&path, &mut SystemEntropy::default())
+            .and_then(|p| p.update(key, value))
+            .and_then(|p| p.store(&path).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            log(
+                "WARN",
+                &format!("Failed to save '{key}' in {}: {e}", path.display()),
+            );
         }
     }
 
@@ -2846,7 +2999,8 @@ mod tests {
     }
 
     use super::{
-        capture_log, log, log_from, overload_warning, panic_message, parse_whitelist_bypass,
+        Options, StartupControl, capture_log, log, log_from, overload_warning, panic_message,
+        parse_whitelist_bypass,
     };
     use std::{
         fs,
@@ -2854,6 +3008,86 @@ mod tests {
         process::{Command, Stdio},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// Run a failed upgrade after the supervisor's last startup poll and exercise the real drop
+    /// path while management fetches its final event.
+    #[test]
+    fn upgrade_world_failure_is_served_during_startup_shutdown_handoff() {
+        let _event_serial = super::events::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("control.sock");
+        let server = super::control::Server::start(&path).unwrap();
+        let startup = StartupControl::start(server).unwrap();
+        let mut client = horizon_client::control::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+
+        let cursor = super::events::since(u64::MAX)["next"].as_u64().unwrap();
+        let request = format!("server-events {cursor}");
+        writeln!(client, "{request}").unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let before_failure: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            !before_failure["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["type"] == "world_upgrade_failed")
+        );
+
+        let world = temp.path().join("old-world");
+        horizon_client::save::write_dat(
+            &world.join("level.dat"),
+            horizon_core::nbt::Tag::compound([(
+                "Data",
+                horizon_core::nbt::Tag::compound([(
+                    "DataVersion",
+                    horizon_core::nbt::Tag::Int(4899),
+                )]),
+            )]),
+        )
+        .unwrap();
+        let broken_region = world.join("dimensions/minecraft/overworld/region/broken.mca");
+        fs::create_dir_all(broken_region.parent().unwrap()).unwrap();
+        fs::write(&broken_region, b"x").unwrap();
+
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
+        assert!(
+            crate::game::world_loading::upgrade_world(
+                &world,
+                &options,
+                &horizon_world::datafix::progress::UpgradeProgress::new(),
+            )
+            .is_err()
+        );
+        let finishing = std::thread::spawn(move || drop(startup));
+
+        line.clear();
+        writeln!(client, "{request}").unwrap();
+        reader.read_line(&mut line).unwrap();
+        let during_shutdown: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            during_shutdown["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| {
+                    event["type"] == "world_upgrade_failed"
+                        && event["reason"] == "World upgrade failed"
+                }),
+            "late failure event missing from {during_shutdown}"
+        );
+
+        finishing.join().unwrap();
+        drop(reader);
+        drop(client);
+    }
 
     /// `banned-ips.json` holds addresses as text: one written by vanilla spells `::1` as Java does
     /// (`0:0:0:0:0:0:0:1`), and an IPv4 player may arrive in its `::ffff:` form. The same address bans
@@ -3474,9 +3708,13 @@ mod console_source_tests {
         game.block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        assert_eq!(game.console_say_message("say hello"), Ok("hello".to_owned()));
         assert_eq!(
-            game.console_say_message("say hello @s").map(|m| m.trim_end().to_owned()),
+            game.console_say_message("say hello"),
+            Ok("hello".to_owned())
+        );
+        assert_eq!(
+            game.console_say_message("say hello @s")
+                .map(|m| m.trim_end().to_owned()),
             Ok("hello".to_owned())
         );
         let (ok, _) = console(&mut game, "summon pig 0 80 0 {NoAI:1b}");
@@ -3492,5 +3730,60 @@ mod console_source_tests {
             failed.first().map(|t| t.plain()).as_deref(),
             Some("Invalid or unknown entity type 'minecraft:nothing'")
         );
+    }
+}
+
+#[cfg(test)]
+mod console_command_hook_tests {
+    use crate::game::native_entity_refs::tests::with_game;
+    use mod_api::{ConsoleCommandEvent, Flow, Hooks, ModEntry, ServerHost};
+    use std::sync::{Arc, Mutex};
+
+    /// Hears every console line and cancels the ones that start with `secret`.
+    struct Probe(Arc<Mutex<Vec<(String, String)>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Probe {
+        fn console_command(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ConsoleCommandEvent<'_>,
+        ) -> Flow {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.line.to_string(), event.source.to_string()));
+            if event.line.starts_with("secret") {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    /// The console line without its slash is heard with its source, and a cancel stops it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_hears_and_cancels_a_console_line() {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "console-probe",
+            Box::new(Probe(Arc::clone(&heard))),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                assert!(game.console_line_allowed("list"));
+                game.rcon_source = true;
+                assert!(!game.console_line_allowed("secret setkey 1"));
+                game.rcon_source = false;
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [
+                        ("list".to_owned(), "console".to_owned()),
+                        ("secret setkey 1".to_owned(), "rcon".to_owned()),
+                    ]
+                );
+            });
+        });
     }
 }
