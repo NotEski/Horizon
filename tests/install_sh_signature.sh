@@ -179,7 +179,15 @@ run role "$P"; verdict role "a signed list for another role is refused" 1 "isn't
 publish $OLD:$SERVER
 head -c 4300000 /dev/zero | tr '\0' ' ' >> "$W/hosts/one.test/dist/releases.json"
 run huge "$P"; verdict huge "a list larger than 4 MiB is refused" 1 "larger than 4 MiB"
-for c in tampered wrongkey prefix format role huge; do
+# Past 4 MiB but within the limit's last 512-byte block: only the length check refuses it.
+publish $OLD:$SERVER
+head -c $((4194304 + 100 - $(wc -c < "$W/hosts/one.test/dist/releases.json"))) /dev/zero | tr '\0' ' ' >> "$W/hosts/one.test/dist/releases.json"
+run justover "$P"; verdict justover "a list a few bytes past 4 MiB is refused" 1 "larger than 4 MiB"
+# A file-size limit that can't be set (under a lower hard limit, bash counting KiB) stops the download before curl runs.
+publish $OLD:$SERVER
+( ulimit -f 4000; run nolimit "$P" ); verdict nolimit "no file-size limit: nothing fetched" 1 "could not download"
+[ ! -e "$W/asked" ] || { echo "FAIL curl ran without its file-size limit"; fails=$((fails+1)); }
+for c in tampered wrongkey prefix format role huge justover nolimit; do
   [ -z "$(installed $c)" ] || { echo "FAIL $c installed something"; fails=$((fails+1)); }
 done
 

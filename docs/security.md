@@ -75,7 +75,8 @@ and some are waiting for Ludovic:
   the exact requested game commit is `horizon-rust/horizon`'s `main` tip or one of its ancestors. Older releases
   on `main` can still build. This admission check is separate from the signature check on downloaded artifacts.
 - **A test SDK key, developer builds only.** `cargo horizon-mod` checks an SDK the releases list offers against the
-  list's pins, and any other against the current roles' release keys (its `SHA256SUMS.sig`). The
+  list's pins, and any other against the current roles' release keys (its `SHA256SUMS.sig`). A cached SDK is
+  checked so again before it authorizes a further download, and `nightly` is read only from the signed list. The
   function-replacement check (`tools/ci/fn_replace_check.sh`), run by hand as `docs/release-flow.md` describes since
   the daily run is gone, can check an unpublished SDK signed with a throwaway key made for the dry run that built
   it; the debug launcher it uses takes that public key in `HORIZON_SDK_TRUSTED_KEY` (one base64 Ed25519 key, `ephemeral.pub` from
@@ -213,10 +214,10 @@ For version-pinned records of what a source review actually covered, see
   installs an archive you already have, unverified, and says so.
 - **`horizon-server update`** refreshes the roles and the releases list into `<install>/.horizon/dist/` (on Unix
   made private to the server's account, as `cargo horizon-mod` does its records folder; one another account could
-  write is refused) and
-  installs the newest listed build, from the list's bases, checked against its pinned SHA-256. A tag the list
+  write, or a link in place of its state folder, is refused) and installs the newest listed build, from the list's bases, checked against its pinned SHA-256. A tag the list
   doesn't offer installs only by name: its `SHA256SUMS` must be signed for exactly that tag (a dated Nightly's
-  `SHA256SUMS.v2.sig`) by the current roles' release keys, and its archive is capped at 4 GiB.
+  `SHA256SUMS.v2.sig`) by the current roles' release keys, and its archive is capped at 4 GiB. Run one update
+  per install at a time: two updates to the same tag share its extraction folder.
 
 ## Reporting a security problem
 

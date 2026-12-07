@@ -70,9 +70,11 @@ else
 
   # The list is one envelope: a base64 payload and base64 Ed25519 signatures, each over
   # "horizon dist v2 releases\n" + the payload, as horizon-release-sign make-list and sign-list write them.
-  # Each download runs under a file-size limit (in 512-byte blocks), which stops it whatever curl's version.
-  ( ulimit -f $((4194304 / 512 + 1)); exec curl -fsSL --proto =https --proto-redir =https --max-filesize 4194304 \
+  # Each download runs under a file-size limit (in 512-byte blocks), which stops it whatever curl's version;
+  # curl never runs when the limit can't be set.
+  ( ulimit -S -f $((4194304 / 512 + 1)) && exec curl -fsSL --proto =https --proto-redir =https --max-filesize 4194304 \
     -o "$TMP/list" "$(printf '%s' "$DIST" | sed 's/{tag}/dist/; s/{file}/releases.json/')" ) 2>/dev/null \
+    && [ "$(wc -c < "$TMP/list" | tr -d ' ')" -le 4194304 ] \
     || die "could not download Horizon's releases list (or it is larger than 4 MiB)"
   sed -n 's/^  "payload": "\([A-Za-z0-9+/=]*\)",*$/\1/p' "$TMP/list" | openssl base64 -d -A > "$TMP/payload" 2>/dev/null || true
   { printf 'horizon dist v2 releases\n'; cat "$TMP/payload"; } > "$TMP/message"
@@ -127,7 +129,7 @@ else
   GOT=
   for BASE in $BASES; do
     URL=$(printf '%s' "$BASE" | sed "s|{tag}|$TAG|; s|{file}|$ASSET|")
-    ( ulimit -f $((SIZE / 512 + 1)); exec curl -fL --proto =https --proto-redir =https --max-filesize "$SIZE" \
+    ( ulimit -S -f $((SIZE / 512 + 1)) && exec curl -fL --proto =https --proto-redir =https --max-filesize "$SIZE" \
       --progress-bar -o "$TMP/$ASSET" "$URL" ) || continue
     [ "$(wc -c < "$TMP/$ASSET" | tr -d ' ')" = "$SIZE" ] || continue
     GOT=$($SHA "$TMP/$ASSET" | cut -d' ' -f1)
