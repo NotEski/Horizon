@@ -130,9 +130,10 @@ and any host only serves the bytes. This section says what is enforced today and
   A list is accepted only if it is above the record, or equal to it with identical bytes. Dates never decide
   acceptance.
 
-**Enforced today: nothing.** `horizon-release-sign` has the verifier (`horizon_release_sign::dist`) and the tools
-to make, sign and check lists (`make-list`, `sign-list`, `verify-list`), with tests. No launcher, server, game or
-install script reads the lists yet, and no root key is built into any client. Downloads are still checked as
+**Enforced today: nothing.** `horizon-release-sign` has the verifier (`horizon_release_sign::dist`), a client's
+record store (`dist_store`), the root's public keys (`root-keys.txt`, 2 of 3) and the tools to make, sign and check
+lists (`make-list`, `sign-list`, `verify-list`), with tests. No launcher, server, game or install script reads the
+lists yet. Downloads are still checked as
 "Signed updates" describes above. Later merge requests switch each client over.
 
 **What the scheme does not do, even when live:**
@@ -148,7 +149,7 @@ install script reads the lists yet, and no root key is built into any client. Do
 
 | Key | Signs | Held by |
 | --- | --- | --- |
-| Root keys | roles files only | offline, one per custodian the owner names, kept apart; none exists in the repository yet |
+| Root keys | roles files only | the owner, until the custodians are named; then one per custodian, kept apart. Public halves in `root-keys.txt` |
 | Release key | game, SDK and tool `SHA256SUMS`, and the releases list | the owner, until GitLab CI's protected `release` environment takes it; the owner then keeps a backup |
 | Launcher key | launcher updates' `SHA256SUMS` | the owner, until a protected CI environment used only by the launcher pipeline takes it |
 | Registry key | the registry list | the owner, until a horizon-mods CI sign job separate from every job that builds submitted mods takes it |

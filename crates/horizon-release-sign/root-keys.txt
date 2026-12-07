@@ -1,4 +1,4 @@
-# Horizon dist v2 root keys (public halves). Made 2026-12-07; private halves in Secrets Manager.
+# Horizon dist v2 root keys (public halves): any 2 of these 3 sign a roles file (dist_store::root).
 threshold 2
 M552DlGPycMhcT7WEZ9xWhkUE+tAUO1KSNOx1sdQ9lU=
 AeZhUMQib8YcHsy3pzz8SiH18bTYl39N8/1lM89FtvY=
