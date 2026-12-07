@@ -112,6 +112,32 @@ fn bounded_catalog_commands() {
     assert_eq!(fs::read(f.0.join("horizon-mod.toml")).unwrap(), before);
 }
 
+/// `update` reads the old pin's catalog before it repins: an oversized one is refused, and the
+/// manifest stays as it was.
+#[test]
+#[ignore = "daily"]
+fn bounded_update_old_catalog() {
+    let f = Fixture::new("update");
+    f.manifest();
+    let manifest = f.0.join("horizon-mod.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let listed = "internals = [{path='lower::run',hash='stale'}]\n[native]";
+    fs::write(&manifest, text.replace("[native]", listed)).unwrap();
+    let entry = f.0.join(".horizon/cache").join("a".repeat(40));
+    fs::create_dir_all(&entry).unwrap();
+    let path = kept_sdk::keep_index(&entry, &"a".repeat(40)).join("internals.json");
+    large(&path, 256 << 20);
+    let before = fs::read(&manifest).unwrap();
+    let newer = "c".repeat(40);
+    let error = f.run(&["update", "--horizon", &newer]);
+    assert!(
+        error.contains("internals.json") && error.contains("268435456"),
+        "{error}"
+    );
+    assert_eq!(fs::metadata(&path).unwrap().len(), (256 << 20) + 1);
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "daily"]

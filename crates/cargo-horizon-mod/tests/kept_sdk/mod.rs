@@ -22,7 +22,7 @@ pub fn keep_index(entry: &Path, build: &str) -> PathBuf {
     let index = sdk::Index::of_folder(release.path(), info, "1.99.1".into()).unwrap();
     fs::write(entry.join(sdk::INDEX), index.to_json()).unwrap();
     let sha = format!("{:x}", Sha256::digest(archive));
-    let data = entry.join(format!("build-data-{}", &sha[..16]));
+    let data = entry.join(format!("build-data-{sha}"));
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join(".archive.sha256"), sha).unwrap();
     fs::write(entry.join("build"), build).unwrap();

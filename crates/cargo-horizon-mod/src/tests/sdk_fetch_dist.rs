@@ -818,9 +818,9 @@ fn a_build_data_miss_needs_a_current_list() {
     );
 }
 
-/// Build data is unpacked into a folder named by its archive, so two commands whose indexes list
-/// different archives never share or replace one folder. Placing it clears the build data of
-/// other archives, and of before the stamps, but no file.
+/// Build data is unpacked into a folder named by its archive's full SHA-256, so two archives never
+/// share one. Placing it removes nothing else: a folder starting with `build-data` may not be the
+/// cache's own (the entry can be a link to another volume).
 #[test]
 fn build_data_is_kept_under_its_archives_name() {
     let (base, key) = release(None);
@@ -831,7 +831,8 @@ fn build_data_is_kept_under_its_archives_name() {
     let archive = (base.path().join(format!("sdk-{BUILD}"))).join(build_data::ARCHIVE);
     let sha = format!("{:x}", Sha256::digest(fs::read(archive).unwrap()));
     let others = [
-        dir.join("build-data-0000000000000000"),
+        dir.join("build-data-x"),
+        dir.join(format!("build-data-{}", &sha[..16])),
         dir.join(BUILD_DATA),
     ];
     for other in &others {
@@ -839,8 +840,8 @@ fn build_data_is_kept_under_its_archives_name() {
     }
     fs::write(dir.join(build_data::ARCHIVE), "a file").unwrap();
     let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
-    assert_eq!(into, dir.join(format!("build-data-{}", &sha[..16])));
+    assert_eq!(into, dir.join(format!("build-data-{sha}")));
     assert!(into.join("deps/a.rmeta").is_file());
-    assert!(others.iter().all(|other| !other.exists()));
+    assert!(others.iter().all(|other| other.is_dir()));
     assert!(dir.join(build_data::ARCHIVE).is_file());
 }

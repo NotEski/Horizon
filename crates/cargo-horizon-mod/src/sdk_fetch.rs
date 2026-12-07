@@ -31,7 +31,7 @@ pub(crate) const DIR: &str = ".horizon/sdk";
 /// Other builds' folders in a project, one per build id.
 pub(crate) const CACHE: &str = ".horizon/cache";
 /// The start of the folder names in a build's folder its build data (`points.json`,
-/// `internals.json`, …) is unpacked to: `build-data-<archive>`, or `build-data` from before.
+/// `internals.json`, …) is unpacked to: `build-data-<archive's SHA-256>`, or `build-data` from before.
 pub(crate) const BUILD_DATA: &str = "build-data";
 /// The file naming the build a folder holds, written last: a folder without it is not one.
 const STAMP: &str = "build";
@@ -900,12 +900,13 @@ fn moved_on(base: &Base, trust: &Trust, build: &str, why: String) -> String {
 }
 
 /// The folder in the cache entry `dir` for build data from the archive `sha256`, named by it
-/// (`build-data-<16 hex>`): commands whose indexes list different archives never share one.
-fn data_folder(dir: &Path, sha256: &str) -> PathBuf {
-    dir.join(format!(
-        "{BUILD_DATA}-{}",
-        sha256.get(..16).unwrap_or(sha256)
-    ))
+/// (`build-data-<64 hex>`): two archives never share one. None for anything but a SHA-256.
+fn data_folder(dir: &Path, sha256: &str) -> Option<PathBuf> {
+    (sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then(|| dir.join(format!("{BUILD_DATA}-{sha256}")))
 }
 
 /// The build-data folders in the cache entry `dir`, from any archive or from before the stamps.
@@ -921,7 +922,7 @@ fn data_folders(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// its stamp naming the archive's sha256 inside.
 fn unpacked(dir: &Path, index: &Index) -> Option<PathBuf> {
     let archive = index.asset(build_data::ARCHIVE).ok()?;
-    let into = data_folder(dir, &archive.sha256);
+    let into = data_folder(dir, &archive.sha256)?;
     fs::read_to_string(into.join(BUILD_DATA_STAMP))
         .is_ok_and(|sha| sha == archive.sha256)
         .then_some(into)
@@ -965,16 +966,19 @@ fn build_data_from(
     let bytes = fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{DIR}: {e}"))?;
     still_trusted(trust, false, build, &dir, &bytes).map_err(refused)?;
     let archive = (index.asset(build_data::ARCHIVE)).map_err(|e| format!("sdk-{build}: {e}"))?;
+    let into = data_folder(&dir, &archive.sha256).ok_or_else(|| {
+        format!(
+            "sdk-{build}: {} gives {} no SHA-256",
+            sdk::INDEX,
+            build_data::ARCHIVE
+        )
+    })?;
     // Unpacked under a name of this call's own and stamped there, then put in place as one
     // folder: a stamp never names an archive other than the files beside it.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let own = format!(".{BUILD_DATA}-{}-{call}", std::process::id());
-    let (into, fresh, aside) = (
-        data_folder(&dir, &archive.sha256),
-        dir.join(&own),
-        dir.join(format!("{own}-old")),
-    );
+    let (fresh, aside) = (dir.join(&own), dir.join(format!("{own}-old")));
     let _ = fs::remove_dir_all(&fresh);
     unpack(
         &base.hosts(trust),
@@ -997,14 +1001,8 @@ fn build_data_from(
     let _ = fs::remove_dir_all(&aside);
     let _ = fs::remove_dir_all(&fresh);
     match placed {
-        Ok(()) => {
-            // Build data from other archives, or kept from before its stamp, is cleared, best
-            // effort: never this index's folder.
-            for other in data_folders(&dir).filter(|other| *other != into) {
-                let _ = fs::remove_dir_all(other);
-            }
-            Ok(into)
-        }
+        // Build data from other archives stays: a folder named like it may not be the cache's own.
+        Ok(()) => Ok(into),
         // Another call put its folder in place meanwhile: used when it is this index's archive's.
         Err(e) => unpacked(&dir, &index).ok_or(e),
     }
