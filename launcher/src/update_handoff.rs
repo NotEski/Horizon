@@ -281,7 +281,12 @@ pub fn run() -> Option<i32> {
         return Some(2);
     };
     let own = backend::own_tag();
-    let bridge = bridge_target(std::env::var_os(TARGET_ENV), &request.staged.tag, &own);
+    let bridge = bridge_target(
+        std::env::var_os(TARGET_ENV),
+        &request.staged.tag,
+        &own,
+        MIRROR_SYSTEM,
+    );
     wait_for_window(WAIT);
     let (result, startable) = match &bridge {
         Ok(None) => (install(&request.staged), true),
@@ -331,16 +336,24 @@ fn not_restarted(result: &Result<(), String>, spawn: &std::io::Error) -> String 
     }
 }
 
+/// Whether mirror launchers were built for this system: Linux and Windows only.
+const MIRROR_SYSTEM: bool = cfg!(any(target_os = "linux", windows));
+
 /// The bridge from the mirror launchers' windows ([`TARGET_ENV`]): `given` is that variable,
 /// `tag` the staged update's and `own` this build's tag. Ok(None) without it, and in a build that
-/// isn't a mirror build (no mirror launcher hands over to one, and so no list-checked update is
-/// ever turned into this): the usual handoff. With it, this build is the staged update and
+/// isn't a mirror build or on a `system` no mirror launcher was built for (no mirror launcher
+/// hands over to one, and so no list-checked update is ever turned into this): the usual handoff. With it, this build is the staged update and
 /// installs itself, but only over an absolute path to a file that exists, and only as its own
 /// tag; anything else is refused. The list check ([`backend::offered_stage`]) is skipped there:
 /// the mirror launcher's home has no lists yet, and a list never offers a build as an update of
 /// itself. What it checks instead is in [`install_bridge`].
-fn bridge_target(given: Option<OsString>, tag: &str, own: &str) -> Result<Option<PathBuf>, String> {
-    let Some(given) = given.filter(|_| mirror_version(own).is_some()) else {
+fn bridge_target(
+    given: Option<OsString>,
+    tag: &str,
+    own: &str,
+    system: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(given) = given.filter(|_| system && mirror_version(own).is_some()) else {
         return Ok(None);
     };
     let target = PathBuf::from(&given);
@@ -1149,10 +1162,15 @@ mod tests {
     #[test]
     fn a_mirror_window_hands_the_staged_build_the_file_it_replaces() {
         let (work, target, _) = bridge_stage("bridge-target");
-        assert_eq!(bridge_target(None, MIRROR, MIRROR), Ok(None));
+        assert_eq!(bridge_target(None, MIRROR, MIRROR, true), Ok(None));
         assert_eq!(
-            bridge_target(Some(target.clone().into()), MIRROR, MIRROR),
-            Ok(Some(target))
+            bridge_target(Some(target.clone().into()), MIRROR, MIRROR, true),
+            Ok(Some(target.clone()))
+        );
+        // Not on a system no mirror launcher was built for (macOS).
+        assert_eq!(
+            bridge_target(Some(target.into()), MIRROR, MIRROR, false),
+            Ok(None)
         );
         let _ = fs::remove_dir_all(work);
     }
@@ -1162,7 +1180,7 @@ mod tests {
         // `Cargo.toml` is a file in the folder tests run in: relative, though it exists.
         assert!(Path::new("Cargo.toml").is_file());
         for relative in [backend::LAUNCHER_BINARY, "Cargo.toml"] {
-            let refused = bridge_target(Some(relative.into()), MIRROR, MIRROR);
+            let refused = bridge_target(Some(relative.into()), MIRROR, MIRROR, true);
             assert!(refused.is_err_and(|e| e.contains(TARGET_ENV)));
         }
     }
@@ -1174,7 +1192,7 @@ mod tests {
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).unwrap();
         for target in [work.join("gone"), work.clone()] {
-            let refused = bridge_target(Some(target.into()), MIRROR, MIRROR);
+            let refused = bridge_target(Some(target.into()), MIRROR, MIRROR, true);
             assert!(refused.is_err_and(|e| e.contains(TARGET_ENV)));
         }
         let _ = fs::remove_dir_all(work);
@@ -1185,7 +1203,7 @@ mod tests {
     fn the_bridge_refuses_a_staged_tag_that_is_not_this_build() {
         let (work, target, _) = bridge_stage("bridge-other-tag");
         let other = "launcher@0.2.109-mirror.6";
-        let refused = bridge_target(Some(target.into()), other, MIRROR);
+        let refused = bridge_target(Some(target.into()), other, MIRROR, true);
         assert!(refused.is_err_and(|e| e.contains(other)));
         let _ = fs::remove_dir_all(work);
     }
@@ -1198,7 +1216,7 @@ mod tests {
         let (work, target, _) = bridge_stage("bridge-official");
         for (tag, own) in [(TAG, TAG), ("launcher@0.2.42", TAG)] {
             assert_eq!(
-                bridge_target(Some(target.clone().into()), tag, own),
+                bridge_target(Some(target.clone().into()), tag, own, true),
                 Ok(None)
             );
         }
@@ -1335,20 +1353,89 @@ mod tests {
     fn the_bridge_refuses_a_file_that_is_no_launcher() {
         let (work, target, staged) = bridge_stage("bridge-no-launcher");
         fs::write(&target, b"notes, not a launcher").unwrap();
-        let done = install_bridge(
-            &staged,
-            &target,
-            &Installer {
-                work: &work,
-                own: MIRROR,
-                running: &running_new(),
-            },
-            backend::installed_launcher_version,
-            backend::place_staged_at,
-        );
+        let done = bridged_reading(&staged, &target, &work, backend::installed_launcher_version);
         assert!(done.result.is_err());
         assert!(!done.startable);
         assert_eq!(fs::read(&target).unwrap(), b"notes, not a launcher");
+        let _ = fs::remove_dir_all(work);
+    }
+
+    /// `target` made a script that says it is mirror.4, then runs `rest`.
+    #[cfg(unix)]
+    fn script_target(target: &Path, rest: &str) -> Vec<u8> {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!("#!/bin/sh\necho 'horizon-launcher 0.2.109-mirror.4'\n{rest}\n");
+        fs::write(target, &script).unwrap();
+        fs::set_permissions(target, fs::Permissions::from_mode(0o755)).unwrap();
+        script.into_bytes()
+    }
+
+    /// The bridge's install with the version read by `version` and the real swap.
+    fn bridged_reading(
+        staged: &Staged,
+        target: &Path,
+        work: &Path,
+        version: impl FnOnce(&Path) -> Option<String>,
+    ) -> Bridged {
+        install_bridge(
+            staged,
+            target,
+            &Installer {
+                work,
+                own: MIRROR,
+                running: &running_new(),
+            },
+            version,
+            backend::place_staged_at,
+        )
+    }
+
+    /// A file that says it is an older mirror launcher but fails: not read as one, so nothing goes
+    /// over it, and it is never started. The same file ending well is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn the_bridge_refuses_a_launcher_whose_version_run_fails() {
+        let (work, target, staged) = bridge_stage("bridge-version-fails");
+        let script = script_target(&target, "exit 3");
+        let done = bridged_reading(&staged, &target, &work, backend::installed_launcher_version);
+        assert!(done
+            .result
+            .is_err_and(|e| e.contains("not a mirror launcher")));
+        assert!(!done.startable);
+        assert_eq!(fs::read(&target).unwrap(), script);
+        script_target(&target, "exit 0");
+        let done = bridged_reading(&staged, &target, &work, backend::installed_launcher_version);
+        assert_eq!(done.result, Ok(()));
+        assert_eq!(fs::read(&target).unwrap(), NEW_LAUNCHER);
+        let _ = fs::remove_dir_all(work);
+    }
+
+    /// A file whose `--version` never ends: given up on at the limit, and the bridge returns
+    /// without putting anything over it or starting it.
+    #[cfg(unix)]
+    #[test]
+    fn the_bridge_gives_up_on_a_version_run_that_does_not_end() {
+        let (work, target, staged) = bridge_stage("bridge-version-hangs");
+        let script = script_target(&target, "exec sleep 30");
+        let (sent, done) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (work, target) = (work.clone(), target.clone());
+            move || {
+                let limit = Duration::from_millis(500);
+                let done = bridged_reading(&staged, &target, &work, |path| {
+                    backend::launcher_version_within(path, limit)
+                });
+                let _ = sent.send(done);
+            }
+        });
+        let done = done
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the bridge returns");
+        assert!(done
+            .result
+            .is_err_and(|e| e.contains("not a mirror launcher")));
+        assert!(!done.startable);
+        assert_eq!(fs::read(&target).unwrap(), script);
         let _ = fs::remove_dir_all(work);
     }
 
