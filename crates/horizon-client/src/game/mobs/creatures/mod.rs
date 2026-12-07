@@ -2066,17 +2066,16 @@ impl Game<'_> {
                     ..EntityLootParams::default()
                 };
                 let seed = self.level.seed;
-                match loot.random_sequence(table) {
-                    Some(id) => {
-                        let random = self.rand_sequences.get(id, seed);
-                        loot.roll_entity(table, random, &params)
-                            .iter()
-                            .filter(|s| !s.is_empty())
-                            .map(from_loot)
-                            .collect()
-                    }
-                    None => Vec::new(),
-                }
+                // LootContext.Builder.create: the level's random with no sequence.
+                let rolled = match loot.random_sequence(table) {
+                    Some(id) => loot.roll_entity(table, self.rand_sequences.get(id, seed), &params),
+                    None => loot.roll_entity(table, &mut self.world.random, &params),
+                };
+                rolled
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .map(from_loot)
+                    .collect()
             }
             _ => self
                 .res
@@ -2350,13 +2349,10 @@ impl Game<'_> {
                 MobEvent::Sound(name, at, volume, pitch) => {
                     self.audio.play(&full_id(name), Some(at), volume, pitch)
                 }
-                MobEvent::SourcedSound(name, source, at, volume, pitch) => self.audio.play_on(
-                    source.index(),
-                    &full_id(name),
-                    Some(at),
-                    volume,
-                    pitch,
-                ),
+                MobEvent::SourcedSound(name, source, at, volume, pitch) => {
+                    self.audio
+                        .play_on(source.index(), &full_id(name), Some(at), volume, pitch)
+                }
                 MobEvent::ProfessionWorkSound(name, at, volume, pitch) => {
                     self.audio.play(&name, Some(at), volume, pitch)
                 }
@@ -3550,19 +3546,18 @@ impl Game<'_> {
                 } => self.fall_to_passengers(mob, distance, modifier),
                 MobEvent::ShedScute { mob, at, pitch } => {
                     // The mob already checked `shouldDropLoot` (a baby, `mob_drops`).
-                    let table = "minecraft:gameplay/armadillo_shed";
-                    let drops = self.sequence_loot(table, table, None);
-                    for d in drops {
-                        self.spawn_at_location(Vec3::new(at[0], at[1], at[2]), 0.0, d);
+                    // Armadillo.customServerAiStep: like an egg, the sound and
+                    // the game event only when the shed table gave something.
+                    if self.drop_gift_loot(mob, "minecraft:gameplay/armadillo_shed", at) {
+                        self.audio.play(
+                            "minecraft:entity.armadillo.scute_drop",
+                            Some(at),
+                            1.0,
+                            pitch,
+                        );
+                        let ctx = self.who_context(Some(Who::Mob(mob)), None);
+                        self.post_game_event("minecraft:entity_place", at, ctx);
                     }
-                    self.audio.play(
-                        "minecraft:entity.armadillo.scute_drop",
-                        Some(at),
-                        1.0,
-                        pitch,
-                    );
-                    let ctx = self.who_context(Some(Who::Mob(mob)), None);
-                    self.post_game_event("minecraft:entity_place", at, ctx);
                 }
                 MobEvent::LayEgg { mob, at, pitch } => {
                     // Chicken.aiStep: `dropFromGiftLootTable` says whether
@@ -5675,7 +5670,11 @@ impl Game<'_> {
                                 let victim = self.mob_entity(m);
                                 let weapon =
                                     p.arrow.as_ref().and_then(|a| a.fired_from_weapon.as_ref());
-                                match arrow.arrow.as_mut().and_then(|a| a.pierced_and_killed.as_mut()) {
+                                match arrow
+                                    .arrow
+                                    .as_mut()
+                                    .and_then(|a| a.pierced_and_killed.as_mut())
+                                {
                                     Some(list) => {
                                         if killed {
                                             list.push(victim);
@@ -5683,7 +5682,9 @@ impl Game<'_> {
                                         let victims = list.clone();
                                         self.trigger_killed_by_arrow(&victims, weapon);
                                     }
-                                    None if killed => self.trigger_killed_by_arrow(&[victim], weapon),
+                                    None if killed => {
+                                        self.trigger_killed_by_arrow(&[victim], weapon)
+                                    }
                                     None => {}
                                 }
                             }
@@ -6032,7 +6033,14 @@ impl Game<'_> {
                         self.spawn_mob_raw("minecraft:endermite", [from.x, from.y, from.z], false);
                     }
                     // ServerPlayer.teleport: removeVehicle before the placement.
+                    let origin = self
+                        .player
+                        .as_ref()
+                        .map(|pl| [pl.position.x, pl.position.y, pl.position.z]);
                     section_steps::teleport_player(self, to);
+                    if let Some(origin) = origin {
+                        self.acting_teleport_cause(origin, "ender_pearl");
+                    }
                     self.hurt_player_by("minecraft:ender_pearl", damage);
                     self.audio.play(
                         "minecraft:entity.player.teleport",
@@ -9100,9 +9108,7 @@ mod local_sound_event_tests {
             Some(&1)
         );
         assert_eq!(
-            game.audio
-                .heard
-                .get("minecraft:block.amethyst_block.chime"),
+            game.audio.heard.get("minecraft:block.amethyst_block.chime"),
             Some(&1)
         );
         let shared = game.audio.capture.as_ref().unwrap();

@@ -912,7 +912,8 @@ pub trait LevelsBackendMut {
     /// spawn pass on, as `set_spawn_limits` does for all of them, with the same keeping and
     /// refusals. `MobCategory::Misc` has no limit: false, with nothing set.
     #[access(WorldOnly)]
-    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32) -> bool;
+    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32)
+    -> bool;
     /// Sets how many ticks pass between one category's natural spawn passes (Paper's
     /// `World#setTicksPerSpawns`), from the next pass on: 1 is every tick, as monsters have it,
     /// and vanilla gives creatures 400. Kept and refused as `set_spawn_limits`. False, with
@@ -1017,6 +1018,8 @@ pub trait LevelsBackendMut {
     /// Set a block (`Level.setBlock`). Stale/unavailable levels and invalid states return
     /// typed errors without mutation. Ok(false) means vanilla refused an unchanged,
     /// unloaded or out-of-height write. Notification follows the supplied update flags.
+    /// An opted-in water cauldron's level or replacement, and filling an empty cauldron
+    /// into that holder, join the current storage transaction, if any.
     #[access(WorldOnly)]
     fn level_set_block(
         &mut self,
