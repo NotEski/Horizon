@@ -289,6 +289,9 @@ pub struct PathMob {
     pub can_walk_over_fences: bool,
     /// Striders stand on lava (`canStandOnFluid`).
     pub stands_on_lava: bool,
+    /// A heart-bound creaking's heart (`Creaking.getHomePos`): its
+    /// `HomeNodeEvaluator` keeps paths within 32 blocks of it.
+    pub home: Option<[i32; 3]>,
 }
 impl PathMob {
     pub fn malus(&self, t: PathType) -> f32 {
@@ -361,6 +364,11 @@ impl Node {
             (z - self.z) as f32,
         );
         (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+    /// `Node.distanceToXZ`: the distance with the height left out.
+    fn distance_xz(&self, x: i32, z: i32) -> f32 {
+        let (dx, dz) = ((x - self.x) as f32, (z - self.z) as f32);
+        (dx * dx + dz * dz).sqrt()
     }
     fn manhattan(&self, x: i32, y: i32, z: i32) -> f32 {
         ((x - self.x).abs() + (y - self.y).abs() + (z - self.z).abs()) as f32
@@ -508,6 +516,9 @@ pub struct Finder<'a, 'w> {
     fire_tag: FireTag<'w>,
     last_chunk: Cell<Option<CachedChunk<'w>>>,
     mob_on_rail: Cell<Option<bool>>,
+    /// `PathFinder.distance` costs a step by its horizontal distance only:
+    /// the warden's path finder (`Warden.createNavigation`).
+    horizontal_step_cost: bool,
 }
 
 impl<'a, 'w> Drop for Finder<'a, 'w> {
@@ -641,7 +652,15 @@ impl<'a, 'w> Finder<'a, 'w> {
             fire_tag: FireTag::of(w.block_tags),
             last_chunk: Cell::new(None),
             mob_on_rail: Cell::new(None),
+            horizontal_step_cost: false,
         }
+    }
+    /// `Warden.createNavigation`'s `PathFinder`, whose `distance` is
+    /// `Node.distanceToXZ`: a step's walked distance and `g` cost leave its
+    /// height out. The heuristic and the start cut-off stay 3D.
+    pub fn horizontal_step_cost(mut self, on: bool) -> Self {
+        self.horizontal_step_cost = on;
+        self
     }
     /// Mob.getPathfindingMalus; AmphibiousNodeEvaluator.prepare overrides three
     /// maluses for the duration of the query.
@@ -746,6 +765,9 @@ impl<'a, 'w> Finder<'a, 'w> {
         t
     }
     fn compute_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
+        if self.beyond_home(x, y, z) {
+            return PathType::Blocked;
+        }
         match self.eval {
             Evaluator::Fly => self.fly_path_type(x, y, z),
             Evaluator::Amphibious { .. } => {
@@ -775,6 +797,22 @@ impl<'a, 'w> Finder<'a, 'w> {
             }
             _ => self.walk_path_type(x, y, z),
         }
+    }
+    /// `Creaking.HomeNodeEvaluator.getPathType`: a node more than 32 blocks
+    /// (`MAX_DISTANCE_TO_HOME_SQ`) from the heart is blocked, unless it is
+    /// closer to the heart than the block the creaking stands in.
+    fn beyond_home(&self, x: i32, y: i32, z: i32) -> bool {
+        const MAX_DISTANCE_TO_HOME_SQ: f64 = 1024.0;
+        let Some(home) = self.mob.home else {
+            return false;
+        };
+        let dist_sqr = |p: [i32; 3]| {
+            let d = |a: i32, b: i32| f64::from(a) - f64::from(b);
+            let (dx, dy, dz) = (d(home[0], p[0]), d(home[1], p[1]), d(home[2], p[2]));
+            dx * dx + dy * dy + dz * dz
+        };
+        let distance = dist_sqr([x, y, z]);
+        distance > MAX_DISTANCE_TO_HOME_SQ && distance >= dist_sqr(self.mob.block_position())
     }
     pub fn walk_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         let t = self.type_from_state(x, y, z);
@@ -1338,7 +1376,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             if prefers_shallow {
                 for &n in out.as_slice() {
                     let node = &mut self.nodes[n as usize];
-                    if node.kind == PathType::Water && node.y < 63 - 10 {
+                    if node.kind == PathType::Water && node.y < self.w.sea_level - 10 {
                         node.cost_malus += 1.0;
                     }
                 }
@@ -1705,7 +1743,12 @@ impl<'a, 'w> Finder<'a, 'w> {
                     let c = &self.nodes[current as usize];
                     (c.x, c.y, c.z, c.g, c.walked)
                 };
-                let distance = self.nodes[neighbor as usize].distance(cx, cy, cz);
+                // `PathFinder.distance(current, neighbor)`.
+                let distance = if self.horizontal_step_cost {
+                    self.nodes[neighbor as usize].distance_xz(cx, cz)
+                } else {
+                    self.nodes[neighbor as usize].distance(cx, cy, cz)
+                };
                 let walked = cw + distance;
                 self.nodes[neighbor as usize].walked = walked;
                 let tentative = cg + distance + self.nodes[neighbor as usize].cost_malus;
@@ -2163,7 +2206,123 @@ mod tests {
             can_pass_doors: true,
             can_walk_over_fences: false,
             stands_on_lava: false,
+            home: None,
         }
+    }
+
+    /// `Warden.createNavigation`: its path finder walks a staircase of eight
+    /// one-block steps on eight blocks of `walkedDistance`, so a 10-block
+    /// path limit reaches the top; the shared finder walks it on 8·√2 ≈ 11.3.
+    #[test]
+    #[ignore = "daily"]
+    fn horizontal_step_cost_leaves_a_climbs_height_out_of_the_walked_distance() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in 0..=12 {
+                    for z in 0..=4 {
+                        world.set(x, 64, z, stone).unwrap();
+                    }
+                }
+                // Columns rising one block a step along x = 3..=10.
+                for step in 1..=8 {
+                    for y in 65..65 + step {
+                        world.set(2 + step, y, 2, stone).unwrap();
+                    }
+                }
+            },
+            |w, _| {
+                let mob = test_path_mob(Vec3::new(2.5, 65.0, 2.5), 0.6, 1.8);
+                let top = [[10, 73, 2]];
+                let find = |horizontal: bool| {
+                    Finder::new(w, &mob, Evaluator::Walk)
+                        .horizontal_step_cost(horizontal)
+                        .find(&top, 10.0, 0, 512)
+                };
+                let shared = find(false).expect("a partial path");
+                assert!(!shared.reached, "3D steps walk past the 10-block limit");
+                let warden = find(true).expect("a path");
+                assert!(warden.reached, "horizontal steps stay inside the limit");
+                assert_eq!(warden.nodes.last().map(|n| [n.x, n.y, n.z]), Some(top[0]));
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla test resources required for daily test"
+        );
+    }
+
+    /// `Creaking.HomeNodeEvaluator`: a path stops 32 blocks from the heart,
+    /// but a creaking already past that line may still walk back towards it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_heart_bound_path_stays_within_32_blocks_of_the_heart() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                for cx in -1..=3 {
+                    for cz in -1..=0 {
+                        world
+                            .chunks
+                            .insert((cx, cz), std::sync::Arc::new(Chunk::empty(cx, cz)));
+                    }
+                }
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in -2..=48 {
+                    for z in -2..=2 {
+                        world.set(x, 64, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, _| {
+                let home = [0, 65, 0];
+                let dist_sqr = |n: &PathNode| {
+                    let (dx, dy, dz) = (n.x - home[0], n.y - home[1], n.z - home[2]);
+                    dx * dx + dy * dy + dz * dz
+                };
+                let free = test_path_mob(Vec3::new(25.5, 65.0, 0.5), 0.9, 2.7);
+                let mut bound = free.clone();
+                bound.home = Some(home);
+
+                let unbound =
+                    Finder::new(w, &free, Evaluator::Walk).find(&[[40, 65, 0]], 32.0, 0, 560);
+                assert!(
+                    unbound.is_some_and(|p| p.reached),
+                    "without a heart the creaking reaches x = 40"
+                );
+
+                let path = Finder::new(w, &bound, Evaluator::Walk)
+                    .find(&[[40, 65, 0]], 32.0, 0, 560)
+                    .expect("a partial path towards the target");
+                assert!(!path.reached, "x = 40 is 40 blocks from the heart");
+                let end = path.end().unwrap();
+                // The body's box is checked too (`getPathTypeWithinMobBB`):
+                // at x = 32 the block above the feet is 1025 from the heart.
+                assert_eq!(
+                    (end.x, end.y, end.z),
+                    (31, 65, 0),
+                    "the path ends at the 32-block line"
+                );
+                assert!(path.nodes.iter().all(|n| dist_sqr(n) <= 1024));
+
+                let mut outside = bound.clone();
+                outside.position = Vec3::new(36.5, 65.0, 0.5);
+                let back =
+                    Finder::new(w, &outside, Evaluator::Walk).find(&[[20, 65, 0]], 32.0, 0, 560);
+                assert!(
+                    back.is_some_and(|p| p.reached),
+                    "past the line it may still walk back to the heart"
+                );
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla test resources required for daily test"
+        );
     }
 
     #[test]
@@ -2394,6 +2553,77 @@ mod tests {
         assert!(
             cached_paths[7].as_ref().is_some_and(|p| p.reached),
             "multi-target (>4) query should reach a target"
+        );
+    }
+
+    /// `AmphibiousNodeEvaluator.getNeighbors`: the shallow-swimming malus is
+    /// `y < level.getSeaLevel() - 10`, not the overworld's 63. In a flat world
+    /// (sea level -63) no water is deep, so a frog swims straight at y = 52;
+    /// at sea level 63 that straight route costs extra and the frog rises to
+    /// the shallow water at y = 53.
+    #[test]
+    #[ignore = "daily"]
+    fn a_frog_measures_deep_water_from_the_levels_sea_level() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+                let water = registry.default_state("minecraft:water").unwrap();
+                // Open water, three deep, so every node is WATER rather than
+                // WATER_BORDER: no block touches the water.
+                for x in 0..7 {
+                    for y in 52..=54 {
+                        world.set(x, y, 0, water).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                let frog = std::sync::Arc::new(types.types["minecraft:frog"].clone());
+                let mut flat = (*w).clone();
+                flat.sea_level = -63;
+                let mut sea = (*w).clone();
+                sea.sea_level = 63;
+
+                let deep = |p: &Path| {
+                    p.nodes
+                        .iter()
+                        .filter(|n| n.kind == PathType::Water && n.y < 63 - 10)
+                        .count()
+                };
+
+                let mut flat_frog =
+                    crate::mobs::Mob::new(1, frog.clone(), Vec3::new(0.5, 52.0, 0.5), 0.0);
+                flat_frog.fluids.in_water = true;
+                let path = flat_frog
+                    .create_path_to(&flat, [6, 52, 0], 0)
+                    .expect("the flat-world frog reaches the far side");
+                assert_eq!(
+                    deep(&path),
+                    7,
+                    "at sea level -63 every water block is shallow, so the frog stays at y = 52: {path:?}"
+                );
+                assert!(
+                    path.nodes.iter().all(|n| n.y == 52),
+                    "the flat-world frog does not rise to the shallow water: {path:?}"
+                );
+
+                let mut sea_frog = crate::mobs::Mob::new(2, frog, Vec3::new(0.5, 52.0, 0.5), 0.0);
+                sea_frog.fluids.in_water = true;
+                let path = sea_frog
+                    .create_path_to(&sea, [6, 52, 0], 0)
+                    .expect("the sea-level-63 frog reaches the far side");
+                assert_eq!(
+                    deep(&path),
+                    2,
+                    "at sea level 63 the frog rises into the shallow water and only its start and target stay deep: {path:?}"
+                );
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla resources are needed for this daily test"
         );
     }
 }

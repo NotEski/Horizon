@@ -15,6 +15,15 @@ impl Game<'_> {
         conn.and_then(|c| self.command_guest(c))
             .map_or(self.dim, |g| Dim::from_id(&g.dimension))
     }
+    /// Whether `t` is currently in spectator mode (`ServerPlayer.isSpectator`).
+    pub(in crate::game) fn target_spectator(&self, t: Target) -> bool {
+        match t {
+            Target::Player => self.spectator(),
+            Target::Guest(conn) if self.lan_acting == Some(conn) => self.spectator(),
+            Target::Guest(conn) => self.command_guest(conn).is_some_and(|g| g.spectator()),
+            _ => false,
+        }
+    }
     /// `Entity.level` for a target a selector may have found in any loaded level: a player's
     /// own level ([`Self::target_level`]), else the level whose entity table holds it, else the
     /// level in place.
