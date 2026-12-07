@@ -271,6 +271,9 @@ fn a_refused_list_is_remembered_past_the_refresh() {
     remember(Some(&refreshed.snapshot));
     let why = recall(read()).releases().unwrap_err();
     assert!(why.contains("was refused"), "{why}");
+    // So does the read under the records' lock, as the registry list is read.
+    let locked = with_snapshot_in(&dir, &anchor, |s| s.unwrap().releases().unwrap_err());
+    assert!(locked.contains("was refused"), "{locked}");
     let mut elsewhere = read();
     elsewhere.dir = std::env::temp_dir();
     assert!(recall(elsewhere)
@@ -282,6 +285,31 @@ fn a_refused_list_is_remembered_past_the_refresh() {
         .releases()
         .unwrap_err()
         .contains("haven't answered"));
+}
+
+/// A list longer than the size cap arrived and was refused as too large: it never reads as hosts
+/// that didn't answer.
+#[test]
+fn a_list_past_the_size_cap_is_refused_as_too_large() {
+    let dir = folder("too-large");
+    let keys = Keys::new();
+    let roles_1 = keys.roles(1);
+    let anchor = Anchor {
+        root: keys.root(),
+        chain: &[&roles_1],
+    };
+    let big = vec![b' '; dist::MAX_ENVELOPE + 1];
+    let base = serve(vec![("dist/releases.json".to_owned(), big)]);
+    let why = dist_store::refresh(&dir, &anchor, &[base], fetch_capped)
+        .unwrap()
+        .snapshot
+        .releases()
+        .unwrap_err();
+    assert!(
+        why.contains("was refused") && why.contains("larger than"),
+        "{why}"
+    );
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// A record that was there and no longer verifies blocks new downloads, naming the file;

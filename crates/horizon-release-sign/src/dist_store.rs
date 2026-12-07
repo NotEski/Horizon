@@ -384,7 +384,8 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Raises the anchor's records under `dir` from the bases: walks the roles chain from the starting
 /// roles, then takes each list's highest copy accepted under them. `fetch(url, cap)` returns the
-/// body, or an error for a base without it; it must refuse a body past `cap` bytes. A refused copy
+/// body, or an error for a base without it; it must read no more than `cap` + 1 bytes, and a body
+/// that long is refused as too large, as any copy that doesn't verify. A refused copy
 /// keeps the record and is named in [`Snapshot::refused`]; a damaged record is left for its owner
 /// to repair. The folder is created if it is missing.
 ///

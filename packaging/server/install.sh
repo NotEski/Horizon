@@ -7,7 +7,7 @@
 #
 #   curl -fsSL https://gitlab.com/horizon-rust/horizon/-/raw/main/packaging/server/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --version nightly-2026-12-06-11cd443 --dir /opt/horizon --bin /usr/local/bin
-#   sh install.sh --archive horizon-server-linux-x86_64.tar.gz --version mybuild   (an archive you have)
+#   sh install.sh --archive horizon-server-linux-x86_64.tar.gz --version mybuild   (an archive you have, unchecked)
 #
 # It needs curl, tar or unzip, sha256sum or shasum, and OpenSSL 3 (macOS's LibreSSL can't check Ed25519:
 # `brew install openssl@3`); it never asks for sudo (pick folders you can write).
@@ -54,9 +54,11 @@ esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 if [ -n "$ARCHIVE" ]; then
-  # An archive already here (a build of your own, or one fetched by hand): checking it is up to you.
+  # An archive already here (a build of your own, or one fetched by hand): checking it is up to you. Its version
+  # still names the release folder, so it must be a tag.
   [ -f "$ARCHIVE" ] || die "no archive $ARCHIVE"
   if [ "$VERSION" = latest ]; then TAG=local; else TAG=$VERSION; fi
+  case "$TAG" in .*|*[!A-Za-z0-9._@+-]*) die "$TAG isn't a release tag" ;; esac
   ASSET=$(basename "$ARCHIVE")
   cp "$ARCHIVE" "$TMP/$ASSET"
 else
@@ -122,19 +124,24 @@ else
   done
   [ -n "$LINE" ] || die "$TAG isn't in Horizon's releases list for this computer: only listed builds install (--archive takes one you have)"
   EXPECT=${LINE% *}; SIZE=${LINE#* }
+  # Only a copy matching the pinned SHA-256 and size is unpacked: both must be there, well formed, first.
+  case "$EXPECT" in *[!0-9a-f]*|'') EXPECT= ;; esac
+  case "$SIZE" in *[!0-9]*|'') SIZE= ;; esac
+  [ ${#EXPECT} -eq 64 ] && [ -n "$SIZE" ] && [ ${#SIZE} -le 15 ] || die "Horizon's releases list gives $ASSET no SHA-256 and size: not installed"
 
   echo "Release list signature OK (Horizon release key)."
   echo "Downloading Horizon $TAG ($ASSET)..."
   GOT=
+  VERIFIED=
   for BASE in $BASES; do
     URL=$(printf '%s' "$BASE" | sed "s|{tag}|$TAG|; s|{file}|$ASSET|")
     ( ulimit -S -f $((SIZE / 512 + 1)) && exec curl -fL --proto =https --proto-redir =https --max-filesize "$SIZE" \
       --progress-bar -o "$TMP/$ASSET" "$URL" ) || continue
     [ "$(wc -c < "$TMP/$ASSET" | tr -d ' ')" = "$SIZE" ] || continue
     GOT=$($SHA "$TMP/$ASSET" | cut -d' ' -f1)
-    [ "$GOT" != "$EXPECT" ] || break
+    if [ "$GOT" = "$EXPECT" ]; then VERIFIED=yes; break; fi
   done
-  [ "$GOT" = "$EXPECT" ] || die "$ASSET doesn't match its SHA-256 (got ${GOT:-nothing}, expected $EXPECT): not installed"
+  [ "$VERIFIED" = yes ] || die "$ASSET doesn't match its SHA-256 (got ${GOT:-nothing}, expected $EXPECT): not installed"
 fi
 
 mkdir -p "$TMP/x"
