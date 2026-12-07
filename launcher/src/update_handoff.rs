@@ -417,11 +417,14 @@ fn restart_target(bridge: &Result<Option<PathBuf>, String>, startable: bool) -> 
 /// file that hasn't by then is not taken for one.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a `--version` run that succeeded has, at least, to hand its output over.
+const PROBE_GRACE: Duration = Duration::from_secs(1);
+
 /// The version of the launcher the bridge would replace: only from a run that ends in time and
 /// succeeds ([`backend::launcher_version_within`]). Main's own route waits as long as it takes
 /// ([`backend::installed_launcher_version`]).
 fn bridge_version(target: &Path) -> Option<String> {
-    backend::launcher_version_within(target, PROBE_LIMIT)
+    backend::launcher_version_within(target, PROBE_LIMIT, PROBE_GRACE)
 }
 
 /// The SHA-256 of the binary this process runs: through the running image itself on Linux
@@ -1441,7 +1444,7 @@ mod tests {
             move || {
                 let limit = Duration::from_millis(500);
                 let done = bridged_reading(&staged, &target, &work, |path| {
-                    backend::launcher_version_within(path, limit)
+                    backend::launcher_version_within(path, limit, PROBE_GRACE)
                 });
                 let _ = sent.send(done);
             }

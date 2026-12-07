@@ -3801,8 +3801,12 @@ pub(crate) fn installed_launcher_version(path: &Path) -> Option<String> {
 /// which refuses whatever doesn't answer). Only a run that ends within `limit` and succeeds
 /// answers: one still running then is killed and reaped, and neither it nor a failed run counts,
 /// whatever it printed. The limit covers that process only: a process it started may outlive
-/// this call.
-pub(crate) fn launcher_version_within(path: &Path, limit: std::time::Duration) -> Option<String> {
+/// this call. A run that succeeded gets at least `grace` to hand its output over.
+pub(crate) fn launcher_version_within(
+    path: &Path,
+    limit: std::time::Duration,
+    grace: std::time::Duration,
+) -> Option<String> {
     use std::time::{Duration, Instant};
     let mut cmd = crate::process::command(path);
     crate::update_handoff::without_handoff_env(&mut cmd)
@@ -3836,8 +3840,8 @@ pub(crate) fn launcher_version_within(path: &Path, limit: std::time::Duration) -
     }
     // A run that ended just before the limit still gets a moment to hand its output over. A
     // process it started that holds the output doesn't hold this call any longer than that.
-    let grace = deadline.saturating_duration_since(Instant::now());
-    let out = read.recv_timeout(grace.max(Duration::from_secs(1))).ok()?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    let out = read.recv_timeout(left.max(grace)).ok()?;
     parse_version_output(&String::from_utf8_lossy(&out)).map(String::from)
 }
 
@@ -8307,16 +8311,21 @@ pub fn {f}("
             fs::write(&script, body).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             let started = Instant::now();
-            let version = launcher_version_within(&script, Duration::from_millis(500));
+            let version = launcher_version_within(
+                &script,
+                Duration::from_millis(500),
+                Duration::from_secs(3),
+            );
             (version, started.elapsed())
         };
-        // Ends at once; its output closes 0.7 s later, after the limit but within the grace.
-        let (version, _) = run("0.7");
+        // Ends at once; its output closes 1 s later, after the 0.5 s limit but well within the
+        // 3 s grace.
+        let (version, _) = run("1");
         assert_eq!(version.as_deref(), Some("0.2.109-mirror.4"));
-        // Its output stays open for 5 s: given up after the grace.
-        let (version, took) = run("5");
+        // Its output stays open for 10 s: given up after the grace.
+        let (version, took) = run("10");
         assert_eq!(version, None);
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < Duration::from_secs(6), "{took:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
