@@ -126,7 +126,7 @@ fn bounded_discovery_reread() {
     )
     .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let error = f.run_launcher(COMMANDS[4], launcher.to_str().unwrap());
+    let error = f.run_launcher(COMMANDS[1], launcher.to_str().unwrap());
     assert!(
         error.contains("horizon-mod.toml") && error.contains("33554432"),
         "{error}"
