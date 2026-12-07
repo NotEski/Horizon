@@ -353,16 +353,28 @@ impl MobWorld<'_> {
     }
 }
 impl Mob {
-    /// `Entity.refreshDimensions` after growing from `old_w` by `old_h`:
-    /// `fudgePositionAfterSizeChange` moves the mob to the free spot nearest
-    /// its old centre where the bigger box fits (`findFreePosition`), or
-    /// failing that, one that fits at the old height.
-    pub fn fudge_position_after_size_change(&mut self, w: &MobWorld, old_w: f64, old_h: f64) {
+    /// `Entity.refreshDimensions` after growing from `old_w` by `old_h`: past
+    /// its first tick, a small mob whose box grew is moved to a free spot
+    /// ([`fudge_position_after_size_change`](Self::fudge_position_after_size_change)).
+    pub fn refresh_dimensions_after(&mut self, w: &MobWorld, old_w: f64, old_h: f64) {
         let (new_w, new_h, _) = self.dims();
         let small = new_w <= 4.0 && new_h <= 4.0;
         if self.age == 0 || self.no_physics() || !small || !(new_w > old_w || new_h > old_h) {
             return;
         }
+        self.fudge_position_after_size_change(w, old_w, old_h);
+    }
+    /// `Entity.fudgePositionAfterSizeChange` from an `old_w` by `old_h` box:
+    /// moves the mob to the free spot nearest its old centre where its box
+    /// fits (`findFreePosition`), or failing that, one that fits at the old
+    /// height. False when neither is found; the mob stays where it was.
+    pub fn fudge_position_after_size_change(
+        &mut self,
+        w: &MobWorld,
+        old_w: f64,
+        old_h: f64,
+    ) -> bool {
+        let (new_w, new_h, _) = self.dims();
         let center = Vec3::new(
             self.position.x,
             self.position.y + old_h / 2.0,
@@ -377,7 +389,7 @@ impl Mob {
                 Vec3::new(p.x, p.y - new_h / 2.0, p.z),
                 w.section_writer.clone(),
             );
-            return;
+            return true;
         }
         if new_w > old_w
             && new_h > old_h
@@ -388,7 +400,9 @@ impl Mob {
                 Vec3::new(p.x, p.y - old_h / 2.0 + 1.0e-6, p.z),
                 w.section_writer.clone(),
             );
+            return true;
         }
+        false
     }
     fn no_physics(&self) -> bool {
         false
@@ -778,7 +792,7 @@ impl Mob {
             self.stuck_multiplier = Vec3::ZERO;
             self.velocity = Vec3::ZERO;
         }
-        let step = self.kind.step_height as f32;
+        let step = self.max_up_step(w.attributes);
         let from = self.position;
         let scene = SceneCollisions {
             world: w.world,
@@ -907,6 +921,10 @@ impl Mob {
     /// by that tick's drag, and the server shows the surface of one it is at the
     /// top of.
     pub fn apply_effects_from_blocks(&mut self, w: &MobWorld, events: &mut Vec<MobEvent>) {
+        // Entity.isAffectedByBlocks: a mob with noPhysics (a mod's setter) takes none.
+        if self.no_physics {
+            return;
+        }
         let mut tops = Vec::new();
         // Entity.applyEffectsFromBlocks walks the recorded move, so a mob
         // leaving a column sideways this tick still gets its last lift. The
@@ -959,6 +977,34 @@ impl Mob {
         self.on_ground = on_ground;
         self.supporting = self.supporting_block(w, delta);
         self.species_check_fall_damage(w, level, delta, events);
+    }
+    /// `Entity.move(PLAYER, delta)` in `handleMoveVehicle` for a mount its
+    /// rider's client moves, from `from` to where the server's own collisions
+    /// let it go (`movement`): `setOnGroundWithMovement` only when the move
+    /// went up or down (the server isn't the mount's authority), then
+    /// `applyMovementEmissionAndPlaySound`, since the server is not the
+    /// client (`!level().isClientSide()`). So the server plays the hoof
+    /// steps, gallops and swim strokes and sends the step game event to
+    /// every player, the rider too. The move's position is left to the
+    /// caller's `absSnapTo`, and the steps walked stay even when the move is
+    /// put back.
+    pub fn client_moved_emission(
+        &mut self,
+        w: &MobWorld,
+        from: Vec3,
+        delta: Vec3,
+        movement: Vec3,
+        events: &mut Vec<MobEvent>,
+    ) {
+        let before = self.position;
+        self.position = from.add_vector(movement);
+        if delta.y.abs() > 0.0 {
+            // verticalCollisionBelow, then checkSupportingBlock.
+            self.on_ground = delta.y != movement.y && delta.y < 0.0;
+            self.supporting = self.supporting_block(w, movement);
+        }
+        self.movement_emission(w, movement, events);
+        self.position = before;
     }
     /// LivingEntity.checkFallDamage: the fluid state refreshed out of water
     /// (touching water resets the fall), then Entity.checkFallDamage.
@@ -1768,6 +1814,46 @@ impl Mob {
         let instance = instance.clone();
         instance.value() as f32
     }
+    /// `LivingEntity.maxUpStep`: `(float)getAttributeValue(STEP_HEIGHT)`, at
+    /// least 1 while a player controls the mob (`getControllingPassenger()
+    /// instanceof Player`); `SulfurCube.maxUpStep`: 0 while it holds a body.
+    /// The attribute is the live map's (`/attribute`, the save, a mod's and the
+    /// worn items' modifiers); a mob whose map is not built and holds nothing of
+    /// it has its type's default, read without building the map.
+    pub fn max_up_step(
+        &self,
+        catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+    ) -> f32 {
+        const STEP_HEIGHT: &str = "minecraft:step_height";
+        if self.species() == super::Species::SulfurCube && super::sulfur_cube::has_body(self) {
+            return 0.0;
+        }
+        let live = &self.extra.live;
+        let value = if live.built().is_some() || live.holds(STEP_HEIGHT) {
+            live.read(
+                catalog,
+                &self.kind.id,
+                STEP_HEIGHT,
+                horizon_world::attribute_map::ValueKind::Computed,
+                || {
+                    crate::entity_nbt::attribute_entries(self)
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .collect()
+                },
+            )
+            .unwrap_or(self.kind.step_height)
+        } else {
+            self.kind.step_height
+        };
+        let step = value as f32;
+        // `Math.max(float, float)`: the attribute is sanitized, never NaN.
+        if super::equine::controlled(self) {
+            step.max(1.0)
+        } else {
+            step
+        }
+    }
     /// `getAttributeValue(BOUNCINESS)`.
     fn entity_bounciness(&self) -> f64 {
         super::sulfur_cube::physics(self).map_or(0.0, |a| f64::from(a.bounciness.clamp(0.0, 1.0)))
@@ -1877,7 +1963,13 @@ impl Mob {
                 self.kind.water_slowdown
             };
             let mut speed = 0.02f32;
-            let mut efficiency = self.kind.water_efficiency as f32;
+            // `getAttributeValue(WATER_MOVEMENT_EFFICIENCY)`: Depth Strider
+            // boots add theirs (horizon-rust/horizon#20780).
+            let mut efficiency = self.live_attribute(
+                w.attributes,
+                "minecraft:water_movement_efficiency",
+                self.kind.water_efficiency,
+            ) as f32;
             if !self.on_ground {
                 efficiency *= 0.5;
             }
@@ -2009,7 +2101,7 @@ impl Mob {
         self.needs_sync = true;
         if self.species() == super::Species::Rabbit {
             super::rabbit::jump(self, w);
-            crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+            crate::motion::fire_living_jump(w.loop_context, self.id, &self.kind.id, self.velocity);
             return;
         }
         if matches!(
@@ -2017,7 +2109,7 @@ impl Mob {
             super::Species::Slime | super::Species::MagmaCube | super::Species::SulfurCube
         ) {
             super::cube::jump(self, w);
-            crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+            crate::motion::fire_living_jump(w.loop_context, self.id, &self.kind.id, self.velocity);
             return;
         }
         let power = self.jump_power(w);
@@ -2038,7 +2130,7 @@ impl Mob {
         {
             self.move_relative(0.1, Vec3::new(0.0, 0.0, 1.0));
         }
-        crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+        crate::motion::fire_living_jump(w.loop_context, self.id, &self.kind.id, self.velocity);
     }
     /// `LivingEntity.getJumpPower`: the jump power with a multiplier of 1.0.
     pub fn jump_power(&self, w: &MobWorld) -> f32 {
@@ -2722,6 +2814,7 @@ mod tests {
                 nearest_player: None,
                 others: &[],
                 dragon: None,
+                armor_stands: &[],
                 leash_boats: &[],
                 who_lookup: None,
                 foreign: None,
@@ -2856,6 +2949,7 @@ mod tests {
                 nearest_player: None,
                 others: &[],
                 dragon: None,
+                armor_stands: &[],
                 leash_boats: &[],
                 who_lookup: None,
                 foreign: None,
@@ -2991,6 +3085,7 @@ mod tests {
             nearest_player: None,
             others: &[],
             dragon: None,
+            armor_stands: &[],
             leash_boats: &[],
             who_lookup: None,
             foreign: None,
@@ -3137,6 +3232,7 @@ mod tests {
                 who_lookup: None,
                 foreign: None,
                 dragon: None,
+                armor_stands: &[],
                 leash_boats: &[],
                 others_grid: None,
                 others_index: None,
@@ -4032,6 +4128,9 @@ mod climbable_player_push_tests;
 #[cfg(test)]
 #[path = "living_climbable_tests.rs"]
 mod climbable_tests;
+#[cfg(test)]
+#[path = "egg_chick_fudge_tests.rs"]
+mod egg_chick_fudge_tests;
 #[cfg(test)]
 #[path = "horse_fall_sound_tests.rs"]
 mod horse_fall_sound_tests;

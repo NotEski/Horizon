@@ -40,6 +40,68 @@ the sign's block position and whether its front side is being edited. It returns
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
 
+## Grabbing the pointer on a mod's own screen
+
+A mod's own screen (`mod_screen_open`) frees the pointer, as every screen does. A screen that turns a
+view with the mouse (a world map that tilts, a model viewer) grabs it back for as long as it wants
+mouse look, and reads the motion itself:
+
+```rust
+// client_tick_pre or an input hook (a `&mut dyn ClientHost`): hold the pointer while dragging.
+host.mod_screen_grab_pointer(ID, dragging);
+
+// Any hook, the screen's render included: the motion since the screen opened, summed.
+if let Some([x, y]) = host.mod_screen_mouse_motion(ID) {
+    let [dx, dy] = [x - self.last[0], y - self.last[1]];
+    self.last = [x, y];
+    self.turn(dx, dy);
+}
+```
+
+`ClientHost::mod_screen_grab_pointer(mod_id, grab)` grabs or frees the window's pointer the way the world
+grabs it: hidden, held in the window, its motion no longer moving the cursor. The player doesn't turn: the
+motion goes to `ClientHost::mod_screen_mouse_motion(mod_id)`, in the raw device units the world's mouse look
+turns by (right and down positive), summed from the screen's opening; it stays still while the pointer is free,
+when a mod reads `cursor()` instead. The call returns `true` when the pointer is grabbed afterwards. It returns
+`false` for a release, for a mod whose screen is not open, and for a window that cannot grab now (it is not
+focused): the grab is then asked for again when the window gets the focus back. Any change of screen ends the
+grab; Escape or `mod_screen_close` back to the world grabs the pointer for the world as before, and a screen
+that replaces the mod's gets a free pointer.
+
+## Book and sign overlay hooks
+
+The active editor has a stable `event.screen.id` in the screen render and input hooks:
+
+| ID | `host.editor_overlay()` snapshot |
+|---|---|
+| `book_view` | `BookView`: zero-based `page`, displayed `page_count` (at least one), current page `text` as a component or `None`, optional `lectern` position, and `can_take` for its Take Book button. |
+| `book_edit` | `BookEdit`: zero-based `page`, `page_count`, current page `text`, and `selection`. |
+| `book_sign` | `BookSign`: proposed `title`, displayed `author`, and `selection` in the title box. |
+| `sign_edit` | `Sign`: block `pos`, `front` side flag, `hanging: false`, the four displayed `lines`, zero-based focused `line`, and its `selection`. |
+| `hanging_sign_edit` | The same `Sign` fields, with `hanging: true` (including wall-mounted hanging signs). |
+
+Each `selection` is `[caret, anchor]` in Unicode scalar characters. These are owned, read-only
+snapshots, available to native and Wasm mods. Request one only when you need the text; the hook
+itself only carries the usual `ScreenView` (no menu, title or slots for these editors).
+`screen.rect` gives `[x, y, width, height]` in GUI pixels around the stock editor and footer buttons,
+not its full-screen shade. A covered editor does not receive hooks while a modal prompt or loading
+screen owns the UI. The opening, initialization and closing notices still use their original IDs
+(including `lectern` and `sign_editor`).
+
+`screen_render_pre` runs before the editor's stock drawing. Cancel it to skip the editor (including
+its shade, widgets and tooltips) without skipping the world, HUD, toasts or unrelated IME drawing.
+Background runs after the stock background, Foreground after the editor's contents, and Post after
+its tooltips. Only Post still runs when Pre cancels. Use the event's `draw` context to paint a
+replacement there.
+
+Mouse press, release, drag, wheel, named keys, typed characters and IME preedit reach the active
+editor's cancellable pre hooks. Controller actions routed to the editor also reach the corresponding
+pre hook; controls that only navigate the on-screen keyboard do not target the editor. Cancelling a
+key does not cancel the separate typed-character event. In `screen_char_typed_pre` the editor's
+`field` is `None`; use the snapshot to read it instead. Render cancellation alone does not change
+input. Unconsumed input takes the stock editing, page navigation, close or save path and retains all
+existing text checks and server validation.
+
 ## Reading and interacting with a container
 
 `host.screen_menu()` returns the live menu only when its container screen is open, including the
