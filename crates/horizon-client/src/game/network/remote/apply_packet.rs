@@ -73,6 +73,9 @@ impl Game<'_> {
                 // replaces ServerReconfigScreen.
                 if let Some(r) = self.remote.as_mut() {
                     r.reconfiguring = None;
+                    r.abilities = None;
+                    r.last_input = 0;
+                    r.was_sprinting = false;
                     r.attachments.clear();
                     r.viewed.clear();
                     // A new ClientPacketListener owns a fresh clock manager.
