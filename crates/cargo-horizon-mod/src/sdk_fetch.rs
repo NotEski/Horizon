@@ -35,8 +35,9 @@ pub(crate) const CACHE: &str = ".horizon/cache";
 pub(crate) const BUILD_DATA: &str = "build-data";
 /// The file naming the build a folder holds, written last: a folder without it is not one.
 const STAMP: &str = "build";
-/// Beside the build data, written once it is in place: the sha256 of the archive it came from.
-const BUILD_DATA_STAMP: &str = "build-data.sha256";
+/// In the build data's folder, written before the folder is put in place: the sha256 of the
+/// archive it came from.
+const BUILD_DATA_STAMP: &str = ".archive.sha256";
 const SURFACE: &str = "surface.json";
 const API_SOURCE: &str = "api-source.tar.xz";
 /// The most an unlisted `sdk.json`, or a Nightly's pointer to one, may be.
@@ -841,14 +842,14 @@ fn build_data_with(base: &Base, project: &Path, build: &str) -> Result<PathBuf, 
 }
 
 /// The build data's folder in the cache entry `dir` when it was unpacked from the archive `index`
-/// lists: the build data is renamed into place only after it unpacked whole from that verified
-/// archive, and its stamp, naming the archive's sha256, is written after that.
+/// lists: the folder is put in place whole, after it unpacked from that verified archive, with
+/// its stamp naming the archive's sha256 inside.
 fn unpacked(dir: &Path, index: &Index) -> Option<PathBuf> {
     let archive = index.asset(build_data::ARCHIVE).ok()?;
     let into = dir.join(BUILD_DATA);
-    (fs::read_to_string(dir.join(BUILD_DATA_STAMP)).is_ok_and(|sha| sha == archive.sha256)
-        && into.is_dir())
-    .then_some(into)
+    fs::read_to_string(into.join(BUILD_DATA_STAMP))
+        .is_ok_and(|sha| sha == archive.sha256)
+        .then_some(into)
 }
 
 fn build_data_from(
@@ -878,26 +879,42 @@ fn build_data_from(
     if let Some(into) = unpacked(&dir, &index) {
         return Ok(into);
     }
-    let (into, stamp) = (dir.join(BUILD_DATA), dir.join(BUILD_DATA_STAMP));
-    let gone = |result: std::io::Result<()>, path: &Path| match result {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{}: {e}", path.display()))
-        }
-        _ => Ok(()),
-    };
-    gone(fs::remove_file(&stamp), &stamp)?;
-    gone(fs::remove_dir_all(&into), &into)?;
+    // Unpacked under a name of this call's own and stamped there, then put in place as one
+    // folder: a stamp never names an archive other than the files beside it.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let own = format!(".{BUILD_DATA}-{}-{call}", std::process::id());
+    let (into, fresh, aside) = (
+        dir.join(BUILD_DATA),
+        dir.join(&own),
+        dir.join(format!("{own}-old")),
+    );
+    let _ = fs::remove_dir_all(&fresh);
     unpack(
         &base.hosts(trust),
         &index,
         build_data::ARCHIVE,
         &dir,
-        BUILD_DATA,
+        &own,
         BUILD_DATA_LIMIT,
     )?;
     let archive = (index.asset(build_data::ARCHIVE)).map_err(|e| format!("sdk-{build}: {e}"))?;
-    fs::write(&stamp, &archive.sha256).map_err(|e| format!("{}: {e}", stamp.display()))?;
-    Ok(into)
+    let stamp = fresh.join(BUILD_DATA_STAMP);
+    let placed = fs::write(&stamp, &archive.sha256)
+        .map_err(|e| format!("{}: {e}", stamp.display()))
+        .and_then(|()| match fs::rename(&into, &aside) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", into.display()))
+            }
+            _ => fs::rename(&fresh, &into).map_err(|e| format!("{}: {e}", into.display())),
+        });
+    let _ = fs::remove_dir_all(&aside);
+    let _ = fs::remove_dir_all(&fresh);
+    match placed {
+        Ok(()) => Ok(into),
+        // Another call put its folder in place meanwhile: used when it is this index's archive's.
+        Err(e) => unpacked(&dir, &index).ok_or(e),
+    }
 }
 
 /// A new folder beside the cache entry `dir` for one fetch of `build`, `.<build>-<pid>-<n>`, made

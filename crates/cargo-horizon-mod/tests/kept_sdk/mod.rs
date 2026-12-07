@@ -3,8 +3,8 @@ use horizon_mod_package::{build_data, sdk};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
-/// Writes into the cache entry `entry` the stamp and `sdk.json` of `build`, and the stamp that
-/// binds the entry's `build-data/` to the archive that index lists.
+/// Writes into the cache entry `entry` the stamp and `sdk.json` of `build`, and into its
+/// `build-data/` the stamp that binds it to the archive that index lists.
 pub fn keep_index(entry: &Path, build: &str) {
     let release = tempfile::tempdir().unwrap();
     let archive = b"build data";
@@ -19,6 +19,6 @@ pub fn keep_index(entry: &Path, build: &str) {
     let index = sdk::Index::of_folder(release.path(), info, "1.99.1".into()).unwrap();
     fs::write(entry.join(sdk::INDEX), index.to_json()).unwrap();
     let sha = format!("{:x}", Sha256::digest(archive));
-    fs::write(entry.join("build-data.sha256"), sha).unwrap();
+    fs::write(entry.join("build-data/.archive.sha256"), sha).unwrap();
     fs::write(entry.join("build"), build).unwrap();
 }

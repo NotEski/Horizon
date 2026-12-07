@@ -665,7 +665,7 @@ fn unpacked_build_data_is_bound_to_its_archive() {
     let source = Base::Folder(base.path().to_owned());
     let project = tempfile::tempdir().unwrap();
     let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
-    let stamp = into.with_file_name(BUILD_DATA_STAMP);
+    let stamp = into.join(BUILD_DATA_STAMP);
     let archive = base
         .path()
         .join(format!("sdk-{BUILD}"))

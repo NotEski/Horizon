@@ -75,6 +75,6 @@ Every SDK base is checked the same way, against Horizon's signature. The launche
 The internals commands (`internals add`, and `update` on a mod with an `internals` list) read `internals.json`
 from the pinned build's signed SDK, through the
 same fetch and `HORIZON_SDK_BASE`: its `build-data.tar.xz` is unpacked once into
-`.horizon/cache/<build id>/build-data/`. Beside it, `build-data.sha256` names the archive it came from, and is
-written last. The folder is used only while that is the archive the build's checked `sdk.json` lists; otherwise it
-is unpacked again. A build with no SDK release is refused by name.
+`.horizon/cache/<build id>/build-data/`. Inside it, `.archive.sha256` names the archive it came from: the folder
+is unpacked under another name, stamped, and then put in place whole. It is used only while that is the archive the
+build's checked `sdk.json` lists; otherwise it is unpacked again. A build with no SDK release is refused by name.
