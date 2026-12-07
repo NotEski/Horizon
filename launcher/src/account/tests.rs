@@ -786,10 +786,10 @@ fn refusals_have_messages() {
         oauth_error(&json!({"error": "authorization_declined"})),
         "Sign-in was declined in the browser."
     );
-    // Nothing listening: a message, not a URL.
+    // Nothing listening: a message with the kind of failure, not a URL.
     assert_eq!(
         device_code(&offline(), "x").unwrap_err(),
-        "Could not reach Microsoft. Check your internet connection."
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
     );
 }
 
@@ -2582,4 +2582,199 @@ fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
         .collect();
     assert_eq!(names, [std::ffi::OsString::from("accounts.json")]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listener that answers a TLS handshake with plain HTTP, as a broken proxy or a captive portal
+/// would. Its port.
+fn not_tls() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request
+Content-Length: 0
+
+",
+            );
+            // Open until the launcher hangs up, so the handshake fails on the bytes, not an EOF.
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    port
+}
+
+#[test]
+fn a_failed_handshake_says_the_secure_connection_failed() {
+    let url = format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls());
+    assert_eq!(
+        send(
+            request_to("POST", &url),
+            Some(Body::Json(json!({"token": "SECRET"}))),
+            "Xbox Live"
+        )
+        .unwrap_err(),
+        "Could not reach Xbox Live: the secure connection failed. Check your internet connection."
+    );
+}
+
+#[test]
+fn the_card_and_the_log_never_have_the_url() {
+    let urls = [
+        format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls()),
+        "http://127.0.0.1:9/ms/token?code=SECRET".to_owned(),
+    ];
+    for url in urls {
+        let Err(ureq::Error::Transport(e)) = request_to("GET", &url).call() else {
+            panic!("{url} answered");
+        };
+        let (shown, logged) = transport_failure("Xbox Live", &e);
+        for text in [&shown, &logged] {
+            assert!(
+                !text.contains("SECRET")
+                    && !text.contains("code=")
+                    && !text.contains("/ms")
+                    && !text.contains("/xsts")
+            );
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+        assert!(
+            logged.starts_with("could not reach Xbox Live: "),
+            "{logged}"
+        );
+        assert!(
+            logged.len() > "could not reach Xbox Live: ".len() + 10,
+            "{logged}"
+        );
+    }
+}
+
+#[test]
+fn each_transport_failure_has_its_clause() {
+    use std::io::{Error as IoError, ErrorKind as Io};
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    use ureq::ErrorKind as K;
+    let tls = |e: Tls| IoError::new(Io::InvalidData, e);
+    let cases = [
+        (
+            K::Dns,
+            Some("resolve dns name 'x:443'"),
+            Some(IoError::other("no such host")),
+            Some("the server's address could not be found (DNS)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::ConnectionRefused.into()),
+            Some("the connection was refused"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::ConnectionReset.into()),
+            Some("the connection was reset"),
+        ),
+        (
+            K::Io,
+            None,
+            Some(Io::ConnectionAborted.into()),
+            Some("the connection was reset"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::TimedOut.into()),
+            Some("the connection timed out"),
+        ),
+        (
+            K::Io,
+            None,
+            Some(Io::WouldBlock.into()),
+            Some("the connection timed out"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(IoError::other("unreachable")),
+            Some("the connection failed"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(Io::UnexpectedEof.into()),
+            Some("the secure connection was cut off"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::InvalidCertificate(Cert::UnknownIssuer))),
+            Some("the secure connection was refused (certificate not trusted)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::InvalidCertificate(Cert::Expired))),
+            Some("the secure connection was refused (certificate out of date; check your clock)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::DecryptError)),
+            Some("the secure connection failed"),
+        ),
+        (
+            K::ProxyConnect,
+            None,
+            None,
+            Some("the proxy could not connect"),
+        ),
+        (
+            K::ProxyUnauthorized,
+            None,
+            None,
+            Some("the proxy rejected its username or password"),
+        ),
+        (
+            K::InvalidProxyUrl,
+            None,
+            None,
+            Some("the proxy setting is not valid"),
+        ),
+        (K::Io, None, Some(IoError::other("broken")), None),
+        (K::BadStatus, Some("Status line not ASCII"), None, None),
+        (K::TooManyRedirects, None, None, None),
+    ];
+    for (kind, message, io, clause) in cases {
+        let mut causes: Vec<&(dyn std::error::Error + 'static)> = Vec::new();
+        if let Some(io) = &io {
+            causes.push(io);
+            if let Some(inner) = io.get_ref() {
+                causes.push(inner);
+            }
+        }
+        assert_eq!(
+            reason(kind, message, &causes),
+            clause,
+            "{kind:?} {message:?} {io:?}"
+        );
+    }
+}
+
+#[test]
+fn an_untrusted_certificate_reaches_the_card_through_the_io_error() {
+    let io = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        ureq::rustls::Error::InvalidCertificate(ureq::rustls::CertificateError::UnknownIssuer),
+    );
+    let ureq::Error::Transport(e) = ureq::Error::from(io) else {
+        unreachable!()
+    };
+    let (shown, logged) = transport_failure("Xbox Live", &e);
+    assert_eq!(shown, "Could not reach Xbox Live: the secure connection was refused (certificate not trusted). Check your internet connection.");
+    // The certificate error once, not again for the io::Error around it.
+    assert_eq!(
+        logged,
+        "could not reach Xbox Live: Network Error: invalid peer certificate: UnknownIssuer"
+    );
 }

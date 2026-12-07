@@ -141,15 +141,114 @@ fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u1
     let response = match result {
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
-        Err(ureq::Error::Transport(_)) => {
-            return Err(format!(
-                "Could not reach {service}. Check your internet connection."
-            ));
+        Err(ureq::Error::Transport(e)) => {
+            let (shown, logged) = transport_failure(service, &e);
+            eprintln!("Horizon: {logged}");
+            return Err(shown);
         }
     };
     let status = response.status();
     let text = response.into_string().unwrap_or_default();
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+/// A request that got no answer: what the card says (the kind of failure in a few words) and what
+/// the log says (ureq's kind, message and causes). Neither has the URL: `Transport`'s `Display`
+/// starts with it, query and all.
+fn transport_failure(service: &str, e: &ureq::Transport) -> (String, String) {
+    let causes = causes(e);
+    let shown = match reason(e.kind(), e.message(), &causes) {
+        Some(why) => format!("Could not reach {service}: {why}. Check your internet connection."),
+        None => format!("Could not reach {service}. Check your internet connection."),
+    };
+    let mut logged = format!("could not reach {service}: {}", e.kind());
+    // Other kinds' messages quote the server's header lines or a redirect's Location.
+    if let (
+        ureq::ErrorKind::Dns
+        | ureq::ErrorKind::ConnectionFailed
+        | ureq::ErrorKind::Io
+        | ureq::ErrorKind::ProxyConnect
+        | ureq::ErrorKind::ProxyUnauthorized,
+        Some(message),
+    ) = (e.kind(), e.message())
+    {
+        logged += &format!(": {message}");
+    }
+    let mut last = String::new();
+    for cause in causes {
+        // An io::Error that wraps another prints the same text as the error it wraps.
+        let text = cause.to_string();
+        if text != last {
+            logged += &format!(": {text}");
+            last = text;
+        }
+    }
+    (shown, logged)
+}
+
+/// The error's causes, outermost first. `io::Error::source` skips the error it wraps (rustls's
+/// handshake errors come wrapped), so this steps into it.
+fn causes(e: &ureq::Transport) -> Vec<&(dyn std::error::Error + 'static)> {
+    let mut out = Vec::new();
+    let mut next = std::error::Error::source(e);
+    while let Some(cause) = next {
+        out.push(cause);
+        next = match cause.downcast_ref::<std::io::Error>() {
+            Some(io) => io.get_ref().map(|inner| inner as _),
+            None => cause.source(),
+        };
+    }
+    out
+}
+
+/// Why a request got no answer, for the player; None keeps the plain sentence.
+fn reason(
+    kind: ureq::ErrorKind,
+    message: Option<&str>,
+    causes: &[&(dyn std::error::Error + 'static)],
+) -> Option<&'static str> {
+    use std::io::ErrorKind as Io;
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    use ureq::ErrorKind as K;
+    let tls = causes.iter().find_map(|c| c.downcast_ref::<Tls>());
+    let io = causes
+        .iter()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    // ureq's message for a failed handshake: the TCP connection was made.
+    let handshake = message == Some("tls connection init failed");
+    Some(match (kind, tls, io) {
+        (_, Some(Tls::InvalidCertificate(Cert::UnknownIssuer)), _) => {
+            "the secure connection was refused (certificate not trusted)"
+        }
+        (
+            _,
+            Some(Tls::InvalidCertificate(
+                Cert::Expired
+                | Cert::ExpiredContext { .. }
+                | Cert::NotValidYet
+                | Cert::NotValidYetContext { .. },
+            )),
+            _,
+        ) => "the secure connection was refused (certificate out of date; check your clock)",
+        (_, Some(_), _) => "the secure connection failed",
+        (K::Dns, _, _) => "the server's address could not be found (DNS)",
+        (K::ProxyConnect, _, _) => "the proxy could not connect",
+        (K::ProxyUnauthorized, _, _) => "the proxy rejected its username or password",
+        (K::InvalidProxyUrl, _, _) => "the proxy setting is not valid",
+        (K::ConnectionFailed | K::Io, _, Some(Io::TimedOut | Io::WouldBlock)) => {
+            "the connection timed out"
+        }
+        (K::ConnectionFailed, _, _) if handshake => "the secure connection was cut off",
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionRefused)) => {
+            "the connection was refused"
+        }
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionReset | Io::ConnectionAborted)) => {
+            "the connection was reset"
+        }
+        (K::ConnectionFailed, _, _) => "the connection failed",
+        _ => return None,
+    })
 }
 
 enum Body<'a> {
