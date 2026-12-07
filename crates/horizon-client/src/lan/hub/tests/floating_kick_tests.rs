@@ -104,6 +104,22 @@ fn play(hub: &mut Hub, ctx: &mut TickCtx, ticks: u32, packets: fn(&Hub) -> Vec<S
     None
 }
 
+/// `ticks` server ticks in which guest 0's client sends nothing, not even its tick end. The tick
+/// it was kicked for floating on, if it was.
+fn silent(hub: &mut Hub, ctx: &mut TickCtx, ticks: u32) -> Option<u64> {
+    for _ in 0..ticks {
+        hub.ticks += 1;
+        let events = hub.drain_packets(ctx);
+        if events
+            .iter()
+            .any(|e| matches!(e, HostEvent::Warn(w) if w.contains("floating")))
+        {
+            return Some(hub.ticks);
+        }
+    }
+    None
+}
+
 /// A move where the guest is, over air.
 fn hover(hub: &Hub) -> Vec<S> {
     let [x, y, z] = hub.guests[0].position;
@@ -181,14 +197,26 @@ fn a_client_that_loads_slowly_where_it_stands_is_not_kicked() {
     in_air(|ctx| {
         let mut hub = standing(false, vec![]);
         respawned(&mut hub, ctx);
-        // Twelve seconds on its loading screen, then loaded, where it stands still.
+        // Twelve seconds on its loading screen, then loaded. Its hover was excused only while it
+        // loaded: from there it falls, and a client that hovered on would float.
         assert_eq!(play(&mut hub, ctx, 240, hover), None);
         assert_eq!(
             play(&mut hub, ctx, 1, |_| vec![S::PlayerLoaded(Empty)]),
             None
         );
         assert!(!hub.guests[0].loading);
-        assert_eq!(play(&mut hub, ctx, 300, |_| Vec::new()), None);
+        // Loaded, it falls.
+        let fall = |hub: &Hub| {
+            let [x, y, z] = hub.guests[0].position;
+            vec![S::MovePlayerPos(play::MovePlayerPos {
+                x,
+                y: y - 0.08,
+                z,
+                flags: 0,
+            })]
+        };
+        assert_eq!(play(&mut hub, ctx, 1, fall), None);
+        assert_eq!(silent(&mut hub, ctx, 300), None);
     });
 }
 
@@ -256,4 +284,34 @@ fn a_client_that_cant_fall_yet_is_not_floating() {
             );
         });
     }
+}
+
+#[test]
+fn an_excused_hover_floats_once_its_deadline_passes_with_no_new_move() {
+    // One hover on its loading screen after a respawn, or in a chunk it wasn't sent after a
+    // teleport; then the client sends nothing, not even its tick ends. The server's tick judges it
+    // all the same.
+    let silent = |hub: &mut Hub, ctx: &mut TickCtx| {
+        assert_eq!(play(hub, ctx, 1, hover), None);
+        silent(hub, ctx, 600).expect("kicked for floating")
+    };
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        let at = respawned(&mut hub, ctx);
+        let kicked = silent(&mut hub, ctx);
+        assert!(kicked - at > 200, "on its loading screen first: {kicked}");
+    });
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        hub.guests.update(0, |g| {
+            g.loading = false;
+            g.loaded = true;
+            g.sent_chunks.insert((0, 0));
+        });
+        hub.teleport(0, Some([40.5, 64.0, 40.5]));
+        let at = hub.ticks;
+        assert_eq!(play(&mut hub, ctx, 1, confirm), None);
+        let kicked = silent(&mut hub, ctx);
+        assert!(kicked - at > 100, "while its chunks came: {kicked}");
+    });
 }

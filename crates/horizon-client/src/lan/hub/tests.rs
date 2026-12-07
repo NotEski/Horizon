@@ -7,6 +7,7 @@ mod effect_meta_tests;
 #[path = "far_tests.rs"]
 mod far_tests;
 mod floating_kick_tests;
+mod glide_landing_tests;
 mod glide_motion_tests;
 mod ground_claim_tests;
 mod impulse_grace_tests;

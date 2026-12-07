@@ -92,6 +92,7 @@ impl Game<'_> {
                         if let Some(m) = g.motion.as_mut() {
                             m.fall_fly_ticks = 0;
                         }
+                        g.glide_support = false;
                         return None;
                     }
                     let creative = g.creative();

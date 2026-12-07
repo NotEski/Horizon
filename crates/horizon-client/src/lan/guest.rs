@@ -324,6 +324,9 @@ pub struct Guest {
     /// (`clientIsFloating`), and the ticks it has (`aboveGroundTickCount`).
     pub client_is_floating: bool,
     pub above_ground_ticks: i32,
+    /// The last accepted move hovered where the client can't fall yet (`Hub::hover_excused`): it
+    /// floats once that deadline passes, with no new move needed.
+    pub hover_excused: bool,
     /// The same for the vehicle the player drives (`clientVehicleIsFloating`,
     /// `aboveGroundVehicleTickCount`), with that vehicle's gravity
     /// (`getMaximumFlyingTicks(lastVehicle)`) and whether its last accepted
@@ -493,10 +496,13 @@ pub struct Guest {
     /// ServerEntity.sendChanges, so the cleared flag reaches the client with the next tick's data: a landing glide
     /// lasts one more tick on its ground, and a jump then keeps the speed (the elytra hop).
     pub glide_end_unsent: bool,
-    /// Ticks left in which the prediction replay excuses the moves after a glide ended where the
-    /// server has the player resting on the ground (`GLIDE_LANDING` from `end_glide`): the client
+    /// Ticks left in which the prediction replay excuses the moves after a glide ended on a
+    /// landing the server saw (`glide_support`; `GLIDE_LANDING` from `end_glide`): the client
     /// glides on until the server's flag reaches it.
     pub glide_landing: u8,
+    /// The last accepted move of the glide claimed the ground where the server's collision finds
+    /// the player supported (`Hub::supported`): a landing, as the server sees it.
+    pub glide_support: bool,
     /// Pose last delivered to this player's own entity data, initially Standing.
     pub sent_pose: Pose,
     /// Avatar.DATA_PLAYER_MAIN_HAND last sent to this player's own entity data, RIGHT (1) first.
@@ -848,6 +854,7 @@ impl Guest {
             known_moves: 0,
             client_is_floating: false,
             above_ground_ticks: 0,
+            hover_excused: false,
             vehicle_floating: false,
             above_ground_vehicle_ticks: 0,
             vehicle_gravity: 0.0,
@@ -923,6 +930,7 @@ impl Guest {
             sent_shared: 0,
             glide_end_unsent: false,
             glide_landing: 0,
+            glide_support: false,
             sent_pose: Pose::Standing,
             sent_main_hand: 1,
             sent_skin: 0,
@@ -1197,7 +1205,7 @@ impl Guest {
     pub fn end_glide(&mut self) {
         self.fall_flying = false;
         self.glide_end_unsent = true;
-        self.glide_landing = if self.rests_on_ground {
+        self.glide_landing = if std::mem::take(&mut self.glide_support) {
             GLIDE_LANDING
         } else {
             0

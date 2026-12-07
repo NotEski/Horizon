@@ -2171,6 +2171,7 @@ impl Hub {
         self.guests.update(i, |g| {
             g.above_ground_ticks = 0;
             g.client_is_floating = false;
+            g.hover_excused = false;
             g.unsent_exempt_until = ticks + super::guest::ARRIVAL_GRACE;
         });
     }
@@ -4885,17 +4886,9 @@ impl Hub {
         // levitation, gliding, riptide). A move whose ground claim the anticheat dropped never counts:
         // a false claim ends in the anticheat's own kick, logged and told to the operators, or not at all.
         // One it dropped again without a flag (standing still where one was dropped) counts.
-        // Nor does one made where the client can't fall yet, for a while the server sets: on its
-        // loading screen after a join or a respawn, or in a chunk it wasn't sent after a respawn or
-        // a teleport far away, it hovers until the chunk comes.
-        let floating = !corrected && ctx.collision.is_some() && {
+        let hovers = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
-            let chunk = ((to[0].floor() as i32) >> 4, (to[2].floor() as i32) >> 4);
-            let loading = g.loading && self.ticks < g.loading_exempt_until;
-            let unsent = !g.sent_chunks.contains(&chunk) && self.ticks < g.unsent_exempt_until;
-            !loading
-                && !unsent
-                && to[1] - g.position[1] >= -0.03125
+            to[1] - g.position[1] >= -0.03125
                 && !stands
                 && !g.spectator()
                 && !self.config.allow_flight
@@ -4908,6 +4901,14 @@ impl Hub {
                     .is_some_and(|m| m.auto_spin_attack_ticks > 0)
                 && self.no_blocks_around(i, to, ctx.world)
         };
+        // Nor does one made where the client can't fall yet (`hover_excused`): it hovers until its
+        // level loads or the chunk comes, and floats once the server's deadline passes.
+        let hover_excused = hovers && self.hover_excused(&self.guests[i], to);
+        let floating = hovers && !hover_excused;
+        // A glide's landing as the server sees it, for the prediction replay: a ground claim the
+        // server's own collision supports where the gliding player ends up.
+        let glide_support =
+            flags & 1 != 0 && self.guests[i].fall_flying && self.supported(i, to, ctx);
         // handlePlayerPositionChange: a client that says it is on the ground while the last move
         // the server resolved came down onto nothing is sent the blocks under it again, so a
         // client that missed a block change cannot stand on air for good.
@@ -4921,6 +4922,8 @@ impl Hub {
             flags,
             stands,
             floating,
+            hover_excused,
+            glide_support,
             on_ground: client_on_ground,
             has_position,
             has_rotation,
@@ -5327,6 +5330,7 @@ impl Hub {
             // The new player hovers over nothing until its chunks come (a respawn out of the End
             // is no death, which would have ended the floating).
             g.client_is_floating = false;
+            g.hover_excused = false;
             g.above_ground_ticks = 0;
             g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
             g.unsent_exempt_until = self.ticks + super::guest::ARRIVAL_GRACE;
