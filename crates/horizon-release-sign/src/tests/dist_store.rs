@@ -412,5 +412,10 @@ fn embedded_roles_signed_by_another_root_are_refused() {
     let error = starting_roles(&dir, Some(&forged)).unwrap_err();
     assert!(error.contains("the built-in roles"), "{error}");
     assert!(snapshot(&dir, Some(&forged)).is_err());
-    assert_eq!(starting_roles(&dir, Some(&chain.roles(1, 0))).unwrap().epoch, 1);
+    assert_eq!(
+        starting_roles(&dir, Some(&chain.roles(1, 0)))
+            .unwrap()
+            .epoch,
+        1
+    );
 }
