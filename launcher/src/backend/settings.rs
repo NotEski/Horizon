@@ -181,6 +181,9 @@ pub struct Settings {
     /// move even when the system asks for less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce_motion: Option<bool>,
+    /// A hosted server's port is opened on the router by itself while it runs (`router_port`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub router_port: bool,
 }
 
 impl Settings {
@@ -428,5 +431,26 @@ impl Settings {
             return Err(format!("{}: {e}", path.display()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_router_port_switch_is_off_until_turned_on_and_kept_when_saved() {
+        assert!(!Settings::parse("{}").router_port);
+        assert!(!Settings::parse("not json").router_port);
+        let on = Settings::parse(r#"{"router_port": true, "keep_versions": 3}"#);
+        assert!(on.router_port);
+        let saved = serde_json::to_value(&on).unwrap();
+        assert_eq!(saved["router_port"], true);
+        assert_eq!(saved["keep_versions"], 3);
+        // Off is the default, and nothing is written for it.
+        assert!(serde_json::to_value(Settings::default())
+            .unwrap()
+            .get("router_port")
+            .is_none());
     }
 }
