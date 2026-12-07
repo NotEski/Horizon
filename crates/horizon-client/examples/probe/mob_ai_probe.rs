@@ -1081,6 +1081,11 @@ pub fn main() -> horizon_client::Result<()> {
                     // Set once the brain exists (below).
                     x if x.starts_with("cooldown=") => {}
                     "dead" => m.health = 0.0,
+                    // An armadillo's state (Armadillo.switchToState).
+                    x if x.starts_with("state=") => horizon_client::mobs::armadillo::set_state(
+                        &mut m,
+                        horizon_client::mobs::armadillo::state_by_name(Some(&x[6..])),
+                    ),
                     // effect=<name>:<amplifier>, never running out.
                     x if x.starts_with("effect=") => {
                         let (name, amp) = x[7..].split_once(':').unwrap();
@@ -1154,6 +1159,7 @@ pub fn main() -> horizon_client::Result<()> {
                 ),
                 eye: [p[0], p[1] + f64::from(1.62_f32), p[2]],
                 alive: true,
+                health: 20.0,
                 invulnerable: false,
                 creative: s.creative,
                 sneaking: false,
@@ -1228,6 +1234,7 @@ pub fn main() -> horizon_client::Result<()> {
                     others: $snapshot,
                     live_mobs: None,
                     dragon: None,
+                    armor_stands: &[],
                     leash_boats: &[],
                     who_lookup: None,
                     foreign: None,
@@ -1240,6 +1247,7 @@ pub fn main() -> horizon_client::Result<()> {
                     others_solid: None,
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
+                    entity_tags: None,
                     game_time: world.game_time,
                     day_time: world.day_time,
                     raining: s.rain,
