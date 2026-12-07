@@ -247,10 +247,11 @@ fn catalog_for_mod_with(
 // The first copy is published by a rename, so an interrupted copy is never taken as warm.
 fn prepare_stage(game: &Path, stage: &Path) -> Result<(), String> {
     // Only a stage made from the source `game` was made from is warm. Another pin's (or one from
-    // before the lists) is made again, and what Cargo built from it goes with it.
+    // before the lists, or none) is made again, and what Cargo built goes first: a stop between
+    // the two removals never leaves old output beside a new stage.
     let pin = fs::read_to_string(game.join(super::PIN)).unwrap_or_default();
-    if stage.is_dir() && !super::made_under(stage, &pin) {
-        for old in [stage.to_path_buf(), stage.with_file_name("target")] {
+    if !super::made_under(stage, &pin) {
+        for old in [stage.with_file_name("target"), stage.to_path_buf()] {
             if old.exists() {
                 fs::remove_dir_all(&old).map_err(|e| e.to_string())?;
             }
@@ -446,6 +447,18 @@ mod tests {
             assert_eq!(fs::read(stage.join(super::super::PIN)).unwrap(), b"current");
             assert!(!target.exists());
         }
+        // No stage, only old Cargo output: removed before a stage is made.
+        fs::remove_dir_all(&stage).unwrap();
+        fs::create_dir_all(target.join("debug")).unwrap();
+        prepare_stage(&game, &stage).unwrap();
+        assert!(!target.exists());
+        assert_eq!(fs::read(stage.join("game.rs")).unwrap(), b"struct Current;");
+        // A stage that can't be removed (here a file): its Cargo output is already gone.
+        fs::remove_dir_all(&stage).unwrap();
+        fs::write(&stage, "not a folder").unwrap();
+        fs::create_dir_all(target.join("debug")).unwrap();
+        assert!(prepare_stage(&game, &stage).is_err());
+        assert!(!target.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

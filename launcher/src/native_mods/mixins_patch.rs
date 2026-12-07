@@ -258,12 +258,14 @@ fn release_files<'a>(
             if file.size > LIMIT {
                 return Err(format!("{name} is larger than {LIMIT} bytes."));
             }
-            // Its line in the pinned SHA256SUMS must be the list's pin, before any download.
-            let line =
-                crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT, |b| listed.check_sums(b))?
-                    .and_then(|b| {
-                        super::prebuilt::expected_sum(&String::from_utf8_lossy(&b), name)
-                    });
+            // Its line in the pinned SHA256SUMS must be the list's pin, before any download. No
+            // host with the sums: the tool is built from its pinned source instead.
+            let sums =
+                crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT, |b| listed.check_sums(b))?;
+            let Some(sums) = sums else {
+                return Ok(None);
+            };
+            let line = super::prebuilt::expected_sum(&String::from_utf8_lossy(&sums), name);
             if line.as_deref() != Some(file.sha256.as_str()) {
                 return Err(format!(
                     "{tag}'s {SUMS} doesn't name {name} at the list's pin."
@@ -346,6 +348,17 @@ mod tests {
         assert!(get("horizon-mixins.tar.gz").unwrap().is_none());
         assert!(left(dir.path()).is_empty());
 
+        // Sums no host has: a source build too.
+        let no_sums = crate::dist::tests::serve(vec![(
+            "t/horizon-mixins.tar.gz".to_owned(),
+            b"tool".to_vec(),
+        )]);
+        let listed = releases(&sums, &[&no_sums]);
+        assert!(
+            release_files(&listed, "t", dir.path())("horizon-mixins.tar.gz")
+                .unwrap()
+                .is_none()
+        );
         // An archive no host has: a source build, not an error.
         let no_archive = crate::dist::tests::serve(vec![("t/SHA256SUMS".to_owned(), sums.clone())]);
         let listed = releases(&sums, &[&no_archive]);
