@@ -121,6 +121,7 @@ impl Launcher {
             stable_failed: None,
             bar: (0., 0.),
             releases: Load::Loading,
+            stale_list: None,
             installed,
             installing: None,
             removing: Vec::new(),
@@ -411,8 +412,13 @@ impl Launcher {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    shell::text(theme::night::UI, t.danger)
-                                        .child(tr("Settings were not saved.")),
+                                    shell::text(theme::night::UI, t.danger).child(tr(
+                                        if self.settings.instance_versions_migrated {
+                                            "Settings were not saved."
+                                        } else {
+                                            "Horizon cannot start until instance settings are saved."
+                                        },
+                                    )),
                                 )
                                 .child(
                                     shell::text(theme::night::CAPTION, t.ink_soft).child(trf(

@@ -59,6 +59,11 @@ pub struct Ticks {
     /// position nearest them, so what it looks for around itself (an entity on a pressure plate)
     /// is in the copy they are in, not a period away.
     viewers_x: Vec<f64>,
+    /// How deep the level is in code vanilla runs with no entity (`onPlace`,
+    /// `affectNeighborsAfterRemoval`, `Level.destroyBlock(pos, drop)`,
+    /// `TntBlock.prime(level, pos)`): a game event posted there has no source
+    /// (`Sim::game_event`).
+    pub(crate) sourceless: u32,
 }
 /// A tick scheduled while `Ticks::capture` is set.
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +101,7 @@ impl Ticks {
             capture: None,
             period_x: 0,
             viewers_x: Vec::new(),
+            sourceless: 0,
         }
     }
     /// `MinecraftServer.getMaxChainedNeighborUpdates`, the limit of this level's
