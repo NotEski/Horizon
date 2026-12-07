@@ -13,6 +13,13 @@ pub struct NativeLink {
     pub library: String,
 }
 
+/// The SDK's own crates.io provider of a native library, compiled again for the mod.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Provider {
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inventory {
     pub added_crates: usize,
@@ -321,12 +328,14 @@ impl Metadata {
         &self,
         game: &super::registry_lock::RegistryLock,
         links: &[NativeLink],
-    ) -> Result<Inventory, String> {
+        _sdk: &super::registry_lock::RegistryLock,
+    ) -> Result<(Inventory, Vec<Provider>), String> {
         let reachable = self.reachable(false)?;
         let runtime = self.reachable(true)?;
         let mut scripts = BTreeSet::new();
         let mut macros = BTreeSet::new();
         let mut added = BTreeSet::new();
+        let providers = Vec::new();
         for package in &self.packages {
             if package.source.is_none() || !reachable.contains(package.id.as_str()) {
                 continue;
@@ -364,11 +373,14 @@ impl Metadata {
                 macros.insert(label);
             }
         }
-        Ok(Inventory {
-            added_crates: added.len(),
-            build_scripts: scripts.into_iter().collect(),
-            proc_macros: macros.into_iter().collect(),
-        })
+        Ok((
+            Inventory {
+                added_crates: added.len(),
+                build_scripts: scripts.into_iter().collect(),
+                proc_macros: macros.into_iter().collect(),
+            },
+            providers,
+        ))
     }
 }
 
@@ -535,10 +547,38 @@ mod tests {
         );
     }
 
+    use super::super::registry_lock::RegistryLock;
+    /// The SDK's lock, holding the fixture's `native-sys 2.0.0` from `source`.
+    fn sdk_lock(source: &str) -> RegistryLock {
+        RegistryLock::parse(&format!(
+            "version=4
+[[package]]
+name='native-sys'
+version='2.0.0'
+{source}"
+        ))
+        .unwrap()
+    }
+    fn crates_io() -> String {
+        format!(
+            "source='{}'
+checksum='{}'
+",
+            horizon_addresses::CARGO_CRATES_IO_SOURCE,
+            "a".repeat(64)
+        )
+    }
+    fn link(name: &str, version: &str) -> NativeLink {
+        NativeLink {
+            name: name.into(),
+            version: version.into(),
+            library: "example".into(),
+        }
+    }
     #[test]
     fn consent_counts_only_reachable_build_packages_and_names_executable_code() {
-        let inventory = metadata()
-            .inventory(&super::super::registry_lock::RegistryLock::default(), &[])
+        let (inventory, _) = metadata()
+            .inventory(&RegistryLock::default(), &[], &RegistryLock::default())
             .unwrap();
         assert_eq!(inventory.added_crates, 2);
         assert_eq!(inventory.build_scripts, ["native-sys 2.0.0"]);
@@ -548,14 +588,11 @@ mod tests {
     fn host_build_dependencies_do_not_claim_a_game_runtime_native_library() {
         let mut metadata = metadata();
         metadata.resolve.nodes[0].deps[0].dep_kinds[0].kind = Some("build".into());
-        let inventory = metadata
+        let (inventory, _) = metadata
             .inventory(
-                &super::super::registry_lock::RegistryLock::default(),
-                &[NativeLink {
-                    name: "sdk-sys".into(),
-                    version: "1.0.0".into(),
-                    library: "example".into(),
-                }],
+                &RegistryLock::default(),
+                &[link("sdk-sys", "1.0.0")],
+                &RegistryLock::default(),
             )
             .unwrap();
         assert_eq!(inventory.build_scripts, ["native-sys 2.0.0"]);
@@ -566,16 +603,56 @@ mod tests {
     fn a_second_native_provider_is_refused_with_both_packages_versions_and_library() {
         let error = metadata()
             .inventory(
-                &super::super::registry_lock::RegistryLock::default(),
-                &[NativeLink {
-                    name: "sdk-sys".into(),
-                    version: "1.0.0".into(),
-                    library: "example".into(),
-                }],
+                &RegistryLock::default(),
+                &[link("sdk-sys", "1.0.0")],
+                &RegistryLock::default(),
             )
             .unwrap_err();
         for detail in ["native-sys", "2.0.0", "sdk-sys", "1.0.0", "example"] {
             assert!(error.contains(detail), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_sdks_exact_crates_io_provider_is_compiled_again_for_a_system_only_check() {
+        let (inventory, providers) = metadata()
+            .inventory(
+                &RegistryLock::default(),
+                &[link("native-sys", "2.0.0")],
+                &sdk_lock(&crates_io()),
+            )
+            .unwrap();
+        assert_eq!(
+            providers,
+            [Provider {
+                id: "script".into(),
+                label: "Native library example: mod package native-sys 2.0.0".into(),
+            }]
+        );
+        // The consent prompt still counts the mod's own copy.
+        assert_eq!(inventory.added_crates, 2);
+        assert_eq!(inventory.build_scripts, ["native-sys 2.0.0"]);
+    }
+
+    #[test]
+    fn the_sdk_providers_name_and_version_from_another_source_or_version_is_refused() {
+        // The SDK's provider is a local (patched or workspace) crate of the same name and version.
+        let local = metadata().inventory(
+            &RegistryLock::default(),
+            &[link("native-sys", "2.0.0")],
+            &sdk_lock(""),
+        );
+        // The SDK's provider is another crates.io version.
+        let mut metadata = metadata();
+        metadata.packages[1].version = "2.0.1".into();
+        let version = metadata.inventory(
+            &RegistryLock::default(),
+            &[link("native-sys", "2.0.0")],
+            &sdk_lock(&crates_io()),
+        );
+        for result in [local, version] {
+            let error = result.unwrap_err();
+            assert!(error.contains("second provider of SDK package native-sys 2.0.0"), "{error}");
         }
     }
 }
