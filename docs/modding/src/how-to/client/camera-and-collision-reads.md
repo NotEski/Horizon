@@ -56,7 +56,7 @@ of the kind vanilla picks, and only while the camera is the player (a rider send
 packet). Several calls in one tick send the last values once, and a call after the sync goes out the
 next tick. NaN or infinity returns `NotFinite` and changes nothing; outside a world the call returns
 `NoWorld`. The server sees an ordinary client look, at tick granularity, as from a mouse.
-`calculate_player_turn` changes how far the mouse turns the view; `set_local_rotation` sets it directly.
+`calculate_player_turn` changes how far the mouse turns the view; `set_local_rotation` sets it directly. `player_turn` fires before the view turns at all, with the turn's (`xo`, `yo`) in `Entity.turn` units (0.15 degrees each): change either to redirect the turn, or set `cancelled` to leave the view where it is. It catches every look source — mouse, pad, arrow keys and an agent's `turn` — where `calculate_player_turn` only shapes the mouse path.
 
 `ClientHost::set_camera_type(type)` is a queued client-only effect and takes `&self`, so
 shared callbacks such as `camera_pose` can request a perspective. `camera_type()` reports
@@ -196,6 +196,12 @@ These read the local player as the client sees it. They take no mod-controlled n
   (`None` when the server sent none — the bar then colours the dot from the waypoint's id).
   Entries come in the order the server sent them. It is what this client has been sent and
   changes as the server tracks and untracks waypoints; `None` outside a world.
+- `ClientHost::client_session().client_titles()` is the title, subtitle and action bar on screen
+  now: `ClientTitles { title, subtitle, action_bar }`. Each is `None` once its timer has run out,
+  and the subtitle shows only with a title. It is `None` outside a world.
+- `ClientHost::client_session().client_boss_bars()` is the boss bars the window shows, in the
+  order the server added them: `Vec<ClientBossBarEntry>` with each bar's `name` and `progress`
+  (0 to 1, as drawn). It is `None` outside a world.
 - `ClientHost::client_session().client_fishing_hook()` is the local player's fishing hook:
   `ClientFishingHook { position, biting }`. `position` is the bobber's position as the client
   tracks it; `biting` is true while a fish is biting. It is `None` outside a world or when

@@ -1,5 +1,6 @@
 pub use client::client_session::{
-    BlockBreakingState, ClientFishingHook, ClientFrameStats, ClientServer, ClientTabList,
-    ClientTabListEntry, ClientWaypointEntry, ClientWaypointId, ClientWaypointTarget,
+    BlockBreakingState, ClientBossBarEntry, ClientFishingHook, ClientFrameStats, ClientServer,
+    ClientTabList, ClientTabListEntry, ClientTitles, ClientWaypointEntry, ClientWaypointId,
+    ClientWaypointTarget,
     ClientWaypoints, ItemUse,
 };
