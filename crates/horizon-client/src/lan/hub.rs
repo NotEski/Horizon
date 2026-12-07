@@ -42,8 +42,10 @@ mod activity;
 /// GameEvent types (ClientboundGameEventPacket).
 pub mod advancements;
 mod block_changes;
+// Dormant bots' moves, written in without packets.
 pub mod chat;
 pub mod chat_filter;
+mod disguise;
 mod fake_kicks;
 mod item_particles;
 mod joined;
@@ -408,6 +410,10 @@ pub struct Hub {
     /// Players `refresh_player` hid from everyone: the level a mod hid them
     /// at before (`hidden`), and the tick it began.
     refreshing: Vec<(u128, u64)>,
+    /// The type every client is shown an entity as (`entity_set_disguise`), by the entity's UUID.
+    disguises: crate::fast_hash::FxHashMap<u128, Arc<str>>,
+    /// Entities whose disguise changed: their clients are sent them again.
+    disguise_dirty: Vec<u128>,
     pub lan: Lan,
     pub config: HubConfig,
     /// What the hooks fired inside a click or a name format are given; the
@@ -922,6 +928,8 @@ impl Hub {
             pong_listened: false,
             hidden: Default::default(),
             refreshing: Vec::new(),
+            disguises: Default::default(),
+            disguise_dirty: Vec::new(),
             teams: Vec::new(),
             nicknames: std::collections::HashMap::new(),
             list_names: std::collections::HashMap::new(),
@@ -1546,7 +1554,11 @@ impl Hub {
             .find(|g| g.uuid == uuid && g.participates_online());
         play::PlayerInfo {
             uuid,
-            name: Some(name.to_owned()),
+            name: Some(
+                guest
+                    .and_then(|g| g.profile_name.clone())
+                    .unwrap_or_else(|| name.to_owned()),
+            ),
             properties: guest
                 .map(|g| {
                     listed_properties(
@@ -3692,7 +3704,19 @@ impl Hub {
             })
             .collect();
         all.extend(guest_states);
-        let mut entities: Vec<&EntityState> = all.iter().chain(ctx.entities).collect();
+        // `entity_set_disguise`: the clients are told the entities as the type a mod chose.
+        let disguised = self.disguised_states(all.iter().chain(ctx.entities));
+        let mut entities: Vec<&EntityState> = if disguised.is_empty() {
+            all.iter().chain(ctx.entities).collect()
+        } else {
+            let by_id: crate::fast_hash::FxHashMap<i32, &EntityState> =
+                disguised.iter().map(|d| (d.id, d)).collect();
+            all.iter()
+                .chain(ctx.entities)
+                .map(|e| by_id.get(&e.id).copied().unwrap_or(e))
+                .collect()
+        };
+        let disguise_dirty = std::mem::take(&mut self.disguise_dirty);
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
             .entities
@@ -3710,6 +3734,7 @@ impl Hub {
         // The viewers include the held players: they are shown the entities around them, but are
         // not among the entities shown; then the clients viewing the level (`viewed_levels`).
         let mut views = self.view_outs();
+        // A fake player (`native_set_player_fake`) has no client to show entities to: it is
         let here = |g: &Guest| {
             g.participates_online() && (g.placed || g.held) && g.dimension == *dimension
         };
@@ -3727,6 +3752,9 @@ impl Hub {
             (dimension, &mut views),
         );
         level.range_percent = Some(self.entity_range_percent);
+        if !disguise_dirty.is_empty() {
+            level.repair(&disguise_dirty, &mut viewers);
+        }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {
             entity_type(types, sync, kind)
@@ -3833,6 +3861,7 @@ impl Hub {
             }));
             // ServerPlayer.tick's CriteriaTriggers.TICK, then flushDirty. A
             // player who has been here has had the tick's criteria already.
+            // A bot's criteria are never evaluated.
             if !g.advancements_loaded {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -4069,6 +4098,7 @@ impl Hub {
             // PlayerAdvancements.reload: isFirstPacket again, the progress
             // read against the new tree; a player whose advancements were
             // never loaded does that on their first tick.
+            // A bot's progress is not reloaded or granted.
             if !self.guests[i].advancements_loaded {
                 continue;
             }
@@ -4242,6 +4272,7 @@ impl Hub {
         }
     }
     fn flush_advancements(&mut self, i: usize, show: bool) {
+        // A bot is sent no advancements or recipes.
         let sync = self.sync.clone();
         self.guests.update(i, |g| {
             let mut unlocked = std::mem::take(&mut g.recipes_unlocked);
