@@ -311,7 +311,7 @@ fn shown(path: &Path) -> String {
 }
 fn unregistered(path: &Path, data: &Path) -> String {
     format!(
-        "{} isn't registered in {}. Your launcher is probably too old: install the newest from \
+        "{} isn't registered in {}. If your launcher isn't the newest, install it from \
          https://playhorizon.dev/download, then start Horizon with its Play button.",
         shown(path),
         shown(&data.join("run-leases"))
