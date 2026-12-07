@@ -296,6 +296,8 @@ impl Game<'_> {
     }
 
     pub(super) fn close_world(&mut self) -> Result<()> {
+        // TFR history is world/view-state specific; never carry it across worlds/dimensions.
+        self.tfr_world_changed(self.dim, "world closed");
         self.interrupt_export_for_world_exit("export interrupted because the world closed");
         self.destroying.clear();
         // Pause-menu and death-screen exits use the normal world-close action.

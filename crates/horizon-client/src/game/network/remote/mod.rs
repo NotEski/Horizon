@@ -1085,6 +1085,8 @@ impl Game<'_> {
         keep_world: bool,
         reason: horizon_client::level_loading::Reason,
     ) {
+        // TFR history is bound to the loaded world/dimension; never carry it across levels.
+        self.tfr_world_changed(Dim::from_id(&spawn.dimension), "dimension changed");
         self.enter_remote_dimension_body(spawn, keep_world, reason)
     }
     pub(super) fn remote_chunk_in_range(&self, x: i32, z: i32) -> bool {
@@ -1200,6 +1202,9 @@ impl Game<'_> {
 
     // apply_packet.rs
     pub(in crate::game) fn apply_packet(&mut self, packet: C) -> Result<()> {
+        if let C::Respawn(p) = &packet {
+            self.tfr_world_changed(Dim::from_id(&p.spawn.dimension), "respawn");
+        }
         self.apply_packet_body(packet)
     }
 

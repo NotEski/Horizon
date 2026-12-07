@@ -128,6 +128,7 @@ use horizon_client::{
     world::World,
 };
 use horizon_client::{fast_hash::FxHashMap, held::Source};
+use horizon_client_render::tfr::core::{WorldEpoch, dimension_id};
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
     geometry::{Aabb, Direction},
@@ -1154,6 +1155,9 @@ struct Game<'a> {
     /// What `window_resize` last reported: the physical size and the GUI settings behind the scaled size.
     resize_state: Option<ResizeState>,
     renderer: Option<Renderer>,
+    /// TFR world identity: advanced on world load/reload/dimension travel and applied to the
+    /// renderer before each frame, so reprojection history never crosses world instances.
+    tfr_world: WorldEpoch,
     /// Avoid an endless rebuild loop if the new device is lost as well.
     last_device_recovery: Option<Instant>,
     /// Whether this run wrote a device-loss marker, and when it may go (`gfx::safe_start`).
@@ -2275,6 +2279,28 @@ fn rolled_camera(rotation: glam::Quat, roll: f32) -> glam::Quat {
         rotation * glam::Quat::from_rotation_z(-roll.to_radians())
     }
 }
+impl Game<'_> {
+    /// Apply the current TFR world identity to the renderer, including a fresh renderer after a
+    /// device change. Called every frame; a changed key invalidates history in the renderer.
+    fn apply_tfr_world(&mut self) {
+        let key = self.tfr_world.key();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_tfr_world(key);
+        }
+    }
+
+    /// A world opened, reloaded, closed or entered from another dimension: advance the epoch and
+    /// keep the explicit invalidation (history must never survive such a change).
+    pub(super) fn tfr_world_changed(&mut self, dim: Dim, reason: &'static str) {
+        self.tfr_world.observe(dimension_id(dim.id()));
+        self.tfr_world.reload();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.invalidate_tfr(reason);
+        }
+        self.apply_tfr_world();
+    }
+}
+
 impl Game<'_> {
     /// `Level.canHaveWeather`, from the level's dimension type (sky light, no
     /// ceiling) and the End, which vanilla names by id. Every rain, thunder
@@ -9332,6 +9358,8 @@ impl Game<'_> {
         let mut prepared_draws = std::mem::take(&mut *self.prepared_model_draws.borrow_mut());
         let result = match self.renderer.as_mut() {
             Some(renderer) => {
+                // Applied every frame so a recreated renderer gets the current world identity.
+                renderer.set_tfr_world(self.tfr_world.key());
                 configure_frame_timing(
                     renderer,
                     self.profile.gpu(),
@@ -11340,6 +11368,7 @@ impl<'a> Game<'a> {
             window: None,
             resize_state: None,
             renderer: None,
+            tfr_world: WorldEpoch::unknown(),
             last_device_recovery: None,
             safe_start_proof: Default::default(),
             entity_vertices: Vec::new(),

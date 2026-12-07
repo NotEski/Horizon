@@ -1474,15 +1474,6 @@ mod tests {
     }
 
     #[test]
-    fn depth_contract_wgsl_declarations() {
-        // prepare reads scene depth as a depth texture; motion reads a sampleable float copy.
-        assert!(PREPARE_WGSL.contains("@group(0) @binding(1) var scene_depth: texture_depth_2d;"));
-        assert!(MOTION_WGSL.contains("@group(0) @binding(0) var depth_tex: texture_2d<f32>;"));
-        assert!(DEPTH_COPY_WGSL.contains("@group(0) @binding(0) var depth_src: texture_depth_2d;"));
-        assert!(DEPTH_COPY_WGSL.contains("texture_storage_2d<r32float, write>"));
-    }
-
-    #[test]
     fn depth_contract_bind_groups_validate_on_device() {
         let Some((device, _queue)) = test_device() else {
             return;

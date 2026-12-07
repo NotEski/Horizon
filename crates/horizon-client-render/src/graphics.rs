@@ -792,6 +792,27 @@ pub fn gpu_culling_lost() -> bool {
 }
 
 impl Graphics {
+    /// TFR configuration snapshot (sanitized). TFR has priority over frame generation.
+    pub fn tfr_config(&self) -> crate::tfr::config::TfrConfig {
+        crate::tfr::config::TfrConfig {
+            enabled: self.tfr,
+            reprojection_strength: self.tfr_reprojection_strength,
+            history_stability: self.tfr_history_stability,
+            cut_distance: self.tfr_cut_distance,
+            cut_angle_deg: self.tfr_cut_angle,
+        }
+        .sanitized()
+    }
+
+    /// Effective frame generation mode (TFR disables frame generation).
+    pub fn frame_generation_effective(&self) -> FrameGeneration {
+        if self.tfr {
+            FrameGeneration::Off
+        } else {
+            self.frame_generation
+        }
+    }
+
     /// Whether the selected packs leave vanilla's block models in place.
     /// Horizon's occlusion assumptions (entity and leaf culling) hold only
     /// for those: a pack can replace an opaque cube's model or a leaf's.
@@ -982,6 +1003,16 @@ pub struct Graphics {
     /// not `shaderPack`, which versions before the clean-room rewrite saved and which stays
     /// ignored.
     pub shader_pack: String,
+    /// Temporal Frame Reprojection (clean-room, off by default): alternates real/synthetic frames.
+    pub tfr: bool,
+    /// TFR reprojection strength `[0.0, 1.0]`.
+    pub tfr_reprojection_strength: f32,
+    /// TFR history stability `[0.0, 0.35]`.
+    pub tfr_history_stability: f32,
+    /// TFR camera cut distance threshold in world units `[0.25, 16.0]`.
+    pub tfr_cut_distance: f32,
+    /// TFR camera cut angle threshold in degrees `[5.0, 90.0]`.
+    pub tfr_cut_angle: f32,
 }
 impl Default for Graphics {
     fn default() -> Self {
@@ -1045,6 +1076,11 @@ impl Default for Graphics {
             watchdog_driver: None,
             translucent_batching: true,
             shader_pack: String::new(),
+            tfr: false,
+            tfr_reprojection_strength: 1.0,
+            tfr_history_stability: 0.06,
+            tfr_cut_distance: 9.25,
+            tfr_cut_angle: 14.0,
         }
     }
 }
@@ -1209,6 +1245,35 @@ impl Graphics {
                         .unwrap_or(1)
                 }
                 "frameGeneration" => g.frame_generation = FrameGeneration::parse(value),
+                "tfr" => g.tfr = flag(g.tfr),
+                "tfrReprojectionStrength" => {
+                    g.tfr_reprojection_strength = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(g.tfr_reprojection_strength)
+                }
+                "tfrHistoryStability" => {
+                    g.tfr_history_stability = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(g.tfr_history_stability)
+                }
+                "tfrCutDistance" => {
+                    g.tfr_cut_distance = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(g.tfr_cut_distance)
+                }
+                "tfrCutAngle" => {
+                    g.tfr_cut_angle = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(g.tfr_cut_angle)
+                }
                 "hdr" => g.hdr = HdrMode::parse(value, g.hdr),
                 "hdrLook" => look = HdrLook::parse(value),
                 "hdrLighting" => lighting = Some(flag(lighting.unwrap_or(true))),
@@ -1252,6 +1317,13 @@ impl Graphics {
             }
             _ => 0,
         });
+        g.tfr_reprojection_strength = g.tfr_reprojection_strength.clamp(0.0, 1.0);
+        g.tfr_history_stability = g.tfr_history_stability.clamp(0.0, 0.35);
+        g.tfr_cut_distance = g.tfr_cut_distance.clamp(0.25, 16.0);
+        g.tfr_cut_angle = g.tfr_cut_angle.clamp(5.0, 90.0);
+        if g.tfr {
+            g.frame_generation = FrameGeneration::Off;
+        }
         g.hdr_look = look.unwrap_or(match lighting {
             Some(false) => HdrLook::Vanilla,
             _ => HdrLook::Horizon,
@@ -1326,6 +1398,15 @@ impl Graphics {
             bool_text(self.translucent_batching),
             self.gpu_culling.key(),
             self.parallel_tick.name(),
+        );
+        // TFR settings appended to keep the older fixed prefix readable.
+        text += &format!(
+            "tfr:{}\ntfrReprojectionStrength:{}\ntfrHistoryStability:{}\ntfrCutDistance:{}\ntfrCutAngle:{}\n",
+            bool_text(self.tfr),
+            self.tfr_reprojection_strength,
+            self.tfr_history_stability,
+            self.tfr_cut_distance,
+            self.tfr_cut_angle,
         );
         if let Some(driver) = &self.hdr_failed_start {
             text += &format!("hdrFailedStart:{driver}\n");
@@ -1713,7 +1794,8 @@ mod tests {
             upscaling: Upscaling::Balanced,
             upscaling_sharpness: 40,
             screenshot_quality: 4,
-            frame_generation: FrameGeneration::Fsr31,
+            // TFR is on in this fixture, so frame generation is forced off by parse().
+            frame_generation: FrameGeneration::Off,
             hdr: HdrMode::On,
             hdr_paper_white: 240,
             hdr_peak: 1400,
@@ -1733,6 +1815,11 @@ mod tests {
             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
             translucent_batching: false,
             shader_pack: "Golden Hour".into(),
+            tfr: true,
+            tfr_reprojection_strength: 0.75,
+            tfr_history_stability: 0.12,
+            tfr_cut_distance: 7.5,
+            tfr_cut_angle: 22.0,
         };
         assert_eq!(Graphics::parse(&g.serialize()), g);
         // 4x MSAA replaces FXAA, TAA and its upscaling, in a file that names them too.
