@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 pub const FORMAT: u64 = 2;
 /// The largest envelope read: roles and lists alike.
 pub const MAX_ENVELOPE: usize = 4 << 20;
+/// The largest roles file read: a few keys and floors, so far below a list's cap.
+pub const MAX_ROLES_ENVELOPE: usize = 64 << 10;
 /// The most roles epochs one refresh verifies; the next refresh resumes from the last one.
 pub const MAX_STEPS: usize = 64;
 /// The most keys a root or a role lists, and the most signatures an envelope carries: room for a
@@ -85,6 +87,14 @@ impl Envelope {
             return Err(format!("more than {MAX_SIGNATURES} signatures"));
         }
         Ok(envelope)
+    }
+
+    /// [`Envelope::parse`] for a roles file, refused past [`MAX_ROLES_ENVELOPE`].
+    fn parse_roles(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_ROLES_ENVELOPE {
+            return Err(format!("larger than {MAX_ROLES_ENVELOPE} bytes"));
+        }
+        Self::parse(bytes)
     }
 
     pub fn payload(&self) -> Result<Vec<u8>, String> {
@@ -322,7 +332,7 @@ impl Roles {
     /// `roles-<self.epoch + 1>.json`, once both this root's threshold and the file's own root's
     /// signed it (the same keys when the root didn't change).
     pub fn next(&self, bytes: &[u8]) -> Result<Roles, String> {
-        let envelope = Envelope::parse(bytes)?;
+        let envelope = Envelope::parse_roles(bytes)?;
         let payload = envelope.payload()?;
         let want = self.epoch.checked_add(1).ok_or("no epoch follows")?;
         // The trusted root's signatures first, so nobody else's file gets parsed any further.
@@ -345,7 +355,7 @@ impl Roles {
     /// A stored checkpoint read back: its own root's threshold must have signed it. That proves
     /// the file is intact, not that it was trusted: only [`Roles::next`] makes a checkpoint.
     pub(crate) fn checkpoint(bytes: &[u8]) -> Result<Roles, String> {
-        let envelope = Envelope::parse(bytes)?;
+        let envelope = Envelope::parse_roles(bytes)?;
         let payload = envelope.payload()?;
         let roles = roles_body(&payload, bytes.to_vec())?;
         if !roles.root.signed(&envelope, &payload) {
@@ -376,7 +386,9 @@ impl Roles {
 pub enum WalkEnd {
     /// No base has the next epoch.
     Current,
-    /// [`MAX_STEPS`] epochs were verified; the next refresh resumes from [`Walk::roles`].
+    /// The walk stopped before the end: [`MAX_STEPS`] epochs were verified, or (in a store
+    /// refresh) the chain went on past what was fetched. The next refresh resumes from
+    /// [`Walk::roles`].
     Capped,
     /// The next epoch was offered but none of its copies verified.
     Refused(String),

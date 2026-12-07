@@ -679,6 +679,17 @@ fn an_oversized_envelope_is_refused_before_it_is_read() {
 }
 
 #[test]
+fn a_roles_file_past_its_own_cap_is_refused() {
+    let world = World::new();
+    let mut bytes = world.roles_file(1, (0, 0));
+    bytes.resize(dist::MAX_ROLES_ENVELOPE, b' ');
+    assert!(world.genesis().next(&bytes).is_ok());
+    bytes.push(b' ');
+    let error = world.genesis().next(&bytes).unwrap_err();
+    assert!(error.contains("larger than"), "{error}");
+}
+
+#[test]
 fn a_key_signs_only_the_kind_its_payload_says() {
     let world = World::new();
     let mut envelope = Envelope::new(&releases_payload(1, 1, "t"));

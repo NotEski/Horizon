@@ -153,9 +153,11 @@ lists yet. Downloads are still checked as
   root starts over from its own roles.
 - That folder must be writable only by the account that runs the client: the player's launcher data folder, the
   server's own data folder, the user's SDK cache. Within it, the stored roles and the web addresses an outdated
-  list names are trusted as they are, not checked again from the built-in roles on every read.
-- On Windows, a power cut can undo the last list written, which only brings back the previous validly signed
-  list. Linux also syncs the folder after each write.
+  list names are trusted as they are, not checked again from the built-in roles on every read. Each client creates
+  its own data folder before it stores anything there.
+- On Windows, a power cut can undo the last file written. For a list, that only brings back the previous validly
+  signed list. For the stored roles, it also undoes the revocation and the rollback floor they raised, until the
+  next refresh stores them again. Linux syncs the folder and its parent on every refresh.
 
 **Who holds which key** (by role):
 

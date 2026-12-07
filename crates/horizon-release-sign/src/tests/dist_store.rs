@@ -59,7 +59,7 @@ impl Chain {
 
     /// The folder this chain's client keeps its state in under `dir`.
     fn state(&self, dir: &Path) -> PathBuf {
-        self.anchor(&[]).folder(dir)
+        state_dir(dir, &self.anchor(&[]))
     }
 
     fn roles(&self, epoch: u64, floor: u64) -> Vec<u8> {
@@ -142,6 +142,7 @@ fn a_refresh_follows_the_roles_and_stores_the_newest_list() {
     assert_eq!(done.roles, WalkEnd::Current);
     assert_eq!(done.snapshot.roles.epoch, 2);
     assert_eq!(title(&done.snapshot), "five");
+    assert_eq!(done.snapshot.dir, state_dir(&dir, &anchor));
     // A later operation reads the same records without fetching anything.
     let later = snapshot(&dir, &anchor).unwrap();
     assert_eq!((later.roles.epoch, title(&later).as_str()), (2, "five"));
@@ -217,7 +218,7 @@ fn a_damaged_record_blocks_downloads_and_a_refresh_leaves_it() {
 fn a_damaged_roles_checkpoint_fails_closed() {
     let chain = Chain::new();
     let dir = folder("damaged-roles");
-    fs::create_dir_all(chain.state(&dir)).unwrap();
+    lock_file(&chain.state(&dir)).unwrap();
     let mut roles = chain.roles(2, 0);
     let at = roles.len() / 2;
     roles[at] ^= 1;
@@ -391,21 +392,23 @@ fn the_highest_copy_the_bases_serve_is_stored() {
 }
 
 #[test]
-fn every_fetch_is_capped_at_an_envelope() {
+fn every_fetch_is_capped_at_its_files_cap() {
     let chain = Chain::new();
     let dir = folder("cap");
     let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut caps = Vec::new();
-    refresh(&dir, &anchor, &built_in(&[PRIMARY]), |_, cap| {
-        caps.push(cap);
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), |url, cap| {
+        caps.push((url.rsplit('/').next().unwrap().to_string(), cap));
         Err("404".into())
     })
     .unwrap();
-    assert!(!caps.is_empty());
-    assert!(
-        caps.iter().all(|&cap| cap == dist::MAX_ENVELOPE),
-        "{caps:?}"
-    );
+    let want = [
+        ("roles-2.json", dist::MAX_ROLES_ENVELOPE),
+        ("releases.json", dist::MAX_ENVELOPE),
+        ("registry.json", dist::MAX_ENVELOPE),
+    ];
+    let want: Vec<_> = want.iter().map(|(n, c)| (n.to_string(), *c)).collect();
+    assert_eq!(caps, want);
 }
 
 #[test]
@@ -499,6 +502,68 @@ fn a_refresh_never_lowers_a_record_stored_while_it_fetched() {
     })
     .unwrap();
     assert_eq!(title(&snapshot(&dir, &anchor).unwrap()), "nine");
+}
+
+#[test]
+fn a_snapshot_without_a_lock_reads_nothing() {
+    let chain = Chain::new();
+    let dir = folder("no-lock");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    // Records with no lock can't come from a refresh, so they are not read.
+    let state = state_dir(&dir, &anchor);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("roles.json"), chain.roles(2, 0)).unwrap();
+    let releases = chain.releases(1, 5, "five", &[PRIMARY]);
+    fs::write(state.join("releases.json"), releases).unwrap();
+    let empty = snapshot(&dir, &anchor).unwrap();
+    assert_eq!((empty.roles.epoch, empty.releases.is_none()), (1, true));
+    assert_eq!(empty.dir, chain.state(&dir));
+}
+
+#[test]
+fn a_roles_file_past_its_cap_is_not_fetched() {
+    let chain = Chain::new();
+    let dir = folder("roles-cap");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let mut padded = chain.roles(2, 0);
+    padded.resize(dist::MAX_ROLES_ENVELOPE + 1, b' ');
+    let mut hosts = Hosts::default();
+    hosts.put(PRIMARY, "roles-2.json", padded);
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    assert_eq!(
+        (done.snapshot.roles.epoch, done.roles),
+        (1, WalkEnd::Current)
+    );
+}
+
+#[test]
+fn a_chain_raised_past_what_was_fetched_is_not_called_current() {
+    let chain = Chain::new();
+    let dir = folder("beyond");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let mut ahead = Hosts::default();
+    ahead.put(PRIMARY, "roles-2.json", chain.roles(2, 0));
+    let ahead = std::sync::Arc::new(ahead);
+    let mut raced = false;
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), |_, _| {
+        if !raced {
+            raced = true;
+            // Another refresh stores epoch 2 while this one finds no epoch 2.
+            let (sent, read) = mpsc::channel();
+            let (dir, anchor, ahead) = (dir.clone(), anchor.clone(), ahead.clone());
+            std::thread::spawn(move || {
+                let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), ahead.fetch());
+                sent.send(done.is_ok()).unwrap();
+            });
+            assert_eq!(read.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
+        Err("404".into())
+    })
+    .unwrap();
+    assert_eq!(
+        (done.snapshot.roles.epoch, done.roles),
+        (2, WalkEnd::Capped)
+    );
 }
 
 #[test]
@@ -655,7 +720,7 @@ fn an_oversized_stored_file_is_read_only_up_to_the_cap() {
     let dir = folder("oversized");
     let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let path = chain.state(&dir).join("releases.json");
-    fs::create_dir_all(chain.state(&dir)).unwrap();
+    lock_file(&chain.state(&dir)).unwrap();
     fs::write(&path, vec![b' '; dist::MAX_ENVELOPE + 10]).unwrap();
     assert_eq!(read_envelope(&path).unwrap().len(), dist::MAX_ENVELOPE + 1);
     assert!(matches!(
