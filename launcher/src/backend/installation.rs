@@ -98,11 +98,14 @@ pub(crate) fn staging(root: &Path, tag: &str) -> Result<Staging, String> {
 }
 
 #[cfg(test)]
+type StepHook = Box<dyn FnMut(&str) -> Result<(), String>>;
+
+#[cfg(test)]
 thread_local! {
     /// What a test runs on its thread at each named step of an install or a build's copy:
     /// "downloaded", "lock", "locked", "rename" (the new folder moved in) and "copied" (an
     /// entry, [`crate::native_mods::copy_base`]). Its error fails that step.
-    pub(crate) static STEP: std::cell::RefCell<Option<Box<dyn FnMut(&str) -> Result<(), String>>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static STEP: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs the test's [`STEP`] hook; nothing outside tests.
