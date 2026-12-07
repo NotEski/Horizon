@@ -2894,3 +2894,40 @@ fn an_unknown_oauth_code_is_never_shown() {
         "The sign-in code expired. Start again."
     );
 }
+
+#[test]
+fn a_service_host_on_this_computer_points_at_the_hosts_file() {
+    // `localhost` resolves to this computer only, as a service host the hosts file sends here.
+    let url = format!("http://localhost:{}/ms/token", refused_port());
+    let file = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    assert_eq!(
+        send(request_to("POST", &url), None, "Microsoft").unwrap_err(),
+        format!(
+            "Could not reach Microsoft: localhost points to this computer, probably through the \
+             hosts file ({file}). Remove its lines for localhost there, then try again."
+        )
+    );
+}
+
+#[test]
+fn only_a_host_name_resolving_here_alone_blames_the_hosts_file() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    for here in [["127.0.0.1"], ["127.5.6.7"], ["::1"], ["0.0.0.0"], ["::"]] {
+        assert!(points_here(&here.map(ip)), "{here:?}");
+    }
+    assert!(points_here(&[ip("127.0.0.1"), ip("::1")]));
+    // A routable address keeps the usual wording, even next to a loopback one.
+    assert!(!points_here(&[ip("20.190.160.1")]));
+    assert!(!points_here(&[ip("127.0.0.1"), ip("20.190.160.1")]));
+    assert!(!points_here(&[]));
+    // An address is used as it is: the hosts file isn't involved.
+    let refused = format!("http://127.0.0.1:{}/ms/token", refused_port());
+    assert_eq!(
+        send(request_to("POST", &refused), None, "Microsoft").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}

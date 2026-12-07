@@ -160,6 +160,9 @@ fn send_logging_to(
     body: Option<Body>,
     service: &str,
 ) -> Result<(u16, Value), String> {
+    // The service's own host, kept to look up again; the URL itself is never shown or logged.
+    let host = request.request_url().ok().map(|u| u.host().to_owned());
+    let proxied = crate::proxy::for_url(request.url()).is_some();
     let result = match body {
         None => request.call(),
         Some(Body::Form(fields)) => request.send_form(&fields),
@@ -169,7 +172,13 @@ fn send_logging_to(
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(e)) => {
-            let (shown, logged) = transport_failure(service, &e);
+            let (mut shown, mut logged) = transport_failure(service, &e);
+            if let Some(host) = host.filter(|h| !proxied && maybe_hosts_file(&e, h)) {
+                if points_here(&resolve(&host)) {
+                    shown = hosts_file_card(service, &host);
+                    logged += "; loopback";
+                }
+            }
             let _ = writeln!(log, "Horizon: {logged}");
             return Err(shown);
         }
@@ -177,6 +186,45 @@ fn send_logging_to(
     let status = response.status();
     let text = response.into_string().unwrap_or_default();
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+/// Whether a failure to reach `host` may come from the hosts file sending it to this computer: a
+/// DNS or connect failure for a host name (an address doesn't go through the hosts file).
+/// Blockers of telemetry often add such lines for Xbox Live hosts.
+fn maybe_hosts_file(e: &ureq::Transport, host: &str) -> bool {
+    matches!(
+        e.kind(),
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+    ) && host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_err()
+}
+
+/// `host`'s addresses, looked up once more; none when the lookup fails.
+fn resolve(host: &str) -> Vec<std::net::IpAddr> {
+    (host, 443)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether every address is this computer (`127.0.0.0/8`, `::1`) or none (`0.0.0.0`, `::`).
+fn points_here(addrs: &[std::net::IpAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(|a| a.is_loopback() || a.is_unspecified())
+}
+
+/// The card for a service host that resolves to this computer.
+fn hosts_file_card(service: &str, host: &str) -> String {
+    let file = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    format!(
+        "Could not reach {service}: {host} points to this computer, probably through the hosts \
+         file ({file}). Remove its lines for {host} there, then try again."
+    )
 }
 
 /// A request that got no answer: what the card says (the kind of failure in a few words) and what
