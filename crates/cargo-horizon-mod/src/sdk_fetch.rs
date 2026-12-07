@@ -528,21 +528,24 @@ impl From<Unread> for String {
 }
 
 /// [`first`] for the file that opens a release: `missing` only when every host answered it has
-/// none, so one host that failed otherwise, or no host at all, keeps it an error.
+/// none, so one host that failed otherwise, or no host at all, keeps it an error, and that host's
+/// error is the one given.
 fn first_of_release<T>(
     hosts: &[Host],
     mut attempt: impl FnMut(&Host) -> Result<T, Unread>,
 ) -> Result<T, Unread> {
-    let mut missing = 0;
+    let mut failed = None;
     first(hosts, |host| {
         attempt(host).map_err(|e| {
-            missing += usize::from(e.missing);
+            if !e.missing {
+                failed = Some(e.why.clone());
+            }
             e.why
         })
     })
     .map_err(|why| Unread {
-        missing: !hosts.is_empty() && missing == hosts.len(),
-        why,
+        missing: !hosts.is_empty() && failed.is_none(),
+        why: failed.unwrap_or(why),
     })
 }
 
@@ -917,8 +920,9 @@ pub(crate) fn old_build_data(project: &Path, build: &str) -> Result<PathBuf, Bui
 /// Why build data was refused.
 #[derive(Debug)]
 pub(crate) enum BuildDataError {
-    /// Build data is kept for the build, but it can't be used as it is, and every host answered
-    /// that the release is gone: why. The mod moves to a newer build ([`moved_on`]).
+    /// No build data here can be used, and every host answered that the release, or its build
+    /// data, is gone: why. Nothing can verify the build's catalog any more, so the mod moves to a
+    /// newer build ([`moved_on`]).
     MovedOn(String),
     /// Any other refusal, a failed connection or a copy that fails its checks among them.
     Other(String),
@@ -946,17 +950,16 @@ impl std::fmt::Display for BuildDataError {
     }
 }
 
-/// Why build data kept for `build` is refused: it can't be used as it is, and its release can't
-/// be fetched again (`why`), so the mod moves to a newer build, named when the lists name one.
+/// Why `build`'s build data is refused: none here can be used, and it can't be fetched again
+/// (`why`), so the mod moves to a newer build, named when the lists name one.
 fn moved_on(base: &Base, trust: &Trust, build: &str, why: String) -> String {
     let newer = resolve(base, trust, "nightly")
         .ok()
         .filter(|newer| newer != build);
     let to = newer.as_deref().unwrap_or("nightly");
     format!(
-        "the build data kept for game build {build} can't be used as it is, and its release can't \
-         be fetched again ({why}). Move the mod to a newer build: cargo horizon-mod update \
-         --horizon {to}"
+        "game build {build}'s build data can't be used or fetched again ({why}). Move the mod to \
+         a newer build: cargo horizon-mod update --horizon {to}"
     )
 }
 
@@ -971,6 +974,7 @@ fn data_folder(dir: &Path, sha256: &str) -> Option<PathBuf> {
 }
 
 /// The build-data folders in the cache entry `dir`, from any archive or from before the stamps.
+#[cfg(test)]
 fn data_folders(dir: &Path) -> impl Iterator<Item = PathBuf> {
     (fs::read_dir(dir).into_iter().flatten().flatten())
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
@@ -996,10 +1000,10 @@ fn build_data_from(
     build: &str,
 ) -> Result<PathBuf, BuildDataError> {
     let dir = project.join(CACHE).join(build);
-    // Build data kept on disk that can't be used as it is, whose release every host answers is
-    // gone, has moved on: its folder stays for a later check. A failed connection or a copy that
+    // Build data every host answers is gone, the release's or only its archive, has moved on,
+    // whatever is kept here: nothing can verify it any more. A failed connection or a copy that
     // fails its checks stays an error, so the mod isn't moved over a release that is still there.
-    let refused = |e: Unread| match e.missing && data_folders(&dir).next().is_some() {
+    let refused = |e: Unread| match e.missing {
         true => BuildDataError::MovedOn(e.why),
         false => BuildDataError::Other(e.why),
     };

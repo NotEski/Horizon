@@ -72,7 +72,10 @@ launcher or sent to a registry.
 
 Every SDK base is checked the same way, against Horizon's signature. An override reads only the releases list
 already stored, so a new download through it needs one: on a fresh machine, run one command without
-`HORIZON_SDK_BASE` first, and the tool says so when that is what is missing. The launcher's own copies are
+`HORIZON_SDK_BASE` first, and the tool says so when that is what is missing. With the override set, that base is
+the only host: when it answers that an old build's release or build data isn't there (a 404, or a folder without
+it), `update` moves past that build's catalog without comparing, even when the base is a mistyped URL whose server
+answers 404 for everything. The reason it prints names the base's answer. The launcher's own copies are
 described in [Cache and disk](../../how-to/native-mods/10-cache-and-disk.md).
 
 The internals commands (`internals add`, and `update` on a mod with an `internals` list) read `internals.json`

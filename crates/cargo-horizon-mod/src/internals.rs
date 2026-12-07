@@ -443,7 +443,7 @@ pub fn load(dir: &Path, revision: &str) -> Result<Vec<ListedInternal>, String> {
 }
 
 /// The internals of the build a mod moves away from, or why they aren't compared: its kept build
-/// data can't be used as it is, and every host answered that its release is gone. Nothing of that
+/// data can't be used, and every host answered that it is gone. Nothing of that
 /// build data is read, and the move goes on without comparing. Any other refusal, a catalog that
 /// is read and refused among them, still fails.
 pub fn load_old(dir: &Path, revision: &str) -> Result<Result<Vec<ListedInternal>, String>, String> {

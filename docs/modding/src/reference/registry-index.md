@@ -169,10 +169,11 @@ SDK release is refused by name; there is no other source. No game or mod code is
 modules, and keep the discovery catalog under `target/horizon-mod/catalog-snapshots/`; the game and the mod do not
 run. Each build's data is kept in
 `.horizon/cache/<build id>/build-data-<archive>/`, so `update` can show the old signatures after that release expires, while
-the build's kept `sdk.json` still checks under today's release keys. Kept build data that can't be used as it is
-(kept from before its archive stamp, `.archive.sha256`, or no longer vouched for) is refused once every host answers
-that its release is gone; the error names a newer build to move to. `update` itself moves past such an old catalog:
-it says why once and reads nothing from it. Each declaration the new catalog resolves is reported as `not compared`,
+the build's kept `sdk.json` still checks under today's release keys. When no build data kept for a build can be used
+(kept from before its archive stamp, `.archive.sha256`, or no longer vouched for, or none kept) and every host answers
+that its release or its `build-data.tar.xz` is gone, it is refused, and the error names a newer build to move to.
+`update` itself moves past such an old catalog, since nothing can verify it any more: it says why once and reads
+nothing from it. Each declaration the new catalog resolves is reported as `not compared`,
 and its pinned fingerprint is refreshed; one the new catalog lacks is reported as `missing`. An old release that is
 still served but fails its checks, or hosts that can't be reached, stop the command instead. If the new catalog is
 neither cached nor downloadable, or an old one that is read is refused, the command fails without changing the pin or

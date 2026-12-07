@@ -910,8 +910,8 @@ fn a_first_read_with_no_list_stored_refreshes() {
     assert!(!trust.keys.contains(&release_key[0]));
 }
 
-/// Kept build data that can't be used as it is has moved on only when every host answers that its
-/// release is gone: a base folder without it, an HTTP 404. A release that is served but fails its
+/// Build data that can't be used has moved on only when every host answers that its release is
+/// gone: a base folder without it, an HTTP 404. A release that is served but fails its
 /// checks, a host that can't be reached or answers with a server error, and a base folder that
 /// isn't there all stay errors, so a mod is never moved past a release that may still be there.
 #[test]
@@ -936,6 +936,8 @@ fn only_a_release_every_host_lacks_has_moved_on() {
     // Served, but signed with a key that isn't trusted.
     let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
     other(read(&source, &trusting(rotated)).unwrap_err());
+    let untrusted = tempfile::tempdir().unwrap();
+    release_in(untrusted.path(), BUILD, None);
     // No connection: port 0 is never listened on.
     other(read(&http(&[0]), &trusting(key)).unwrap_err());
     // A server error.
@@ -955,6 +957,14 @@ fn only_a_release_every_host_lacks_has_moved_on() {
     let lacking = serve(vec![empty.path().to_owned()]);
     other(read(&http(&[lacking, 0]), &trusting(key)).unwrap_err());
     other(read(&http(&[lacking, failing_port]), &trusting(key)).unwrap_err());
+    // A wrong copy before a host that lacks it: the wrong copy is what is said.
+    let wrong = serve(vec![untrusted.path().to_owned()]);
+    let error = read(&http(&[wrong, lacking]), &trusting(key)).unwrap_err();
+    assert!(
+        error.to_string().contains("signature doesn't match"),
+        "{error}"
+    );
+    other(error);
     // A base folder that isn't there says nothing about the release.
     let nowhere = Base::Folder(project.path().join("nowhere"));
     other(read(&nowhere, &trusting(key)).unwrap_err());

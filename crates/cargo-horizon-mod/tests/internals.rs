@@ -367,10 +367,55 @@ fn update_moves_past_an_old_catalog_nothing_vouches_for() {
         report.find(&reason) < report.find("not compared: "),
         "{report}"
     );
+    // The whole line: the message and the base's answer, with the missing file named.
+    let line = report
+        .lines()
+        .find(|line| line.starts_with(&reason))
+        .unwrap();
+    let missing = project.dir.join("no-sdk").join(format!("sdk-{OLD}"));
+    let missing = missing.join("SHA256SUMS");
+    let prefix = format!(
+        "{reason}its build data can't be used or fetched again (game build {OLD} has no signed SDK \
+         (release sdk-{OLD}): {}: ",
+        missing.display()
+    );
+    assert!(line.starts_with(&prefix), "{line}\n{prefix}");
+    assert!(line.ends_with(')') && !line.contains("  "), "{line}");
     assert!(
         report.contains(
             "not compared: horizon_client::game::Game (the old build's signatures are unavailable)\n  → struct Game<'a> { world: World }\n"
         ),
+        "{report}"
+    );
+    let manifest = project.manifest();
+    assert_eq!(manifest.native.unwrap().horizon, NEW);
+    assert_eq!(manifest.internals[0].hash.as_deref(), Some("1111"));
+}
+
+/// An old release whose metadata is still served and verifies, while every host lacks its build
+/// data, doesn't hold `update` back either: fetching the metadata again replaces the kept entry,
+/// and nothing can verify the old catalog any more.
+#[test]
+#[ignore = "daily"]
+fn update_moves_past_an_old_release_without_its_build_data() {
+    let project = Project::new(
+        "old-without-data",
+        "internals = [{ path = 'horizon_client::game::Game', hash = '0000' }]\n",
+    );
+    let old = project.dir.join(".horizon/cache").join(OLD);
+    let release = project.dir.join("no-sdk").join(format!("sdk-{OLD}"));
+    fs::create_dir_all(&release).unwrap();
+    for name in ["sdk.json", "surface.json", "SHA256SUMS", "SHA256SUMS.sig"] {
+        fs::copy(old.join(name), release.join(name)).unwrap();
+    }
+    // Nothing vouches for the kept entry any more: its metadata is fetched again.
+    fs::remove_file(old.join("SHA256SUMS.sig")).unwrap();
+    let report = success(&project.run(&["update", "--horizon", NEW]));
+    let reason = format!("Not compared with Horizon {OLD}: ");
+    assert_eq!(report.matches(&reason).count(), 1, "{report}");
+    assert!(report.contains("build-data.tar.xz"), "{report}");
+    assert!(
+        report.contains("not compared: horizon_client::game::Game"),
         "{report}"
     );
     let manifest = project.manifest();
