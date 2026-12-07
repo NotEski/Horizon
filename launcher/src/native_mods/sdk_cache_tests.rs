@@ -124,7 +124,6 @@ impl Fixture {
             keys: self.keys().to_vec(),
             listed: Vec::new(),
             current: false,
-            current: false,
         }
     }
 
