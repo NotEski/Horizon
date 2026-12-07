@@ -1647,12 +1647,14 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let (old, young) = (format!(".1-0-{}", ASSETS[0]), format!(".2-0-{}", ASSETS[0]));
+        let unnumbered = format!(".1-x-{}", ASSETS[0]);
         for (name, age) in [
             (old.as_str(), 2 * day),
             (young.as_str(), day / 2),
             (".keep", 2 * day),
             (".1-x-other", 2 * day),
             (".123-0-notes.txt", 2 * day),
+            (unnumbered.as_str(), 2 * day),
         ] {
             let file = std::fs::File::create(folder.join(name)).unwrap();
             file.set_modified(std::time::SystemTime::now() - age)
@@ -1673,7 +1675,7 @@ mod tests {
         assert!(!folder.join(old).exists());
         assert!(folder.join(young).exists());
         // Old dot files the updater didn't make stay.
-        for kept in [".keep", ".1-x-other", ".123-0-notes.txt"] {
+        for kept in [".keep", ".1-x-other", ".123-0-notes.txt", &unnumbered] {
             assert!(folder.join(kept).exists(), "{kept}");
         }
     }
