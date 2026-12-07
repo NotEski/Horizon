@@ -278,8 +278,7 @@ fn a_walk_stops_at_the_cap_and_resumes_from_its_last_epoch() {
         (first.roles.epoch, first.steps),
         (MAX_STEPS as u64, MAX_STEPS)
     );
-    let resumed = Roles::checkpoint(&first.roles.bytes).unwrap();
-    let second = dist::walk(resumed, fetch);
+    let second = dist::walk(first.roles, fetch);
     assert_eq!(second.end, WalkEnd::Current);
     assert_eq!((second.roles.epoch, second.steps), (last, 6));
 }
@@ -311,20 +310,6 @@ fn a_refused_epoch_keeps_the_last_verified_roles_and_a_good_copy_still_wins() {
         }
     });
     assert_eq!((walk.roles.epoch, walk.end), (2, WalkEnd::Current));
-}
-
-#[test]
-fn a_checkpoint_reads_back_only_intact() {
-    let world = World::new();
-    let one = world.epoch_one();
-    assert_eq!(Roles::checkpoint(&one.bytes).unwrap(), one);
-    let refs = world.root_refs();
-    let payload = roles_payload(1, &world.spec(&refs, (5, 1)));
-    assert!(Roles::checkpoint(&signed(Kind::Roles, &payload, &refs[..1])).is_err());
-    let mut damaged = one.bytes.clone();
-    let at = damaged.len() / 2;
-    damaged[at] ^= 1;
-    assert!(Roles::checkpoint(&damaged).is_err());
 }
 
 #[test]
@@ -560,7 +545,10 @@ fn a_launcher_needs_its_list_pin_and_the_launcher_key() {
     tag.check_launcher_sums(pin, SUMS, &by_launcher, &roles)
         .unwrap();
     // An authentic, launcher-signed SHA256SUMS, but a pin the releases list alone vouches for.
-    for (name, sha256) in [("launcher.zip", "cd".repeat(32)), ("other.zip", "ab".repeat(32))] {
+    for (name, sha256) in [
+        ("launcher.zip", "cd".repeat(32)),
+        ("other.zip", "ab".repeat(32)),
+    ] {
         let conflicting = dist::File {
             name: name.into(),
             sha256,
@@ -574,14 +562,23 @@ fn a_launcher_needs_its_list_pin_and_the_launcher_key() {
     // Signed by the launcher key, but not the SHA256SUMS the list pins.
     let other = b"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd  launcher.zip\n";
     let other_sig = world.launcher.sign(&tag.tag, other);
-    assert!(tag.check_launcher_sums(pin, other, &other_sig, &roles).is_err());
+    assert!(
+        tag.check_launcher_sums(pin, other, &other_sig, &roles)
+            .is_err()
+    );
     assert!(tag.check_sums(other).is_err());
     tag.check_sums(SUMS).unwrap();
     // The pinned SHA256SUMS signed by the releases key, or for another tag.
     let by_releases = world.releases.sign(&tag.tag, SUMS);
-    assert!(tag.check_launcher_sums(pin, SUMS, &by_releases, &roles).is_err());
+    assert!(
+        tag.check_launcher_sums(pin, SUMS, &by_releases, &roles)
+            .is_err()
+    );
     let other_tag = world.launcher.sign("launcher@0.2.108", SUMS);
-    assert!(tag.check_launcher_sums(pin, SUMS, &other_tag, &roles).is_err());
+    assert!(
+        tag.check_launcher_sums(pin, SUMS, &other_tag, &roles)
+            .is_err()
+    );
 }
 
 #[test]
@@ -594,11 +591,21 @@ fn keys_and_signatures_are_capped_before_anything_is_trusted() {
     let mut spec = world.spec(&nine_refs, (0, 0));
     assert!(Root::new(nine.iter().map(|k| k.public()).collect(), 1).is_err());
     let payload = roles_payload_unchecked(1, &spec);
-    assert!(world.genesis().next(&signed(Kind::Roles, &payload, &refs[..2])).is_err());
+    assert!(
+        world
+            .genesis()
+            .next(&signed(Kind::Roles, &payload, &refs[..2]))
+            .is_err()
+    );
     spec.root = &refs[..];
     spec.releases = public(&nine_refs);
     let payload = roles_payload_unchecked(1, &spec);
-    assert!(world.genesis().next(&signed(Kind::Roles, &payload, &refs[..2])).is_err());
+    assert!(
+        world
+            .genesis()
+            .next(&signed(Kind::Roles, &payload, &refs[..2]))
+            .is_err()
+    );
     // Eight of each still work.
     let eight_refs = &nine_refs[..dist::MAX_KEYS];
     spec.root = eight_refs;
@@ -606,7 +613,12 @@ fn keys_and_signatures_are_capped_before_anything_is_trusted() {
     spec.threshold = 1;
     let payload = roles_payload_unchecked(1, &spec);
     let signers = [refs[0], refs[1], eight_refs[0]];
-    assert!(world.genesis().next(&signed(Kind::Roles, &payload, &signers)).is_ok());
+    assert!(
+        world
+            .genesis()
+            .next(&signed(Kind::Roles, &payload, &signers))
+            .is_ok()
+    );
     // One signature too many is refused before any is checked.
     let mut envelope = Envelope::new(&releases_payload(1, 5, "t"));
     for _ in 0..dist::MAX_SIGNATURES {

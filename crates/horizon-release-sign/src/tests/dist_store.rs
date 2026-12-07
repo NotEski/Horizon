@@ -199,10 +199,7 @@ fn a_damaged_record_blocks_downloads_and_a_refresh_leaves_it() {
     let at = bytes.len() / 2;
     bytes[at] ^= 1;
     fs::write(&path, &bytes).unwrap();
-    let error = snapshot(&dir, &anchor)
-        .unwrap()
-        .releases()
-        .unwrap_err();
+    let error = snapshot(&dir, &anchor).unwrap().releases().unwrap_err();
     assert!(error.contains("releases.json is damaged"), "{error}");
     hosts.put(
         PRIMARY,
@@ -225,6 +222,20 @@ fn a_damaged_roles_checkpoint_fails_closed() {
     fs::write(chain.state(&dir).join("roles.json"), roles).unwrap();
     let error = snapshot(&dir, &chain.anchor(&[chain.roles(1, 0)])).unwrap_err();
     assert!(error.contains("roles.json is damaged"), "{error}");
+}
+
+#[test]
+fn a_checkpoint_reads_back_only_when_its_own_root_signed_it() {
+    let chain = Chain::new();
+    let one = chain.roles(1, 0);
+    assert_eq!(Roles::checkpoint(&one).unwrap().bytes, one);
+    let body = json!({
+        "root": {"keys": [chain.root.public_base64()], "threshold": 1},
+        "releases": [], "launcher": [], "registry": [],
+        "floors": {"releases": 0, "registry": 0},
+    });
+    let payload = dist::make_payload(Kind::Roles, 1, 0, "t", body.to_string().as_bytes()).unwrap();
+    assert!(Roles::checkpoint(&envelope(Kind::Roles, &payload, &[&key()])).is_err());
 }
 
 #[test]
@@ -373,13 +384,7 @@ fn the_highest_copy_the_bases_serve_is_stored() {
         "releases.json",
         chain.releases(1, 5, "five", &[PRIMARY]),
     );
-    let done = refresh(
-        &dir,
-        &anchor,
-        &built_in(&[PRIMARY, SECOND]),
-        hosts.fetch(),
-    )
-    .unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY, SECOND]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "five");
 }
 
@@ -443,7 +448,11 @@ fn a_new_root_starts_clean_and_the_same_root_keeps_its_state() {
     let dir = folder("new-root");
     let mut hosts = Hosts::default();
     hosts.put(PRIMARY, "roles-2.json", old.roles(2, 0));
-    hosts.put(PRIMARY, "releases.json", old.releases(2, 7, "old", &[PRIMARY]));
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        old.releases(2, 7, "old", &[PRIMARY]),
+    );
     let old_anchor = old.anchor(&[old.roles(1, 0)]);
     refresh(&dir, &old_anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     // The same root with a longer built-in chain keeps the checkpoint and the record.
@@ -456,9 +465,16 @@ fn a_new_root_starts_clean_and_the_same_root_keeps_its_state() {
     let fresh = snapshot(&dir, &new_anchor).unwrap();
     assert_eq!((fresh.roles.epoch, fresh.releases.is_none()), (1, true));
     let mut hosts = Hosts::default();
-    hosts.put(PRIMARY, "releases.json", new.releases(1, 1, "new", &[PRIMARY]));
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        new.releases(1, 1, "new", &[PRIMARY]),
+    );
     let done = refresh(&dir, &new_anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
-    assert_eq!((done.snapshot.roles.epoch, title(&done.snapshot).as_str()), (1, "new"));
+    assert_eq!(
+        (done.snapshot.roles.epoch, title(&done.snapshot).as_str()),
+        (1, "new")
+    );
     assert_ne!(old.root().digest(), new.root().digest());
 }
 
@@ -468,15 +484,26 @@ fn a_superseded_lists_bases_are_still_tried() {
     let dir = folder("superseded-bases");
     let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
-    hosts.put(PRIMARY, "releases.json", chain.releases(1, 1, "one", &[SECOND]));
+    hosts.put(
+        PRIMARY,
+        "releases.json",
+        chain.releases(1, 1, "one", &[SECOND]),
+    );
     refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     // The built-in host goes away. The named host has the roles bump but not yet the new list.
     let mut hosts = Hosts::default();
     hosts.put(SECOND, "roles-2.json", chain.roles(2, 0));
     let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
-    assert_eq!(done.snapshot.releases, Some(Record::Superseded { epoch: 1 }));
+    assert_eq!(
+        done.snapshot.releases,
+        Some(Record::Superseded { epoch: 1 })
+    );
     // Once it has the new list, the superseded list's base still leads there.
-    hosts.put(SECOND, "releases.json", chain.releases(2, 1, "two", &[SECOND]));
+    hosts.put(
+        SECOND,
+        "releases.json",
+        chain.releases(2, 1, "two", &[SECOND]),
+    );
     let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "two");
 }
