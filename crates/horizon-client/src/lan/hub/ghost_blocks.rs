@@ -1,7 +1,8 @@
 //! Ghost blocks: a client standing on a block the server doesn't have (a placement or a break it
 //! predicted wrong) claims the ground with every move. The server tells it what is under the spot
-//! it claimed, and a little ahead of where it walks, and `ground` drops its claims at that height
-//! without a flag for a round trip of a slow connection while it hears ([`GHOST_GRACE`]).
+//! it claimed, and a little ahead of where it walks, and `ground` drops its claims at that height,
+//! on and around the cells it was told, without a flag for a round trip of a slow connection while
+//! it hears ([`GHOST_GRACE`]).
 use super::*;
 
 /// Server ticks from the first send of a repair in which its ground claims are dropped without a
@@ -11,6 +12,9 @@ pub(in crate::lan) const GHOST_GRACE: u64 = 20;
 
 /// A repair goes on while its sends are at most this many ticks apart.
 const REPAIR_GAP: u64 = 100;
+
+/// How far, in blocks across, a claim's cells may be from those a repair told and keep its grace.
+const NEAR_TOLD: i32 = 2;
 
 /// The same cells are told again no sooner than this many ticks after.
 const RESEND: u64 = 20;
@@ -44,12 +48,21 @@ impl Cells {
     }
 }
 
-/// A send of the blocks under a claim: its hub tick, cells, and the height claimed.
+/// A send of the blocks under a claim: its hub tick, cells, the height claimed, and the level.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::lan) struct Sent {
     tick: u64,
     cells: Cells,
     y: f64,
+    level: u64,
+}
+
+/// Level `dimension`, as a number a `Sent` keeps.
+fn level_of(dimension: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    dimension.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What a guest was told of the blocks under its ground claims the server didn't believe.
@@ -67,15 +80,27 @@ pub(in crate::lan) struct ClaimBlocks {
 }
 
 impl Hub {
-    /// Whether a claim of the ground at height `y` from guest `i` is dropped without a flag: in
-    /// the first [`GHOST_GRACE`] ticks of a repair, at the height of the claim it was last told
-    /// about, or of a higher one since on the same cells. A client on a block the server doesn't
-    /// have stands at that block's top until it hears; one claiming the ground through a fall (a
-    /// no-fall) claims it lower every tick.
-    pub(in crate::lan) fn ghost_grace(&self, i: usize, y: f64) -> bool {
-        let claims = &self.guests[i].claim_blocks;
-        claims.refused.is_some_and(|s| (s.y - y).abs() < 1.0e-3)
-            && self.ticks.saturating_sub(claims.repair) <= GHOST_GRACE
+    /// Whether a claim of the ground at `to` from guest `i` is dropped without a flag: in the
+    /// first [`GHOST_GRACE`] ticks of a repair, in its level, at the height of the claim it was
+    /// last told about (or of a higher one since on the same cells), and on or beside the cells it
+    /// was told. A client on a block the server doesn't have stands at that block's top until it
+    /// hears; one claiming the ground through a fall (a no-fall) claims it lower every tick, and
+    /// one claiming it elsewhere has no block it was told about under it.
+    pub(in crate::lan) fn ghost_grace(&self, i: usize, to: [f64; 3]) -> bool {
+        let g = &self.guests[i];
+        let claims = &g.claim_blocks;
+        let claimed = self.support_cells(i, to);
+        let near = |s: &Sent| {
+            claimed.as_slice().iter().any(|c| {
+                s.cells
+                    .as_slice()
+                    .iter()
+                    .any(|t| (c[0] - t[0]).abs() <= NEAR_TOLD && (c[2] - t[2]).abs() <= NEAR_TOLD)
+            })
+        };
+        claims.refused.is_some_and(|s| {
+            (s.y - to[1]).abs() < 1.0e-3 && s.level == level_of(&g.dimension) && near(&s)
+        }) && self.ticks.saturating_sub(claims.repair) <= GHOST_GRACE
     }
 
     /// Guest `i` claimed the ground at `to`, and `ground` refused it (`refused`), or it stood with
@@ -160,6 +185,7 @@ impl Hub {
             tick,
             cells,
             y: to[1],
+            level: level_of(&g.dimension),
         });
         self.guests.update(i, |g| {
             let claims = &mut g.claim_blocks;

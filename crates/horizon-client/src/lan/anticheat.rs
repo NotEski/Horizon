@@ -399,8 +399,7 @@ impl Hub {
         // A client on a block the server doesn't have sends one with every turn of its head.
         // A client on a block the server doesn't have (a ghost block) was just told what is under
         // it: until that arrives, every move claims the ground again.
-        if (still && self.guests[i].anticheat.ground_refused == Some(to))
-            || self.ghost_grace(i, to[1])
+        if (still && self.guests[i].anticheat.ground_refused == Some(to)) || self.ghost_grace(i, to)
         {
             let logs_only = self.anticheat.as_deref()?.config.ground.setback == 0.0;
             return (!logs_only).then_some(GroundRefusal::Again);

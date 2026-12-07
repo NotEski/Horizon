@@ -4911,8 +4911,9 @@ impl Hub {
         // A claim the anticheat refused, or one with nothing at all around the body, is a client
         // standing on a block the server doesn't have (a ghost block, from a placement or a break
         // it predicted wrong): it is told at once what is under the spot it claimed, and falls,
-        // instead of claiming the ground with every move until a kick.
-        if corrected || again || (floating && flags & 1 != 0) {
+        // instead of claiming the ground with every move until a kick. Without the anticheat, as
+        // vanilla: a floating claim is told the cells under the player once in 200 ticks.
+        if corrected || again || (floating && flags & 1 != 0 && self.anticheat.is_some()) {
             self.send_blocks_under_claim(i, to, corrected || again, ctx);
         } else if flags & 1 != 0 && !self.guests[i].rests_on_ground {
             self.force_send_player_support_blocks(i, ctx);

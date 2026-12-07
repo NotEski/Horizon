@@ -56,18 +56,34 @@ fn shape_tag(shape: &VoxelShape) -> Tag {
 
 /// A block registry of air alone, and its (empty) collision table.
 fn air_only() -> (BlockRegistry, Tag) {
-    let states = vec![Tag::compound([("id", Tag::String("minecraft:air".into()))])];
+    shapeless(&["minecraft:air"])
+}
+
+/// A block registry of `blocks`, one state each (the first the default), none with a shape.
+fn shapeless(blocks: &[&str]) -> (BlockRegistry, Tag) {
+    let states: Vec<_> = blocks
+        .iter()
+        .map(|&id| Tag::compound([("id", Tag::String(id.into()))]))
+        .collect();
     let registry = BlockRegistry::from_nbt(&Tag::compound([
         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
         ("states", Tag::List(states.clone())),
-        ("defaults", Tag::compound([("minecraft:air", Tag::Int(0))])),
+        (
+            "defaults",
+            Tag::compound(
+                blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &id)| (id, Tag::Int(k as i32))),
+            ),
+        ),
     ]))
     .unwrap();
     let table = Tag::compound([
         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
         ("states", Tag::List(states)),
         ("shapes", Tag::List(vec![shape_tag(&VoxelShape::empty())])),
-        ("cached_shapes", Tag::IntArray(vec![0])),
+        ("cached_shapes", Tag::IntArray(vec![0; blocks.len()])),
     ]);
     (registry, table)
 }
@@ -88,7 +104,17 @@ const AROUND: [(i32, i32); 4] = [(-1, -1), (-1, 0), (0, -1), (0, 0)];
 
 /// `claim_the_ground` with only the chunks `held` in the server's world.
 fn claim_the_ground_in(hub: &mut Hub, claims: Vec<S>, held: &[(i32, i32)]) -> f32 {
-    let (registry, table) = air_only();
+    claim_the_ground_over(hub, claims, held, &[])
+}
+
+/// `claim_the_ground_in` with water (state 1) at `water`.
+fn claim_the_ground_over(
+    hub: &mut Hub,
+    claims: Vec<S>,
+    held: &[(i32, i32)],
+    water: &[[i32; 3]],
+) -> f32 {
+    let (registry, table) = shapeless(&["minecraft:air", "minecraft:water"]);
     let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
     let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
     let mut world = World::new(BlockStateId(0), 0);
@@ -96,6 +122,9 @@ fn claim_the_ground_in(hub: &mut Hub, claims: Vec<S>, held: &[(i32, i32)]) -> f3
         world
             .chunks
             .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
+    }
+    for &[x, y, z] in water {
+        world.set(x, y, z, BlockStateId(1)).unwrap();
     }
     hub.guests.update(0, |g| {
         g.inbox
@@ -121,10 +150,14 @@ fn claim_the_ground_in(hub: &mut Hub, claims: Vec<S>, held: &[(i32, i32)]) -> f3
         streaming: None,
     };
     let _ = hub.drain_packets(&mut ctx);
-    let config = &hub.anticheat.as_deref().unwrap().config;
-    hub.guests[0]
-        .anticheat
-        .vl(config, horizon_anticheat::Check::Ground, hub.ticks)
+    let Some(anticheat) = hub.anticheat.as_deref() else {
+        return 0.0;
+    };
+    hub.guests[0].anticheat.vl(
+        &anticheat.config,
+        horizon_anticheat::Check::Ground,
+        hub.ticks,
+    )
 }
 
 /// The anticheat's defaults, writing no log and no strikes file.
@@ -457,4 +490,94 @@ fn a_refused_claim_after_a_floating_one_in_a_tick_is_told() {
     next_tick(&mut hub, 1);
     let again = claim_the_ground(&mut hub, vec![moved_to(0.5, 63.0, 1)]);
     assert!(again <= first, "in its repair's grace: {first} {again}");
+}
+
+/// A guest told the blocks under its refused claim at `(0, 63, 0)` on tick 11 (a repair begins):
+/// its hub, packets and the claim's `ground` level.
+fn repaired() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>, f32) {
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    hub.set_anticheat(quiet());
+    claim_the_ground(&mut hub, Vec::new());
+    next_tick(&mut hub, 1);
+    let level = claim_the_ground(&mut hub, vec![to(63.0, 1)]);
+    assert!(level > 0.9, "refused: {level}");
+    assert_eq!(corrected(&rx), under(62));
+    (hub, rx, level)
+}
+
+#[test]
+fn a_claim_at_the_height_told_away_from_the_cells_told_is_flagged() {
+    // Four blocks east of the cells told, at their height: no block it was told about is under
+    // it, over air or over water.
+    for water in [
+        Vec::new(),
+        under(62).iter().map(|c| [c[0] + 5, c[1], c[2]]).collect(),
+    ] {
+        let (mut hub, _rx, level) = repaired();
+        if !water.is_empty() {
+            let states: [(Arc<str>, bool); 2] = [
+                ("minecraft:air".into(), false),
+                ("minecraft:water".into(), true),
+            ];
+            hub.encoder = ChunkEncoder::new(
+                states,
+                &horizon_protocol::registry::Builtin::default(),
+                &[],
+                &[],
+            );
+        }
+        next_tick(&mut hub, 1);
+        let away = claim_the_ground_over(&mut hub, vec![moved_to(5.0, 63.0, 1)], &AROUND, &water);
+        assert!(
+            away > level,
+            "flagged, water {}: {level} {away}",
+            !water.is_empty()
+        );
+        // Beside the cells told, two blocks on: in the grace.
+        let (mut hub, _rx, level) = repaired();
+        next_tick(&mut hub, 1);
+        let beside = claim_the_ground(&mut hub, vec![moved_to(2.0, 63.0, 1)]);
+        assert!(beside <= level, "in the grace: {level} {beside}");
+    }
+}
+
+#[test]
+fn a_claim_in_another_level_has_no_grace() {
+    // It went to the Nether, the server with it, and stands at the same spot and height there.
+    let (mut hub, _rx, level) = repaired();
+    hub.config.dimension = "minecraft:the_nether".into();
+    hub.guests
+        .update(0, |g| g.dimension = "minecraft:the_nether".into());
+    next_tick(&mut hub, 1);
+    let there = claim_the_ground(&mut hub, vec![moved_to(0.1, 63.0, 1)]);
+    assert!(there > level, "flagged: {level} {there}");
+}
+
+#[test]
+fn a_claim_after_the_grace_without_a_new_repair_is_flagged() {
+    // The grace is over, and the same spot is claimed again: the cells are told again, in the same
+    // repair, and each claim is flagged; no claim begins a new grace.
+    let (mut hub, rx, level) = repaired();
+    next_tick(&mut hub, 30);
+    let again = claim_the_ground(&mut hub, vec![moved_to(0.1, 63.0, 1)]);
+    assert!(again > level, "flagged: {level} {again}");
+    assert!(!corrected(&rx).is_empty(), "told again");
+    next_tick(&mut hub, 1);
+    let next = claim_the_ground(&mut hub, vec![moved_to(0.2, 63.0, 1)]);
+    assert!(next > again, "flagged: {again} {next}");
+}
+
+#[test]
+fn without_the_anticheat_a_floating_claim_is_told_as_vanilla_does() {
+    // No anticheat: vanilla's forceSendPlayerSupportBlocks, the four cells under where the server
+    // has the player, once in 200 ticks.
+    let (mut hub, rx) = standing_heard(Vec::new());
+    hub.ticks = 300;
+    hub.guests.update(0, |g| g.loading = false);
+    assert!(hub.anticheat.is_none());
+    claim_the_ground(&mut hub, vec![on_the_ground()]);
+    assert_eq!(corrected(&rx), under(63)[..4].to_vec());
+    next_tick(&mut hub, 1);
+    claim_the_ground(&mut hub, vec![on_the_ground()]);
+    assert!(corrected(&rx).is_empty(), "not again within 200 ticks");
 }
