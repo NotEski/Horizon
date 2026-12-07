@@ -269,3 +269,33 @@ fn a_nightly_needs_the_signed_list_on_horizons_hosts() {
         );
     }
 }
+
+/// A cached listed SDK is checked against today's list before it authorizes a download: once the
+/// list pins another `sdk.json`, the cached one is fetched again, and refused.
+#[test]
+fn a_cached_listed_sdk_is_checked_against_todays_list() {
+    let (base, _) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let tag = format!("sdk-{BUILD}");
+    let list = listing(base.path(), &[&tag]);
+    let trust = |list: Releases| Trust {
+        keys: Vec::new(),
+        list: Some(list),
+    };
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(&source, &trust(list.clone()), BUILD, &dir, false).unwrap();
+    let mut moved = list.clone();
+    let pin = moved.tags[0]
+        .files
+        .iter_mut()
+        .find(|f| f.name == sdk::INDEX)
+        .unwrap();
+    pin.sha256 = "00".repeat(32);
+    let error = build_data_from(&source, &trust(moved), project.path(), BUILD).unwrap_err();
+    assert!(
+        error.contains("is not the one Horizon's releases list pins"),
+        "{error}"
+    );
+    build_data_from(&source, &trust(list), project.path(), BUILD).unwrap();
+}
