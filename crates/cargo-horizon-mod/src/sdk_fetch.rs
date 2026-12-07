@@ -3,8 +3,10 @@
 //! when it is missing or another build's. Only a verified release lands there: the release's
 //! `SHA256SUMS` must carry Horizon's signature for the tag `sdk-<build id>`, `sdk.json` must be the
 //! file those sums list and describe that build, and every other file must match `sdk.json`.
-//! `HORIZON_SDK_BASE` (a URL or a folder) replaces the releases' base for a mirror or offline use;
-//! the checks are the same. Other builds (an update's target, a fit test's builds) are fetched the
+//! Releases come from Horizon's download hosts (`horizon_addresses::DIST_BASES`), and a short sha
+//! or a Nightly name is looked up in Horizon's signed releases list (docs/security.md, "Signed lists"),
+//! whose record is kept in `<Horizon home>/cargo-horizon-mod/dist/`. `HORIZON_SDK_BASE` (a URL or a
+//! folder) replaces the hosts for a mirror or offline use; the checks are the same. Other builds (an update's target, a fit test's builds) are fetched the
 //! same way into `.horizon/cache/<build id>/`, with their build data unpacked there when a command
 //! reads it.
 use horizon_mod_package::{
@@ -26,8 +28,6 @@ pub(crate) const CACHE: &str = ".horizon/cache";
 /// The folder in a build's folder its build data (`points.json`, `internals.json`, …) is
 /// unpacked to.
 pub(crate) const BUILD_DATA: &str = "build-data";
-/// The releases' base, when `HORIZON_SDK_BASE` names none.
-const BASE: &str = horizon_addresses::SDK_RELEASES;
 /// The file naming the build a folder holds, written last: a folder without it is not one.
 const STAMP: &str = "build";
 const SURFACE: &str = "surface.json";
@@ -169,8 +169,9 @@ pub(crate) fn repin(project: &Path, build: &str) -> Result<(), String> {
     }
 }
 
-/// The build id `text` names: a full sha as written; `nightly` or `nightly-<date>` through that
-/// Nightly's `sdk.json`; a short sha through the releases listed.
+/// The build id `text` names: a full sha as written; `nightly` or `nightly-<date>` through the newest
+/// such Nightly the releases list offers (else through that Nightly's `sdk.json`); a short sha
+/// through the releases listed.
 pub(crate) fn resolve(base: &Base, text: &str) -> Result<String, String> {
     let hex = |s: &str| {
         s.chars()
@@ -188,6 +189,9 @@ pub(crate) fn resolve(base: &Base, text: &str) -> Result<String, String> {
                     _ => b.is_ascii_digit(),
                 })
         });
+    if nightly && let Some(tags) = base.listed()? {
+        return listed_nightly(&tags, text);
+    }
     if nightly {
         let bytes = base.read(text, sdk::INDEX, SMALL).map_err(|e| {
             format!(
@@ -211,26 +215,43 @@ pub(crate) fn resolve(base: &Base, text: &str) -> Result<String, String> {
         return Ok(named.build.commit);
     }
     if (7..40).contains(&text.len()) && hex(text) {
-        let found: Vec<String> = base
-            .releases()?
-            .into_iter()
-            .filter_map(|tag| tag.strip_prefix("sdk-").map(str::to_owned))
-            .filter(|build| {
-                build.starts_with(text) && horizon_mod_package::manifest::revision(build)
-            })
-            .collect();
-        return match &found[..] {
-            [one] => Ok(one.clone()),
-            [] => Err(format!("no SDK release for a build starting {text}")),
-            _ => Err(format!(
-                "{text} names {} SDK builds; write more of the sha",
-                found.len()
-            )),
-        };
+        return sdk_starting(&base.releases()?, text);
     }
     Err(format!(
         "`{text}` is not a build: write `nightly`, `nightly-<YYYY-MM-DD>`, or a commit sha (7 to 40 hex digits)"
     ))
+}
+
+/// The SDK of the newest Nightly `releases` offers named `text` (`nightly`, or `nightly-<date>`
+/// for that day's): the SDK release whose build starts with the Nightly's commit.
+fn listed_nightly(releases: &[String], text: &str) -> Result<String, String> {
+    let commit = releases
+        .iter()
+        .filter(|tag| {
+            horizon_release_sign::nightly_date(tag)
+                .is_some_and(|date| text == "nightly" || text[8..] == *date)
+        })
+        .max_by_key(|tag| horizon_release_sign::nightly_date(tag))
+        .and_then(|tag| tag.get(19..))
+        .ok_or_else(|| format!("Horizon's releases list offers no Nightly {text}"))?;
+    sdk_starting(releases, commit)
+}
+
+/// The one SDK release among `releases` whose build starts with `prefix`.
+fn sdk_starting(releases: &[String], prefix: &str) -> Result<String, String> {
+    let found: Vec<&str> = releases
+        .iter()
+        .filter_map(|tag| tag.strip_prefix("sdk-"))
+        .filter(|build| build.starts_with(prefix) && horizon_mod_package::manifest::revision(build))
+        .collect();
+    match &found[..] {
+        [one] => Ok(one.to_string()),
+        [] => Err(format!("no SDK release for a build starting {prefix}")),
+        _ => Err(format!(
+            "{prefix} names {} SDK builds; write more of the sha",
+            found.len()
+        )),
+    }
 }
 
 /// The keys an SDK must be signed with: the release keys, and in a debug-assertions build the one in `HORIZON_SDK_TRUSTED_KEY`.
@@ -240,6 +261,9 @@ pub(crate) fn keys() -> Vec<PublicKey> {
 
 /// Where SDK releases are read from.
 pub(crate) enum Base {
+    /// Horizon's download hosts, tried in order: URL templates with `{tag}` and `{file}`, and the
+    /// folder holding the releases list read through them.
+    Dist { bases: Vec<String>, records: PathBuf },
     /// `<url>/<release>/<file>`.
     Url(String),
     /// `<folder>/<release>/<file>`.
@@ -247,27 +271,44 @@ pub(crate) enum Base {
 }
 
 impl Base {
-    /// `HORIZON_SDK_BASE`, a URL (`http://` or `https://`) or a folder, else GitHub's releases.
+    /// `HORIZON_SDK_BASE`, a URL (`http://` or `https://`) or a folder, else Horizon's hosts.
     pub(crate) fn from_env() -> Self {
         match std::env::var("HORIZON_SDK_BASE") {
             Ok(base) if base.starts_with("https://") || base.starts_with("http://") => {
                 Self::Url(base.trim_end_matches('/').to_owned())
             }
             Ok(base) if !base.is_empty() => Self::Folder(base.into()),
-            _ => Self::Url(BASE.to_owned()),
+            _ => Self::Dist {
+                bases: horizon_addresses::DIST_BASES
+                    .iter()
+                    .map(|base| base.to_string())
+                    .collect(),
+                // Beside the game's jar store, in the game's home.
+                records: crate::jar::default_jar_store().with_file_name("cargo-horizon-mod/dist"),
+            },
         }
     }
 
     fn open(&self, release: &str, file: &str) -> Result<Box<dyn Read>, String> {
+        let get = |url: &str| -> Result<Box<dyn Read>, String> {
+            let response = horizon_port_pack::net::agent(url)
+                .get(url)
+                .call()
+                .map_err(|e| format!("{url}: {e}"))?;
+            Ok(Box::new(response.into_reader()))
+        };
         match self {
-            Self::Url(base) => {
-                let url = format!("{base}/{release}/{file}");
-                let response = horizon_port_pack::net::agent(&url)
-                    .get(&url)
-                    .call()
-                    .map_err(|e| format!("{url}: {e}"))?;
-                Ok(Box::new(response.into_reader()))
+            Self::Dist { bases, .. } => {
+                let mut why = format!("no host to fetch {release}/{file} from");
+                for base in bases {
+                    match get(&horizon_release_sign::dist::fill(base, release, file)) {
+                        Ok(body) => return Ok(body),
+                        Err(e) => why = e,
+                    }
+                }
+                Err(why)
             }
+            Self::Url(base) => get(&format!("{base}/{release}/{file}")),
             Self::Folder(base) => {
                 let path = base.join(release).join(file);
                 let file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -289,28 +330,40 @@ impl Base {
         Ok(bytes)
     }
 
-    /// The release names there are: a folder's entries, or GitHub's list for its base.
+    /// The release names Horizon's signed releases list offers, once refreshed; `None` for a base
+    /// that has no list.
+    fn listed(&self) -> Result<Option<Vec<String>>, String> {
+        let Self::Dist { bases, records } = self else {
+            return Ok(None);
+        };
+        let fetch = |url: &str, cap: usize| {
+            let mut body = Vec::new();
+            horizon_port_pack::net::agent(url)
+                .get(url)
+                .call()
+                .map_err(|e| format!("{url}: {e}"))?
+                .into_reader()
+                .take(cap as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|e| format!("{url}: {e}"))?;
+            if body.len() > cap {
+                return Err(format!("{url} is larger than {cap} bytes"));
+            }
+            Ok(body)
+        };
+        let refreshed = horizon_release_sign::dist_store::refresh(records, None, bases, fetch)?;
+        let releases = refreshed.snapshot.releases()?;
+        Ok(Some(releases.tags.iter().map(|t| t.tag.clone()).collect()))
+    }
+
+    /// The release names there are: a folder's entries, or the releases list's.
     fn releases(&self) -> Result<Vec<String>, String> {
         match self {
             Self::Folder(base) => Ok(fs::read_dir(base)
                 .map_err(|e| format!("{}: {e}", base.display()))?
                 .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
                 .collect()),
-            Self::Url(base) if base == BASE => {
-                let api = horizon_addresses::SDK_RELEASE_LIST;
-                let text = horizon_port_pack::net::agent(api)
-                    .get(api)
-                    .call()
-                    .map_err(|e| format!("{api}: {e}"))?
-                    .into_string()
-                    .map_err(|e| e.to_string())?;
-                let releases: Vec<serde_json::Value> =
-                    serde_json::from_str(&text).map_err(|e| format!("{api}: {e}"))?;
-                Ok(releases
-                    .iter()
-                    .filter_map(|release| release["tag_name"].as_str().map(str::to_owned))
-                    .collect())
-            }
+            Self::Dist { .. } => Ok(self.listed()?.unwrap_or_default()),
             Self::Url(base) => Err(format!(
                 "{base} lists no releases: write the build's full sha"
             )),

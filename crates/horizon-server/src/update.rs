@@ -1,9 +1,9 @@
 //! Updates and rollbacks (docs/server.md, section 7) for a `horizon-server` installed by install.sh or
 //! install.ps1: each release in `<dir>/releases/<tag>`, `<dir>/current` pointing at the one in use, and
-//! `<dir>/previous` naming the one before it. An update downloads the current Nightly from GitHub (the only build
-//! Horizon ships since 2026-10-28; GitHub's latest release while there is none), checks it against the SHA-256 in
-//! its signed SHA256SUMS (docs/security.md), unpacks it beside the others as `nightly-<date>-<commit>` and switches
-//! `current`; the supervisor then restarts the game on it and switches back by itself if the new game doesn't come
+//! `<dir>/previous` naming the one before it. An update takes the newest build Horizon's signed releases list
+//! offers for this computer (docs/security.md, "Signed lists"), downloads it from the list's bases, checks it
+//! against the SHA-256 the list pins, unpacks it beside the others as its tag (`nightly-<date>-<commit>`) and
+//! switches `current`; the supervisor then restarts the game on it and switches back by itself if the new game doesn't come
 //! up.
 
 use crate::{api::Client, backup, engine, supervisor};
@@ -11,6 +11,7 @@ use horizon_server_launch::{
     self as launch, Install,
     config::{self, Config},
 };
+use horizon_release_sign::{dist, dist_store::Snapshot};
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -18,7 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REPO: &str = "horizon-rust/horizon";
 /// The release archives for this computer, most specific first: on Linux the server build (no ALSA or
 /// udev), else the full game (releases before the server build).
 fn assets_for(os: &str, arch: &str, musl: bool) -> &'static [&'static str] {
@@ -236,147 +236,153 @@ fn mklink_line(link: &str, target: &str) -> String {
     format!("/D /S /C \"mklink /J {link} {target}\"")
 }
 
-/// A release on GitHub: its name here and the archive for this computer.
+/// A release to install: its name here, the archive for this computer, where it is fetched from (in
+/// order) and the bytes it must be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
-    /// The release's tag, or for a Nightly the version it installs as (`nightly-2026-10-28-0c02067`).
+    /// The release's tag, which it installs as (`nightly-2026-10-28-0c02067`).
     pub tag: String,
     pub asset: String,
-    pub url: String,
+    pub urls: Vec<String>,
     pub sha256: String,
+    /// The archive's size from the list, or for a release asked for by name, the most it may be.
+    pub max_size: u64,
 }
 
-/// GitHub's API, or a release asset: the body of `url`.
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+/// The most a by-name release's `SHA256SUMS` or signature may be, and its archive.
+const MAX_SUMS: usize = 1 << 20;
+const MAX_ARCHIVE: u64 = 4 << 30;
+
+/// Redirects are followed only to https.
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .https_only(true)
+        .user_agent("horizon-server")
+        .build()
+}
+
+/// The body of `url`, refused past `cap` bytes or 20 seconds.
+fn fetch(url: &str, cap: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    ureq::get(url)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", "horizon-server")
+    agent()
+        .get(url)
+        .timeout(Duration::from_secs(20))
         .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(404, _) => "404".to_string(),
-            e => format!("GitHub didn't answer: {e}"),
-        })?
+        .map_err(|e| format!("{url}: {e}"))?
         .into_reader()
-        .take(64 << 20)
+        .take(cap as u64 + 1)
         .read_to_end(&mut body)
-        .map_err(|e| format!("GitHub's answer: {e}"))?;
+        .map_err(|e| format!("{url}: {e}"))?;
+    if body.len() > cap {
+        return Err(format!("{url} is larger than {cap} bytes"));
+    }
     Ok(body)
 }
 
-/// The current Nightly (or `tag`: a release, `nightly` or a dated `nightly-<date>`), from GitHub's
-/// API, with the SHA-256 its signed checksums give for this computer's archive. With no Nightly
-/// published, GitHub's latest release.
-pub fn release(tag: Option<&str>) -> Result<Release, String> {
-    let api = |tag: &str| format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
-    let text = match tag {
-        Some(tag) => fetch(&api(tag)),
-        None => match fetch(&api(horizon_release_sign::NIGHTLY)) {
-            Err(e) if e == "404" => fetch(&format!(
-                "https://api.github.com/repos/{REPO}/releases/latest"
-            )),
-            found => found,
-        },
-    }
-    .map_err(|e| match e.as_str() {
-        "404" => format!("no release {} on GitHub", tag.unwrap_or("")),
-        _ => e,
-    })?;
-    let json = serde_json::from_slice(&text).map_err(|e| format!("GitHub's answer: {e}"))?;
-    pick(&json, fetch, &horizon_release_sign::trusted_keys())
-}
-
-/// The archive for this computer in a release's JSON, with the SHA-256 the release's SHA256SUMS
-/// gives for it, once its signature checks with one of `keys` (docs/security.md). A release from
-/// before signing gets the SHA-256 pinned for it (legacy-releases.txt); any other release that
-/// isn't signed, or not by Horizon's key, is refused.
-fn pick(
-    release: &Value,
-    fetch: impl Fn(&str) -> Result<Vec<u8>, String>,
-    keys: &[horizon_release_sign::PublicKey],
-) -> Result<Release, String> {
-    pick_for_assets(release, fetch, keys, &ASSETS)
-}
-
-fn pick_for_assets(
-    release: &Value,
-    fetch: impl Fn(&str) -> Result<Vec<u8>, String>,
-    keys: &[horizon_release_sign::PublicKey],
-    candidates: &[&str],
-) -> Result<Release, String> {
-    let tag = release["tag_name"]
-        .as_str()
-        .ok_or("GitHub's answer has no tag")?;
-    let assets = release["assets"].as_array().cloned().unwrap_or_default();
-    let asset = candidates
+/// The newest release for this computer in Horizon's signed releases list (or `tag`), once the list
+/// is refreshed into `<root>/.horizon/dist/` (docs/security.md, "Signed lists").
+pub fn release(install: &Install, tag: Option<&str>) -> Result<Release, String> {
+    let built_in: Vec<String> = horizon_addresses::DIST_BASES
         .iter()
-        .find_map(|name| assets.iter().find(|a| a["name"] == *name))
+        .map(|base| base.to_string())
+        .collect();
+    let dir = install.root.join(".horizon").join("dist");
+    let snapshot = horizon_release_sign::dist_store::refresh(&dir, None, &built_in, fetch)?.snapshot;
+    choose(&snapshot, &built_in, tag, &ASSETS, fetch)
+}
+
+/// The release `tag` (the newest listed one without it, or for the moving `nightly`) with the
+/// first of `candidates` it has. A tag the list doesn't offer is an explicit install by name: its
+/// `SHA256SUMS` must be signed for exactly that tag by the current roles' release keys.
+fn choose(
+    snapshot: &Snapshot,
+    built_in: &[String],
+    tag: Option<&str>,
+    candidates: &[&str],
+    fetch: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
+) -> Result<Release, String> {
+    let tag = tag.filter(|tag| *tag != horizon_release_sign::NIGHTLY);
+    let list = match (tag, snapshot.releases()) {
+        (Some(tag), list) if !matches!(&list, Ok(list) if list.tag(tag).is_some()) => {
+            let bases = list.map_or(built_in, |list| list.bases.as_slice());
+            return by_name(snapshot, bases, tag, candidates, fetch);
+        }
+        (_, list) => list?,
+    };
+    let listed = match tag {
+        Some(tag) => list.tag(tag).expect("listed, as checked above"),
+        None => list
+            .tags
+            .iter()
+            .filter(|t| tag_order(&t.tag).is_some() && first_file(t, candidates).is_some())
+            .reduce(|best, t| if newer(&best.tag, &t.tag) { best } else { t })
+            .ok_or("Horizon's releases list offers no build for this computer")?,
+    };
+    let found = first_file(listed, candidates).ok_or_else(|| {
+        format!(
+            "release {} has no archive for this computer ({})",
+            listed.tag,
+            candidates.join(", ")
+        )
+    })?;
+    Ok(Release {
+        tag: listed.tag.clone(),
+        asset: found.name.clone(),
+        urls: urls(&list.bases, &listed.tag, &found.name),
+        sha256: found.sha256.clone(),
+        max_size: found.size,
+    })
+}
+
+fn first_file<'a>(listed: &'a dist::Tag, candidates: &[&str]) -> Option<&'a dist::File> {
+    candidates.iter().find_map(|name| listed.file(name))
+}
+
+fn urls(bases: &[String], tag: &str, file: &str) -> Vec<String> {
+    bases.iter().map(|base| dist::fill(base, tag, file)).collect()
+}
+
+fn by_name(
+    snapshot: &Snapshot,
+    bases: &[String],
+    tag: &str,
+    candidates: &[&str],
+    fetch: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
+) -> Result<Release, String> {
+    // A dated Nightly's signature is the one bound to its own version.
+    let signature = if horizon_release_sign::nightly_date(tag).is_some() {
+        horizon_release_sign::SIGNATURE_V2
+    } else {
+        horizon_release_sign::SIGNATURE
+    };
+    let get = |file: &str| {
+        let mut why = format!("no base to fetch {tag}'s {file} from");
+        for url in urls(bases, tag, file) {
+            match fetch(&url, MAX_SUMS) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => why = e,
+            }
+        }
+        Err(format!("release {tag} isn't in Horizon's list or on its hosts ({why})"))
+    };
+    let sums = get(horizon_release_sign::SUMS)?;
+    let signature = String::from_utf8_lossy(&get(signature)?).into_owned();
+    let listed = horizon_release_sign::verify(tag, &sums, &signature, &snapshot.roles.releases)?;
+    let (asset, sha256) = candidates
+        .iter()
+        .find_map(|name| listed.iter().find(|(file, _)| file == name))
         .ok_or_else(|| {
             format!(
                 "release {tag} has no archive for this computer ({})",
                 candidates.join(", ")
             )
         })?;
-    let name = asset["name"].as_str().unwrap_or_default();
-    // A release from before signing: only the files pinned for it at the time (a rollback).
-    if let Some(hex) = horizon_release_sign::legacy_digest(tag, name) {
-        return Ok(Release {
-            tag: tag.to_owned(),
-            asset: name.to_owned(),
-            url: asset["browser_download_url"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            sha256: hex.to_owned(),
-        });
-    }
-    let attached = |file: &str| -> Result<Option<Vec<u8>>, String> {
-        match assets.iter().find(|a| a["name"] == file) {
-            Some(a) => fetch(a["browser_download_url"].as_str().unwrap_or_default())
-                .map(Some)
-                .map_err(|e| format!("{file} of {tag}: {e}")),
-            None => Ok(None),
-        }
-    };
-    let sums = attached(horizon_release_sign::SUMS)?;
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    // A Nightly installs under its date and commit, which its title names (strictly: nothing signs
-    // GitHub's publication time), and its SHA256SUMS.v2.sig must sign the checksums for exactly that
-    // version, so an older Nightly can't be served as a newer one.
-    let (tag, sha256) = if horizon_release_sign::is_nightly(tag) {
-        let title = release["name"].as_str().unwrap_or_default();
-        let version = horizon_release_sign::build_title_version(horizon_release_sign::Channel::Nightly, title).ok_or_else(|| {
-            format!("the Nightly's title {title:?} doesn't name its date and commit, so it can't be checked")
-        })?;
-        let signature = attached(horizon_release_sign::SIGNATURE_V2)?.map(text);
-        let sha256 = horizon_release_sign::build_digest(
-            horizon_release_sign::Channel::Nightly,
-            &version,
-            name,
-            sums.as_deref(),
-            signature.as_deref(),
-            keys,
-        )?;
-        (version, sha256)
-    } else {
-        let signature = attached(horizon_release_sign::SIGNATURE)?.map(text);
-        let sha256 = horizon_release_sign::signed_digest(
-            tag,
-            name,
-            sums.as_deref(),
-            signature.as_deref(),
-            keys,
-        )?;
-        (tag.to_owned(), sha256)
-    };
     Ok(Release {
-        tag,
-        asset: name.to_owned(),
-        url: asset["browser_download_url"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        sha256,
+        tag: tag.to_owned(),
+        asset: asset.clone(),
+        urls: urls(bases, tag, asset),
+        sha256: sha256.clone(),
+        max_size: MAX_ARCHIVE,
     })
 }
 
@@ -456,57 +462,74 @@ pub fn newer(tag: &str, than: &str) -> bool {
     }
 }
 
-/// Whether `tag`, the newest build on GitHub, is an update for a server running `current`: a
+/// Whether `tag`, the newest build listed, is an update for a server running `current`: a
 /// different build that isn't older. Two Nightlies of one day are equal by [`newer`], so the one
-/// on GitHub is taken.
+/// listed is taken.
 pub fn update_available(tag: &str, current: &str) -> bool {
     tag != current && tag_order(tag).is_some() && !newer(current, tag)
 }
 
-/// Downloads a release's archive into `<root>/downloads/` and checks its SHA-256; the archive's path.
+/// Downloads a release's archive into `<root>/downloads/` from the first of its URLs that serves the
+/// bytes it must be; the archive's path.
 pub fn download(install: &Install, release: &Release) -> Result<PathBuf, String> {
-    use sha2::Digest;
+    download_with(install, release, |url| {
+        agent()
+            .get(url)
+            .call()
+            .map(|response| response.into_reader())
+            .map_err(|e| format!("downloading {url}: {e}"))
+    })
+}
+
+fn download_with<R: Read>(
+    install: &Install,
+    release: &Release,
+    open: impl Fn(&str) -> Result<R, String>,
+) -> Result<PathBuf, String> {
     let folder = install.root.join("downloads");
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let path = folder.join(&release.asset);
     let part = folder.join(format!("{}.part", release.asset));
-    let result = (|| {
-        let mut reader = ureq::get(&release.url)
-            .set("User-Agent", "horizon-server")
-            .call()
-            .map_err(|e| format!("downloading {}: {e}", release.asset))?
-            .into_reader();
-        let mut file =
-            std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        let mut hasher = sha2::Sha256::new();
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let n = reader
-                .read(&mut buffer)
-                .map_err(|e| format!("downloading {}: {e}", release.asset))?;
-            if n == 0 {
-                break;
+    let mut why = format!("{} has nowhere to be fetched from", release.asset);
+    for url in &release.urls {
+        match open(url).and_then(|body| save(body, &part, release)) {
+            Ok(()) => {
+                return std::fs::rename(&part, &path)
+                    .map(|()| path)
+                    .map_err(|e| e.to_string());
             }
-            hasher.update(&buffer[..n]);
-            std::io::Write::write_all(&mut file, &buffer[..n]).map_err(|e| e.to_string())?;
+            Err(e) => why = e,
         }
-        let got: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if got != release.sha256 {
-            return Err(format!(
-                "{} doesn't match its SHA-256 (got {got}, expected {}): not installed",
-                release.asset, release.sha256
-            ));
-        }
-        std::fs::rename(&part, &path).map_err(|e| e.to_string())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part);
     }
-    result.map(|()| path)
+    let _ = std::fs::remove_file(&part);
+    Err(why)
+}
+
+/// `body` into `part`, checked against its SHA-256. Reading stops one byte past the release's size,
+/// so a longer body fails the check.
+fn save(body: impl Read, part: &Path, release: &Release) -> Result<(), String> {
+    let mut reader = body.take(release.max_size.saturating_add(1));
+    let mut file = std::fs::File::create(part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let mut hasher = horizon_release_sign::Sha256::default();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("downloading {}: {e}", release.asset))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        std::io::Write::write_all(&mut file, &buffer[..n]).map_err(|e| e.to_string())?;
+    }
+    let got = hasher.hex();
+    if got != release.sha256 {
+        return Err(format!(
+            "{} doesn't match its SHA-256 (got {got}, expected {}): not installed",
+            release.asset, release.sha256
+        ));
+    }
+    Ok(())
 }
 
 /// Unpacks a release archive into `<root>/releases/<tag>`, with its `.local/horizon-client` linked to the
@@ -649,14 +672,14 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
         .current()
         .ok_or("the installer's `current` points at no release")?;
     let (tag, archive, downloaded) = match archive {
-        Some(_) if check => return Err("--check looks at GitHub's releases: drop --archive".into()),
+        Some(_) if check => return Err("--check looks at Horizon's releases: drop --archive".into()),
         Some(archive) => {
             let tag = version
                 .ok_or("--archive needs --version NAME: the release name to install it as")?;
             (tag, archive, false)
         }
         None => {
-            let release = release(version.as_deref())?;
+            let release = release(&install, version.as_deref())?;
             if check && as_json {
                 println!(
                     "{}",
@@ -864,25 +887,6 @@ mod tests {
         assert!(seconds("18446744073709551615").is_err());
         assert!(seconds("0").is_err());
     }
-    use serde_json::json;
-
-    #[test]
-    fn musl_update_refuses_glibc_before_downloading() {
-        let release = json!({"tag_name": "nightly", "assets": [
-            {"name": "horizon-server-linux-x86_64.tar.gz", "browser_download_url": "server"},
-            {"name": "horizon-linux-x86_64.tar.gz", "browser_download_url": "client"},
-            {"name": "horizon-linux-musl-x86_64.tar.gz", "browser_download_url": "manual"}
-        ]});
-        let error = pick_for_assets(
-            &release,
-            |_| panic!("unsupported updates must not download an archive or signatures"),
-            &[],
-            assets_for("linux", "x86_64", true),
-        )
-        .unwrap_err();
-        assert!(error.contains("no archive for this computer"));
-    }
-
     #[test]
     fn windows_updates_choose_the_machine_architecture() {
         assert_eq!(
@@ -895,7 +899,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "horizon-server-update-{name}-{}",
@@ -1019,7 +1022,7 @@ mod tests {
         assert!(newer(today, "nightly-2026-10-27-1a2b3c4"));
         assert!(!newer("v0.2.95", today));
         assert!(newer(today, "local"));
-        // Two builds of one day: neither is newer, but the one on GitHub is the update.
+        // Two builds of one day: neither is newer, but the one listed is the update.
         let later = "nightly-2026-10-28-9b772b2";
         assert!(!newer(later, today) && !newer(today, later));
         assert!(update_available(later, today));
@@ -1029,67 +1032,6 @@ mod tests {
         assert!(!update_available("nightly-2026-10-27-1a2b3c4", today));
         assert!(update_available("v0.2.96", "v0.2.95"));
         assert!(!update_available("v0.2.94", "v0.2.95"));
-    }
-
-    #[test]
-    fn a_nightly_is_picked_with_its_version_signature_and_named_by_its_build() {
-        use horizon_release_sign::{SigningKey, sha256_hex, sums_file};
-        let Some(first) = ASSETS.first() else { return };
-        let asset = |name: &str| json!({ "name": name, "browser_download_url": format!("https://example.invalid/{name}") });
-        let (key, _) = SigningKey::generate().unwrap();
-        let sums = sums_file(&[(first.to_string(), sha256_hex(b"server"))]);
-        // SHA256SUMS.sig signed for `channel`, SHA256SUMS.v2.sig for `v2`.
-        let serving = |channel: &str, v2: &str| {
-            let sums = sums.clone();
-            let (one, two) = (
-                key.sign(channel, sums.as_bytes()),
-                key.sign(v2, sums.as_bytes()),
-            );
-            move |url: &str| -> Result<Vec<u8>, String> {
-                match url.rsplit('/').next() {
-                    Some("SHA256SUMS") => Ok(sums.clone().into_bytes()),
-                    Some("SHA256SUMS.sig") => Ok(one.clone().into_bytes()),
-                    Some("SHA256SUMS.v2.sig") => Ok(two.clone().into_bytes()),
-                    _ => Err("404".into()),
-                }
-            }
-        };
-        const TONIGHT: &str = "nightly-2026-10-28-0c02067";
-        let nightly = json!({
-            "tag_name": "nightly", "name": "Nightly 2026-10-28 · 0c02067",
-            "published_at": "2026-10-28T20:40:00Z",
-            "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig"), asset("SHA256SUMS.v2.sig")],
-        });
-        let picked = pick(&nightly, serving("nightly", TONIGHT), &[key.public()]).unwrap();
-        assert_eq!(picked.tag, TONIGHT);
-        assert_eq!(picked.sha256, sha256_hex(b"server"));
-        // An older Nightly's files under tonight's title: refused.
-        let old = serving("nightly", "nightly-2026-10-21-aaaaaaa");
-        assert!(pick(&nightly, old, &[key.public()]).is_err());
-        // Only the channel's signature (a Nightly from before v2): refused.
-        let mut v1_only = nightly.clone();
-        v1_only["assets"] = json!([asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")]);
-        let err = pick(&v1_only, serving("nightly", TONIGHT), &[key.public()]).unwrap_err();
-        assert!(err.contains("SHA256SUMS.v2.sig"), "{err}");
-        // A title that doesn't name its date and commit: refused, never dated by `published_at`.
-        let mut untitled = nightly.clone();
-        untitled["name"] = json!("Nightly");
-        let err = pick(&untitled, serving("nightly", TONIGHT), &[key.public()]).unwrap_err();
-        assert!(err.contains("doesn't name"), "{err}");
-        // A release's signed list served as the Nightly: refused.
-        assert!(pick(&nightly, serving("v0.2.95", "v0.2.95"), &[key.public()]).is_err());
-        // A Nightly's signed list served as a release: refused.
-        let mut release = nightly.clone();
-        release["tag_name"] = json!("v0.2.95");
-        assert!(pick(&release, serving(TONIGHT, TONIGHT), &[key.public()]).is_err());
-        // A genuine snapshot (its title, its own valid signatures) served as the Nightly, or under
-        // its own tag: refused, so no server updates to a snapshot.
-        const SNAPSHOT: &str = "snapshot-2026-10-28-0c02067";
-        let mut snapshot = nightly.clone();
-        snapshot["name"] = json!("Snapshot 2026-10-28 · 0c02067");
-        assert!(pick(&snapshot, serving("snapshot", SNAPSHOT), &[key.public()]).is_err());
-        snapshot["tag_name"] = json!(SNAPSHOT);
-        assert!(pick(&snapshot, serving("snapshot", SNAPSHOT), &[key.public()]).is_err());
     }
 
     #[test]
@@ -1108,81 +1050,6 @@ mod tests {
         assert_eq!(
             tags,
             ["v0.2.1", "v0.2.0", "v2026.10.21", "v2026.10.19.15", "local"]
-        );
-    }
-
-    #[test]
-    fn horizon_server_ships_with_a_release_key() {
-        // With no key in release-keys.txt every update after the pinned releases would be refused:
-        // this fails until the release environment's public key is listed (docs/security.md).
-        assert!(
-            !horizon_release_sign::trusted_keys().is_empty(),
-            "crates/horizon-release-sign/release-keys.txt lists no key"
-        );
-    }
-
-    #[test]
-    fn a_release_from_before_signing_is_picked_with_its_pinned_digest() {
-        if let Some(first) = ASSETS.first() {
-            let pinned = horizon_release_sign::legacy_digest("v2026.10.19", first)
-                .expect("v2026.10.19 is from before signing and has every platform's archive");
-            let old = json!({ "tag_name": "v2026.10.19", "assets": [{ "name": first, "browser_download_url": "u" }] });
-            let nothing = |_: &str| -> Result<Vec<u8>, String> { Err("404".into()) };
-            assert_eq!(pick(&old, nothing, &[]).unwrap().sha256, pinned);
-        }
-    }
-
-    #[test]
-    fn the_archive_for_this_computer_is_picked_with_its_signed_digest() {
-        use horizon_release_sign::{SigningKey, sha256_hex, sums_file};
-        let asset = |name: &str| json!({ "name": name, "browser_download_url": format!("https://example.invalid/{name}") });
-        let (key, _) = SigningKey::generate().unwrap();
-        let listed: Vec<(String, String)> = ASSETS
-            .iter()
-            .map(|n| (n.to_string(), sha256_hex(n.as_bytes())))
-            .collect();
-        let sums = sums_file(&listed);
-        let signature = key.sign("v2099.01.01", sums.as_bytes());
-        let files = |url: &str| -> Result<Vec<u8>, String> {
-            match url.rsplit('/').next() {
-                Some("SHA256SUMS") => Ok(sums.clone().into_bytes()),
-                Some("SHA256SUMS.sig") => Ok(signature.clone().into_bytes()),
-                _ => Err("404".into()),
-            }
-        };
-        let names = ASSETS.iter().rev().copied().chain(["other.zip"]);
-        let signed = json!({
-            "tag_name": "v2099.01.01",
-            "assets": names.chain(["SHA256SUMS", "SHA256SUMS.sig"]).map(asset).collect::<Vec<_>>(),
-        });
-        if let Some(first) = ASSETS.first() {
-            let picked = pick(&signed, files, &[key.public()]).unwrap();
-            assert_eq!(picked.tag, "v2099.01.01");
-            // The most specific archive (Linux: the server build), even when listed last.
-            assert_eq!(picked.asset, *first);
-            assert_eq!(picked.sha256, sha256_hex(first.as_bytes()));
-            // Signed by another key, or not signed at all: refused.
-            let (other, _) = SigningKey::generate().unwrap();
-            assert!(pick(&signed, files, &[other.public()]).is_err());
-            let unsigned = json!({ "tag_name": "v1", "assets": [asset(first)] });
-            assert!(
-                pick(&unsigned, files, &[key.public()])
-                    .unwrap_err()
-                    .contains("not signed")
-            );
-            // The same signed list under another tag: refused.
-            let mut replayed = signed.clone();
-            replayed["tag_name"] = json!("v2099.01.02");
-            assert!(pick(&replayed, files, &[key.public()]).is_err());
-        }
-        assert!(
-            pick(
-                &json!({ "tag_name": "v1", "assets": [asset("other.zip")] }),
-                files,
-                &[]
-            )
-            .unwrap_err()
-            .contains("no archive for this computer")
         );
     }
 
@@ -1343,5 +1210,183 @@ mod tests {
         assert!(!install.release("v3").exists());
         std::fs::remove_dir_all(&install.root).unwrap();
         std::fs::remove_dir_all(&source).unwrap();
+    }
+
+    const SERVER: &str = "horizon-server-linux-x86_64.tar.gz";
+    const BASES: [&str; 2] = ["https://one.test/{tag}/{file}", "https://two.test/{tag}/{file}"];
+
+    fn hex(byte: char) -> String {
+        byte.to_string().repeat(64)
+    }
+
+    /// A snapshot whose releases list offers `tags` (each with the files named), whose roles'
+    /// release key is `key`.
+    fn listing(tags: &[(&str, &[&str])], key: &horizon_release_sign::SigningKey) -> Snapshot {
+        use horizon_release_sign::dist::{Body, List, Record, Roles, Root};
+        let tags: Vec<_> = tags
+            .iter()
+            .map(|(tag, files)| {
+                let files: Vec<_> = files
+                    .iter()
+                    .map(|name| json!({"name": name, "sha256": hex('a'), "size": 7}))
+                    .collect();
+                json!({"tag": tag, "title": tag, "sums": hex('b'), "files": files})
+            })
+            .collect();
+        let body = json!({"tags": tags, "bases": BASES});
+        let list = List {
+            epoch: 1,
+            seq: 1,
+            digest: hex('c'),
+            issued_at: None,
+            body: Body::Releases(serde_json::from_value(body).unwrap()),
+            bytes: Vec::new(),
+        };
+        let mut roles = Roles::from_root(Root::new(vec![key.public()], 1).unwrap());
+        roles.epoch = 1;
+        roles.releases = vec![key.public()];
+        Snapshot {
+            dir: PathBuf::new(),
+            roles,
+            releases: Some(Record::Current(list)),
+            registry: None,
+        }
+    }
+
+    fn offline(url: &str, _: usize) -> Result<Vec<u8>, String> {
+        panic!("a listed release fetches nothing before its archive ({url})")
+    }
+
+    #[test]
+    fn the_newest_listed_build_for_this_computer_is_chosen_with_its_pin() {
+        let (key, _) = horizon_release_sign::SigningKey::generate().unwrap();
+        let snapshot = listing(
+            &[
+                ("v0.2.97", &[SERVER]),
+                ("nightly-2026-12-06-bbbbbbb", &[SERVER, "horizon-macos-arm64.zip"]),
+                ("nightly-2026-12-07-ccccccc", &["horizon-macos-arm64.zip"]),
+                ("sdk-0123456789012345678901234567890123456789", &[SERVER]),
+                ("launcher@0.2.109", &[SERVER]),
+            ],
+            &key,
+        );
+        let chosen = choose(&snapshot, &[], None, &[SERVER], offline).unwrap();
+        assert_eq!(
+            chosen,
+            Release {
+                tag: "nightly-2026-12-06-bbbbbbb".into(),
+                asset: SERVER.into(),
+                urls: vec![
+                    format!("https://one.test/nightly-2026-12-06-bbbbbbb/{SERVER}"),
+                    format!("https://two.test/nightly-2026-12-06-bbbbbbb/{SERVER}"),
+                ],
+                sha256: hex('a'),
+                max_size: 7,
+            }
+        );
+        // The moving `nightly` means the newest; a listed tag by name takes its pin.
+        assert_eq!(choose(&snapshot, &[], Some("nightly"), &[SERVER], offline).unwrap(), chosen);
+        let older = choose(&snapshot, &[], Some("v0.2.97"), &[SERVER], offline).unwrap();
+        assert_eq!((older.tag.as_str(), older.max_size), ("v0.2.97", 7));
+        // The later of two Nightlies of one day.
+        let same_day = listing(
+            &[("nightly-2026-12-06-aaaaaaa", &[SERVER]), ("nightly-2026-12-06-bbbbbbb", &[SERVER])],
+            &key,
+        );
+        let later = choose(&same_day, &[], None, &[SERVER], offline).unwrap();
+        assert_eq!(later.tag, "nightly-2026-12-06-bbbbbbb");
+    }
+
+    #[test]
+    fn musl_update_refuses_glibc_before_downloading() {
+        let (key, _) = horizon_release_sign::SigningKey::generate().unwrap();
+        let snapshot = listing(&[("nightly-2026-12-06-bbbbbbb", &[SERVER])], &key);
+        let error = choose(&snapshot, &[], None, assets_for("linux", "x86_64", true), offline)
+            .unwrap_err();
+        assert!(error.contains("no build for this computer"), "{error}");
+    }
+
+    #[test]
+    fn without_a_verified_list_nothing_newest_is_offered() {
+        let (key, _) = horizon_release_sign::SigningKey::generate().unwrap();
+        let mut snapshot = listing(&[], &key);
+        snapshot.releases = None;
+        let error = choose(&snapshot, &[], None, &[SERVER], offline).unwrap_err();
+        assert!(error.contains("no verified releases list"), "{error}");
+        snapshot.releases = Some(dist::Record::Damaged("bad".into()));
+        let error = choose(&snapshot, &[], None, &[SERVER], offline).unwrap_err();
+        assert!(error.contains("damaged"), "{error}");
+    }
+
+    #[test]
+    fn a_release_not_listed_installs_by_name_only_signed_for_its_tag_by_the_roles_key() {
+        use horizon_release_sign::{SigningKey, sums_file};
+        let (key, _) = SigningKey::generate().unwrap();
+        let (other, _) = SigningKey::generate().unwrap();
+        let snapshot = listing(&[("nightly-2026-12-07-ccccccc", &[SERVER])], &key);
+        let sums = sums_file(&[(SERVER.to_string(), hex('d'))]);
+        // The hosts: the first base has nothing, the second serves `tag`'s files signed by `signer`
+        // for `signed_for`.
+        let hosts = |signer: &SigningKey, signed_for: &str, signature: &str| {
+            let (sums, line, file) = (sums.clone(), signer.sign(signed_for, sums.as_bytes()), signature.to_owned());
+            move |url: &str, cap: usize| -> Result<Vec<u8>, String> {
+                assert_eq!(cap, MAX_SUMS);
+                let (host, rest) = url.trim_start_matches("https://").split_once('/').unwrap();
+                match (host, rest.rsplit('/').next().unwrap()) {
+                    ("two.test", "SHA256SUMS") => Ok(sums.clone().into_bytes()),
+                    ("two.test", name) if name == file => Ok(line.clone().into_bytes()),
+                    _ => Err("404".into()),
+                }
+            }
+        };
+        let old = "nightly-2026-11-30-aaaaaaa";
+        let chosen = choose(&snapshot, &[], Some(old), &[SERVER], hosts(&key, old, "SHA256SUMS.v2.sig")).unwrap();
+        assert_eq!((chosen.tag.as_str(), chosen.sha256.clone()), (old, hex('d')));
+        assert_eq!((chosen.max_size, chosen.urls.len()), (MAX_ARCHIVE, 2));
+        // A release tag reads SHA256SUMS.sig.
+        let ok = choose(&snapshot, &[], Some("v0.2.90"), &[SERVER], hosts(&key, "v0.2.90", "SHA256SUMS.sig"));
+        assert_eq!(ok.unwrap().tag, "v0.2.90");
+        // Another key, another tag's signature, or a Nightly's channel signature: refused.
+        assert!(choose(&snapshot, &[], Some(old), &[SERVER], hosts(&other, old, "SHA256SUMS.v2.sig")).is_err());
+        assert!(choose(&snapshot, &[], Some(old), &[SERVER], hosts(&key, "nightly-2026-12-07-ccccccc", "SHA256SUMS.v2.sig")).is_err());
+        assert!(choose(&snapshot, &[], Some(old), &[SERVER], hosts(&key, old, "SHA256SUMS.sig")).is_err());
+        // With no list, the built-in bases are asked.
+        let mut bare = listing(&[], &key);
+        bare.releases = None;
+        let built_in = [BASES[1].to_string()];
+        let found = choose(&bare, &built_in, Some(old), &[SERVER], hosts(&key, old, "SHA256SUMS.v2.sig")).unwrap();
+        assert_eq!(found.urls, vec![format!("https://two.test/{old}/{SERVER}")]);
+    }
+
+    #[test]
+    fn a_download_takes_the_first_base_that_serves_the_pinned_bytes() {
+        let install = Install { root: scratch("download-bases") };
+        let good = b"archive".to_vec();
+        let release = Release {
+            tag: "v1".into(),
+            asset: "a.tar.gz".into(),
+            urls: vec!["short".into(), "long".into(), "wrong".into(), "good".into()],
+            sha256: horizon_release_sign::sha256_hex(&good),
+            max_size: good.len() as u64,
+        };
+        let served = |url: &str| -> Result<std::io::Cursor<Vec<u8>>, String> {
+            Ok(std::io::Cursor::new(match url {
+                "short" => b"archiv".to_vec(),
+                "long" => b"archive!".to_vec(),
+                "wrong" => b"ARCHIVE".to_vec(),
+                _ => good.clone(),
+            }))
+        };
+        let path = download_with(&install, &release, served).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), good);
+        // None serves it: refused, and nothing is left behind.
+        let mut bad = release.clone();
+        bad.urls.truncate(3);
+        let error = download_with(&install, &bad, served).unwrap_err();
+        assert!(error.contains("doesn't match its SHA-256"), "{error}");
+        // A longer body is read only one byte past the size, so it fails the check however it ends.
+        let error = download_with(&install, &Release { urls: vec!["long".into()], ..release }, served).unwrap_err();
+        assert!(error.contains("doesn't match its SHA-256 (got"), "{error}");
+        assert!(!install.root.join("downloads/a.tar.gz.part").exists());
     }
 }

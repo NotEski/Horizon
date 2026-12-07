@@ -141,7 +141,7 @@ fn build_data_comes_from_the_signed_sdk_once_and_only_from_it() {
 fn base_folder(base: &Base) -> &Path {
     match base {
         Base::Folder(folder) => folder,
-        Base::Url(_) => unreachable!("a folder"),
+        _ => unreachable!("a folder"),
     }
 }
 
@@ -313,5 +313,42 @@ fn url_fetch_routes_through_configured_proxy() {
     assert!(
         request_line.starts_with("GET http://horizon.invalid/releases/sdk-test/sdk.json "),
         "unexpected proxy request line: {request_line:?}"
+    );
+}
+
+#[test]
+fn a_nightly_or_short_sha_is_found_in_the_releases_list() {
+    let tags: Vec<String> = [
+        "nightly-2026-12-05-0123456",
+        "nightly-2026-12-06-89abcde",
+        "nightly-2026-12-06-fedcba9",
+        "launcher@0.2.109",
+        "sdk-0123456789abcdef0123456789abcdef01234567",
+        "sdk-fedcba9876543210fedcba9876543210fedcba98",
+        "sdk-fedcba9800000000000000000000000000000000",
+        "sdk-89abcde",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    // The newest Nightly is the later of the two of 2026-12-06, whose SDK is ambiguous by 7 digits.
+    let error = listed_nightly(&tags, "nightly").unwrap_err();
+    assert!(error.contains("fedcba9 names 2 SDK builds"), "{error}");
+    assert_eq!(
+        listed_nightly(&tags, "nightly-2026-12-05").unwrap(),
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    // A Nightly whose SDK isn't listed (only a short-named tag), or a day with none.
+    assert!(listed_nightly(&tags, "nightly-2026-12-06")
+        .unwrap_err()
+        .contains("names 2"));
+    assert!(listed_nightly(&tags[1..2], "nightly")
+        .unwrap_err()
+        .contains("no SDK release for a build starting 89abcde"));
+    assert!(listed_nightly(&tags, "nightly-2026-12-07")
+        .unwrap_err()
+        .contains("offers no Nightly nightly-2026-12-07"));
+    assert_eq!(
+        sdk_starting(&tags, "fedcba98765").unwrap(),
+        "fedcba9876543210fedcba9876543210fedcba98"
     );
 }

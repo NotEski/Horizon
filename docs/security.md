@@ -199,12 +199,16 @@ For version-pinned records of what a source review actually covered, see
   (#1024), which removes anything a merge request left in the work folder by accident, but
   not a deliberate attack. The protection is review: only agents and maintainers push to this repository, and a
   maintainer reads a fork's change before labelling it.
-- **The first install** with `install.sh` or `install.ps1` checks the signature when OpenSSL 3 is installed: it
-  verifies `SHA256SUMS.sig` (a Nightly's `SHA256SUMS.v2.sig`, for its own version) against the release key built
-  into the script, then the archive against `SHA256SUMS`. `install.ps1` looks for OpenSSL on the PATH and in Git
-  for Windows, which ships it; Windows itself can't check Ed25519. With an older OpenSSL, LibreSSL (what macOS
-  ships) or none, the script says so and checks only the SHA-256 GitLab publishes. Every update after that checks
-  the signature.
+- **The first install** with `install.sh` or `install.ps1` (and the panels' install, which runs `install.sh`)
+  installs only what Horizon's signed releases list pins. The scripts are a second bootstrap path: fetched from
+  GitLab main over TLS on each use, they pin the release keys directly rather than walking the roles, and check the
+  list's signature against them with OpenSSL 3. `install.ps1` looks for OpenSSL on the PATH and in Git for Windows,
+  which ships it. Without OpenSSL 3 (macOS ships LibreSSL: `brew install openssl@3`) nothing is installed. A
+  rotation of the release keys must also update the scripts' copies (`tests/test_release_key_copies.py`).
+- **`horizon-server update`** refreshes the roles and the releases list into `<install>/.horizon/dist/` and
+  installs the newest listed build, from the list's bases, checked against its pinned SHA-256. A tag the list
+  doesn't offer installs only by name: its `SHA256SUMS` must be signed for exactly that tag (a dated Nightly's
+  `SHA256SUMS.v2.sig`) by the current roles' release keys, and its archive is capped at 4 GiB.
 
 ## Reporting a security problem
 
