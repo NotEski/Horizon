@@ -150,7 +150,7 @@ pub trait ConfigServerHost {
     /// Sets the server's simulation distance live, as `PlayerList.setSimulationDistance`
     /// does: every player is sent `ClientboundSetSimulationDistancePacket`, and the chunks
     /// around the players tick to the new distance from the next tick. `server.properties`
-    /// is not written. False for a distance outside 2 to 32, and off a dedicated server.
+    /// is not written. False for a distance outside 0 to 32, and off a dedicated server.
     #[access(WorldOnly)]
     fn server_set_simulation_distance(&mut self, distance: i32) -> bool;
     /// Side: server.
@@ -172,6 +172,14 @@ pub trait ConfigServerHost {
     /// keeps world data in level attachments.
     #[access(WorldOnly)]
     fn world_dir(&self) -> Option<PathBuf>;
+    /// Side: server.
+    /// The path of the server log being written now (`logs/latest.log` under the game's home).
+    /// Paper has no such call; a plugin builds the path by convention. Whether the file exists
+    /// yet is not checked: it is the place to read, not a promise that it is there.
+    ///
+    /// Not on wasm: a path in the game's file system, which a wasm mod has none of.
+    #[access(WorldOnly)]
+    fn log_file(&self) -> PathBuf;
     /// Side: server. The calling mod's bulk files in the current save's
     /// `horizon-mod-data/<mod id>/`, copied, backed up and deleted with that
     /// save. Paths omit the mod id. Calls refuse with `NoWorld` before a

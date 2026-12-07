@@ -361,7 +361,7 @@ impl Game<'_> {
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
         });
         let player_save_projection = (
-            self.level.player_impulse_grace.take(),
+            self.level.player_impulse.take(),
             self.level.player_fall_particles.take(),
         );
         let g = &host.hub.guests[i];
@@ -372,6 +372,9 @@ impl Game<'_> {
         let last_inventory = std::mem::replace(&mut self.adv.last_inventory, play.last_inventory);
         let levitation = std::mem::replace(&mut self.adv.levitation, play.levitation);
         let marks = std::mem::replace(&mut self.adv.marks, std::mem::take(&mut play.marks));
+        // `ServerPlayer.readAdditionalSaveData`: the Nether entry and the last blast's
+        // impact come back from the guest's file on their first turn.
+        self.adv.marks.restore(self.level.player_extra.as_ref());
         let death_cause = std::mem::replace(&mut self.ui.death_cause, play.death_cause.take());
         let [x, y, z] = g.known_movement;
         let known_movement = std::mem::replace(&mut self.known_movement, Vec3::new(x, y, z));
@@ -812,6 +815,9 @@ impl Game<'_> {
         let new_mode = self.mode_id();
         let turn_previous = std::mem::replace(&mut self.previous_mode, outer_previous);
         let turn_abilities = std::mem::replace(&mut self.acting_abilities, outer_abilities);
+        // `ServerPlayer.addAdditionalSaveData`: the guest's saved compound, which every save
+        // of the guest writes from, carries the marks as the turn left them.
+        self.adv.marks.store(&mut self.level.player_extra);
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
         };
@@ -851,7 +857,7 @@ impl Game<'_> {
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
-            self.level.player_impulse_grace = player_save_projection.0;
+            self.level.player_impulse = player_save_projection.0;
             self.level.player_fall_particles = player_save_projection.1;
             std::mem::swap(&mut self.stats, &mut play.stats);
             std::mem::swap(&mut self.hook, &mut play.hook);
