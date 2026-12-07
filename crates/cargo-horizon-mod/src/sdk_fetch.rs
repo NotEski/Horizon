@@ -887,11 +887,11 @@ fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
     let aside = PathBuf::from(aside);
     let marker = set_aside(dir, &aside)?;
     if let Err(e) = fs::rename(staging, dir) {
-        if let Some(marker) = marker {
-            if fs::rename(&aside, dir).is_ok() {
-                let _ = fs::remove_file(dir.join(marker));
-                return Err(format!("{}: {e}", dir.display()));
-            }
+        if let Some(marker) = marker
+            && fs::rename(&aside, dir).is_ok()
+        {
+            let _ = fs::remove_file(dir.join(marker));
+            return Err(format!("{}: {e}", dir.display()));
         }
         return Err(format!(
             "{}: {e}; another command changed the SDK there meanwhile: run this again",
