@@ -140,6 +140,28 @@ const HOSTS: &[Host] = &[
         ],
         c_toolchain: None,
     },
+    // Linux on ARM (#15597): the same system linker as x86_64 Linux.
+    Host {
+        target: "aarch64-unknown-linux-gnu",
+        components: &[
+            (
+                "rustc",
+                "e4656174f0ba5ea3dab5f58d069b7afae6d7616187de31c65cb6432e4f941399",
+                106342088,
+            ),
+            (
+                "cargo",
+                "201dbeac1795713b98aeae044e01695e70ae2ea3ded42683ebce5a8a1c90f8a6",
+                14703270,
+            ),
+            (
+                "rust-std",
+                "32d1ddb44cd49d6497ab6a24f440d4286a20b2667fdf928b876f59c66d13d722",
+                50462675,
+            ),
+        ],
+        c_toolchain: None,
+    },
     Host {
         target: WINDOWS_X64_TARGET,
         components: &[
@@ -211,6 +233,7 @@ fn host_for(os: &str, arch: &str) -> Option<&'static Host> {
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
         ("windows", "x86_64") => WINDOWS_X64_TARGET,
         ("windows", "aarch64") => WINDOWS_ARM64_TARGET,
         _ => return None,

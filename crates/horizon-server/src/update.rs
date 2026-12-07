@@ -32,6 +32,8 @@ fn assets_for(os: &str, arch: &str, musl: bool) -> &'static [&'static str] {
             "horizon-server-linux-x86_64.tar.gz",
             "horizon-linux-x86_64.tar.gz",
         ],
+        // Only the server build exists for ARM64 Linux: a release without it has no archive for this computer.
+        ("linux", "aarch64") => &["horizon-server-linux-arm64.tar.gz"],
         ("macos", "aarch64") => &["horizon-macos-arm64.zip"],
         ("macos", "x86_64") => &["horizon-macos-x64.zip"],
         // A release without an ARM64 build: the x64 one, which Windows runs under emulation.
@@ -895,6 +897,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn linux_arm64_updates_take_only_the_arm64_server_archive() {
+        assert_eq!(
+            assets_for("linux", "aarch64", false),
+            &["horizon-server-linux-arm64.tar.gz"]
+        );
+    }
+
     #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1123,9 +1133,11 @@ mod tests {
 
     #[test]
     fn a_release_from_before_signing_is_picked_with_its_pinned_digest() {
-        if let Some(first) = ASSETS.first() {
-            let pinned = horizon_release_sign::legacy_digest("v2026.10.19", first)
-                .expect("v2026.10.19 is from before signing and has every platform's archive");
+        // A platform whose archive that release never had (ARM64) has no pinned digest to check.
+        if let Some((first, pinned)) = ASSETS
+            .iter()
+            .find_map(|a| horizon_release_sign::legacy_digest("v2026.10.19", a).map(|d| (a, d)))
+        {
             let old = json!({ "tag_name": "v2026.10.19", "assets": [{ "name": first, "browser_download_url": "u" }] });
             let nothing = |_: &str| -> Result<Vec<u8>, String> { Err("404".into()) };
             assert_eq!(pick(&old, nothing, &[]).unwrap().sha256, pinned);

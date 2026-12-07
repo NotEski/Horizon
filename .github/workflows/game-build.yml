@@ -1,6 +1,6 @@
 name: game build
-# Builds the game for every platform from `ref`: the Java exporters, then Linux and the Linux server, Windows x64
-# and ARM64 on GitHub, and macOS on the Mac mini's runner with a 1500-frame offscreen run of a new world (smoke-test.json): Apple
+# Builds the game for every platform from `ref`: the Java exporters, then Linux and the Linux server, Linux ARM64,
+# Windows x64 and ARM64 on GitHub, and macOS on the Mac mini's runner with a 1500-frame offscreen run of a new world (smoke-test.json): Apple
 # Silicon, and Intel cross-built there for x86_64-apple-darwin and checked under Rosetta 2 (#1161). Called by
 # nightly-build.yml (the Nightly, which release.yml starts), always from main's copy of this file: the caller's
 # commit, never the one being built. It holds no secrets: signing the checksums is the callers' own job,
@@ -177,11 +177,11 @@ jobs:
   build:
     needs: [exporters, wasm-std]
     name: build ${{ matrix.name }}
-    # Windows ARM64 and musl are new: a failure never holds the other platforms' release (the signing job
+    # Windows ARM64, musl and Linux ARM64 are new: a failure never holds the other platforms' release (the signing job
     # needs this job, and a failed entry of it would fail it). The release steps leave the missing
     # optional archives out with a warning. Intel macOS is not one of them: its programs pass the
     # guest-stack start check under Rosetta 2 since #19008, so a failure there fails the build like arm64's.
-    continue-on-error: ${{ matrix.name == 'windows-arm64' || matrix.name == 'linux-musl' }}
+    continue-on-error: ${{ matrix.name == 'windows-arm64' || matrix.name == 'linux-musl' || matrix.name == 'linux-arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -198,6 +198,14 @@ jobs:
             musl: true
             dir: horizon-linux-musl-x86_64
             asset: horizon-linux-musl-x86_64.tar.gz
+          # Linux on ARM (Raspberry Pi 5, Graviton, Ampere; #15597): the game and the dedicated server, built natively
+          # on GitHub's ARM Linux runner, so the glibc is the x64 build's (ubuntu-22.04).
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            dir: horizon-linux-arm64
+            asset: horizon-linux-arm64.tar.gz
+            server_dir: horizon-server-linux-arm64
+            server_asset: horizon-server-linux-arm64.tar.gz
           - name: windows
             os: windows-latest
             dir: horizon-windows-x64
@@ -355,8 +363,9 @@ jobs:
           done
       - name: Baseline x86-64 CPUs only
         # No POPCNT or LZCNT at all (the script says why only those): a C library's count intrinsic killed the
-        # game before main on a Core 2 (#7264). Not the Mac builds: every Intel Mac that runs macOS 11 has both.
-        if: runner.os != 'macOS' && matrix.pe_arch != 'arm64' && !matrix.musl
+        # game before main on a Core 2 (#7264). Not the Mac builds: every Intel Mac that runs macOS 11 has both. Not
+        # the ARM builds: the script reads x86-64 instructions.
+        if: runner.os != 'macOS' && matrix.pe_arch != 'arm64' && matrix.name != 'linux-arm64' && !matrix.musl
         run: |
           set -euo pipefail
           rustup component add llvm-tools

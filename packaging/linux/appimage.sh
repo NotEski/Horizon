@@ -6,7 +6,7 @@
 #
 #   packaging/linux/appimage.sh BINARY VERSION OUTDIR
 #
-# Needs patchelf, and appimagetool: the AppImage project's, 1.9.1 by default, downloaded here and checked against
+# Needs patchelf, and appimagetool: the AppImage project's, 1.9.1 by default (for the machine's own architecture), downloaded here and checked against
 # its SHA-256 ($APPIMAGETOOL names one already on the machine, as the .dmg build takes $DMGBUILD).
 # It runs without FUSE (`--appimage-extract-and-run`), so a runner needs none.
 #
@@ -18,7 +18,16 @@ here=$(cd "$(dirname "$0")" && pwd)
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 version=$2
 out=$(mkdir -p "$3" && cd "$3" && pwd)
-name=horizon-launcher-linux-x86_64.AppImage
+# The machine's architecture names the file, as the launcher's other Linux archives (launcher/src/backend.rs,
+# LAUNCHER_APPIMAGE_ASSET): x86_64, and arm64 for aarch64.
+case "$(uname -m)" in
+  x86_64) arch=x86_64 asset_arch=x86_64
+    tool_sha256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 ;;
+  aarch64 | arm64) arch=aarch64 asset_arch=arm64
+    tool_sha256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
+  *) echo "error: no AppImage for $(uname -m)" >&2; exit 1 ;;
+esac
+name=horizon-launcher-linux-$asset_arch.AppImage
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -110,8 +119,8 @@ if [[ -z "$tool" ]]; then
   tool=$work/appimagetool
   # Pinned: the same tool for every build, whatever the AppImage project publishes next. 1.9.1's
   # runtime mounts the image where FUSE 2 is there and unpacks it where it is not.
-  url=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-  sha256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+  url=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage
+  sha256=$tool_sha256
   curl -fsSL -o "$tool" "$url"
   chmod 755 "$tool"
   echo "$sha256  $tool" | sha256sum -c - > /dev/null
@@ -119,7 +128,7 @@ fi
 
 rm -f "$out/$name"
 # Unpacked first, so this works on a machine (or runner) without FUSE.
-ARCH=x86_64 "$tool" --appimage-extract-and-run --no-appstream "$appdir" "$out/$name"
+ARCH=$arch "$tool" --appimage-extract-and-run --no-appstream "$appdir" "$out/$name"
 
 # It starts, and is the version it was built as, before any window or GPU is needed.
 got=$("$out/$name" --appimage-extract-and-run --version)
