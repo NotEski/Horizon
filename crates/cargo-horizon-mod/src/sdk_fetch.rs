@@ -207,7 +207,7 @@ pub(crate) fn resolve(base: &Base, trust: &Trust, text: &str) -> Result<String, 
     if nightly && let Base::Dist { .. } = base {
         // An unsigned pointer could name an older, separately signed SDK.
         return Err(format!(
-            "only Horizon's signed releases list names Nightly {text}, and its hosts offer none yet: pin a build instead (--horizon <full sha>)"
+            "only Horizon's signed releases list names Nightly {text}, and its hosts serve none yet: run this again once they do (it fetches the list itself), or pin a build: --horizon <full sha>"
         ));
     }
     if nightly {
@@ -647,7 +647,14 @@ fn signed_index(
     bytes: &[u8],
 ) -> Result<(), String> {
     if trust.keys.is_empty() {
-        return Err("Horizon's signed lists haven't been fetched yet: run once without HORIZON_SDK_BASE to fetch them".into());
+        let how = if std::env::var_os("HORIZON_SDK_BASE").is_some_and(|base| !base.is_empty()) {
+            "run once without HORIZON_SDK_BASE to fetch them"
+        } else {
+            "run again with network access to fetch them"
+        };
+        return Err(format!(
+            "Horizon's signed lists haven't been fetched yet: {how}"
+        ));
     }
     let listed =
         horizon_release_sign::verify(tag, sums, &String::from_utf8_lossy(signature), &trust.keys)?;
@@ -784,15 +791,36 @@ fn build_data_from(
         return Ok(into);
     }
     let dir = project.join(CACHE).join(build);
-    let read = || fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{}: {e}", dir.display()));
+    let read =
+        |dir: &Path| fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{}: {e}", dir.display()));
     fetch(base, trust, build, &dir, false)?;
-    let mut bytes = read()?;
+    let mut bytes = read(&dir)?;
     // A cached `sdk.json` authorizes no new download by itself: one the roles or the releases list
-    // no longer vouch for is fetched again, and checked as any fetch is.
+    // no longer vouch for is fetched again into a folder of this call's own, checked as any fetch
+    // is, and only then moved over the cache. A failed fetch leaves the cache as it was, and a
+    // stamp another call restores meanwhile is never taken for the fetched files.
     if still_trusted(trust, build, &dir, &bytes).is_err() {
-        fs::remove_file(dir.join(STAMP)).map_err(|e| format!("{}: {e}", dir.display()))?;
-        fetch(base, trust, build, &dir, false)?;
-        bytes = read()?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging = dir.with_file_name(format!(".{build}-{}-{n}", std::process::id()));
+        let fetched = fetch(base, trust, build, &staging, false).and_then(|_| {
+            let fresh = read(&staging)?;
+            for name in [
+                SURFACE,
+                horizon_release_sign::SUMS,
+                horizon_release_sign::SIGNATURE,
+                sdk::INDEX,
+            ] {
+                let from = staging.join(name);
+                if from.exists() {
+                    fs::rename(&from, dir.join(name))
+                        .map_err(|e| format!("{}: {e}", dir.join(name).display()))?;
+                }
+            }
+            Ok(fresh)
+        });
+        let _ = fs::remove_dir_all(&staging);
+        bytes = fetched?;
     }
     let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
     agrees(

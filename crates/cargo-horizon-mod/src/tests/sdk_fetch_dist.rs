@@ -209,12 +209,29 @@ fn a_cached_sdk_is_checked_again_before_it_authorizes_a_download() {
     let project = tempfile::tempdir().unwrap();
     let dir = project.path().join(CACHE).join(BUILD);
     fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let cached = || [STAMP, sdk::INDEX, SURFACE].map(|name| fs::read(dir.join(name)).unwrap());
+    let before = cached();
     let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
-    let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
-    assert!(error.contains("signature doesn't match"), "{error}");
-    assert!(!dir.join(BUILD_DATA).exists());
+    // The cache stays stamped under the old key throughout, as if another call had restored it:
+    // each fetch is still checked under the rotated key, and refused.
+    for _ in 0..2 {
+        let error =
+            build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
+        assert!(error.contains("signature doesn't match"), "{error}");
+        assert!(!dir.join(BUILD_DATA).exists());
+        // A failed fetch leaves the cache as it was, for offline reads, and no staging folder.
+        assert_eq!(cached(), before);
+        assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
+    }
+    // A cache kept without its signature (from before they were kept) is fetched again, and the
+    // checked files replace it.
+    for name in [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE] {
+        fs::remove_file(dir.join(name)).unwrap();
+    }
     build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
     assert!(dir.join(BUILD_DATA).is_dir());
+    assert!(dir.join(horizon_release_sign::SIGNATURE).is_file());
+    assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
 }
 
 /// A listed SDK's surface, API source and build data must be the files the releases list pins,
