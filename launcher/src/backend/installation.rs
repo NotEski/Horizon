@@ -73,7 +73,15 @@ impl Staging {
     pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
+
+    /// The folder, no longer removed when dropped.
+    fn keep(self) -> PathBuf {
+        self.dir.keep()
+    }
 }
+
+/// Where an install moves the version it replaces, in its staging folder.
+const REPLACED: &str = "replaced";
 
 pub(crate) fn staging(root: &Path, tag: &str) -> Result<Staging, String> {
     let at = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
@@ -81,7 +89,9 @@ pub(crate) fn staging(root: &Path, tag: &str) -> Result<Staging, String> {
     let prefix = format!(".{tag}.partial-");
     for left in fs::read_dir(root).into_iter().flatten().flatten() {
         let free = || fs::File::open(left.path().join(".lock")).is_ok_and(|f| f.try_lock().is_ok());
-        if left.file_name().to_string_lossy().starts_with(&prefix) && free() {
+        // An old version moved aside and never put back stays until the tag is installed again.
+        let old = || left.path().join(REPLACED).exists() && !root.join(tag).join(COMPLETE).exists();
+        if left.file_name().to_string_lossy().starts_with(&prefix) && free() && !old() {
             let _ = fs::remove_dir_all(left.path());
         }
     }
@@ -174,7 +184,7 @@ pub(crate) fn install_as(
     // back if the new one can't go in: a folder half removed (Windows stops at a held file) is
     // never the version.
     let replacing = version_lock(tag, true)?;
-    let aside = partial.join("replaced");
+    let aside = partial.join(REPLACED);
     let had = match fs::rename(&target, &aside) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -183,8 +193,10 @@ pub(crate) fn install_as(
     let moved_in =
         step("rename").and_then(|()| fs::rename(&top, &target).map_err(|e| e.to_string()));
     if let Err(e) = moved_in {
-        if had {
-            let _ = fs::rename(&aside, &target);
+        if had && fs::rename(&aside, &target).is_err() {
+            // The only whole copy of the old version: kept, and named for the player.
+            let kept = staging.keep().join(REPLACED);
+            return Err(format!("{e} (the old version is in {})", kept.display()));
         }
         return Err(e);
     }
