@@ -223,6 +223,86 @@ fn a_move_keeps_permissions_and_replaces_files_past_max_path() {
     assert!(!next.exists());
 }
 
+/// Win32 drops a last name's trailing dots and spaces, but not from a verbatim path: the raw
+/// calls must reach the file std's own calls do, short or past MAX_PATH.
+#[cfg(windows)]
+#[test]
+fn raw_windows_calls_reach_the_file_std_does() {
+    use std::os::windows::ffi::OsStrExt;
+    let temp = Temp::new();
+    for long in [false, true] {
+        let mut dir = temp.0.join("dir");
+        while long && dir.as_os_str().len() < 270 {
+            dir.push("a".repeat(40));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.json");
+        fs::write(&file, b"{}").unwrap();
+        for suffix in [".", " "] {
+            let odd = dir.join(format!("file.json{suffix}"));
+            copy_acl(&odd, &file).unwrap();
+            copy_acl(&file, &odd).unwrap();
+            let next = dir.join("next.json");
+            fs::write(&next, suffix).unwrap();
+            atomic_replace(&next, &odd).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), suffix.as_bytes());
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["file.json"], "{}", odd.display());
+            if !long {
+                // As written, byte for byte, as before the long-path fix.
+                let plain: Vec<u16> = odd.as_os_str().encode_wide().chain([0]).collect();
+                assert_eq!(wide(&odd), plain);
+            }
+        }
+        if long {
+            // Win32 resolves `/`, `.` and `..` before the prefix, as std does.
+            let spelled = format!("{}/./x/../file.json", dir.display()).replace('\\', "/");
+            assert_eq!(wide(Path::new(&spelled)), wide(&file));
+        }
+    }
+}
+
+/// A first move whose pointer `HORIZON_LAUNCHER_LOCATION_FILE` names with a trailing dot commits
+/// it where the launcher reads it back. Run in a child: the variable is the whole process's.
+#[cfg(windows)]
+#[test]
+fn a_first_move_commits_the_pointer_an_odd_override_reads() {
+    const CHILD: &str = "HORIZON_TEST_ODD_POINTER";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = Temp::new();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "data_location::tests::a_first_move_commits_the_pointer_an_odd_override_reads",
+            ])
+            .env(CHILD, "1")
+            .env(
+                "HORIZON_LAUNCHER_LOCATION_FILE",
+                temp.0.join("location.json."),
+            )
+            .env_remove("HORIZON_LAUNCHER_HOME")
+            .env_remove("HORIZON_HOME")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut names: Vec<_> = fs::read_dir(&temp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["location.json", "migration.lock"]);
+        return;
+    }
+    let f = Fixture::new("build");
+    let bootstrap = bootstrap_path().unwrap();
+    assert_eq!(resolve_at(&bootstrap).unwrap(), None);
+    let roots = migrate(&f.source, &f.target(), &bootstrap, |_| {}).unwrap();
+    assert_eq!(resolve_at(&bootstrap_path().unwrap()).unwrap(), Some(roots));
+}
+
 #[test]
 fn raw_windows_calls_get_verbatim_paths() {
     let convert = |path: &[u16]| {
@@ -232,22 +312,18 @@ fn raw_windows_calls_get_verbatim_paths() {
     };
     for (path, expected) in [
         (r"C:\Users\a\b.json", r"\\?\C:\Users\a\b.json"),
-        ("d:/Horizon/./launcher/../game/", r"\\?\d:\Horizon\game"),
         (r"C:\", r"\\?\C:\"),
-        (r"C:\..\a", r"\\?\C:\a"),
         (r"\\server\share\a\b", r"\\?\UNC\server\share\a\b"),
-        ("//server/share/../../a", r"\\?\UNC\server\share\a"),
         (r"\\?\C:\a\..\b", r"\\?\C:\a\..\b"),
         (r"\\?\UNC\server\share\a", r"\\?\UNC\server\share\a"),
         (r"\\.\pipe\name", r"\\.\pipe\name"),
         (r"relative\a", r"relative\a"),
-        ("C:relative", "C:relative"),
     ] {
         let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
         assert_eq!(convert(&wide(path)), wide(expected), "{path}");
     }
     // A name Windows allows but UTF-8 can't hold: an unpaired surrogate.
-    let odd: Vec<u16> = "C:/a".encode_utf16().chain([0xd800]).collect();
+    let odd: Vec<u16> = r"C:\a".encode_utf16().chain([0xd800]).collect();
     let expected: Vec<u16> = r"\\?\C:\a".encode_utf16().chain([0xd800]).collect();
     assert_eq!(convert(&odd), expected);
 }
