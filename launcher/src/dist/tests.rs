@@ -158,12 +158,18 @@ fn an_invalid_dist_override_is_refused_never_replaced_by_the_default() {
     ] {
         assert!(bases_from(Some(bad)).is_err(), "{bad:?}");
     }
-    // A value that isn't text is refused too, never read as unset.
+    // A value that isn't text is refused too, never read as unset or with the bad part replaced.
+    let base = "https://dl.example/{tag}/{file}";
     #[cfg(unix)]
-    let odd = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&[0x68, 0xff]).to_owned();
+    let odd =
+        <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&[base.as_bytes(), &[0xff]].concat())
+            .to_owned();
     #[cfg(windows)]
-    let odd = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
-    assert!(super::bases_from(Some(&odd)).is_err());
+    let odd = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+        &base.encode_utf16().chain([0xd800]).collect::<Vec<_>>(),
+    );
+    let why = super::bases_from(Some(&odd)).unwrap_err();
+    assert!(why.contains("not valid text"), "{why}");
 }
 
 #[test]
