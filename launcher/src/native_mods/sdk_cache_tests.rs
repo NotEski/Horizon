@@ -154,14 +154,12 @@ impl Fixture {
     }
 }
 
-/// A base of list bases `template` (no keys, no pins): served on the loopback in tests.
-fn served(template: String) -> Base {
+/// A base of list bases `template` under a current list holding `fixture`'s keys (no pins):
+/// served on the loopback in tests.
+fn served(fixture: &Fixture, template: String) -> Base {
     Base {
         from: Source::Listed(vec![template]),
-        keys: Vec::new(),
-        kept_keys: Vec::new(),
-        listed: Vec::new(),
-        checked: false,
+        ..fixture.base()
     }
 }
 
@@ -280,10 +278,10 @@ fn a_stopped_download_ends_as_cancelled_and_keeps_nothing() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = served(format!(
-        "http://{}/{{tag}}/{{file}}",
-        listener.local_addr().unwrap()
-    ));
+    let base = served(
+        &fixture,
+        format!("http://{}/{{tag}}/{{file}}", listener.local_addr().unwrap()),
+    );
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -337,10 +335,10 @@ fn a_failed_request_while_stopping_ends_as_cancelled() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = served(format!(
-        "http://{}/{{tag}}/{{file}}",
-        listener.local_addr().unwrap()
-    ));
+    let base = served(
+        &fixture,
+        format!("http://{}/{{tag}}/{{file}}", listener.local_addr().unwrap()),
+    );
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -1318,4 +1316,50 @@ fn stamped_slices_follow_the_current_list() {
         ..fixture.base()
     };
     assert!(fetch(&none).is_ok());
+}
+
+/// A cache miss downloads new bytes, so it needs a current list as any new download does: an index
+/// today's roles alone vouch for (the list superseded) names no new slice or surface. What is kept
+/// already is still used under it.
+#[test]
+fn a_cache_miss_needs_a_current_list() {
+    let fixture = Fixture::new();
+    let listed = serde_json::json!({"schema": mod_surface::SCHEMA, "hash": "a", "functions": []})
+        .to_string()
+        .into_bytes();
+    fixture.sdk(&[("surface.json", &listed)]).unwrap();
+    let folder = fixture.scratch.path().join("base").join(tag(COMMIT));
+    fs::write(folder.join("surface.json"), &listed).unwrap();
+    let prebuilt = fixture.scratch.path().join("prebuilt");
+    // As the reader gives it under a superseded list: today's roles' keys for what is kept only.
+    let superseded = Base {
+        keys: Vec::new(),
+        checked: true,
+        ..fixture.base()
+    };
+    let index = |base: &Base| index_in(&fixture.kept(), base, COMMIT);
+    let slices = |base: &Base| {
+        let sdk = index(base)?;
+        slices_in(
+            &prebuilt,
+            &sdk,
+            base,
+            Route::Api,
+            TRIPLE,
+            Side::Client,
+            &|_| {},
+            &|| Ok(()),
+        )
+    };
+    let surfaced = |base: &Base| surface(&index(base)?, base).map(|surface| surface.hash);
+    assert!(index(&superseded).unwrap().vouched);
+    assert!(slices(&superseded).is_err());
+    assert!(surfaced(&superseded).is_err());
+    assert!(!fixture.kept().join("surface.json").exists());
+    // Fetched under a current list, both are then used under the superseded one, offline.
+    slices(&fixture.base()).unwrap();
+    surfaced(&fixture.base()).unwrap();
+    fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
+    slices(&superseded).unwrap();
+    assert_eq!(surfaced(&superseded).unwrap(), "a");
 }
