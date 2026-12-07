@@ -9,7 +9,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Hosts images may come from, besides the hosts Horizon's signed registry list names.
+/// Hosts images may come from, besides the registry index's own images under its list's bases
+/// ([`super::horizon::listed_image`]).
 const HOSTS: [&str; 6] = [
     "https://cdn.modrinth.com/",
     // Fabric's and Forge's own icons, for instances that play them (no published logo licence:
@@ -39,7 +40,7 @@ fn dir(home: &Path) -> PathBuf {
 
 /// Why `url` is never fetched.
 pub fn refuse(url: &str) -> Option<&'static str> {
-    if !HOSTS.iter().any(|h| url.starts_with(h)) && !super::horizon::list::listed_host(url) {
+    if !HOSTS.iter().any(|h| url.starts_with(h)) && !super::horizon::listed_image(url) {
         return Some("not on Modrinth's or CurseForge's image servers over HTTPS");
     }
     if url.len() > 2048 || url.contains(char::is_whitespace) {

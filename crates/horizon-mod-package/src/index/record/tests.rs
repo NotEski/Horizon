@@ -95,40 +95,76 @@ fn a_damaged_record_blocks_the_game_and_the_launcher_rewrites_it() {
 }
 
 #[test]
-fn the_record_only_rises_and_old_indexes_go() {
+fn the_record_follows_the_launcher_and_old_indexes_go() {
     let home = scratch();
     let (one, two, three) = (index_text(1), index_text(2), index_text(3));
+    let indexes = || -> Vec<String> {
+        let mut left: Vec<_> = fs::read_dir(home.path().join(DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("index-"))
+            .collect();
+        left.sort();
+        left
+    };
+    let name = |text: &str| format!("index-{}.json", record(1, 1, text).index.sha256);
     store(home.path(), &record(1, 1, &one), one.as_bytes()).unwrap();
     store(home.path(), &record(1, 3, &three), three.as_bytes()).unwrap();
-    assert!(!index_path(home.path(), &record(1, 1, &one).index.sha256).exists());
-    // A lower list's index is kept for the launcher that verified it, but the record stays.
+    assert_eq!(read(home.path(), None).unwrap(), three);
+    // The index the record replaced stays for a launcher still reading by its pin.
+    assert_eq!(indexes().len(), 2);
+    // A lower list is the launcher's now: the copy follows it, and the oldest index goes.
     let low = record(1, 2, &two);
     store(home.path(), &low, two.as_bytes()).unwrap();
-    assert_eq!(read(home.path(), None).unwrap(), three);
-    assert_eq!(read(home.path(), Some(&low.index)).unwrap(), two);
-    // An equal (epoch, seq) never replaces the record either.
-    let other = index_text(33);
-    store(home.path(), &record(1, 3, &other), other.as_bytes()).unwrap();
-    assert_eq!(read(home.path(), None).unwrap(), three);
-    // A new epoch outranks any seq of the old one.
+    assert_eq!(read(home.path(), None).unwrap(), two);
+    let mut want = vec![name(&two), name(&three)];
+    want.sort();
+    assert_eq!(indexes(), want);
+    // Storing the same record again changes nothing.
+    store(home.path(), &low, two.as_bytes()).unwrap();
+    assert_eq!(read(home.path(), None).unwrap(), two);
     let next = index_text(4);
     store(home.path(), &record(2, 0, &next), next.as_bytes()).unwrap();
     assert_eq!(read(home.path(), None).unwrap(), next);
-    let left: Vec<_> = fs::read_dir(home.path().join(DIR))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("index-"))
-        .collect();
-    assert_eq!(
-        left,
-        [format!("index-{}.json", record(2, 0, &next).index.sha256)]
+}
+
+#[test]
+fn a_cleared_record_blocks_the_game_until_the_next_store() {
+    let home = scratch();
+    let text = index_text(1);
+    let r = record(1, 1, &text);
+    clear(home.path()).unwrap();
+    store(home.path(), &r, text.as_bytes()).unwrap();
+    clear(home.path()).unwrap();
+    assert!(
+        read(home.path(), None)
+            .unwrap_err()
+            .contains("open the launcher")
+    );
+    // The file stays for a read by its pin.
+    assert_eq!(read(home.path(), Some(&r.index)).unwrap(), text);
+    store(home.path(), &r, text.as_bytes()).unwrap();
+    assert_eq!(read(home.path(), None).unwrap(), text);
+}
+
+#[test]
+fn a_file_longer_than_its_pin_is_refused() {
+    let home = scratch();
+    let text = index_text(1);
+    let r = record(1, 1, &text);
+    store(home.path(), &r, text.as_bytes()).unwrap();
+    fs::write(index_path(home.path(), &r.index.sha256), text.repeat(1000)).unwrap();
+    assert!(
+        read(home.path(), Some(&r.index))
+            .unwrap_err()
+            .contains("not the index")
     );
 }
 
-/// Writers storing lists in any order while readers read: the highest record wins, and every read is an index some
-/// record named, whole.
+/// Writers storing lists in any order while readers read: the record is one some writer stored, and every read is
+/// an index some record named, whole.
 #[test]
-fn concurrent_writers_settle_on_the_highest_and_readers_stay_consistent() {
+fn concurrent_writers_leave_one_record_and_readers_stay_consistent() {
     let home = scratch();
     let texts: Vec<String> = (1..=8).map(index_text).collect();
     std::thread::scope(|s| {
@@ -153,10 +189,14 @@ fn concurrent_writers_settle_on_the_highest_and_readers_stay_consistent() {
             });
         }
     });
-    assert_eq!(read(home.path(), None).unwrap(), texts[7]);
     let stored: Record =
         serde_json::from_slice(&fs::read(home.path().join(RECORD)).unwrap()).unwrap();
-    assert_eq!((stored.epoch, stored.seq), (1, 8));
+    let text = read(home.path(), None).unwrap();
+    assert_eq!(stored, record(1, stored.seq, &text));
+    assert!(
+        [4, 3].contains(&(stored.seq - 1)),
+        "a writer's last store wins"
+    );
 }
 
 /// A read waits for the folder's install lock, so a writer that holds it (the launcher, or an installer) never has

@@ -393,3 +393,32 @@ fn the_game_reads_only_the_index_the_launcher_verified() {
     assert!(load_index(&home, None).is_err());
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// An install reads the launcher's record again: the index the page showed may be
+/// older, or withdrawn.
+#[test]
+fn an_install_goes_by_the_record_as_it_is_now() {
+    use horizon_mod_package::index::record::{self, Pin, Record};
+    let home = scratch("v2-install");
+    let bytes = ruby("1.0");
+    let text =
+        serde_json::to_string(&registry("1.0", &bytes, "https://example.org/ruby.hmod")).unwrap();
+    let pinned = Record {
+        epoch: 1,
+        seq: 1,
+        index: Pin {
+            sha256: index::sha256(text.as_bytes()),
+            size: text.len() as u64,
+        },
+    };
+    record::store(&home, &pinned, text.as_bytes()).unwrap();
+    let shown = Arc::new(Index::parse(r#"{"schema": 1, "projects": []}"#).unwrap());
+    let (done, now) = install_current(shown.clone(), &home, "ruby", &serve(bytes.clone()));
+    assert_eq!(done.unwrap().version, "1.0");
+    assert!(now.unwrap().project("ruby").is_some());
+    record::clear(&home).unwrap();
+    let (done, now) = install_current(shown, &home, "ruby", &serve(bytes));
+    assert!(done.unwrap_err().contains("open the launcher"));
+    assert!(now.is_none());
+    fs::remove_dir_all(&home).unwrap();
+}

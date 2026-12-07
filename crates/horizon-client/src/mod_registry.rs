@@ -16,6 +16,7 @@ use horizon_mod_package::index::{self, Index, Kind, Project, Trust, Version};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The Minecraft version this game is: the registry's `game`.
 pub const GAME: &str = horizon_core::version::VERSION_ID;
@@ -126,6 +127,33 @@ pub struct Done {
     /// Checked against the author's key, or unsigned (the SHA-256 still pins
     /// the reviewed file).
     pub verified: bool,
+}
+
+/// [`install`] by the index the launcher verified for `home` as it is now,
+/// read again under the folder's install lock: the launcher may have moved on,
+/// or cleared it, since the page was read. A test registry's `index` is used
+/// as given. Also returns the index it went by: None when there is none now.
+pub fn install_current(
+    index: Arc<Index>,
+    home: &Path,
+    id: &str,
+    get: &dyn Fn(&str, u64) -> Result<Vec<u8>, String>,
+) -> (Result<Done, String>, Option<Arc<Index>>) {
+    let _lock = match horizon_mod_package::install_lock::lock_home(home) {
+        Ok(lock) => lock,
+        Err(e) => {
+            let e = format!("cannot lock mod browser in {}: {e}", home.display());
+            return (Err(e), Some(index));
+        }
+    };
+    let index = match location() {
+        Some(_) => index,
+        None => match load_index(home, None) {
+            Ok(index) => Arc::new(index),
+            Err(e) => return (Err(e), None),
+        },
+    };
+    (install(&index, home, id, get), Some(index))
 }
 
 /// Installs the newest installable version of the registry's content mod `id`

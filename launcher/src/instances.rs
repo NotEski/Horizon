@@ -1331,6 +1331,7 @@ pub fn play_time(played: Duration) -> String {
 /// launcher has them, and options.txt and the offline name when it has none yet.
 pub fn apply(cmd: &mut Command, instance: &Instance) -> Result<(), String> {
     instance.horizon()?;
+    crate::browser::horizon::sync_copy(&instance.home);
     match instance.kind {
         Kind::Default => return Ok(()),
         Kind::Own => {

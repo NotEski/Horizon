@@ -138,8 +138,10 @@ and any host only serves the bytes. This section says what is enforced today and
 1) and the tools to make, sign and check lists (`make-list`, `sign-list`, `verify-list`), with tests.
 - The launcher reads the registry index only as `registry.json` pins it: no verified list, no index.
 - The game reads the index the launcher verified, by the copy of its pin in `mod-browser/v2/record.json`, and checks
-  only the digest. It can't link the verifier (`docs/layers.md`: the game is in the engine layer), and whoever can
-  write the game folder can already put a mod in it.
+  only the digest. It can't link the verifier (`docs/layers.md`: the game is in the engine layer).
+- The game trusts that copy as it trusts its own files: whoever can write the game folder can already replace the
+  game and its mods. The launcher rewrites the copy in each game folder it starts, and removes it when its own list
+  fails closed.
 
 Nothing else reads the lists yet. Other downloads are still checked as "Signed updates" describes above, and later
 merge requests switch each client over.
