@@ -554,7 +554,7 @@ fn register_special_model_renderers() {
             );
         }
     }
-    let (mut renderers, replaced) = registry.into_renderers();
+    let (mut renderers, replaced) = registry.into_renderers_with_context();
     for replaced in replaced {
         let name = |id: Option<&str>| id.unwrap_or("the game").to_owned();
         log::warn!(
@@ -568,9 +568,13 @@ fn register_special_model_renderers() {
     let kept = horizon_assets::item_model::register_special_model_types(
         renderers.keys().cloned().collect(),
     );
-    super::native_special_renderers::register(
+    super::native_special_renderers::register_with_context(
         kept.into_iter()
-            .filter_map(|kind| renderers.remove(&kind).map(|renderer| (kind, renderer)))
+            .filter_map(|kind| {
+                renderers
+                    .remove(&kind)
+                    .map(|(context, renderer)| (kind, context, renderer))
+            })
             .collect(),
     );
 }
@@ -1255,6 +1259,14 @@ fn register_block_entity_types(
         if blocks.id(block).is_none() {
             return Err(format!("unknown block {block}").into());
         }
+        if block == block_entity_types::WATER_CAULDRON
+            && let Some(owner) = types.type_for(block)
+            && owner != kind
+        {
+            return Err(
+                format!("block {block} is already owned by block entity type {owner}").into(),
+            );
+        }
         if let Some(base) = bases.get(kind)
             && !classes
                 .get(block)
@@ -1307,7 +1319,13 @@ fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
             EffectCategory::Harmful => Category::Harmful,
             EffectCategory::Neutral => Category::Neutral,
         };
-        (owner.to_owned(), e.id.clone(), e.color, category, e.sort_order)
+        (
+            owner.to_owned(),
+            e.id.clone(),
+            e.color,
+            category,
+            e.sort_order,
+        )
     }));
     if !set
         && brewing::mod_effects()

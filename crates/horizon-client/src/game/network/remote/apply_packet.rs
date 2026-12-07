@@ -160,6 +160,10 @@ impl Game<'_> {
                 }
                 self.using = None;
                 self.end_mod_use();
+                // handleRespawn's new LocalPlayer has an empty `ItemCooldowns`: the hotbar
+                // draws no cooldown left from before, on a death or a change of level.
+                self.cooldowns = Default::default();
+                self.shield_cooldown = 0;
                 // After a death (no KEEP_ENTITY_DATA) the new LocalPlayer
                 // rides nothing: the server pairs a vehicle again with its
                 // passengers. A dimension change keeps the vehicle it travels in.
@@ -1306,13 +1310,7 @@ impl Game<'_> {
             }
             C::UpdateAttributes(p) => self.remote_mob_attributes(p.id, &p.values),
             C::UpdateMobEffect(p) => self.remote_effect(&p),
-            C::RemoveMobEffect(p) => {
-                if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id)
-                    && let Some(id) = self.remote_effect_id(p.effect)
-                {
-                    self.potions.effects.list.retain(|e| e.id != id);
-                }
-            }
+            C::RemoveMobEffect(p) => self.remote_remove_effect(&p),
             C::ChangeDifficulty(p) => {
                 self.ui.difficulty = p.difficulty.clamp(0, 3) as u8;
                 self.level.difficulty_locked = p.locked;
@@ -1467,6 +1465,8 @@ impl Game<'_> {
                         );
                     }
                 }
+                // DEMO_EVENT: the demo intro popup, or a help line in chat.
+                5 => self.demo_event(p.param),
                 // LIMITED_CRAFTING: LocalPlayer.setDoLimitedCrafting.
                 12 => {
                     if let Some(r) = self.remote.as_mut() {
@@ -1662,6 +1662,11 @@ impl Game<'_> {
                 // language; mods may change or cancel it. ChatListener.handleOverlay
                 // for the action bar.
                 let mut text = remote_text(&p.content);
+                // ChatListener.handleSystemMessage drops a `<Name> …` line from a
+                // player the Social Interactions screen hides before any hook sees it.
+                if !p.overlay && self.hides_matched_name(&text) {
+                    return Ok(());
+                }
                 if !self.chat_received(true, p.overlay, 0, None, None, &mut text) {
                     return Ok(());
                 }
@@ -1804,6 +1809,7 @@ impl Game<'_> {
             }
             C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
             C::PlayerInfoUpdate(p) => {
+                let mut added_players = Vec::new();
                 if let Some(r) = self.remote.as_mut() {
                     // handlePlayerInfoUpdate: new entries first, then every
                     // action on every known entry.
@@ -1818,6 +1824,9 @@ impl Game<'_> {
                     if p.actions & 1 != 0 {
                         for e in &p.entries {
                             if let Some(name) = &e.name {
+                                if !r.tab_players.contains_key(&e.uuid) {
+                                    added_players.push((e.uuid, name.clone()));
+                                }
                                 r.tab_players.entry(e.uuid).or_insert_with(|| {
                                     horizon_client::tab_list::TabPlayer::new(e.uuid, name.clone())
                                 });
@@ -1839,6 +1848,10 @@ impl Game<'_> {
                             }
                         }
                     }
+                }
+                // `PlayerSocialManager.addPlayer` for each new player-list entry.
+                for (id, name) in added_players {
+                    self.social_add_player(id, &name);
                 }
                 for e in p.entries {
                     if mod_api::__private::listened(mod_api::HookId::ClientPlayerChangeGameType)
