@@ -137,13 +137,11 @@ fn build_data_comes_from_the_signed_sdk_once_and_only_from_it() {
     fs::write(folder.join(build_data::ARCHIVE), b"not the archive").unwrap();
     let error = build_data_from(&base, &trusting(key), project.path(), BUILD).unwrap_err();
     assert!(error.starts_with(&format!("sdk-{BUILD}: ")), "{error}");
-    let into = project.path().join(CACHE).join(BUILD).join(BUILD_DATA);
-    assert!(!into.exists());
+    let entry = project.path().join(CACHE).join(BUILD);
+    assert_eq!(data_folders(&entry).count(), 0);
     fs::write(folder.join(build_data::ARCHIVE), archive).unwrap();
-    assert_eq!(
-        build_data_from(&base, &trusting(key), project.path(), BUILD).unwrap(),
-        into
-    );
+    let into = build_data_from(&base, &trusting(key), project.path(), BUILD).unwrap();
+    assert_eq!(data_folders(&entry).collect::<Vec<_>>(), [into.clone()]);
     assert!(into.join("deps/a.rmeta").is_file());
     assert!(!into.with_file_name(build_data::ARCHIVE).exists());
     // Unpacked once: later reads need no release.

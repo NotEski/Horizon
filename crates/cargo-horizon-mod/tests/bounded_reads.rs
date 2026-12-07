@@ -56,13 +56,7 @@ impl Drop for Fixture {
 fn large(path: &Path, limit: u64) {
     fs::File::create(path).unwrap().set_len(limit + 1).unwrap();
 }
-const COMMANDS: &[&[&str]] = &[
-    &["inject", "add", "lower::run", "--kind", "head"],
-    &["inject", "update"],
-    &["inject", "sync", "--repo", "game"],
-    &["internals", "add", "lower::run"],
-    &["internals", "sync"],
-];
+const COMMANDS: &[&[&str]] = &[&["internals", "add", "lower::run"], &["internals", "sync"]];
 #[test]
 #[ignore = "daily"]
 fn bounded_manifest_commands() {
@@ -100,29 +94,15 @@ fn bounded_special_manifests() {
 #[test]
 #[ignore = "daily"]
 fn bounded_catalog_commands() {
-    for (name, relative, commands) in [
-        (
-            "points",
-            format!("{}/build-data/points.json", "a".repeat(40)),
-            &COMMANDS[..2],
-        ),
-        (
-            "old",
-            "old/build-data/internals.json".into(),
-            &COMMANDS[1..2],
-        ),
-        (
-            "internals",
-            format!("{}/build-data/internals.json", "a".repeat(40)),
-            &COMMANDS[..2],
-        ),
-    ] {
-        let f = Fixture::new(name);
+    // Only the pinned build's internals.json is read since `inject` went (#19625): no command reads
+    // points.json or another build's catalog.
+    {
+        let f = Fixture::new("internals");
+        let commands = COMMANDS;
         f.manifest();
-        let cache = f.0.join(".horizon/cache");
-        let current = cache.join("a".repeat(40)).join("build-data");
-        fs::create_dir_all(&current).unwrap();
-        kept_sdk::keep_index(&cache.join("a".repeat(40)), &"a".repeat(40));
+        let entry = f.0.join(".horizon/cache").join("a".repeat(40));
+        fs::create_dir_all(&entry).unwrap();
+        let current = kept_sdk::keep_index(&entry, &"a".repeat(40));
         let header = r#""schema":1,"build":{"commit":"c"}"#;
         fs::write(
             current.join("internals.json"),
@@ -134,8 +114,7 @@ fn bounded_catalog_commands() {
             format!(r#"{{{header},"sites":[]}}"#),
         )
         .unwrap();
-        let path = cache.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = current.join("internals.json");
         large(&path, 256 << 20);
         let before = fs::read(f.0.join("horizon-mod.toml")).unwrap();
         for args in commands {

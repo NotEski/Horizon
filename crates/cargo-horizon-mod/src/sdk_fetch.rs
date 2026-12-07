@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const DIR: &str = ".horizon/sdk";
 /// Other builds' folders in a project, one per build id.
 pub(crate) const CACHE: &str = ".horizon/cache";
-/// The folder in a build's folder its build data (`points.json`, `internals.json`, …) is
-/// unpacked to.
+/// The start of the folder names in a build's folder its build data (`points.json`,
+/// `internals.json`, …) is unpacked to: `build-data-<archive>`, or `build-data` from before.
 pub(crate) const BUILD_DATA: &str = "build-data";
 /// The file naming the build a folder holds, written last: a folder without it is not one.
 const STAMP: &str = "build";
@@ -609,7 +609,7 @@ fn kept(trust: &Trust, build: &str, dir: &Path, api: bool) -> Option<Index> {
         return None;
     }
     let bytes = read(sdk::INDEX)?;
-    still_trusted(trust, build, dir, &bytes).ok()?;
+    still_trusted(trust, true, build, dir, &bytes).ok()?;
     let index = Index::read(&bytes, build).ok()?;
     let listed = (trust.list.as_ref()).and_then(|list| list.tag(&format!("sdk-{build}")));
     agrees(listed, &index, SURFACE).ok()?;
@@ -764,8 +764,14 @@ fn signed_index(
 
 /// Whether the SDK cached in `dir` (its `sdk.json`, `bytes`) is still trusted today: by the
 /// releases list's pin when the list offers it, else by its kept `SHA256SUMS` and signature under
-/// the current roles' release keys.
-fn still_trusted(trust: &Trust, build: &str, dir: &Path, bytes: &[u8]) -> Result<(), String> {
+/// the current roles' release keys: those for what is `kept`, else those for a new download.
+fn still_trusted(
+    trust: &Trust,
+    kept: bool,
+    build: &str,
+    dir: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
     let tag = format!("sdk-{build}");
     if let Some(entry) = trust.list.as_ref().and_then(|list| list.tag(&tag)) {
         let pin = entry
@@ -776,7 +782,7 @@ fn still_trusted(trust: &Trust, build: &str, dir: &Path, bytes: &[u8]) -> Result
     let read = |name: &str| fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
     signed_index(
         trust,
-        true,
+        kept,
         &tag,
         &read(horizon_release_sign::SUMS)?,
         &read(horizon_release_sign::SIGNATURE)?,
@@ -784,8 +790,9 @@ fn still_trusted(trust: &Trust, build: &str, dir: &Path, bytes: &[u8]) -> Result
     )
 }
 
-/// Downloads the archive `name` that `index` lists into `dir`, and unpacks it, verified, into
-/// `dir`'s folder `into`. A host's copy is removed before the next host is tried.
+/// Downloads the archive `name` that `index` lists into `dir`, as `<into>.<name>`, and unpacks it,
+/// verified, into `dir`'s folder `into`: with `into` a name of the call's own, no other call writes
+/// the bytes it verified. A host's copy is removed before the next host is tried.
 fn unpack(
     hosts: &[Host],
     index: &Index,
@@ -795,7 +802,7 @@ fn unpack(
     limit: u64,
 ) -> Result<(), String> {
     let tag = format!("sdk-{}", index.build.commit);
-    let archive = dir.join(name);
+    let archive = dir.join(format!("{into}.{name}"));
     let size = index.asset(name).map_err(|e| format!("{tag}: {e}"))?.size;
     first(hosts, |host| {
         let result = (|| {
@@ -851,7 +858,7 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
 }
 
 /// The folder holding `build`'s build data, from its signed SDK's `build-data.tar.xz`, unpacked
-/// once into `.horizon/cache/<build>/build-data/`. A build with no SDK release is refused by name;
+/// once into `.horizon/cache/<build>/build-data-<sha>/`. A build with no SDK release is refused by name;
 /// nothing else is read. Each build's folder stays after a repin, so an update can still show the
 /// old pin's signatures once its release is gone, while its kept `sdk.json` still checks.
 pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
@@ -892,12 +899,29 @@ fn moved_on(base: &Base, trust: &Trust, build: &str, why: String) -> String {
     )
 }
 
+/// The folder in the cache entry `dir` for build data from the archive `sha256`, named by it
+/// (`build-data-<16 hex>`): commands whose indexes list different archives never share one.
+fn data_folder(dir: &Path, sha256: &str) -> PathBuf {
+    dir.join(format!(
+        "{BUILD_DATA}-{}",
+        sha256.get(..16).unwrap_or(sha256)
+    ))
+}
+
+/// The build-data folders in the cache entry `dir`, from any archive or from before the stamps.
+fn data_folders(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    (fs::read_dir(dir).into_iter().flatten().flatten())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(BUILD_DATA))
+        .map(|entry| entry.path())
+}
+
 /// The build data's folder in the cache entry `dir` when it was unpacked from the archive `index`
 /// lists: the folder is put in place whole, after it unpacked from that verified archive, with
 /// its stamp naming the archive's sha256 inside.
 fn unpacked(dir: &Path, index: &Index) -> Option<PathBuf> {
     let archive = index.asset(build_data::ARCHIVE).ok()?;
-    let into = dir.join(BUILD_DATA);
+    let into = data_folder(dir, &archive.sha256);
     fs::read_to_string(into.join(BUILD_DATA_STAMP))
         .is_ok_and(|sha| sha == archive.sha256)
         .then_some(into)
@@ -911,8 +935,8 @@ fn build_data_from(
 ) -> Result<PathBuf, String> {
     let dir = project.join(CACHE).join(build);
     // Build data kept on disk that can't be checked or fetched again is refused, naming a build to
-    // move to: its folder stays for a later check.
-    let refused = |why: String| match dir.join(BUILD_DATA).is_dir() {
+    // move to: its folder stays for a later check, unless a fetch replaced the entry around it.
+    let refused = |why: String| match data_folders(&dir).next().is_some() {
         true => moved_on(base, trust, build, why),
         false => why,
     };
@@ -936,13 +960,18 @@ fn build_data_from(
     if let Some(into) = unpacked(&dir, &index) {
         return Ok(into);
     }
+    // A miss downloads new bytes: like any new download that needs the current list, so the index
+    // must be at its pin or signed by its keys. Today's roles alone vouch only for what is kept.
+    let bytes = fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{DIR}: {e}"))?;
+    still_trusted(trust, false, build, &dir, &bytes).map_err(refused)?;
+    let archive = (index.asset(build_data::ARCHIVE)).map_err(|e| format!("sdk-{build}: {e}"))?;
     // Unpacked under a name of this call's own and stamped there, then put in place as one
     // folder: a stamp never names an archive other than the files beside it.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let own = format!(".{BUILD_DATA}-{}-{call}", std::process::id());
     let (into, fresh, aside) = (
-        dir.join(BUILD_DATA),
+        data_folder(&dir, &archive.sha256),
         dir.join(&own),
         dir.join(format!("{own}-old")),
     );
@@ -956,7 +985,6 @@ fn build_data_from(
         BUILD_DATA_LIMIT,
     )
     .map_err(refused)?;
-    let archive = (index.asset(build_data::ARCHIVE)).map_err(|e| format!("sdk-{build}: {e}"))?;
     let stamp = fresh.join(BUILD_DATA_STAMP);
     let placed = fs::write(&stamp, &archive.sha256)
         .map_err(|e| format!("{}: {e}", stamp.display()))
@@ -969,7 +997,14 @@ fn build_data_from(
     let _ = fs::remove_dir_all(&aside);
     let _ = fs::remove_dir_all(&fresh);
     match placed {
-        Ok(()) => Ok(into),
+        Ok(()) => {
+            // Build data from other archives, or kept from before its stamp, is cleared, best
+            // effort: never this index's folder.
+            for other in data_folders(&dir).filter(|other| *other != into) {
+                let _ = fs::remove_dir_all(other);
+            }
+            Ok(into)
+        }
         // Another call put its folder in place meanwhile: used when it is this index's archive's.
         Err(e) => unpacked(&dir, &index).ok_or(e),
     }

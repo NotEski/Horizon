@@ -38,15 +38,14 @@ impl Fixture {
             text.push_str("[[native.module]]\nid='ported'\nfile='game.rs'\nname='ported_level'\nsource='src/ported.rs'\n");
         }
         fs::write(root.join("horizon-mod.toml"), text).unwrap();
-        let catalog = root.join(if modules {
-            "module-catalog".to_owned()
+        let catalog = if modules {
+            root.join("module-catalog")
         } else {
-            format!(".horizon/cache/{}/build-data", "a".repeat(40))
-        });
+            let entry = root.join(format!(".horizon/cache/{}", "a".repeat(40)));
+            fs::create_dir_all(&entry).unwrap();
+            kept_sdk::keep_index(&entry, &"a".repeat(40))
+        };
         fs::create_dir_all(&catalog).unwrap();
-        if !modules {
-            kept_sdk::keep_index(catalog.parent().unwrap(), &"a".repeat(40));
-        }
         let build = serde_json::json!({"commit": "a".repeat(40)});
         fs::write(catalog.join("internals.json"), serde_json::json!({"schema": 1, "build": build, "internals": [{
             "path": METHOD, "kind": "method", "signature": "impl PortedGame { fn tick(&mut self) -> u32 }", "hash": HASH,

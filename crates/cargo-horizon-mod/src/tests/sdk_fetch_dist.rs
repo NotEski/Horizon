@@ -230,7 +230,7 @@ fn a_cached_sdk_is_checked_again_before_it_authorizes_a_download() {
         let error =
             build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
         assert!(error.contains("signature doesn't match"), "{error}");
-        assert!(!dir.join(BUILD_DATA).exists());
+        assert_eq!(data_folders(&dir).count(), 0);
         // A failed fetch leaves the cache as it was, for offline reads, and no staging folder.
         assert_eq!(cached(), before);
         assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
@@ -240,8 +240,8 @@ fn a_cached_sdk_is_checked_again_before_it_authorizes_a_download() {
     for name in [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE] {
         fs::remove_file(dir.join(name)).unwrap();
     }
-    build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
-    assert!(dir.join(BUILD_DATA).is_dir());
+    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    assert!(into.is_dir());
     assert!(dir.join(horizon_release_sign::SIGNATURE).is_file());
     assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
 }
@@ -707,8 +707,11 @@ fn unstamped_build_data_serves_only_the_bare_root() {
     let (base, key) = release(None);
     let project = tempfile::tempdir().unwrap();
     let source = Base::Folder(base.path().to_owned());
-    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
-    fs::remove_file(into.join(BUILD_DATA_STAMP)).unwrap();
+    let keyed = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    fs::remove_file(keyed.join(BUILD_DATA_STAMP)).unwrap();
+    // As build data unpacked before the stamps was kept: `build-data/`, unstamped.
+    let into = keyed.with_file_name(BUILD_DATA);
+    fs::rename(&keyed, &into).unwrap();
     let offline = Base::Dist {
         bases: Vec::new(),
         records: project.path().join("records"),
@@ -759,4 +762,85 @@ fn a_superseded_list_authorises_no_new_download() {
         fetch(&gone, &superseded, BUILD, &dir, false).unwrap().build,
         BUILD
     );
+}
+
+/// Each call downloads the build-data archive under a name of its own, so another call can't
+/// rewrite the bytes it verified before it unpacks them: what sits at the shared name is never
+/// written, read or removed.
+#[test]
+fn build_data_downloads_under_its_own_name() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let shared = dir.join(build_data::ARCHIVE);
+    fs::write(&shared, "another call's download").unwrap();
+    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    assert!(into.join("deps/a.rmeta").is_file());
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        "another call's download"
+    );
+}
+
+/// A build-data miss downloads new bytes, so it needs a current list as any new download does: an
+/// SDK kept under today's roles alone names no new build data. Build data already unpacked from
+/// its archive is still used under that list.
+#[test]
+fn a_build_data_miss_needs_a_current_list() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let records = project.path().join("records");
+    let mut snapshot = dist_store::snapshot(&records, &Anchor::built_in()).unwrap();
+    snapshot.roles.releases = vec![key];
+    snapshot.releases = Some(dist::Record::Superseded { epoch: 0 });
+    let superseded = Trust::from_snapshot(&snapshot);
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let entry = || {
+        let mut names: Vec<_> = (fs::read_dir(&dir).unwrap().flatten())
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entry();
+    let error = build_data_from(&source, &superseded, project.path(), BUILD).unwrap_err();
+    assert!(error.contains("isn't current"), "{error}");
+    assert_eq!(entry(), before, "nothing was unpacked");
+    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    let gone = Base::Folder(project.path().join("nowhere"));
+    assert_eq!(
+        build_data_from(&gone, &superseded, project.path(), BUILD).unwrap(),
+        into
+    );
+}
+
+/// Build data is unpacked into a folder named by its archive, so two commands whose indexes list
+/// different archives never share or replace one folder. Placing it clears the build data of
+/// other archives, and of before the stamps, but no file.
+#[test]
+fn build_data_is_kept_under_its_archives_name() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let archive = (base.path().join(format!("sdk-{BUILD}"))).join(build_data::ARCHIVE);
+    let sha = format!("{:x}", Sha256::digest(fs::read(archive).unwrap()));
+    let others = [
+        dir.join("build-data-0000000000000000"),
+        dir.join(BUILD_DATA),
+    ];
+    for other in &others {
+        fs::create_dir_all(other).unwrap();
+    }
+    fs::write(dir.join(build_data::ARCHIVE), "a file").unwrap();
+    let into = build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    assert_eq!(into, dir.join(format!("build-data-{}", &sha[..16])));
+    assert!(into.join("deps/a.rmeta").is_file());
+    assert!(others.iter().all(|other| !other.exists()));
+    assert!(dir.join(build_data::ARCHIVE).is_file());
 }

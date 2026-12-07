@@ -1,11 +1,14 @@
-//! The cache entry a verified fetch and unpack leave for a build, around its `build-data/`.
+//! The cache entry a verified fetch and unpack leave for a build, around its build data.
 use horizon_mod_package::{build_data, sdk};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-/// Writes into the cache entry `entry` the stamp and `sdk.json` of `build`, and into its
-/// `build-data/` the stamp that binds it to the archive that index lists.
-pub fn keep_index(entry: &Path, build: &str) {
+/// Writes into the cache entry `entry` the stamp and `sdk.json` of `build`, and makes its build
+/// data's folder, named by and stamped with the archive that index lists: that folder.
+pub fn keep_index(entry: &Path, build: &str) -> PathBuf {
     let release = tempfile::tempdir().unwrap();
     let archive = b"build data";
     fs::write(release.path().join("surface.json"), r#"{"hash":"ab"}"#).unwrap();
@@ -19,6 +22,9 @@ pub fn keep_index(entry: &Path, build: &str) {
     let index = sdk::Index::of_folder(release.path(), info, "1.99.1".into()).unwrap();
     fs::write(entry.join(sdk::INDEX), index.to_json()).unwrap();
     let sha = format!("{:x}", Sha256::digest(archive));
-    fs::write(entry.join("build-data/.archive.sha256"), sha).unwrap();
+    let data = entry.join(format!("build-data-{}", &sha[..16]));
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join(".archive.sha256"), sha).unwrap();
     fs::write(entry.join("build"), build).unwrap();
+    data
 }
