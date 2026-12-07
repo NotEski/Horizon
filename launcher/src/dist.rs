@@ -165,8 +165,10 @@ pub fn refresh() -> Result<(), String> {
 
 /// What the last refresh refused, by state folder: the records are read again after it
 /// ([`snapshot`]), and a list that arrived and was refused must not read as no host answering.
-static REFUSED: std::sync::Mutex<Option<(PathBuf, Vec<(dist::Kind, String)>)>> =
-    std::sync::Mutex::new(None);
+static REFUSED: std::sync::Mutex<Option<(PathBuf, Refused)>> = std::sync::Mutex::new(None);
+
+/// A refresh's refused list copies: of which kind, and why ([`Snapshot::refused`]).
+type Refused = Vec<(dist::Kind, String)>;
 
 /// Keeps what `refreshed` refused for the snapshots read after it; a failed refresh forgets it.
 fn remember(refreshed: Option<&Snapshot>) {

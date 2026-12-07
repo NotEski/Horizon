@@ -177,7 +177,8 @@ fn a_refused_list_says_it_was_refused_and_why() {
         why.contains("was refused") && why.contains("signed with another key"),
         "{why}"
     );
-    let payload = dist::make_payload(Kind::Releases, 1, 6, "t", b"{}").unwrap();
+    let body = br#"{"tags": [], "bases": []}"#;
+    let payload = dist::make_payload(Kind::Releases, 1, 6, "t", body).unwrap();
     hosts.put(
         PRIMARY,
         "releases.json",
