@@ -329,6 +329,17 @@ impl Hook {
         EntityCollision::Hooked
     }
 
+    /// The world border's branch of `Projectile.hitTargetOrDeflectSelf`
+    /// (`FishingHook.shouldBounceOnWorldBorder`): `deflect(REVERSE, 0.2)`,
+    /// one draw from its random, and no `onHit`: the cast comes back at a
+    /// tenth of its speed and doesn't land outside.
+    fn border_bounce(&mut self) {
+        let (velocity, _) =
+            horizon_client::projectiles::border_bounce(self.velocity, &mut self.random);
+        self.velocity = velocity;
+        self.needs_sync = true;
+    }
+
     pub(super) fn bounds(&self) -> Aabb {
         bounds(self.position)
     }
@@ -676,14 +687,10 @@ impl Game<'_> {
                     .hook_pulls
                     .push((id, Vec3::new(d.x * 0.1, d.y * 0.1, d.z * 0.1)));
             }
-            // CriteriaTriggers.FISHING_ROD_HOOKED with no items.
-            let hooked = self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
-                .map(|m| self.mob_entity(m));
-            if let Some(hooked) = hooked {
-                self.trigger_fishing_rod_hooked(rod, &hooked, &[]);
+            // CriteriaTriggers.FISHING_ROD_HOOKED with no items, whatever
+            // the hook is in.
+            if let Some((hooked, stack)) = self.hooked_entity_view(id) {
+                self.trigger_fishing_rod_hooked(rod, &hooked, stack.as_ref(), &[]);
             }
             // `hookedIn instanceof ItemEntity ? 3 : 5`.
             damage = if hooked_item { 3 } else { 5 };
@@ -775,7 +782,7 @@ impl Game<'_> {
                 fishing_open_water: Some(hook.open_water),
                 ..Default::default()
             };
-            self.trigger_fishing_rod_hooked(rod, &bobber, &caught);
+            self.trigger_fishing_rod_hooked(rod, &bobber, None, &caught);
             for item in caught.iter().cloned() {
                 let fish = self
                     .res
@@ -1099,7 +1106,12 @@ impl Game<'_> {
                 // segment so a fast hook cannot tunnel or catch through a wall.
                 let to = h.position.add_vector(h.velocity);
                 let block_hit = self.hook_block_hit(h.position, to);
-                let entity_end = block_hit.map_or(to, |hit| hit.location);
+                // `clipIncludingBorder`: a cast that would leave the world
+                // border stops on it, and entities past it are out of reach.
+                let block_end = block_hit.map_or(to, |hit| hit.location);
+                let border = self.hook_border_stop(h.position, block_end);
+                let entity_end = border.map_or(block_end, |b| b.at);
+                let block_hit = block_hit.filter(|_| border.is_none());
                 let owner = self.lan_acting;
                 let own_vehicle = self.own_vehicle();
                 let hit = first_entity_hit(
@@ -1206,6 +1218,8 @@ impl Game<'_> {
                         [hit.location.x, hit.location.y, hit.location.z],
                     );
                     h.velocity = rebound(h.velocity, hit.location, h.position);
+                } else if border.is_some() && hit.is_none() {
+                    h.border_bounce();
                 }
             }
             State::Hooked(id) => {
@@ -1343,6 +1357,32 @@ impl Game<'_> {
             h.velocity.z * 0.92,
         );
         Some(h)
+    }
+    /// `FishingRodHookedTrigger.trigger`'s `entity`: `hook.getHookedIn()` as
+    /// the predicates see it (a mob, a dropped item, TNT, an armor stand, a
+    /// boat, a minecart or a player), and the stack of a hooked `ItemEntity`.
+    fn hooked_entity_view(&self, id: u32) -> Option<(EntityView, Option<ItemStack>)> {
+        use super::commands::Target;
+        if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
+            return Some((self.mob_entity(m), None));
+        }
+        if let Some(item) = self.dropped.iter().find(|i| i.id == id) {
+            return Some((self.item_entity_view(item), Some(item.stack.clone())));
+        }
+        if let Some(b) = self.boats.iter().find(|b| b.id == id) {
+            return Some((self.boat_entity(b), None));
+        }
+        let target = if self.tnts.iter().any(|t| t.id != 0 && t.id == id) {
+            Target::Tnt(id)
+        } else if self.armor_stands.iter().any(|a| a.id == id) {
+            Target::Stand(id)
+        } else if self.carts.iter().any(|c| c.id == id) {
+            Target::Cart(id)
+        } else {
+            let t = self.creatures.hook_targets.iter().find(|t| t.id == id)?;
+            Target::Guest(t.conn?)
+        };
+        Some((self.entity_view_of(target), None))
     }
     /// The players a hook can catch: everyone but spectators and the dead
     /// (`Projectile.canHitEntity`), the host and the guests in the level.
@@ -1568,6 +1608,13 @@ impl Game<'_> {
                 serde_json::json!({"id": id, "kind": "minecraft:fishing_bobber", "owner": owner, "position": at(p)})
             })
             .collect()
+    }
+    /// The local player's fishing hook: its position and whether a fish is biting
+    /// (`nibble > 0` -- the server's DATA_BITING on a server, the local bite timer in a
+    /// single-player world). None when no hook is out.
+    pub(in crate::game) fn local_fishing_hook(&self) -> Option<(Vec3, bool)> {
+        let hook = self.hook.as_ref()?;
+        Some((hook.position, hook.nibble > 0))
     }
     /// The cast hooks of the level in place and who cast each: the player in
     /// place, then the guests here. A guest displaced by a nested swap holds
@@ -2041,6 +2088,16 @@ impl Game<'_> {
         .flatten()
     }
 
+    /// The stop on this level's world border of a hook's clip from `from`
+    /// that ended at `end` (`CollisionGetter.clipIncludingBorder`).
+    fn hook_border_stop(
+        &self,
+        from: Vec3,
+        end: Vec3,
+    ) -> Option<horizon_client::projectiles::BorderStop> {
+        horizon_client::projectiles::border_stop(from, end, self.border.bounds())
+    }
+
     /// `FishingHook.tick`: one tick of movement without the fishing (the
     /// server's): position, motion, state and whether it rests on the ground.
     fn client_hook_step(
@@ -2074,7 +2131,12 @@ impl Game<'_> {
                 return (position, velocity, state, on_ground);
             }
             State::Flying => {
-                if let Some(hit) = self.hook_block_hit(position, position.add_vector(velocity)) {
+                let to = position.add_vector(velocity);
+                let hit = self.hook_block_hit(position, to);
+                // A border hit's `deflect` turns nothing on a client, and
+                // `onHit` does not run there either.
+                let end = hit.map_or(to, |hit| hit.location);
+                if let Some(hit) = hit.filter(|_| self.hook_border_stop(position, end).is_none()) {
                     velocity = rebound(velocity, hit.location, position);
                 }
             }
@@ -2479,6 +2541,7 @@ mod tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             health: 5,
             fire_ticks: 0,

@@ -103,8 +103,13 @@ impl Game<'_> {
                 cookies,
                 lan,
                 realm,
+                quick_play,
             }) => {
-                self.connect_server_with_options(&address, &name, cookies, lan, realm)?;
+                if quick_play {
+                    self.connect_quick_play(&address, &name)?;
+                } else {
+                    self.connect_server_with_options(&address, &name, cookies, lan, realm)?;
+                }
             }
             Some(PendingWorldEntry::StudioReplay(path)) => {
                 let path_str = path.to_string_lossy().to_string();
@@ -286,11 +291,13 @@ impl Game<'_> {
         let mut contributed = Vec::new();
         self.native_data_pack_files(&mut contributed);
         let files = functions::overlay_files(stack, contributed);
+        let filters = functions::pack_filters(stack);
         let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
         let conditions = self.registered_load_conditions(&inventory, stack)?;
         let overlay = horizon_world::loot::PackOverlay {
             conditions: &conditions,
             files: &files,
+            hidden: &filters,
         };
         let mut data_map_types = Vec::new();
         self.native_data_map_types(&mut data_map_types);
@@ -463,6 +470,7 @@ impl Game<'_> {
                 conditions,
                 suffocation,
                 files,
+                filters,
                 items: Arc::new(items),
                 recipes,
                 stations,
@@ -585,6 +593,7 @@ impl Game<'_> {
             let overlay = horizon_world::loot::PackOverlay {
                 conditions: &tables.conditions,
                 files: &tables.files,
+                hidden: &tables.filters,
             };
             lan::sync::install_server_sources(
                 &self.options.resources,
