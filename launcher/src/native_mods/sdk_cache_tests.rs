@@ -973,8 +973,11 @@ fn a_kept_index_needs_the_current_keys_before_it_names_a_download() {
             &|| Ok(()),
         )
     };
+    // Roles rotated since: their keys check what is kept as well as what is new.
+    let rotated = vec![SigningKey::generate().unwrap().0.public()];
     let rotated = Base {
-        keys: vec![SigningKey::generate().unwrap().0.public()],
+        keys: rotated.clone(),
+        kept_keys: rotated,
         ..fixture.base()
     };
     assert!(matches!(fetch(&rotated), Err(Refusal::Unsigned { .. })));
