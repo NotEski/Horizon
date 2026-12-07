@@ -138,10 +138,13 @@ pub fn parse_change(
     Ok((section.to_owned(), field.to_owned(), value))
 }
 
-/// The values vanilla uses for the numbers it clamps (`ChunkMap` keeps both distances within 2 to 32).
+/// The values vanilla uses for the numbers it clamps (`ChunkMap.setServerViewDistance` keeps the view
+/// distance within 2 to 32). The simulation distance has no clamp in vanilla: 0 and 1 tick less than 2, and
+/// past 32 the tickets reach no further.
 pub(crate) fn range(section: &str, field: &str) -> Option<std::ops::RangeInclusive<i64>> {
     match (section, field) {
-        ("server", "view_distance" | "simulation_distance") => Some(2..=32),
+        ("server", "view_distance") => Some(2..=32),
+        ("server", "simulation_distance") => Some(0..=32),
         // Horizon's own far ring has no vanilla bound: the server owner picks it (the game reads an int).
         ("server", "max_view_distance") => Some(0..=i64::from(i32::MAX)),
         ("server", "max_viewed_loaded_chunks" | "max_viewed_ticking_chunks") => Some(0..=65536),
@@ -355,6 +358,11 @@ mod tests {
             parse_change(&t, "server.motd= Friends only ").unwrap().2,
             toml::Value::String("Friends only".into())
         );
+        // Vanilla clamps the view distance only: a simulation distance of 1 is kept.
+        assert_eq!(
+            parse_change(&t, "server.simulation_distance=1").unwrap().2,
+            toml::Value::Integer(1)
+        );
         assert_eq!(
             parse_change(&t, "properties.spawn-protection=0").unwrap(),
             (
@@ -370,6 +378,8 @@ mod tests {
         );
         for (bad, says) in [
             ("server.view_distance=40", "use 2 to 32"),
+            ("server.view_distance=1", "use 2 to 32"),
+            ("server.simulation_distance=33", "use 0 to 32"),
             ("server.max_view_distance=-1", "use 0 to"),
             ("server.max_players=many", "is a number"),
             ("server.online_mode=maybe", "use true or false"),

@@ -458,6 +458,10 @@ pub struct Guest {
     /// the duration and `effects.tick_count` at the time, so a duration that
     /// only counted down is not sent again (`ServerPlayer.onEffectUpdated`).
     pub sent_effects: Vec<SentEffect>,
+    /// The living vehicle whose effects the client was told (`ServerPlayer.startRiding`,
+    /// `LivingEntity.sendEffectToPassengers`), and each effect as last seen there
+    /// (`Hub::sync_vehicle_effects`).
+    pub vehicle_effects: Option<(u32, Vec<SentEffect>)>,
     /// What the client believes the inventory menu holds (for change detection).
     pub menu_sent: Vec<Option<ItemStack>>,
     pub menu_state: i32,
@@ -892,6 +896,7 @@ impl Guest {
             effects: Default::default(),
             modified_effect_particles: None,
             sent_effects: Vec::new(),
+            vehicle_effects: None,
             menu_sent: vec![None; 46],
             menu_state: 0,
             sent_health: None,
@@ -2646,6 +2651,19 @@ pub(super) fn network_stack(
         stack.added.push((
             horizon_protocol::item::component::ITEM_MODEL,
             horizon_protocol::item::Component::Ident(model),
+        ));
+    }
+    // The style a pack or mod picks for this stack's tooltip sprites.
+    if s.data()
+        .is_some_and(|d| d.other("!minecraft:tooltip_style").is_some())
+    {
+        stack
+            .removed
+            .push(horizon_protocol::item::component::TOOLTIP_STYLE);
+    } else if let Some(style) = s.tooltip_style() {
+        stack.added.push((
+            horizon_protocol::item::component::TOOLTIP_STYLE,
+            horizon_protocol::item::Component::Ident(style),
         ));
     }
     // Arbitrary NBT other mods and item models read back client-side
