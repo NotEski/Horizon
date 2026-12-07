@@ -28,6 +28,7 @@ pub mod perf;
 pub mod players;
 mod registry;
 pub mod settings;
+pub mod share;
 pub mod tunnel;
 
 use registry::Registry;
@@ -98,6 +99,14 @@ pub trait Hooks: Sync {
     fn captures(&self) -> Option<&dyn perf::Captures> {
         None
     }
+
+    /// Once a client tick (20 a second, also while the game is paused or on the title screen),
+    /// with the window's world ([`share`]). Only the window's own player calls it.
+    fn share(&self, _world: &mut dyn share::ShareView) {}
+
+    /// The window's world stopped being open to LAN: Open to LAN's stop, or the player left the
+    /// world. Called at that moment, by the window's own player only.
+    fn lan_closed(&self) {}
 
     /// A game window opened: once, before the first frame, for every run that has a window,
     /// automated ones included ([`Client::automated`]); never for a dedicated server.
@@ -231,6 +240,15 @@ pub fn register(hooks: &'static dyn Hooks) -> Result<(), TooLate> {
     HOOKS.register(hooks)
 }
 
+/// The game's translations, which it installs at start ([`engine::set_language`]).
+static LANGUAGE: std::sync::OnceLock<fn(&str) -> Option<String>> = std::sync::OnceLock::new();
+
+/// The text of a translation key in the player's language, if the game has it. For text a crate
+/// makes outside a view, such as a page's rows. None before the game installs its languages.
+pub fn tr(key: &str) -> Option<String> {
+    LANGUAGE.get().and_then(|language| language(key))
+}
+
 /// The registered hooks, sealing the list on the first call.
 fn all() -> &'static [&'static dyn Hooks] {
     HOOKS.all()
@@ -266,6 +284,11 @@ pub mod engine {
         crate::pages::engine::all();
         crate::hud::engine::all();
         crate::lang::all();
+    }
+
+    /// Where [`crate::tr`] reads translations from; the first call wins.
+    pub fn set_language(language: fn(&str) -> Option<String>) {
+        let _ = LANGUAGE.set(language);
     }
 
     /// [`Hooks::started`].
@@ -319,6 +342,20 @@ pub mod engine {
     pub fn shutdown() {
         for hooks in all() {
             hooks.shutdown();
+        }
+    }
+
+    /// [`Hooks::share`].
+    pub fn share(world: &mut dyn share::ShareView) {
+        for hooks in all() {
+            hooks.share(world);
+        }
+    }
+
+    /// [`Hooks::lan_closed`].
+    pub fn lan_closed() {
+        for hooks in all() {
+            hooks.lan_closed();
         }
     }
 
