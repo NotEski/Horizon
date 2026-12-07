@@ -123,6 +123,8 @@ impl Fixture {
             from: Source::Folder(self.scratch.path().join("base")),
             keys: self.keys().to_vec(),
             listed: Vec::new(),
+            current: false,
+            current: false,
         }
     }
 
@@ -158,6 +160,7 @@ fn served(template: String) -> Base {
         from: Source::Listed(vec![template]),
         keys: Vec::new(),
         listed: Vec::new(),
+        current: false,
     }
 }
 
@@ -1087,4 +1090,102 @@ fn a_refused_override_sends_no_sdk_request() {
         refused.to_string().contains("HORIZON_DIST is invalid"),
         "{refused}"
     );
+}
+
+/// With a current list, a kept build id is used only while that list or today's keys still vouch
+/// for the index it was read from; with none, as it is, offline.
+#[test]
+fn a_kept_build_id_follows_the_current_list() {
+    let fixture = Fixture::new();
+    let base_dir = fixture.scratch.path().join("base");
+    let kept = fixture.scratch.path().join("versions");
+    let version = "nightly-2026-12-06-0123456";
+    let index = index_of(&[], rust_toolchain::VERSION).to_json();
+    publish(
+        &base_dir,
+        version,
+        version,
+        &fixture.key,
+        index.as_bytes(),
+        &[],
+    );
+    assert_eq!(
+        build_of_in(&kept, version, &fixture.base()).unwrap(),
+        COMMIT
+    );
+    // Offline from here.
+    fs::remove_dir_all(&base_dir).unwrap();
+    let current = |listed, keys| Base {
+        listed,
+        keys,
+        current: true,
+        ..fixture.base()
+    };
+    let read = |base: &Base| build_of_in(&kept, version, base);
+    let pinned = vec![listed_tag(version, index.as_bytes())];
+    assert_eq!(
+        read(&current(vec![], fixture.keys().to_vec())).unwrap(),
+        COMMIT
+    );
+    assert_eq!(read(&current(pinned, vec![])).unwrap(), COMMIT);
+    // A list that pins another index, or a release key rotated since: not used from the cache.
+    let other = vec![listed_tag(version, b"another index")];
+    assert!(read(&current(other, fixture.keys().to_vec())).is_err());
+    let rotated = vec![SigningKey::generate().unwrap().0.public()];
+    assert!(read(&current(vec![], rotated)).is_err());
+    // No current list: as it always was.
+    let none = Base {
+        keys: Vec::new(),
+        ..fixture.base()
+    };
+    assert_eq!(read(&none).unwrap(), COMMIT);
+}
+
+/// With a current list, stamped slices are used only while that list and today's keys still
+/// vouch for them; with none, the stamps alone serve, offline.
+#[test]
+fn stamped_slices_follow_the_current_list() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    let prebuilt = fixture.scratch.path().join("prebuilt");
+    let fetch = |base: &Base| {
+        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
+        slices_in(
+            &prebuilt,
+            &sdk,
+            base,
+            Route::Api,
+            TRIPLE,
+            Side::Client,
+            &|_| {},
+            &|| Ok(()),
+        )
+    };
+    fetch(&fixture.base()).unwrap();
+    let current = |listed, keys| Base {
+        listed,
+        keys,
+        current: true,
+        ..fixture.base()
+    };
+    assert!(fetch(&current(vec![], fixture.keys().to_vec())).is_ok());
+    let slice = sdk.index.asset(&runtime()).unwrap();
+    let mut other = listed_tag(&tag(COMMIT), b"");
+    other.files[0] = horizon_release_sign::dist::File {
+        name: runtime(),
+        sha256: "0".repeat(64),
+        size: slice.size,
+    };
+    assert!(fetch(&current(vec![other], fixture.keys().to_vec())).is_err());
+    let rotated = vec![SigningKey::generate().unwrap().0.public()];
+    assert!(matches!(
+        fetch(&current(vec![], rotated)),
+        Err(Refusal::Unsigned { .. })
+    ));
+    fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
+    let none = Base {
+        keys: Vec::new(),
+        ..fixture.base()
+    };
+    assert!(fetch(&none).is_ok());
 }
