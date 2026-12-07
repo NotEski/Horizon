@@ -57,7 +57,7 @@ fn a_smash_on_a_player_pushes_the_mobs_around_them_but_not_them_or_their_pets() 
         };
         game.as_guest(ATTACKER, |g| {
             g.player.as_mut().unwrap().fall_distance = 6.0;
-            g.pvp_hit_after(Some(target), false);
+            g.weapon_hit_player(Some(target));
         })
         .unwrap();
         game.flush_smash_pushes();

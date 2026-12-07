@@ -602,12 +602,12 @@ impl Game<'_> {
         }
         if let Some(victim) = self.pvp_victim(conn, id) {
             if let Ok(Some(strike)) = self.as_guest_at(gi, conn, |g| g.pvp_strike(id as u32))
-                && self.pvp_land(victim, &strike)
+                && let Some(dealt) = self.pvp_land(victim, &strike)
             {
                 let target = self.pvp_smash_target(victim);
                 let stops_sprint = strike.stops_sprint();
                 let sent = self
-                    .as_guest_at(gi, conn, |g| g.pvp_hit_after(target, stops_sprint))
+                    .as_guest_at(gi, conn, |g| g.pvp_hit_after(&dealt, target, stops_sprint))
                     .ok()
                     .flatten();
                 self.send_guest_motion(conn, sent);
