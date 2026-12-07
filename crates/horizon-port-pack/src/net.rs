@@ -236,23 +236,33 @@ pub fn parse(spec: &str) -> Option<ureq::Proxy> {
         Some(rest) => format!("socks5://{rest}"),
         None => spec.to_owned(),
     };
-    match ureq::Proxy::new(&address) {
-        Ok(proxy) if !has_path(&address) => Some(proxy),
-        _ => {
-            say(REJECTED);
+    match (refusal(&address), ureq::Proxy::new(&address)) {
+        (None, Ok(proxy)) => Some(proxy),
+        (why, _) => {
+            say(why.unwrap_or(REJECTED));
             None
         }
     }
 }
 
-/// Whether a proxy address goes on past its host and port: a path other than `/`, a query or a
-/// fragment. No proxy needs one, and `ureq` keeps it in the host it resolves, so a lookup's error
-/// would quote it. The credentials end at the last `@`, so a password may hold any of `/?#`.
-fn has_path(address: &str) -> bool {
+/// What is said of a proxy address with an IPv6 host: `ureq` splits the address at its colons,
+/// so `[::1]:3128` would become the host `[`.
+pub const IPV6_UNSUPPORTED: &str =
+    "IPv6 proxy addresses aren't supported; use a host name or an IPv4 address.";
+
+/// Why a proxy address is refused before `ureq` reads it, if it is. After `scheme://` the address
+/// is `[user:password@]host[:port]` with at most one trailing `/`: no proxy needs a path, query or
+/// fragment, and `ureq` would keep one in the host it resolves, so a lookup's error would quote
+/// it. With no `/`, `?` or `#` left there is one reading of where the host starts, the last `@`
+/// (as `ureq` takes it); so a password can hold `@` but not those three.
+fn refusal(address: &str) -> Option<&'static str> {
     let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-    rest.find(['/', '?', '#'])
-        .is_some_and(|at| !matches!(&rest[at..], "" | "/"))
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains(['/', '?', '#']) {
+        return Some(REJECTED);
+    }
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    host.starts_with('[').then_some(IPV6_UNSUPPORTED)
 }
 
 /// Whether `url` is reached without the proxy: a local address, or a host `NO_PROXY` names. The
@@ -507,15 +517,35 @@ mod tests {
             "http://proxy.local:3128/path",
             "http://proxy.local:3128#SECRET",
             "socks5h://u:p@proxy.local:1080/x",
+            // An `@` past the host, which a split at the last `@` would read as credentials.
+            "http://proxy.local:3128/a@evil.example:1",
+            "http://proxy.local:3128?x=a@evil.example:1",
+            "http://proxy.local:3128#a@evil.example:1",
+            // A password with `/`, `?` or `#` can't be told apart from a path, query or fragment.
+            "http://u:p/a?b#c@proxy.local:3128",
+            "http://proxy.local:3128//",
         ] {
+            assert_eq!(refusal(spec), Some(REJECTED), "{spec}");
             assert!(parse(spec).is_none(), "{spec}");
         }
         for spec in [
             "http://proxy.local:3128/",
-            "http://u:p/a?b#c@proxy.local:3128",
+            "http://user:p@ss@proxy.local:3128",
             "socks5h://proxy.local:1080",
         ] {
             assert!(parse(spec).is_some(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_proxy_address_is_refused() {
+        for spec in [
+            "http://[::1]:3128",
+            "http://[::1]:3128/",
+            "socks5://u:p@[2001:db8::1]:1080",
+        ] {
+            assert_eq!(refusal(spec), Some(IPV6_UNSUPPORTED), "{spec}");
+            assert!(parse(spec).is_none(), "{spec}");
         }
     }
 

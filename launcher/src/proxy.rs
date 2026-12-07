@@ -59,6 +59,9 @@ pub fn refuse(spec: &str) -> Option<String> {
     if spec.is_empty() {
         return None;
     }
+    if horizon_port_pack::net::host_of(spec).is_some_and(|host| host.starts_with('[')) {
+        return Some(horizon_port_pack::net::IPV6_UNSUPPORTED.into());
+    }
     // `ureq` takes `http://` without a host, which would leave a download failing with nothing
     // said about the proxy.
     if horizon_port_pack::net::parse(spec).is_none()
@@ -166,5 +169,20 @@ mod tests {
             "{why}"
         );
         assert!(refuse("http://proxy.local?code=SECRET").is_some());
+        // An `@` in the query, which a split at the last `@` would read as credentials.
+        let why = refuse("http://proxy.local:3128?x=SECRET@evil.example:1").unwrap();
+        assert!(!why.contains("SECRET") && !why.contains("evil"), "{why}");
+        assert_eq!(refuse("http://user:p@ss@proxy.local:3128"), None);
+    }
+
+    #[test]
+    fn an_ipv6_proxy_address_is_refused_with_its_own_reason() {
+        for spec in ["http://[::1]:3128", "socks5://u:p@[2001:db8::1]:1080/"] {
+            assert_eq!(
+                refuse(spec).as_deref(),
+                Some("IPv6 proxy addresses aren't supported; use a host name or an IPv4 address."),
+                "{spec}"
+            );
+        }
     }
 }

@@ -2898,14 +2898,20 @@ fn an_unknown_oauth_code_is_never_shown() {
 #[test]
 fn a_service_host_on_this_computer_points_at_the_hosts_file() {
     // `localhost` resolves to this computer only, as a service host the hosts file sends here.
+    // The system's answer, its IPv4 addresses only: the port is held on 127.0.0.1, and on `::1`
+    // another program may listen on the same number.
     let url = format!("http://localhost:{}/ms/token", refused_port());
+    let ipv4 = |netloc: &str| -> std::io::Result<Vec<SocketAddr>> {
+        let addrs = ureq::Resolver::resolve(&System, netloc)?;
+        Ok(addrs.into_iter().filter(SocketAddr::is_ipv4).collect())
+    };
     let file = if cfg!(windows) {
         r"C:\Windows\System32\drivers\etc\hosts"
     } else {
         "/etc/hosts"
     };
     assert_eq!(
-        send(request_to("POST", &url), None, "Microsoft").unwrap_err(),
+        send(request_through(ipv4, None, "POST", &url), None, "Microsoft").unwrap_err(),
         format!(
             "Could not reach Microsoft: localhost resolves to this computer. Check the hosts file \
              ({file}) and any DNS blocker or VPN."
@@ -2987,5 +2993,45 @@ fn only_a_host_name_resolving_here_alone_blames_the_hosts_file() {
     assert_eq!(
         send(request_to("POST", &refused), None, "Microsoft").unwrap_err(),
         "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}
+
+/// A request to `first.test`, whose server redirects to `other.test`; `other` is what the
+/// resolver does with that name.
+fn redirected(
+    other: impl Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+) -> Request {
+    let server = SocketAddr::from((
+        [127, 0, 0, 1],
+        answering(
+            b"HTTP/1.1 302 Found\r\nLocation: http://other.test/x\r\nContent-Length: 0\r\n\r\n",
+        ),
+    ));
+    let resolver = move |netloc: &str| -> std::io::Result<Vec<SocketAddr>> {
+        if netloc.starts_with("first.test:") {
+            Ok(vec![server])
+        } else {
+            other()
+        }
+    };
+    request_through(resolver, None, "GET", "http://first.test/start")
+}
+
+#[test]
+fn a_redirect_to_a_local_host_gives_no_hint_for_the_first() {
+    let refused = SocketAddr::from(([127, 0, 0, 1], refused_port()));
+    assert_eq!(
+        send(redirected(move || Ok(vec![refused])), None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn a_redirect_that_fails_its_lookup_leaves_no_earlier_one() {
+    let missing = || Err(std::io::ErrorKind::NotFound.into());
+    assert_eq!(
+        send(redirected(missing), None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the server's address could not be found (DNS). Check your internet \
+         connection."
     );
 }

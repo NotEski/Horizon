@@ -123,7 +123,7 @@ fn builder() -> ureq::AgentBuilder {
 }
 
 /// A sign-in request and what its agent was built with: whether it goes through the player's
-/// proxy, and the addresses its resolver returned. A failure is diagnosed from those, so from the
+/// proxy, and the last lookup its resolver made. A failure is diagnosed from those, so from the
 /// addresses the request tried, with no second lookup.
 struct Request {
     inner: ureq::Request,
@@ -131,8 +131,9 @@ struct Request {
     resolved: Resolved,
 }
 
-/// The addresses a request's resolver returned last.
-type Resolved = std::sync::Arc<Mutex<Vec<std::net::IpAddr>>>;
+/// A request's last lookup: the host name it was for and the addresses it returned. None after a
+/// lookup failed, so a redirect's failed lookup leaves nothing of the one before it.
+type Resolved = std::sync::Arc<Mutex<Option<(String, Vec<std::net::IpAddr>)>>>;
 
 impl Request {
     fn set(self, header: &str, value: &str) -> Self {
@@ -143,15 +144,19 @@ impl Request {
     }
 }
 
-/// A resolver that keeps the addresses it returned.
+/// A resolver that keeps its last lookup.
 struct Recording<R>(R, Resolved);
 
 impl<R: ureq::Resolver> ureq::Resolver for Recording<R> {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let addrs = self.0.resolve(netloc)?;
-        *self.1.lock().unwrap_or_else(|e| e.into_inner()) =
-            addrs.iter().map(SocketAddr::ip).collect();
-        Ok(addrs)
+        let result = self.0.resolve(netloc);
+        // `netloc` is `host:port`, as ureq asks for it.
+        let host = netloc.rsplit_once(':').map_or(netloc, |(host, _)| host);
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = result
+            .as_ref()
+            .ok()
+            .map(|addrs| (host.to_owned(), addrs.iter().map(SocketAddr::ip).collect()));
+        result
     }
 }
 
@@ -229,11 +234,15 @@ fn send_logging_to(
         Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(e)) => {
             let (mut shown, mut logged) = transport_failure(service, &e);
-            let resolved = resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            // Through a proxy, the addresses are the proxy's and the hosts file isn't consulted.
-            if let Some(host) =
-                host.filter(|h| !proxied && maybe_hosts_file(&e, h) && points_here(&resolved))
-            {
+            let resolved = resolved.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // Through a proxy, the addresses are the proxy's and the hosts file isn't consulted;
+            // after a redirect, the last lookup was for another host.
+            let here = |h: &String| {
+                resolved
+                    .as_ref()
+                    .is_some_and(|(looked_up, addrs)| looked_up == h && points_here(addrs))
+            };
+            if let Some(host) = host.filter(|h| !proxied && maybe_hosts_file(&e, h) && here(h)) {
                 shown = hosts_file_card(service, &host);
                 logged += "; loopback";
             }
