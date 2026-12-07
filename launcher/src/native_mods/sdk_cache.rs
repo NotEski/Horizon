@@ -536,7 +536,7 @@ fn index_in(root: &Path, base: &Base, commit: &str) -> Result<Sdk, Refusal> {
     if let Ok(bytes) = fs::read(dir.join(INDEX)) {
         // Written only once verified: read as the same checks would, without the signature.
         if let Ok(mut sdk) = checked(&bytes, commit, dir.clone()) {
-            sdk.vouched = vouched(base, commit, &dir, &bytes);
+            sdk.vouched = vouched(base, &base.kept_keys, commit, &dir, &bytes);
             return Ok(sdk);
         }
     }
@@ -546,7 +546,8 @@ fn index_in(root: &Path, base: &Base, commit: &str) -> Result<Sdk, Refusal> {
 /// Whether today's list or roles vouch for the index `bytes` kept in `dir`: the list's pin when
 /// it names the SDK, else the `SHA256SUMS` and signature kept beside it, signed for
 /// `sdk-<commit>` by the current release keys.
-fn vouched(base: &Base, commit: &str, dir: &Path, bytes: &[u8]) -> bool {
+/// Whether the list's pin, or `keys`, vouch for the index `bytes` kept in `dir`.
+fn vouched(base: &Base, keys: &[PublicKey], commit: &str, dir: &Path, bytes: &[u8]) -> bool {
     if let Some(pin) = base.pin(&tag(commit), INDEX) {
         return pinned(bytes, pin).is_ok();
     }
@@ -557,9 +558,27 @@ fn vouched(base: &Base, commit: &str, dir: &Path, bytes: &[u8]) -> bool {
         INDEX,
         read(SUMS).as_deref(),
         signature.as_deref(),
-        &base.kept_keys,
+        keys,
     )
     .is_ok_and(|signed| signed == sha256(bytes))
+}
+
+/// `sdk`, before a cache miss downloads new bytes on its word: like any new download, that needs a
+/// current list, so its index must be at that list's pin or signed by the list-gated keys. Today's
+/// roles alone vouch only for what is kept already.
+fn downloadable(sdk: &Sdk, base: &Base) -> Result<(), Refusal> {
+    let bytes = fs::read(sdk.dir.join(INDEX)).unwrap_or_default();
+    if sha256(&bytes) == sdk.sha256 && vouched(base, &base.keys, sdk.commit(), &sdk.dir, &bytes) {
+        return Ok(());
+    }
+    Err(Refusal::Refused {
+        build: sdk.shown(),
+        why: tr(
+            "Horizon's releases list isn't current, so nothing new is downloaded: connect to \
+                 the internet and start the build again",
+        )
+        .into(),
+    })
 }
 
 /// Build `commit`'s index fetched afresh and kept in `dir`: at the list's pin when the list names
@@ -740,6 +759,7 @@ pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Re
             if !base.checked {
                 trusted(sdk, base, NAME)?;
             }
+            downloadable(sdk, base)?;
             let bytes = base
                 .small_set(
                     &tag(sdk.commit()),
@@ -984,6 +1004,7 @@ fn fetch_into(
     if !base.checked {
         trusted(sdk, base, name)?;
     }
+    downloadable(sdk, base)?;
     let (archive, downloaded) = match base.local(&tag, name) {
         Some(path) => (path, None),
         None => {
