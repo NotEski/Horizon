@@ -50,6 +50,7 @@ public static class FakeEnvironment {
 function Invoke-WebRequest {
     param($Uri, $OutFile, [switch]$UseBasicParsing)
     $Source = Join-Path (Join-Path $W "hosts") ($Uri -replace '^https://', '' -replace '/', '\')
+    $global:Asked++
     if (-not (Test-Path -LiteralPath $Source)) { throw "404 $Uri" }
     Copy-Item -LiteralPath $Source -Destination $OutFile
 }
@@ -112,6 +113,7 @@ function Invoke-Case([string]$Name, [string]$Path, [hashtable]$Arguments = @{}) 
     $Dir = Join-Path $W "case\$Name"
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $env:PATH = $Path
+    $global:Asked = 0
     $Ok = $true
     $Out = try {
         & (Join-Path $W "install.ps1") -Dir (Join-Path $Dir "inst") @Arguments 6>&1 | Out-String
@@ -145,10 +147,11 @@ try {
     $Good = New-Key "good"; $null = New-Key "other"
     Set-Installer $Good
     $Old = "nightly-2026-12-05-0123456"; $New = "nightly-2026-12-06-89abcde"; $Later = "nightly-2026-12-06-fedcba9"
-    foreach ($Tag in "v0.2.97", $Old, $New, $Later) { New-Archive "one.test" $Tag }
+    # A later-dated tag that is not a Nightly ("preview-" is as long as "nightly-") is never the newest Nightly.
+    foreach ($Tag in "v0.2.97", $Old, $New, $Later, "preview-2099-01-01-0000000") { New-Archive "one.test" $Tag }
 
     # 1. The newest listed Nightly: of one day's two the later; never a release tag.
-    Publish @("v0.2.97", $Old, $New, $Later)
+    Publish @("v0.2.97", $Old, $New, $Later, "preview-2099-01-01-0000000")
     $r = Invoke-Case "newest" $P; Test-Case "the newest listed Nightly installs" $true "Release list signature OK" $r
     Test-That "installed $(Get-Installed $r), not $Later" ((Get-Installed $r) -eq $Later)
 
@@ -186,10 +189,12 @@ try {
     # 5. Without OpenSSL 3 nothing is installed: none at all, OpenSSL 1.1, LibreSSL.
     Publish @($Old)
     $r = Invoke-Case "nossl" $Empty; Test-Case "no OpenSSL: refused" $false "OpenSSL 3 is needed" $r
+    Test-That "fetched before refusing without OpenSSL" ($global:Asked -eq 0)
     foreach ($v in "OpenSSL 1.1.1w  11 Sep 2023", "LibreSSL 3.3.6") {
         $Bin = Join-Path $W ("old-" + $v.Split(" ")[0]); New-Item -ItemType Directory -Path $Bin | Out-Null
         Write-Ascii (Join-Path $Bin "openssl.cmd") "@echo $v`r`n"
         $r = Invoke-Case ("old-" + $v.Split(" ")[0]) $Bin; Test-Case "$($v.Split(' ')[0]): refused" $false "can't check Ed25519" $r
+        Test-That "fetched before refusing without OpenSSL 3" ($global:Asked -eq 0)
         Test-That "installed without OpenSSL 3" (-not (Get-Installed $r))
     }
 

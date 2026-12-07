@@ -43,7 +43,10 @@ archive() {  # host tag
 # pin is taken from the primary host's copy. REVERSED=yes writes every object's fields in reverse order.
 payload() {  # tag:file ...
   local first=yes entry tag file path
-  printf '{\n  "bases": [\n    "https://one.test/{tag}/{file}",\n    "https://two.test/{tag}/{file}"\n  ],\n'
+  # A field this installer doesn't know, shaped like the tags: what it holds is never offered.
+  printf '{\n  "archived": [\n    {\n      "files": [\n        {\n          "name": "%s",\n' "$SERVER"
+  printf '          "sha256": "%064d",\n          "size": 1\n        }\n      ],\n      "tag": "nightly-2099-01-01-0000000"\n    }\n  ],\n' 0
+  printf '  "bases": [\n    "https://one.test/{tag}/{file}",\n    "https://two.test/{tag}/{file}"\n  ],\n'
   printf '  "epoch": 1,\n  "format": 2,\n  "issued_at": "2026-12-07",\n  "links": {\n    "tags": {\n      "tag": "x"\n    }\n  },\n'
   printf '  "objects": {},\n  "role": "releases",\n  "seq": 3,\n  "tags": [\n'
   for entry in "$@"; do
@@ -83,6 +86,7 @@ cat > "$W/fake/curl" <<'CURL'
 #!/bin/sh
 out=; url=
 while [ $# -gt 0 ]; do case "$1" in -o|--max-filesize|--proto|--proto-redir) [ "$1" = -o ] && out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+echo "$url" >> "$HOSTS/../asked"
 src=$HOSTS/${url#https://}
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
@@ -103,7 +107,7 @@ grep -q "$(cat "$W/good.pub")" "$W/install.sh" || { echo "FAIL could not set the
 run() {  # name, path-dir, ...install args: a fresh install from the hosts as they are
   local d=$W/case/$1 p=$2; shift 2
   rm -rf "$d"; mkdir -p "$d"
-  HOSTS=$W/hosts PATH="$W/fake:$p" HOME="$W/home" sh "$W/install.sh" --dir "$d/inst" --bin "$d/bin" "$@" > "$d/out" 2>&1
+  rm -f "$W/asked"; HOSTS=$W/hosts PATH="$W/fake:$p" HOME="$W/home" sh "$W/install.sh" --dir "$d/inst" --bin "$d/bin" "$@" > "$d/out" 2>&1
   echo $? > "$d/rc"
 }
 verdict() { check "$2" "$3" "$4" "$(cat "$W/case/$1/rc")" "$W/case/$1/out"; }
@@ -117,7 +121,10 @@ mkdir -p "$W/home" "$W/hosts/one.test/dist"
 
 OLD=nightly-2026-12-05-0123456; NEW=nightly-2026-12-06-89abcde; LATER=nightly-2026-12-06-fedcba9; MAC=nightly-2026-12-07-aaaaaaa
 for t in v0.2.97 $OLD $NEW $LATER; do archive one.test "$t"; done
-publish v0.2.97:$SERVER $OLD:$SERVER $NEW:$SERVER $LATER:$SERVER $MAC:horizon-macos-arm64.zip "sdk-0123:$SERVER"
+# A later-dated tag that isn't a Nightly ("preview-" is as long as "nightly-") is never the newest Nightly.
+archive one.test preview-2099-01-01-0000000
+publish v0.2.97:$SERVER $OLD:$SERVER $NEW:$SERVER $LATER:$SERVER $MAC:horizon-macos-arm64.zip "sdk-0123:$SERVER" \
+  preview-2099-01-01-0000000:$SERVER
 
 # 1. The newest listed Nightly for this computer: of one day's two the later, never a newer one for another
 # computer, never an SDK or a release tag.
@@ -170,9 +177,11 @@ run badarchive "$P"; verdict badarchive "an archive that matches no pin is refus
 # 7. Without OpenSSL 3 nothing is installed: none at all, OpenSSL 1.1, LibreSSL (macOS).
 publish $OLD:$SERVER
 run nossl "$W/nossl"; verdict nossl "no OpenSSL: refused" 1 "OpenSSL 3 is needed"
+[ ! -e "$W/asked" ] || { echo "FAIL fetched before refusing without OpenSSL"; fails=$((fails+1)); }
 for v in "OpenSSL 1.1.1w  11 Sep 2023" "LibreSSL 3.3.6"; do
   mkdir -p "$W/old-bin"; printf '#!/bin/sh\necho "%s"\n' "$v" > "$W/old-bin/openssl"; chmod +x "$W/old-bin/openssl"
   run old "$W/old-bin:$W/nossl"; verdict old "${v%% *}: refused" 1 "OpenSSL 3 is needed"
+  [ ! -e "$W/asked" ] || { echo "FAIL fetched before refusing without OpenSSL 3"; fails=$((fails+1)); }
   [ -z "$(installed old)" ] || { echo "FAIL installed without OpenSSL 3"; fails=$((fails+1)); }
 done
 
