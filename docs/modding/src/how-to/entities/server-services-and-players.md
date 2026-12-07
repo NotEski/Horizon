@@ -470,6 +470,13 @@ reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the 
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world
 gets `NoServer`, and a file that cannot be written gets `Write`; nothing is changed by a refusal.
+
+`level.world_uid(host)` is a stable UUID (`u128`) of a level, made when first asked and kept in `uid.dat` in the level's
+folder, so a mod can key its data by it across restarts. `host.pre_login_permission_level(uuid)` gives the permission level
+(0 to 4) a UUID holds or will get, for a `player_login` handler that has no `PlayerRef` yet. After
+`player.set_profile_property(..)`, `player.apply_skin(host)` sends the player to the others again (as `player.refresh`)
+and sends them their own list entry again, so their own view shows the new skin without a rejoin.
+
 `host.create_offline_player_data(uuid, name)` writes a fresh file for a UUID that never joined, so the writes above have
 something to edit: empty inventory and ender chest, full health and food, the world's default game mode, the Overworld at
 the world spawn and `bukkit.lastKnownName` set to `name`. It refuses with `OfflinePlayerDataRefusal::Exists` when a file

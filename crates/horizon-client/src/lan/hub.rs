@@ -5132,6 +5132,109 @@ impl Hub {
         self.refreshing.push((uuid, self.ticks));
     }
 
+    /// Sends the placed player their own list entry again (`PlayerInfoRemove`, then an add with the
+    /// profile as it is now), so their client takes their own skin from the new properties. False
+    /// when no placed, online guest has `uuid`.
+    pub fn resend_own_profile(&mut self, uuid: u128) -> bool {
+        let Some(i) = self
+            .guests
+            .iter()
+            .position(|g| g.uuid == uuid && g.placed && g.participates_online())
+        else {
+            return false;
+        };
+        let g = &self.guests[i];
+        let add = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            actions: Self::INFO_ACTIONS,
+            entries: vec![self.player_info(
+                uuid,
+                &g.name,
+                g.game_mode,
+                g.latency.load(Ordering::Relaxed),
+            )],
+        });
+        let remove = C::PlayerInfoRemove(play::PlayerInfoRemove { uuids: vec![uuid] });
+        self.guests.update(i, |g| {
+            g.send(&remove);
+            g.send(&add);
+        });
+        true
+    }
+
+    /// SkinsRestorer's refresh of the player's own view (Paper: a respawn into the same level, then the
+    /// position, abilities, inventory and health again), so the client builds its own player again with the
+    /// skin of the list entry sent just before (`resend_own_profile`) instead of only after a death. The
+    /// level, chunks and entity stay: `KEEP_ALL_DATA`, as a level change sends it. False for a player who
+    /// is not placed and online.
+    pub fn resend_own_respawn(&mut self, uuid: u128, sea_level: i32) -> bool {
+        let Some(i) = self
+            .guests
+            .iter()
+            .position(|g| g.uuid == uuid && g.placed && g.participates_online())
+        else {
+            return false;
+        };
+        // A player still joining (their client has not reported its level loaded) builds its own player
+        // from the list entry sent just before: a Respawn now would drop the chunks it is loading and leave
+        // it at "Loading terrain" for good.
+        if !self.guests[i].client_loaded() {
+            return true;
+        }
+        let info = self.spawn_info(i, 0, sea_level);
+        self.guests.update(i, |g| {
+            // The client drops its chunk cache on a Respawn: what it was sent is sent again
+            // (`PlayerList.respawn` makes a new ServerPlayer with a new chunk sender).
+            super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
+            g.sent_chunks.clear();
+            g.far_sent_chunks.clear();
+            g.chunk_queue.clear();
+            g.far_queue.clear();
+            g.tracker.clear();
+            g.center = None;
+            g.center_sent = None;
+            g.send(&C::Respawn(play::Respawn {
+                spawn: info,
+                keep: 3,
+            }));
+            let (cx, cz) = g.chunk();
+            g.send(&C::SetChunkCacheCenter(play::SetChunkCacheCenter { x: cx, z: cz }));
+            g.center_sent = Some((cx, cz));
+        });
+        self.resend_teleport(i, None);
+        self.guests[i].send(&C::GameEvent(play::GameEvent {
+            event: game_event::LEVEL_CHUNKS_LOAD_START,
+            param: 0.0,
+        }));
+        let g = &self.guests[i];
+        g.send(&g.abilities_packet());
+        self.send_inventory(i);
+        let g = &self.guests[i];
+        g.send(&C::SetHeldSlot(play::SetHeldSlot {
+            slot: g.selected as i32,
+        }));
+        self.send_active_effects(i);
+        self.guests.update(i, |g| {
+            // The client's new player starts from the defaults: health, experience and the rest follow.
+            g.sent_health = None;
+            g.sent_xp = None;
+            g.sent_score = 0;
+            g.sent_air = (300, 0.0);
+            g.sent_frozen = 0;
+            g.sent_shoulders = [None; 2];
+            g.sent_stuck = (0, 0);
+        });
+        true
+    }
+
+    /// The permission level of the player `uuid`: the one a connected guest's record holds (also
+    /// before they are placed), else what the server would give them now.
+    pub fn permission_of(&self, uuid: u128) -> u8 {
+        self.guests
+            .iter()
+            .find(|g| g.uuid == uuid)
+            .map_or_else(|| self.default_permission(uuid), |g| g.permission)
+    }
+
     /// The permission level the entity tracker hides a player from: everyone's while the player is
     /// being sent again (`refresh_player`, so watching clients get the removal and the respawn around the
     /// profile update), else the level a mod hid them at.

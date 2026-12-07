@@ -81,6 +81,20 @@ impl Game<'_> {
         self.lan.as_ref()?.hub.guests.connection_index(conn)
     }
 
+    /// SkinsRestorer's `applySkin`: the other players get the player again (`player_refresh`) and the
+    /// player's own client is sent their own list entry again and then a respawn into the same level
+    /// (position, abilities, inventory, health again), so their own view changes at once.
+    pub(super) fn player_apply_skin(&mut self, player: PlayerRef) -> bool {
+        if !self.player_refresh(player) {
+            return false;
+        }
+        let sea_level = self.end.locator().map_or(63, |terrain| terrain.sea_level());
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        host.hub.resend_own_profile(player.uuid()) && host.hub.resend_own_respawn(player.uuid(), sea_level)
+    }
+
     /// Sends the player to every other player again (`Hub::refresh_player`).
     pub(super) fn player_refresh(&mut self, player: PlayerRef) -> bool {
         let Some(i) = self.connected_guest_index(player) else {
