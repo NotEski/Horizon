@@ -515,6 +515,18 @@ fn download_with<R: Read>(
 ) -> Result<PathBuf, String> {
     let folder = install.root.join("downloads");
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    // Staging files a killed update left. A younger one may be another update's, still writing.
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        if stale && entry.file_name().to_string_lossy().starts_with('.') {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let mut why = format!("{} has nowhere to be fetched from", release.asset);
     for url in &release.urls {
         let (path, mut file) = staging(&folder, &release.asset)?;
@@ -1612,6 +1624,37 @@ mod tests {
         // An update's archive goes however it ends.
         drop(Staged(path.clone()));
         assert!(!path.exists());
+    }
+
+    /// A download clears staging files older than a day, which a killed update left, and keeps
+    /// younger ones: another update may still be writing them.
+    #[test]
+    fn a_download_clears_only_staging_files_older_than_a_day() {
+        let install = Install {
+            root: scratch("download-stale"),
+        };
+        let folder = install.root.join("downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for (name, age) in [(".1-0-old.tar.gz", 2 * day), (".2-0-young.tar.gz", day / 2)] {
+            let file = std::fs::File::create(folder.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        let good = b"archive".to_vec();
+        let release = Release {
+            tag: "v1".into(),
+            asset: "a.tar.gz".into(),
+            urls: vec!["good".into()],
+            sha256: horizon_release_sign::sha256_hex(&good),
+            size: Some(good.len() as u64),
+        };
+        download_with(&install, &release, |_| {
+            Ok(std::io::Cursor::new(good.clone()))
+        })
+        .unwrap();
+        assert!(!folder.join(".1-0-old.tar.gz").exists());
+        assert!(folder.join(".2-0-young.tar.gz").exists());
     }
 
     /// Two updates at once each check and keep only the bytes they downloaded: one that fails while
