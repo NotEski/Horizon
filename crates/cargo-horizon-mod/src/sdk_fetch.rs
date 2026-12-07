@@ -796,27 +796,14 @@ fn build_data_from(
     fetch(base, trust, build, &dir, false)?;
     let mut bytes = read(&dir)?;
     // A cached `sdk.json` authorizes no new download by itself: one the roles or the releases list
-    // no longer vouch for is fetched again into a folder of this call's own, checked as any fetch
-    // is, and only then moved over the cache. A failed fetch leaves the cache as it was, and a
-    // stamp another call restores meanwhile is never taken for the fetched files.
+    // no longer vouch for is fetched again, whole, into a new folder of this call's own, checked as
+    // any fetch is, and only then swapped in for the cache entry. A failed fetch leaves the cache as
+    // it was, and a stamp another call restores meanwhile is never taken for the fetched files.
     if still_trusted(trust, build, &dir, &bytes).is_err() {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let staging = dir.with_file_name(format!(".{build}-{}-{n}", std::process::id()));
+        let staging = claim_staging(&dir, build)?;
         let fetched = fetch(base, trust, build, &staging, false).and_then(|_| {
             let fresh = read(&staging)?;
-            for name in [
-                SURFACE,
-                horizon_release_sign::SUMS,
-                horizon_release_sign::SIGNATURE,
-                sdk::INDEX,
-            ] {
-                let from = staging.join(name);
-                if from.exists() {
-                    fs::rename(&from, dir.join(name))
-                        .map_err(|e| format!("{}: {e}", dir.join(name).display()))?;
-                }
-            }
+            publish(&staging, &dir)?;
             Ok(fresh)
         });
         let _ = fs::remove_dir_all(&staging);
@@ -840,6 +827,67 @@ fn build_data_from(
         BUILD_DATA_LIMIT,
     )?;
     Ok(dir.join(BUILD_DATA))
+}
+
+/// A new folder beside the cache entry `dir` for one fetch of `build`, `.<build>-<pid>-<n>`, made
+/// by this call alone: a name already taken is passed over, never entered. Such folders (and their
+/// `-old` entries) older than a day, which a killed call left, are cleared first.
+fn claim_staging(dir: &Path, build: &str) -> Result<PathBuf, String> {
+    let cache = dir.parent().expect("a cache entry is in the cache folder");
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = name
+            .strip_prefix(&format!(".{build}-"))
+            .is_some_and(|rest| {
+                let rest = rest.strip_suffix("-old").unwrap_or(rest);
+                rest.split_once('-')
+                    .is_some_and(|(pid, n)| number(pid) && number(n))
+            });
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+        if ours && stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let mut n = 0u64;
+    loop {
+        let staging = cache.join(format!(".{build}-{}-{n}", std::process::id()));
+        match fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(format!("{}: {e}", staging.display())),
+        }
+    }
+}
+
+/// Swaps the verified, stamped entry `staging` in for the cache entry `dir` as one folder: the old
+/// entry is moved aside first and put back if the swap fails, so a stamp never covers a mix of old
+/// and new files. Of two calls swapping at once, each leaves a whole entry, and the last one stays.
+fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
+    let mut aside = staging.as_os_str().to_owned();
+    aside.push("-old");
+    let aside = PathBuf::from(aside);
+    let moved = match fs::rename(dir, &aside) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    if let Err(e) = fs::rename(staging, dir) {
+        if moved && fs::rename(&aside, dir).is_ok() {
+            return Err(format!("{}: {e}", dir.display()));
+        }
+        // Another call swapped its whole entry in meanwhile: that one stays.
+        if !dir.join(STAMP).is_file() {
+            return Err(format!("{}: {e}", dir.display()));
+        }
+    }
+    let _ = fs::remove_dir_all(&aside);
+    Ok(())
 }
 
 #[cfg(test)]

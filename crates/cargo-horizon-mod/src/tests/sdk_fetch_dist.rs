@@ -316,3 +316,70 @@ fn a_cached_listed_sdk_is_checked_against_todays_list() {
     );
     build_data_from(&source, &trust(list), project.path(), BUILD).unwrap();
 }
+
+/// A leftover staging folder at the name a retry would take first, stamped under the old key, is
+/// passed over: the retry still fetches and checks under today's roles.
+#[test]
+fn a_leftover_staging_folder_is_never_taken() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    let leftover = dir.with_file_name(format!(".{BUILD}-{}-0", std::process::id()));
+    fetch(&source, &trusting(key), BUILD, &leftover, false).unwrap();
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
+    let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
+    assert!(error.contains("signature doesn't match"), "{error}");
+    assert!(leftover.join(STAMP).is_file());
+}
+
+/// A swap that fails between its two moves puts the old entry back, whole and stamped.
+#[test]
+fn a_failed_swap_puts_the_old_entry_back() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    let source = Base::Folder(base.path().to_owned());
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let before = fs::read(dir.join(sdk::INDEX)).unwrap();
+    // There is no staging folder to move in, so the second move fails.
+    publish(&dir.with_file_name(".gone"), &dir).unwrap_err();
+    assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
+    assert_eq!(fs::read(dir.join(sdk::INDEX)).unwrap(), before);
+    assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
+}
+
+/// A retry clears this build's staging folders (and their `-old` entries) older than a day, and
+/// keeps young ones and folders of other names.
+#[cfg(unix)]
+#[test]
+fn a_retry_clears_only_staging_folders_older_than_a_day() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    // A cache without its kept signature is fetched again: a retry.
+    fs::remove_file(dir.join(horizon_release_sign::SIGNATURE)).unwrap();
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let cases = [
+        (format!(".{BUILD}-1-0"), 2 * day, false),
+        (format!(".{BUILD}-1-1-old"), 2 * day, false),
+        (format!(".{BUILD}-2-0"), day / 2, true),
+        (format!(".{BUILD}-notes"), 2 * day, true),
+    ];
+    for (name, age, _) in &cases {
+        let folder = dir.with_file_name(name);
+        fs::create_dir(&folder).unwrap();
+        let modified = std::time::SystemTime::now() - *age;
+        fs::File::open(&folder)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    for (name, _, kept) in &cases {
+        assert_eq!(dir.with_file_name(name).exists(), *kept, "{name}");
+    }
+}
