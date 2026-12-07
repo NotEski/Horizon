@@ -105,10 +105,16 @@ fn a_nightly_is_the_listed_sdk_that_says_it_is_that_nightly() {
 
 /// Serves `roots[i]`'s files as `http://127.0.0.1:<port>/<i>/<path>`: the port.
 fn serve(roots: Vec<PathBuf>) -> u16 {
+    serve_then(roots, Box::new(|| {}))
+}
+
+/// As [`serve`], running `first` before it answers the first request.
+fn serve_then(roots: Vec<PathBuf>, first: Box<dyn FnOnce() + Send>) -> u16 {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
+        let mut first = Some(first);
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -117,6 +123,9 @@ fn serve(roots: Vec<PathBuf>) -> u16 {
             let mut header = String::new();
             while reader.read_line(&mut header).unwrap() > 2 {
                 header.clear();
+            }
+            if let Some(first) = first.take() {
+                first();
             }
             let path = line.split(' ').nth(1).unwrap_or_default();
             let body = path
@@ -326,8 +335,10 @@ fn a_leftover_staging_folder_is_never_taken() {
     let project = tempfile::tempdir().unwrap();
     let dir = project.path().join(CACHE).join(BUILD);
     let leftover = dir.with_file_name(format!(".{BUILD}-{}-0", std::process::id()));
-    fetch(&source, &trusting(key), BUILD, &leftover, false).unwrap();
+    let made = project.path().join("made");
+    fetch(&source, &trusting(key), BUILD, &made, false).unwrap();
     fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    fs::rename(&made, &leftover).unwrap();
     let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
     let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
     assert!(error.contains("signature doesn't match"), "{error}");
@@ -382,4 +393,60 @@ fn a_retry_clears_only_staging_folders_older_than_a_day() {
     for (name, _, kept) in &cases {
         assert_eq!(dir.with_file_name(name).exists(), *kept, "{name}");
     }
+}
+
+/// A cache miss never deletes the cache entry. One another call publishes while this fetch runs
+/// gives way to this one's whole entry, and a miss whose fetch fails leaves the entry as it was.
+#[test]
+fn a_cache_miss_never_deletes_the_cache_entry() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(DIR);
+    // Another call's whole, stamped entry, published as this fetch asks for its first file.
+    let theirs = project.path().join("theirs");
+    let folder = Base::Folder(base.path().to_owned());
+    fetch(&folder, &trusting(key), BUILD, &theirs, false).unwrap();
+    let to = dir.clone();
+    let port = serve_then(
+        vec![base.path().to_owned()],
+        Box::new(move || fs::rename(theirs, to).unwrap()),
+    );
+    let source = Base::Url(format!("http://127.0.0.1:{port}/0"));
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
+    Index::read(&fs::read(dir.join(sdk::INDEX)).unwrap(), BUILD).unwrap();
+    assert!(dir.join(SURFACE).is_file());
+    // A miss for a build with no release leaves the entry stamped for this one.
+    let other = "89abcdef0123456789abcdef0123456789abcdef";
+    fetch(&folder, &trusting(key), other, &dir, false).unwrap_err();
+    assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
+    assert!(dir.join(SURFACE).is_file());
+}
+
+/// An entry set aside mid-swap is dated now, however old it was, so another call's cleanup of
+/// day-old staging folders leaves it for the swap to finish or undo.
+#[cfg(unix)]
+#[test]
+fn an_entry_set_aside_outlives_the_cleanup() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(
+        &Base::Folder(base.path().to_owned()),
+        &trusting(key),
+        BUILD,
+        &dir,
+        false,
+    )
+    .unwrap();
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let old = std::time::SystemTime::now() - 2 * day;
+    fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+    // The first move of a swap whose second hasn't happened yet.
+    let aside = dir.with_file_name(format!(".{BUILD}-1-0-old"));
+    assert!(set_aside(&dir, &aside).unwrap());
+    // Another call's cleanup runs now.
+    let staging = claim_staging(&dir, BUILD).unwrap();
+    assert!(aside.join(STAMP).is_file());
+    fs::remove_dir(staging).unwrap();
 }

@@ -566,13 +566,31 @@ pub(crate) fn fetch(
     if let Some(pinned) = stamped(dir, build)? {
         return Ok(pinned);
     }
+    Ok(pinned(&fresh(base, trust, build, dir, api)?, dir))
+}
+
+/// `build`'s SDK fetched whole into a staging folder of this call's own, checked there, and only
+/// then swapped in for the entry `dir`: the index it verified. Every SDK fetch takes this one path,
+/// and nothing else writes or deletes a cache entry.
+fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Result<Index, String> {
+    let staging = claim_staging(dir, build)?;
+    let fetched = fetch_into(base, trust, build, &staging, api).and_then(|index| {
+        publish(&staging, dir)?;
+        Ok(index)
+    });
+    let _ = fs::remove_dir_all(&staging);
+    fetched
+}
+
+/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index.
+fn fetch_into(
+    base: &Base,
+    trust: &Trust,
+    build: &str,
+    dir: &Path,
+    api: bool,
+) -> Result<Index, String> {
     let tag = format!("sdk-{build}");
-    if let Err(e) = fs::remove_dir_all(dir)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("{}: {e}", dir.display()));
-    }
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let hosts = base.hosts(trust);
     let listed = trust.list.as_ref().and_then(|list| list.tag(&tag));
     let (bytes, index, proof) = first(&hosts, |host| {
@@ -618,7 +636,7 @@ pub(crate) fn fetch(
     }
     write(sdk::INDEX, &bytes)?;
     write(STAMP, build.as_bytes())?;
-    Ok(pinned(&index, dir))
+    Ok(index)
 }
 
 /// An unlisted SDK's `sdk.json` from `host`, with the `SHA256SUMS` and signature that vouch for it.
@@ -791,25 +809,18 @@ fn build_data_from(
         return Ok(into);
     }
     let dir = project.join(CACHE).join(build);
-    let read =
-        |dir: &Path| fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{}: {e}", dir.display()));
-    fetch(base, trust, build, &dir, false)?;
-    let mut bytes = read(&dir)?;
-    // A cached `sdk.json` authorizes no new download by itself: one the roles or the releases list
-    // no longer vouch for is fetched again, whole, into a new folder of this call's own, checked as
-    // any fetch is, and only then swapped in for the cache entry. A failed fetch leaves the cache as
-    // it was, and a stamp another call restores meanwhile is never taken for the fetched files.
-    if still_trusted(trust, build, &dir, &bytes).is_err() {
-        let staging = claim_staging(&dir, build)?;
-        let fetched = fetch(base, trust, build, &staging, false).and_then(|_| {
-            let fresh = read(&staging)?;
-            publish(&staging, &dir)?;
-            Ok(fresh)
-        });
-        let _ = fs::remove_dir_all(&staging);
-        bytes = fetched?;
-    }
-    let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
+    // A cached `sdk.json` authorizes no new download by itself: the bytes read are used only once
+    // they check under today's roles or releases list. Otherwise the SDK is fetched again, as any
+    // miss is, and the index that fetch verified is the one used.
+    let cached = fs::read_to_string(dir.join(STAMP))
+        .is_ok_and(|stamp| stamp == build)
+        .then(|| fs::read(dir.join(sdk::INDEX)).ok())
+        .flatten()
+        .filter(|bytes| still_trusted(trust, build, &dir, bytes).is_ok());
+    let index = match cached {
+        Some(bytes) => Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?,
+        None => fresh(base, trust, build, &dir, false)?,
+    };
     agrees(
         trust
             .list
@@ -834,6 +845,7 @@ fn build_data_from(
 /// `-old` entries) older than a day, which a killed call left, are cleared first.
 fn claim_staging(dir: &Path, build: &str) -> Result<PathBuf, String> {
     let cache = dir.parent().expect("a cache entry is in the cache folder");
+    fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
     let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -872,11 +884,7 @@ fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
     let mut aside = staging.as_os_str().to_owned();
     aside.push("-old");
     let aside = PathBuf::from(aside);
-    let moved = match fs::rename(dir, &aside) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
-    };
+    let moved = set_aside(dir, &aside)?;
     if let Err(e) = fs::rename(staging, dir) {
         if moved && fs::rename(&aside, dir).is_ok() {
             return Err(format!("{}: {e}", dir.display()));
@@ -888,6 +896,17 @@ fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_dir_all(&aside);
     Ok(())
+}
+
+/// Moves the entry `dir` to `aside`, if there is one. A file made in it first dates the folder
+/// now, so another call's cleanup of day-old staging folders never takes it mid-swap.
+fn set_aside(dir: &Path, aside: &Path) -> Result<bool, String> {
+    let _ = fs::File::create(dir.join(".aside"));
+    match fs::rename(dir, aside) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
 }
 
 #[cfg(test)]
