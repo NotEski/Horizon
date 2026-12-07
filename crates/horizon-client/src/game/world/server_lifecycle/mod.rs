@@ -15,6 +15,7 @@ impl Game<'_> {
         let mut startup_began = false;
         self.tick_loop_crashed = false;
         self.stop_players = None;
+        self.stop_pearls_taken.clear();
         let run = catch_unwind(AssertUnwindSafe(|| run(self, &mut startup_began)));
         // The integrated tick loop's crash stop may have begun it already.
         self.stop_players.get_or_insert_default();
@@ -32,11 +33,13 @@ impl Game<'_> {
         };
         if !startup_began {
             self.stop_players = None;
+            self.stop_pearls_taken.clear();
             return result;
         }
         let run_error = result.as_ref().err().map(ToString::to_string);
         let shutdown = self.shutdown_started_server(dedicated, crashed, run_error.as_deref());
         self.stop_players = None;
+        self.stop_pearls_taken.clear();
         result.and(shutdown)
     }
 

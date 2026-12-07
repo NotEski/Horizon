@@ -1973,6 +1973,9 @@ struct Game<'a> {
     /// not here is unsaved). The stop's fallback skips the saved, and the world's save after
     /// them writes no player file.
     stop_players: Option<HashMap<u128, lan::StopSave>>,
+    /// Inside a server's stop: the players whose ender pearls the stop already took out of the
+    /// world into their record. A retry or the fallback writes those, and doesn't take again.
+    stop_pearls_taken: std::collections::HashSet<u128>,
     /// Live attachments and original snapshots retained during player replacement.
     player_state: original_player::PlayerState,
     /// The block the acting player is breaking (`break_block`): its destroy
@@ -11713,6 +11716,7 @@ impl<'a> Game<'a> {
             keep_owner_files: false,
             tick_loop_crashed: false,
             stop_players: None,
+            stop_pearls_taken: Default::default(),
             player_state: Default::default(),
             lan_break_pos: None,
             break_collect: None,

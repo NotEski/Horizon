@@ -375,7 +375,8 @@ enum Fault {
     SwapBack,
     /// Guest 12's save callback panics.
     SaveCallback,
-    /// The player's file cannot be written the first time, and can the second.
+    /// The player's file cannot be written the first time, and can the second. The player threw
+    /// an ender pearl, which the retry still writes.
     WriteOnce(u32),
     /// The player's file can never be written.
     WriteAlways(u32),
@@ -395,6 +396,9 @@ enum Fault {
     /// Guest 12's leaving listener panics, and as the stop's panic handler closes the levels, a
     /// level's unload listener enters guest 13's turn, which panics as it ends.
     CloseFailedSwapBack,
+    /// Guest 12 threw an ender pearl, and their save in the stop panics just after the stop took
+    /// it out of the world: the stop's fallback saves them, pearl included.
+    PearlsThenPanic,
 }
 
 /// One stop of a server with guests 12 and 13 (on an integrated one, 12 owns the world).
@@ -409,7 +413,7 @@ struct Row {
 const PANICKED_AT_LEAVE: &str = "the server shutdown panicked: crash fixture at leave";
 const NOT_SAVED: &str = "player files not saved: 1";
 
-const ROWS: [Row; 14] = [
+const ROWS: [Row; 15] = [
     Row {
         dedicated: true,
         fault: Fault::None,
@@ -493,6 +497,12 @@ const ROWS: [Row; 14] = [
         fault: Fault::SaveCallback,
         written: [true, true],
         result: Err("the server shutdown panicked: a bug in guest 12's save callback"),
+    },
+    Row {
+        dedicated: true,
+        fault: Fault::PearlsThenPanic,
+        written: [true, true],
+        result: Err("the server shutdown panicked: crash fixture at pearls_taken"),
     },
 ];
 
@@ -608,6 +618,36 @@ fn generations(world: &std::path::Path, conn: u32) -> (u32, u32) {
     (read(&file), read(&file.with_extension("dat_old")))
 }
 
+/// An ender pearl in flight, thrown by player `conn`.
+fn pearl_of(conn: u32) -> Tag {
+    let [a, b, c, d] = horizon_client::lan::playerdata::uuid_ints(u128::from(conn));
+    horizon_core::nbt::parse_snbt(&format!(
+        "{{id:\"minecraft:ender_pearl\",Pos:[4.5d,70d,5.5d],Motion:[0d,0d,0d],         UUID:[I;7,7,7,{conn}],Owner:[I;{a},{b},{c},{d}]}}"
+    ))
+    .unwrap()
+    .0
+}
+
+/// How many ender pearls player `conn` threw are in their file, and how many in the world.
+fn pearls(game: &Game<'_>, conn: u32) -> (usize, usize) {
+    let owner = horizon_client::lan::playerdata::uuid_ints(u128::from(conn));
+    let file = horizon_client::lan::playerdata::path(&game.world_root, u128::from(conn));
+    let filed =
+        horizon_client::save::read_dat(&file).map_or(0, |tag| match tag.get("ender_pearls") {
+            Some(Tag::List(pearls)) => pearls.len(),
+            _ => 0,
+        });
+    let live = (game.creatures.projectiles.iter())
+        .filter(|p| {
+            matches!(
+                p.kind,
+                horizon_client::projectiles::ProjectileKind::EnderPearl
+            ) && p.owner_uuid == Some(owner)
+        })
+        .count();
+    (filed, live)
+}
+
 /// A directory where the writer puts `conn`'s file before renaming it into place: the write
 /// fails.
 fn blocked(world: &std::path::Path, conn: u32) -> PathBuf {
@@ -674,13 +714,23 @@ fn run_row(row: &Row) -> Vec<String> {
                     Fault::LegacyOwner => drop(blocked(&root, GUEST)),
                     _ => {}
                 }
+                let pearl_owner = match row.fault {
+                    Fault::WriteOnce(conn) => Some(conn),
+                    Fault::PearlsThenPanic => Some(GUEST),
+                    _ => None,
+                };
+                if let Some(conn) = pearl_owner {
+                    game.load_throwable(pearl_of(conn), Some([7, 7, 7, conn as i32]), None);
+                    assert_eq!(pearls(game, conn), (0, 1), "the pearl is in flight");
+                }
                 if matches!(
                     row.fault,
                     Fault::WriteUntilClose | Fault::LeavingSwapBack | Fault::CloseFailedSwapBack
                 ) {
                     game.native_level_opened(crate::game::Dim::Overworld);
                 }
-                TEST_CRASH_FIXTURE.with(|fixture| fixture.set(None));
+                let armed = (row.fault == Fault::PearlsThenPanic).then_some(("pearls_taken", 1));
+                TEST_CRASH_FIXTURE.with(|fixture| fixture.set(armed));
                 let result = if row.fault == Fault::CrashLeavingSwapBack {
                     crate::game::integrated::tests::run_a_failing_integrated_tick(game)
                 } else {
@@ -709,6 +759,13 @@ fn run_row(row: &Row) -> Vec<String> {
                     let left = TEST_CRASH_FIXTURE.with(|fixture| fixture.replace(None));
                     if left != Some(("leave", 0)) {
                         failures.push(format!("the turn did not panic: {left:?}"));
+                    }
+                }
+                if let Some(conn) = pearl_owner {
+                    // Taken out of the world into the file once, however often the stop tried.
+                    let found = pearls(game, conn);
+                    if found != (1, 0) {
+                        failures.push(format!("guest {conn}'s pearl (file, world): {found:?}"));
                     }
                 }
                 let events = events.lock().unwrap().clone();

@@ -1518,8 +1518,16 @@ impl Game<'_> {
             let _logout = host.hub.hold_player_logout(uuid);
             let mut g = host.hub.guests.take_for_save(i);
             let saved = catch_unwind(AssertUnwindSafe(|| {
-                // PlayerList.remove: their ender pearls go into their file and leave the world.
-                self.take_ender_pearls(&mut g);
+                // PlayerList.remove: their ender pearls go into their file and leave the world,
+                // once a stop: a retry or the fallback writes the ones taken, which are no longer
+                // in the world for another take to find.
+                if !self.stop_pearls_taken.contains(&uuid) {
+                    self.take_ender_pearls(&mut g);
+                    if self.stop_players.is_some() {
+                        self.stop_pearls_taken.insert(uuid);
+                    }
+                }
+                crate::game::dedicated::crash_fixture("pearls_taken", || true);
                 self.take_parent_vehicle(&mut g);
                 self.save_guest(&mut g);
             }));
