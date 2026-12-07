@@ -62,7 +62,7 @@ use horizon_client::{
         spawning::{self, BiomeFacts},
     },
     particles::{ParticleOptions, ParticleType},
-    projectiles::{Hit, Projectile, ProjectileKind, ProjectileWorld, clip_including_border},
+    projectiles::{Hit, Projectile, ProjectileKind, ProjectileWorld, border_stop},
 };
 use horizon_client_render::render_geometry::EntitySpan;
 use horizon_core::{
@@ -466,6 +466,7 @@ impl Game<'_> {
                 p.position.z,
             ],
             alive: !p.health.dead_or_dying(),
+            health: p.health.health(),
             invulnerable: p.invulnerable
                 || p.health.permanently_invulnerable
                 || p.health.invulnerable_time > 0,
@@ -1287,6 +1288,10 @@ impl Game<'_> {
             while let Some(m) = self.mobs.get(i) {
                 let (x, z) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
                 if !blocked.contains(&m.id) && self.world.loaded(x, z) && ticking(x, z) {
+                    if round.each(&m.kind.id) {
+                        i += 1;
+                        continue;
+                    }
                     let (id, kind) = (m.id, super::native_ticks::TickKind::Mob(m.kind.clone()));
                     if self.native_tick_pre_batch(&mut round, id, kind) {
                         self.sync_sleeping_mob(i);
@@ -1379,7 +1384,7 @@ impl Game<'_> {
             laps: &mut laps,
             uuid,
             level_id,
-            round: &round,
+            round: &mut round,
         });
         if dispatch_panic.is_some() {
             // The aborted pass never applies retention, including previously
@@ -1651,7 +1656,7 @@ impl Game<'_> {
         let slain_by_player = by_player && super::combat::killed_by_player(m);
         self.raider_died(m, slain_by_player, killer.flatten());
         self.villager_murdered(m, slain_by_player, killer.flatten());
-        let pos = [m.position.x, m.position.y + 0.5, m.position.z];
+        let pos = [m.position.x, m.position.y, m.position.z];
         let killer_entity = self.killer_loot_entity(killer.flatten());
         // LAST_DAMAGE_PLAYER only while the player is still in the world and
         // the hurt memory lasts (LivingEntity.dropFromLootTable). Experience
@@ -1716,13 +1721,29 @@ impl Game<'_> {
     fn last_blow(&self, m: &Mob) -> Option<horizon_client::advancements::DamageView> {
         let (d, _) = m.last_damage?;
         let mut view = self.damage_view(d);
-        if let Some(kind) = m.last_direct {
-            view.direct = Some(horizon_client::advancements::EntityView {
-                kind: kind.into(),
-                position: d.from.unwrap_or_default(),
-                ..Default::default()
-            });
-            view.is_direct = false;
+        if let Some(direct) = &m.last_direct {
+            match direct {
+                // The source names the actual direct entity: it is the causing one only
+                // when their types agree (`DamageSource.isDirect`).
+                Some(kind) => {
+                    let same = view.source.as_ref().is_some_and(|s| s.kind == *kind);
+                    view.direct = if same {
+                        view.source.clone()
+                    } else {
+                        Some(horizon_client::advancements::EntityView {
+                            kind: kind.clone(),
+                            position: d.from.unwrap_or_default(),
+                            ..Default::default()
+                        })
+                    };
+                    view.is_direct = same;
+                }
+                // An explicit source with no direct entity.
+                None => {
+                    view.direct = None;
+                    view.is_direct = view.source.is_none();
+                }
+            }
         }
         Some(view)
     }
@@ -1745,13 +1766,7 @@ impl Game<'_> {
                 .map(|o| self.mob_entity(o)),
             None => None,
         };
-        let projectile = match d.kind {
-            DamageKind::Arrow => Some("minecraft:arrow"),
-            DamageKind::Fireball => Some("minecraft:fireball"),
-            DamageKind::WitherSkull => Some("minecraft:wither_skull"),
-            DamageKind::Fireworks => Some("minecraft:firework_rocket"),
-            _ => None,
-        };
+        let projectile = projectile_entity(d.kind);
         let direct = match projectile {
             Some(kind) => Some(horizon_client::advancements::EntityView {
                 kind: kind.into(),
@@ -2038,14 +2053,13 @@ impl Game<'_> {
     /// variant); the loot data of the game's resources decides, and without it
     /// the items' table engine (no entity) rolls it. Whether anything dropped.
     fn drop_gift_loot(&mut self, mob: u32, table: &'static str, at: [f64; 3]) -> bool {
-        use horizon_client::mobs::drops;
         use horizon_world::loot::EntityLootParams;
         let loot = self.server_loot.get();
         let this = self
             .mobs
             .iter()
             .find(|m| m.id == mob)
-            .map(|m| drops::loot_entity(m, None));
+            .map(|m| self.mob_loot_entity(m));
         let stacks = match (loot, this) {
             (Some(loot), Some(this)) if loot.has_table(table) => {
                 let params = EntityLootParams {
@@ -2053,17 +2067,16 @@ impl Game<'_> {
                     ..EntityLootParams::default()
                 };
                 let seed = self.level.seed;
-                match loot.random_sequence(table) {
-                    Some(id) => {
-                        let random = self.rand_sequences.get(id, seed);
-                        loot.roll_entity(table, random, &params)
-                            .iter()
-                            .filter(|s| !s.is_empty())
-                            .map(from_loot)
-                            .collect()
-                    }
-                    None => Vec::new(),
-                }
+                // LootContext.Builder.create: the level's random with no sequence.
+                let rolled = match loot.random_sequence(table) {
+                    Some(id) => loot.roll_entity(table, self.rand_sequences.get(id, seed), &params),
+                    None => loot.roll_entity(table, &mut self.world.random, &params),
+                };
+                rolled
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .map(from_loot)
+                    .collect()
             }
             _ => self
                 .res
@@ -2232,7 +2245,8 @@ impl Game<'_> {
                         target: Who::Player,
                         player,
                         ..
-                    } = &mut event
+                    }
+                    | MobEvent::PiglinUniversalAnger { player, .. } = &mut event
                     {
                         *player = conn;
                         self.handle_mob_events(vec![event])?;
@@ -2337,13 +2351,10 @@ impl Game<'_> {
                 MobEvent::Sound(name, at, volume, pitch) => {
                     self.audio.play(&full_id(name), Some(at), volume, pitch)
                 }
-                MobEvent::SourcedSound(name, source, at, volume, pitch) => self.audio.play_on(
-                    source.index(),
-                    &full_id(name),
-                    Some(at),
-                    volume,
-                    pitch,
-                ),
+                MobEvent::SourcedSound(name, source, at, volume, pitch) => {
+                    self.audio
+                        .play_on(source.index(), &full_id(name), Some(at), volume, pitch)
+                }
                 MobEvent::ProfessionWorkSound(name, at, volume, pitch) => {
                     self.audio.play(&name, Some(at), volume, pitch)
                 }
@@ -2896,6 +2907,11 @@ impl Game<'_> {
                     self.set_event_ai_target(mob, Some(target), player);
                 }
                 MobEvent::PiglinAlertTarget(alert) => self.piglin_alert_target(alert),
+                MobEvent::PiglinUniversalAnger {
+                    mob,
+                    piglins,
+                    player,
+                } => self.piglin_universal_anger(mob, &piglins, player),
                 MobEvent::HoglinAttackTarget {
                     mob,
                     target,
@@ -3537,19 +3553,18 @@ impl Game<'_> {
                 } => self.fall_to_passengers(mob, distance, modifier),
                 MobEvent::ShedScute { mob, at, pitch } => {
                     // The mob already checked `shouldDropLoot` (a baby, `mob_drops`).
-                    let table = "minecraft:gameplay/armadillo_shed";
-                    let drops = self.sequence_loot(table, table, None);
-                    for d in drops {
-                        self.spawn_at_location(Vec3::new(at[0], at[1], at[2]), 0.0, d);
+                    // Armadillo.customServerAiStep: like an egg, the sound and
+                    // the game event only when the shed table gave something.
+                    if self.drop_gift_loot(mob, "minecraft:gameplay/armadillo_shed", at) {
+                        self.audio.play(
+                            "minecraft:entity.armadillo.scute_drop",
+                            Some(at),
+                            1.0,
+                            pitch,
+                        );
+                        let ctx = self.who_context(Some(Who::Mob(mob)), None);
+                        self.post_game_event("minecraft:entity_place", at, ctx);
                     }
-                    self.audio.play(
-                        "minecraft:entity.armadillo.scute_drop",
-                        Some(at),
-                        1.0,
-                        pitch,
-                    );
-                    let ctx = self.who_context(Some(Who::Mob(mob)), None);
-                    self.post_game_event("minecraft:entity_place", at, ctx);
                 }
                 MobEvent::LayEgg { mob, at, pitch } => {
                     // Chicken.aiStep: `dropFromGiftLootTable` says whether
@@ -4832,6 +4847,10 @@ impl Game<'_> {
                 }
                 _ => self.projectile_hit(&p, hit)?,
             }
+            // ShulkerBullet.onHit ends with `destroy`, whatever the bullet hit.
+            if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
+                self.shulker_bullet_destroyed(&p);
+            }
         }
         self.flush_lan_explosions();
         self.flush_wind_bursts()
@@ -5208,6 +5227,8 @@ impl Game<'_> {
                 .grief_hooked()
                 .then_some(self as &dyn horizon_client::mobs::MobHooks),
             owners: self,
+            can_harm_player: self,
+            border: Some(self.border.bounds()),
         }
     }
     /// Dispatch with the projectile's actual owner context, including a guest shooter.
@@ -5337,7 +5358,13 @@ impl Game<'_> {
     pub(super) fn projectile_hit(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
         let attack = self.projectile_attack(p);
         let result = self.with_attack(attack, |g| g.projectile_hit_landed(p, hit));
-        self.settle_dealt_absorbed(p.owner == Some(Who::Player));
+        // The resisted and absorbed damage go to the shooter: a guest's arrow credits
+        // that guest, not the player whose turn it is.
+        if p.owner == Some(Who::Player) {
+            self.settle_dealt_stats_of(p.guest);
+        } else {
+            self.settle_dealt_stats(false);
+        }
         result?;
         // The hit's hurt teleports an enderman or a shulker now (`hurtServer`).
         self.settle_hurt_teleports()
@@ -5661,7 +5688,11 @@ impl Game<'_> {
                                 let victim = self.mob_entity(m);
                                 let weapon =
                                     p.arrow.as_ref().and_then(|a| a.fired_from_weapon.as_ref());
-                                match arrow.arrow.as_mut().and_then(|a| a.pierced_and_killed.as_mut()) {
+                                match arrow
+                                    .arrow
+                                    .as_mut()
+                                    .and_then(|a| a.pierced_and_killed.as_mut())
+                                {
                                     Some(list) => {
                                         if killed {
                                             list.push(victim);
@@ -5669,7 +5700,9 @@ impl Game<'_> {
                                         let victims = list.clone();
                                         self.trigger_killed_by_arrow(&victims, weapon);
                                     }
-                                    None if killed => self.trigger_killed_by_arrow(&[victim], weapon),
+                                    None if killed => {
+                                        self.trigger_killed_by_arrow(&[victim], weapon)
+                                    }
                                     None => {}
                                 }
                             }
@@ -6018,7 +6051,14 @@ impl Game<'_> {
                         self.spawn_mob_raw("minecraft:endermite", [from.x, from.y, from.z], false);
                     }
                     // ServerPlayer.teleport: removeVehicle before the placement.
+                    let origin = self
+                        .player
+                        .as_ref()
+                        .map(|pl| [pl.position.x, pl.position.y, pl.position.z]);
                     section_steps::teleport_player(self, to);
+                    if let Some(origin) = origin {
+                        self.acting_teleport_cause(origin, "ender_pearl");
+                    }
                     self.hurt_player_by("minecraft:ender_pearl", damage);
                     self.audio.play(
                         "minecraft:entity.player.teleport",
@@ -6300,21 +6340,26 @@ impl Game<'_> {
                 };
                 self.wither_skull_hit(p, who, atp)?;
             }
+            // ShulkerBullet.onHitBlock: `ServerLevel.sendParticles(EXPLOSION, x, y, z,
+            // 2, 0.2, 0.2, 0.2, 0)` reaches the players, then the hit sound.
             (ProjectileKind::ShulkerBullet { .. }, Hit::Block { .. }) => {
+                let options = horizon_client::particles::ParticleOptions::simple(
+                    horizon_client::particles::ParticleType::Explosion,
+                );
+                self.particles
+                    .send_particles(&options, atp, [0.2; 3], 0.0, 2);
+                self.lan_send_particles(super::lan_particles::QueuedParticle {
+                    dimension: self.dim.id(),
+                    options: options.into(),
+                    state: None,
+                    at: atp,
+                    spread: [0.2; 3],
+                    speed: [0.0; 3],
+                    count: 2,
+                    randomization: 0,
+                });
                 self.audio
                     .play("minecraft:entity.shulker_bullet.hit", Some(atp), 1.0, 1.0);
-                if let Some(ty) = horizon_client::particles::ParticleType::from_name("explosion") {
-                    let options = horizon_client::particles::ParticleOptions::simple(ty);
-                    for _ in 0..2 {
-                        let r = &mut self.world.random;
-                        let at = [
-                            atp[0] + r.next_gaussian() * 0.2,
-                            atp[1] + r.next_gaussian() * 0.2,
-                            atp[2] + r.next_gaussian() * 0.2,
-                        ];
-                        self.particles.add(&options, at, [0.0; 3]);
-                    }
-                }
             }
             _ => {}
         }
@@ -7531,7 +7576,8 @@ impl Game<'_> {
         // Projectile.shootFromRotation adds getKnownMovement: what the thrower last moved.
         let on_ground = p.ground.on_ground;
         let velocity = self.known_player_movement();
-        let start = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        // ThrowableItemProjectile(type, owner, level, stack): getEyeY() - 0.1F.
+        let start = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
         let mut proj = Projectile::new(kind.clone(), start, Some(Who::Player));
         proj.set_egg_item(stack);
         proj.shoot_from_rotation(self.pitch, self.yaw, 0.0, 1.5, 1.0, velocity, on_ground);
@@ -8093,10 +8139,11 @@ impl Game<'_> {
             }
             let outline = self.mob_outline(mob).filter(|_| sight.camera);
             // Entity.DATA_SHARED_FLAGS_ID invisible (the flag the invisibility
-            // effect sets): only the name tag draws (and the outline of a
-            // glowing mob, LivingEntityRenderer.getRenderType). A player keeps
-            // its armour, elytra and held items (`LivingEntityRenderer.submit`
-            // skips only the body), and a sulfur cube keeps its contained block
+            // effect sets): `LivingEntityRenderer.submit` skips only the body (its
+            // outline still draws for a glowing mob, `getRenderType`) and runs every
+            // layer, so armour, held items, the head item, eyes, saddles and a carried
+            // block stay (`render::layers` leaves out the layers that check
+            // `isInvisible`), and a sulfur cube keeps its contained block
             // (`SulfurCubeInnerLayer.submit`).
             let invisible = mob.is_invisible();
             // Entity.isInvisibleTo(viewer): a spectator sees it anyway, the
@@ -8108,14 +8155,21 @@ impl Game<'_> {
                     self.spectator(),
                     true,
                 );
-            let layers_only = invisible && outline.is_none() && is_player && !seen_invisible;
-            // An invisible sulfur cube holding a renderable block stays in the loop so
-            // `sulfur_cube_body_geometry` draws its contained block. Like `layers_only`
-            // for invisible players, it also runs the mod render hooks and any registered
+            // An invisible sulfur cube holding a renderable block also runs any registered
             // mod living renderer (`mod_living_renderer_geometry`), which takes ownership
             // and suppresses `sulfur_cube_body_geometry` when present.
             let sulfur_cube_block = mob.species() == Species::SulfurCube
                 && self.sulfur_cube_contained_block(mob).is_some();
+            // The body no one sees, its layers drawn. Not for an illusioner, whose
+            // renderer draws its mirror images instead (`IllusionerRenderer.submit`), nor
+            // for a type a mod draws itself (`register_entity_renderers`): its renderer
+            // is told nothing of invisibility, so it would draw the body.
+            let layers_only = invisible
+                && !seen_invisible
+                && mob.species() != Species::Illusioner
+                && super::native_entity_renderers::living_renderer(mob).is_none();
+            // A sulfur cube a mod draws stays in the loop for the mod's hooks; what its
+            // renderer drew is cut below, as for any invisible mob the loop draws whole.
             if invisible
                 && outline.is_none()
                 && !layers_only
@@ -8175,6 +8229,9 @@ impl Game<'_> {
                 self.lit_posed_entity(entity_start..out.len(), posed_start);
                 continue;
             };
+            // What it wears and holds as a mod's `render_worn_equipment` lets it be drawn, until
+            // the next entity: its armour and body layers, wings, held and head items read it.
+            let _equipment = self.mod_render_equipment(mob, false, alpha as f32);
             // A mod's renderer for the type (`register_entity_renderers`) draws in place of its
             // model and vanilla layers; the mods' layers and post hooks still follow.
             let modded = self.mod_living_renderer_geometry(mob, alpha as f32, camera, packed, out);
@@ -8250,7 +8307,22 @@ impl Game<'_> {
                         out,
                     );
                 } else if layers_only {
-                    horizon_client::mobs::render::render_layers(
+                    // `RenderTypes.outline(texture)`: a glowing body's outline, never its picture.
+                    if let Some(rgb) = outline {
+                        let mut silhouette = Vec::new();
+                        horizon_client::mobs::render::render_outline_body(
+                            mob,
+                            alpha as f32,
+                            camera,
+                            &lookup,
+                            packed,
+                            self.res.mob_data(),
+                            hidden,
+                            &mut silhouette,
+                        );
+                        self.mark_outline(&silhouette, rgb);
+                    }
+                    horizon_client::mobs::render::render_layers_with_hidden(
                         mob,
                         alpha as f32,
                         camera,
@@ -8259,6 +8331,7 @@ impl Game<'_> {
                         self.res.mob_data(),
                         &worn,
                         &armor,
+                        hidden,
                         want_parts.then_some(&mut parts),
                         out,
                     );
@@ -8349,7 +8422,9 @@ impl Game<'_> {
                     let color = horizon_client::mobs::render::abgr(rgb);
                     self.skin_frame.borrow_mut().outline_since(first, color);
                 }
-                if invisible && !seen_invisible && !drew_sulfur_block {
+                // The outline of an invisible mob the loop draws whole (an illusioner, a
+                // mod's renderer), without its picture.
+                if invisible && !seen_invisible && !layers_only && !drew_sulfur_block {
                     out.truncate(entity_start);
                     continue;
                 }
@@ -8746,6 +8821,18 @@ fn bucketable(species: Species) -> Option<(&'static str, &'static str)> {
     })
 }
 pub(super) use horizon_client::health::{damage_type, melee, source_damage_type};
+/// The direct entity's id of a projectile hit (`DamageSource.getDirectEntity`).
+pub(super) fn projectile_entity(kind: horizon_client::mobs::DamageKind) -> Option<&'static str> {
+    use horizon_client::mobs::DamageKind as K;
+    match kind {
+        K::Arrow => Some("minecraft:arrow"),
+        K::Trident => Some("minecraft:trident"),
+        K::Fireball => Some("minecraft:fireball"),
+        K::WitherSkull => Some("minecraft:wither_skull"),
+        K::Fireworks => Some("minecraft:firework_rocket"),
+        _ => None,
+    }
+}
 /// A Horizon item stack as a loot stack (id, count, damage, enchantments,
 /// and its custom data as SNBT for `minecraft:custom_data` predicates).
 fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
@@ -9071,9 +9158,7 @@ mod local_sound_event_tests {
             Some(&1)
         );
         assert_eq!(
-            game.audio
-                .heard
-                .get("minecraft:block.amethyst_block.chime"),
+            game.audio.heard.get("minecraft:block.amethyst_block.chime"),
             Some(&1)
         );
         let shared = game.audio.capture.as_ref().unwrap();
@@ -9719,6 +9804,132 @@ mod damage_type_tests {
                 "example:fan_fire"
             );
         }
+    }
+
+    /// `/damage <target> <amount> <type>`: the source's type is the one asked
+    /// for, so `DamageSource.getMsgId` gives the type's own message key.
+    #[test]
+    fn the_damage_command_keeps_the_types_registry_id() {
+        for ty in [
+            "minecraft:arrow",
+            "minecraft:trident",
+            "minecraft:magic",
+            "minecraft:dragon_breath",
+        ] {
+            assert_eq!(
+                source_damage_type(Damage {
+                    kind: Game::damage_kind(&catalog(), ty),
+                    attacker: None,
+                    from: None,
+                    attacker_species: None,
+                }),
+                ty
+            );
+        }
+    }
+
+    /// `DamageCommand.damage` uses `#no_knockback` for `dragon_breath`;
+    /// `LivingEntity.hurtServer` still takes health without changing motion.
+    #[test]
+    fn dragon_breath_from_the_damage_command_leaves_motion_unchanged() {
+        use crate::health::TestLevel;
+
+        let catalog = catalog();
+        let kind = cow_type();
+        let mut level = TestLevel::new(0);
+        let velocity = Vec3::new(0.6, 0.2, -0.4);
+        for ty in ["dragon_breath", "minecraft:dragon_breath"] {
+            for from in [None, Some([2.0, 0.0, 1.0])] {
+                let mut mob = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+                mob.velocity = velocity;
+                assert!(mob.damage(
+                    &mut level.level(),
+                    2.0,
+                    Damage {
+                        kind: Game::damage_kind(&catalog, ty),
+                        attacker: None,
+                        from,
+                        attacker_species: None,
+                    },
+                ));
+                assert_eq!(mob.health, 8.0, "the source still bypasses armor");
+                assert_eq!(mob.velocity, velocity, "{ty}, from={from:?}");
+            }
+        }
+        let mut control = Mob::new(2, kind, Vec3::ZERO, 0.0);
+        control.velocity = velocity;
+        assert!(control.damage(
+            &mut level.level(),
+            2.0,
+            Damage::of(Game::damage_kind(&catalog, "minecraft:trident")),
+        ));
+        assert_ne!(control.velocity, velocity, "ordinary hits still knock back");
+    }
+
+    /// A cow's type with only what a hurt and a push read: armor enough to
+    /// show a source that bypasses it.
+    fn cow_type() -> std::sync::Arc<horizon_client::mobs::MobType> {
+        use horizon_client::mobs::{Anim, Brain, MobType, Part, Species};
+        std::sync::Arc::new(MobType {
+            shadow: None,
+            id: "minecraft:cow".into(),
+            species: Species::Cow,
+            width: 0.9,
+            height: 1.4,
+            eye_height: 1.3,
+            category: "creature".into(),
+            max_health: 10.0,
+            speed: 0.2,
+            flying_speed: 0.02,
+            attack_damage: 0.0,
+            attack_knockback: 0.0,
+            follow_range: 16.0,
+            step_height: 0.6,
+            armor: 20.0,
+            armor_toughness: 0.0,
+            knockback_resistance: 0.0,
+            jump_strength: 0.42,
+            attributes: Default::default(),
+            item_stack_limits: Default::default(),
+            attribute_bounds: Default::default(),
+            gravity: 0.08,
+            safe_fall_distance: 3.0,
+            fall_damage_multiplier: 1.0,
+            water_efficiency: 0.0,
+            water_slowdown: 0.8,
+            air_speed: 0.02,
+            baby_scale: 0.5,
+            head_rot_speed: 10.0,
+            max_head_x_rot: 40.0,
+            max_head_y_rot: 75.0,
+            ambient_interval: 80,
+            flags: Default::default(),
+            model: std::sync::Arc::new(Part {
+                name: "root".into(),
+                pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                polygons: Vec::new(),
+                children: Vec::new(),
+            }),
+            layers: Default::default(),
+            texture: String::new(),
+            brain: Brain::Passive,
+            anim: Anim::Humanoid { zombie_arms: false },
+            sounds: [""; 3],
+            sound_overrides: Default::default(),
+            food: Default::default(),
+            tempt: Default::default(),
+            passenger_attachments: Vec::new(),
+        })
+    }
+
+    /// A catalog with no damage types of its own: `/damage`'s native kinds
+    /// need no registry entry.
+    fn catalog() -> horizon_world::damage_source::Catalog {
+        horizon_world::damage_source::Catalog::from_json(
+            &serde_json::json!({"data_version": horizon_world::DATA_VERSION, "types": []}),
+            &serde_json::json!({}),
+        )
+        .unwrap()
     }
 
     /// `DamageSources.explosion`: a blast with a causing entity is
@@ -10408,6 +10619,9 @@ mod rabbit_colour_tests;
 
 #[cfg(test)]
 mod chorus_projectile_drop_tests;
+
+#[cfg(test)]
+mod shulker_bullet_impact_tests;
 
 #[cfg(test)]
 mod loaded_arrow_shot_tests;
