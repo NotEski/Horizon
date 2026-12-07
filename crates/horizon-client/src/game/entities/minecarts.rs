@@ -2963,6 +2963,10 @@ mod container_drop_tests {
     #[ignore = "daily"]
     fn a_cart_in_fire_takes_fire_damage_and_breaks() {
         crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
             let fire = game
                 .pack
                 .assets
@@ -2992,6 +2996,10 @@ mod container_drop_tests {
     #[ignore = "daily"]
     fn an_invulnerable_cart_in_fire_is_lit_but_not_hurt() {
         crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
             let fire = game
                 .pack
                 .assets
@@ -3011,7 +3019,9 @@ mod container_drop_tests {
                 .insert(1, horizon_core::nbt::Tag::Compound(tag));
             game.cart_fire_tick(1, 0);
             assert_eq!(game.carts[0].damage, 0.0);
-            let fire_ticks = game.persist.raw[&1].get("Fire").and_then(horizon_client::nbt_path::int_value);
+            let fire_ticks = game.persist.raw[&1]
+                .get("Fire")
+                .and_then(horizon_client::nbt_path::int_value);
             assert_eq!(fire_ticks, Some(160));
         });
     }
@@ -3024,6 +3034,10 @@ mod container_drop_tests {
     #[ignore = "daily"]
     fn a_cart_is_hurt_by_fire_at_the_positions_the_effects_apply_at() {
         crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
             let fire = game
                 .pack
                 .assets
