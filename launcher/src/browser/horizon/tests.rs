@@ -2153,7 +2153,8 @@ fn a_refresh_commits_only_after_the_copy_is_written() {
         );
         let writing = |then: &mut dyn FnMut(Result<list::Verified, String>)| {
             held(&mut |list| {
-                if !started.replace(true) {
+                let first = !started.replace(true);
+                if first {
                     let landed = landed.clone();
                     scope.spawn(move || landed.send(refresh(two)).unwrap());
                     let early = waited.recv_timeout(Duration::from_millis(500));
@@ -2162,7 +2163,15 @@ fn a_refresh_commits_only_after_the_copy_is_written() {
                         "a refresh committed while the copy was written"
                     );
                 }
-                then(list)
+                then(list);
+                if first {
+                    // Written before the store's lock is let go, with the refresh still waiting.
+                    assert_eq!(index::record::read(home, None).unwrap(), old);
+                    assert!(
+                        waited.try_recv().is_err(),
+                        "a refresh committed before the write"
+                    );
+                }
             })
         };
         list::text(home, &first, &one.get(&objects), &writing).unwrap();
