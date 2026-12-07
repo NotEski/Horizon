@@ -345,7 +345,8 @@ fn a_leftover_staging_folder_is_never_taken() {
     assert!(leftover.join(STAMP).is_file());
 }
 
-/// A swap that fails between its two moves puts the old entry back, whole and stamped.
+/// A swap that fails between its two moves puts the old entry back, whole and stamped, without the
+/// marker that dated it.
 #[test]
 fn a_failed_swap_puts_the_old_entry_back() {
     let (base, key) = release(None);
@@ -355,9 +356,10 @@ fn a_failed_swap_puts_the_old_entry_back() {
     fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
     let before = fs::read(dir.join(sdk::INDEX)).unwrap();
     // There is no staging folder to move in, so the second move fails.
-    publish(&dir.with_file_name(".gone"), &dir, BUILD).unwrap_err();
+    publish(&dir.with_file_name(".gone"), &dir).unwrap_err();
     assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
     assert_eq!(fs::read(dir.join(sdk::INDEX)).unwrap(), before);
+    assert!(markers(&dir).is_empty(), "{:?}", markers(&dir));
     assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
 }
 
@@ -487,27 +489,6 @@ fn markers(dir: &Path) -> Vec<String> {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(".aside"))
         .collect()
-}
-
-/// A swap that fails puts the old entry back as it was, without the marker that dated it.
-#[test]
-fn a_failed_swap_puts_the_entry_back_without_its_marker() {
-    let (base, key) = release(None);
-    let project = tempfile::tempdir().unwrap();
-    let dir = project.path().join(CACHE).join(BUILD);
-    fetch(
-        &Base::Folder(base.path().to_owned()),
-        &trusting(key),
-        BUILD,
-        &dir,
-        false,
-    )
-    .unwrap();
-    let staging = dir.with_file_name(format!(".{BUILD}-1-0"));
-    publish(&staging, &dir).unwrap_err();
-    assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
-    assert!(markers(&dir).is_empty(), "{:?}", markers(&dir));
-    assert!(!dir.with_file_name(format!(".{BUILD}-1-0-old")).exists());
 }
 
 /// An entry that can't be moved aside stays where it is, without a marker.
