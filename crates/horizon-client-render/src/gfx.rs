@@ -3113,6 +3113,10 @@ impl Renderer {
             sprite_constants[1],
             ("HDR_LIGHTING", 0.0),
         ];
+        // Intel's legacy Windows OpenGL driver (e.g. HD 4000 ig7icd64.dll) crashes when
+        // compiling `sample_rgss` / `rotated_grid` (dynamic local array indexing in GLSL 4.00);
+        // disable `RGSS_SAMPLING` on Intel GL so `naga` prunes that path before GLSL output.
+        let intel_gl = info.backend == wgpu::Backend::Gl && info.vendor == 0x8086;
         // `hud`: the debug crosshair, drawn with the HUD in the overlays' format, with its
         // coverage or without.
         let pipeline_with = |constants: &[(&str, f64)],
@@ -3129,6 +3133,9 @@ impl Renderer {
                              hud: Option<bool>,
                              samples: u32| {
             let mut constants = constants.to_vec();
+            if intel_gl {
+                constants.push(("RGSS_SAMPLING", 0.0));
+            }
             // The debug crosshair draws with the HUD, in gamma.
             constants.extend(linear_blend::frame_constants(
                 frame_format,

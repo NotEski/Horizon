@@ -73,6 +73,8 @@ override SPRITE_SPLIT: u32 = 2048u;
 // branch never taken costs Apple GPUs ~15% of a solid pixel's time (gfx.rs's
 // `SolidPipeline`).
 override HDR_LIGHTING: bool = true;
+// Whether rotated-grid supersampling (`sample_rgss`) is compiled into terrain fragment shaders.
+override RGSS_SAMPLING: bool = true;
 // A sprite sampled with the given gradients, from whichever array holds its layer.
 fn sprite_grad(uv: vec2<f32>, layer: u32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let l = i32(layer % SPRITE_SPLIT);
@@ -194,7 +196,7 @@ fn sprite_at(tiled: vec2<f32>, layer: u32, du: vec2<f32>, dv: vec2<f32>) -> vec4
     let tiled_face = any(tiled - uv >= vec2(0.5));
     let pixel = vec2(1.0 / globals.filtering.y);
     let sq = du * du + dv * dv;
-    if u32(globals.filtering.x) == 1u {
+    if RGSS_SAMPLING && u32(globals.filtering.x) == 1u {
         return sample_rgss(uv, layer, pixel, du, dv, sq, tiled_face);
     }
     return sample_nearest(uv, layer, pixel, du, dv, sqrt(sq), tiled_face);
@@ -852,7 +854,11 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
         if (in.emissive_layer & 0x80000000u) != 0u {
             mask.a = select(0.0, 1.0, mask.a >= 0.1);
         }
-        return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, hdr_mark(3u, 1.0), mask.a)), in.spherical, in.cylindrical);
+        var emissive_mark = 1.0;
+        if HDR_WRITE_LIGHT {
+            emissive_mark = hdr_mark(3u, 1.0);
+        }
+        return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, emissive_mark, mask.a)), in.spherical, in.cylindrical);
     }
     return apply_fog(vec4(lit, emissive), in.spherical, in.cylindrical);
 }
