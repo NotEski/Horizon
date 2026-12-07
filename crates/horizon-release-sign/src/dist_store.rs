@@ -260,5 +260,5 @@ pub fn refresh(
 }
 
 #[cfg(test)]
-#[path = "dist_store_tests.rs"]
+#[path = "tests/dist_store.rs"]
 mod tests;
