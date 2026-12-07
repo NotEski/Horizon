@@ -603,12 +603,7 @@ impl Launcher {
         let mods_tx = self.mods.tx.clone();
         let auto_enabled = self.settings.auto_updates_mods();
         let pack = self.starting_pack.clone();
-        let home = self
-            .instances
-            .list
-            .iter()
-            .find(|i| Some(&i.id) == instance_id.as_ref())
-            .map(|i| i.home.clone());
+        let launched = instance_id.clone();
         std::thread::spawn(move || {
             // One step at a time, on stderr and in the window.
             let say = |stderr: &str, shown: &str| play_step::say(&tx, stderr, shown.into());
@@ -617,13 +612,14 @@ impl Launcher {
                 tr("Checking the game's assets…"),
             );
             backend::complete_assets(&tag);
-            // The game folder this start uses gets the index the launcher verified last.
-            let home = match &pack {
-                Some(work) => horizon_launcher::instances::pack_for_launch(work)
-                    .ok()
-                    .map(|i| i.home),
-                None => home,
-            };
+            // The game folder this start uses gets the index the launcher verified last, found as the start finds
+            // it (`handle_game_session`), not by the window's list.
+            let home = match (&pack, launched.as_deref()) {
+                (Some(work), _) => horizon_launcher::instances::pack_for_launch(work).ok(),
+                (None, Some(id)) => horizon_launcher::instances::for_launch_id(id).ok(),
+                (None, None) => None,
+            }
+            .map(|i| i.home);
             if let Some(home) = home {
                 horizon_launcher::browser::horizon::sync_copy(&home);
             }
