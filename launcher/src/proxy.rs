@@ -173,6 +173,12 @@ mod tests {
         let why = refuse("http://proxy.local:3128?x=SECRET@evil.example:1").unwrap();
         assert!(!why.contains("SECRET") && !why.contains("evil"), "{why}");
         assert_eq!(refuse("http://user:p@ss@proxy.local:3128"), None);
+        // A percent-encoded query in the host.
+        let why = refuse("http://proxy.local%3Fcode%3DSECRET:3128").unwrap();
+        assert!(
+            !why.contains("SECRET") && !why.contains("proxy.local"),
+            "{why}"
+        );
     }
 
     #[test]
