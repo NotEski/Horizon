@@ -151,7 +151,7 @@ pub(super) fn loaded() -> Result<Loaded, String> {
     let Some(at) = location() else {
         let home = crate::backend::game_home();
         return from_list(&LOADED, list::current(&home), |list| {
-            list::text(&home, list, &list::get)
+            list::text(&home, list, &list::get, &list::now)
         });
     };
     if let Some(l) = LOADED.lock().unwrap().as_ref() {

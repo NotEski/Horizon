@@ -161,6 +161,29 @@ fn a_file_longer_than_its_pin_is_refused() {
     );
 }
 
+/// A pin over the cap is refused before its file is read: at the cap it is read, one byte over it never is, even
+/// when the file matches.
+#[test]
+fn a_pin_over_the_cap_is_refused_before_any_read() {
+    let home = scratch();
+    let at_cap = "a".repeat(MAX_INDEX as usize);
+    let r = record(1, 1, &at_cap);
+    store(home.path(), &r, at_cap.as_bytes()).unwrap();
+    assert_eq!(
+        read(home.path(), Some(&r.index)).unwrap().len() as u64,
+        MAX_INDEX
+    );
+    let over = format!("{at_cap}a");
+    let r = record(1, 2, &over);
+    store(home.path(), &r, over.as_bytes()).unwrap();
+    assert!(
+        read(home.path(), Some(&r.index))
+            .unwrap_err()
+            .contains("larger")
+    );
+    assert!(read(home.path(), None).unwrap_err().contains("larger"));
+}
+
 /// Writers storing lists in any order while readers read: the record is one some writer stored, and every read is
 /// an index some record named, whole.
 #[test]

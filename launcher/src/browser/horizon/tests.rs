@@ -1569,7 +1569,8 @@ fn index_from(
     list: &horizon_release_sign::dist::List,
     get: &list::Get<'_>,
 ) -> Result<String, String> {
-    list::text(home, &list::Verified::of(list)?, get)
+    let list = list::Verified::of(list)?;
+    list::text(home, &list, get, &|| Ok(list.clone()))
 }
 
 /// An operation's read after a refresh, into `home`.
@@ -1587,8 +1588,16 @@ fn index_in(
         })
         .map(drop)
     };
-    let snapshot = || horizon_release_sign::dist_store::snapshot(records, anchor);
-    list::current_in(&refresh, &snapshot, home, fresh).and_then(|v| list::text(home, &v, get))
+    let now = || store_now(records, anchor);
+    list::current_in(&refresh, &now, home, fresh).and_then(|v| list::text(home, &v, get, &now))
+}
+
+/// The registry list the store in `records` holds now.
+fn store_now(
+    records: &Path,
+    anchor: &horizon_release_sign::dist_store::Anchor,
+) -> Result<list::Verified, String> {
+    list::Verified::in_snapshot(horizon_release_sign::dist_store::snapshot(records, anchor))
 }
 
 /// What `before_play` reads for `home`, without the network.
@@ -1597,17 +1606,7 @@ fn kept_in(
     anchor: &horizon_release_sign::dist_store::Anchor,
     home: &Path,
 ) -> Result<String, String> {
-    list::sync_in(
-        &|| {
-            list::verified(
-                horizon_release_sign::dist_store::snapshot(records, anchor),
-                home,
-            )
-        },
-        home,
-        home,
-    )
-    .map(|(_, text)| text)
+    list::sync_in(&|| store_now(records, anchor), home, home).map(|(_, text)| text)
 }
 
 fn object_url(base: &str, text: &str) -> String {
@@ -1716,6 +1715,8 @@ fn files_and_images_may_come_from_the_lists_bases_only() {
         "https://second.example.org/rr/a.hmod",
         "https://second.example.org/r/../x/a.hmod",
         "https://second.example.org/r/%2E%2E/x/a.hmod",
+        "https://second.example.org/r/..%2Fx/a.hmod",
+        "https://second.example.org/r/..%5cx/a.hmod",
         "https://second.example.org/r/.\\../x/a.hmod",
         "https://dl.playhorizon.dev.evil.example/a.hmod",
         "http://dl.playhorizon.dev/mods/a.hmod",
@@ -1959,11 +1960,8 @@ fn a_warm_index_follows_the_store_at_the_next_operation() {
     let operation = |s: &Served| {
         from_list(
             &slot,
-            list::verified(
-                horizon_release_sign::dist_store::snapshot(records, &s.anchor),
-                home,
-            ),
-            |l| list::text(home, l, &s.get(&objects)),
+            list::verified(store_now(records, &s.anchor), home),
+            |l| list::text(home, l, &s.get(&objects), &|| store_now(records, &s.anchor)),
         )
     };
     let refresh = |s: &Served| {
@@ -2022,12 +2020,7 @@ fn every_game_folder_gets_the_verified_copy() {
     };
     index::record::store(old.path(), &copy, before.as_bytes()).unwrap();
     for home in [fresh.path(), old.path()] {
-        let verify = || {
-            list::verified(
-                horizon_release_sign::dist_store::snapshot(records.path(), &s.anchor),
-                home,
-            )
-        };
+        let verify = || store_now(records.path(), &s.anchor);
         let (_, got) = list::sync_in(&verify, main.path(), home).unwrap();
         assert_eq!(got, text);
         assert_eq!(index::record::read(home, None).unwrap(), text);
@@ -2060,7 +2053,8 @@ fn a_pruned_pin_is_tried_once_more_on_a_fresh_snapshot() {
         })
     };
     let (got, text) = list::sync_in(&verify, main.path(), home.path()).unwrap();
-    assert_eq!((got, text, reads.get()), (newer.clone(), new.clone(), 2));
+    // The second read, and the store read again before the copy is written.
+    assert_eq!((got, text, reads.get()), (newer.clone(), new.clone(), 3));
     fs::write(home.path().join(CACHE), &old).unwrap();
     let gone = || Ok(verified_list(1, &old));
     assert!(list::sync_in(&gone, main.path(), home.path()).is_err());
@@ -2079,4 +2073,35 @@ fn before_play_syncs_a_folder_without_registry_installs() {
         None
     });
     assert!(synced.get());
+}
+
+/// An operation that read its list before the store moved on never writes that list into a game folder: the copy is
+/// the store's record then, or none.
+#[test]
+fn an_older_operation_never_writes_its_list_back() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let (old, new) = (
+        String::from("{\"projects\": []}"),
+        String::from("{\"projects\":[]}"),
+    );
+    let (older, newer) = (verified_list(1, &old), verified_list(2, &new));
+    let serve = |text: &String| {
+        let bytes = text.clone().into_bytes();
+        move |_: &str, _: u64| Ok(bytes.clone())
+    };
+    let store_holds_newer = || Ok(newer.clone());
+    // Another launcher stored the newer list, and its copy.
+    list::text(home, &newer, &serve(&new), &store_holds_newer).unwrap();
+    // This operation still holds the older list: it reads it, and leaves the copy at the store's record.
+    let got = list::text(home, &older, &serve(&old), &store_holds_newer).unwrap();
+    assert_eq!(got, old);
+    assert_eq!(index::record::read(home, None).unwrap(), new);
+    // The store holds nothing now (superseded, or taken down): the copy goes, and the older list isn't written.
+    let refused = || Err("superseded".to_string());
+    list::text(home, &older, &serve(&old), &refused).unwrap();
+    assert!(index::record::read(home, None).is_err());
+    // Over no copy, the older list still isn't written.
+    list::text(home, &older, &serve(&old), &store_holds_newer).unwrap();
+    assert!(index::record::read(home, None).is_err());
 }

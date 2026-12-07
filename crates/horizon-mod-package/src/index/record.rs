@@ -59,12 +59,15 @@ pub fn read(home: &Path, pin: Option<&Pin>) -> Result<String, String> {
         }
     };
     let path = index_path(home, &pin.sha256);
+    if pin.size > MAX_INDEX {
+        return Err(format!(
+            "{} is larger than any index may be",
+            path.display()
+        ));
+    }
     let mut bytes = Vec::new();
     fs::File::open(&path)
-        .and_then(|file| {
-            file.take(pin.size.min(MAX_INDEX) + 1)
-                .read_to_end(&mut bytes)
-        })
+        .and_then(|file| file.take(pin.size + 1).read_to_end(&mut bytes))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() as u64 != pin.size || super::sha256(&bytes) != pin.sha256 {
         return Err(format!(

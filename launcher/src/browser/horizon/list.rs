@@ -45,11 +45,14 @@ impl Verified {
     }
 
     /// Whether `url` is under one of the list's bases: its origin and path up to the first `{`, so a base on a
-    /// shared host allows only its own folder. A path that could climb out of it (`..`, `.`, `\`, `%2e`) never is.
+    /// shared host allows only its own folder. A path that could climb out of it (`..`, `.`, `\`, or
+    /// those encoded: `%2e`, `%2f`, `%5c`) never is.
     pub fn allows(&self, url: &str) -> bool {
         let path = url.split(['?', '#']).next().unwrap_or(url);
         let climbs = path.contains('\\')
-            || path.to_ascii_lowercase().contains("%2e")
+            || ["%2e", "%2f", "%5c"]
+                .iter()
+                .any(|e| path.to_ascii_lowercase().contains(e))
             || path.split('/').any(|s| s == "." || s == "..");
         !climbs
             && self
@@ -71,16 +74,26 @@ fn prefix(base: &str) -> Option<&str> {
     head.rfind('/').map(|end| &head[..=end])
 }
 
-/// The registry list in `snapshot` (the launcher's: [`crate::dist::snapshot`]), verified without the network. When
-/// there is none (never fetched, superseded, damaged), `home`'s copy is cleared too, so the game stops reading the
-/// last one.
-pub(super) fn verified(
-    snapshot: Result<Snapshot, String>,
-    home: &Path,
-) -> Result<Verified, String> {
-    let list = snapshot
-        .and_then(|s| s.list(Kind::Registry).cloned())
-        .and_then(|list| Verified::of(&list));
+impl Verified {
+    /// The registry list `snapshot` holds.
+    pub(super) fn in_snapshot(snapshot: Result<Snapshot, String>) -> Result<Self, String> {
+        snapshot
+            .and_then(|s| s.list(Kind::Registry).cloned())
+            .and_then(|list| Verified::of(&list))
+    }
+}
+
+/// The registry list the launcher's store holds now ([`crate::dist::snapshot`]), never the network.
+pub(super) fn now() -> Result<Verified, String> {
+    Verified::in_snapshot(crate::dist::snapshot())
+}
+
+/// What the store holds now: [`now`], or a test's store.
+pub(super) type Now<'a> = dyn Fn() -> Result<Verified, String> + 'a;
+
+/// `list`, the one the store holds for an operation. When there is none (never fetched, superseded, damaged),
+/// `home`'s copy is cleared too, so the game stops reading the last one.
+pub(super) fn verified(list: Result<Verified, String>, home: &Path) -> Result<Verified, String> {
     if list.is_err() {
         withdraw(home);
     }
@@ -104,19 +117,14 @@ static REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The registry list for an operation on `home`: the records are refreshed from the network when the last refresh
 /// is ten minutes old, and the local snapshot is read every time.
 pub fn current(home: &Path) -> Result<Verified, String> {
-    current_in(
-        &crate::dist::refresh,
-        &crate::dist::snapshot,
-        home,
-        super::FRESH,
-    )
+    current_in(&crate::dist::refresh, &now, home, super::FRESH)
 }
 
-/// [`current`] by these `refresh` and `snapshot`, refreshing when the last refresh is `fresh` old. Offline or
-/// refused, the list already verified stays.
+/// [`current`] by these `refresh` and `now`, refreshing when the last refresh is `fresh` old. Offline or refused,
+/// the list already verified stays.
 pub(super) fn current_in(
     refresh: &dyn Fn() -> Result<(), String>,
-    snapshot: &dyn Fn() -> Result<Snapshot, String>,
+    now: &Now<'_>,
     home: &Path,
     fresh: Duration,
 ) -> Result<Verified, String> {
@@ -129,7 +137,7 @@ pub(super) fn current_in(
         due
     };
     let refreshed = !due || refresh().is_ok();
-    let list = verified(snapshot(), home);
+    let list = verified(now(), home);
     // Offline with nothing verified yet: the next operation tries the network again.
     if !refreshed && list.is_err() {
         *REFRESHED.lock().unwrap() = None;
@@ -140,9 +148,14 @@ pub(super) fn current_in(
 /// A fetch of a URL's body, at most so many bytes.
 pub(super) type Get<'a> = dyn Fn(&str, u64) -> Result<Vec<u8>, String> + 'a;
 
-/// The index `list` pins: kept in `home`, else fetched from its bases; `home`'s copy is made `list`'s, or removed
-/// when the index can't be had.
-pub(super) fn text(home: &Path, list: &Verified, get: &Get<'_>) -> Result<String, String> {
+/// The index `list` pins: kept in `home`, else fetched from its bases. `home`'s copy follows the store ([`follow`],
+/// `now` being what the store holds then), or is removed when the index can't be had.
+pub(super) fn text(
+    home: &Path,
+    list: &Verified,
+    get: &Get<'_>,
+    now: &Now<'_>,
+) -> Result<String, String> {
     let pin = &list.pin;
     if pin.size > record::MAX_INDEX {
         return Err(format!(
@@ -159,7 +172,7 @@ pub(super) fn text(home: &Path, list: &Verified, get: &Get<'_>) -> Result<String
             return Err(e);
         }
     };
-    follow(home, list, &text, kept);
+    follow(home, list, &text, kept, now);
     Ok(text)
 }
 
@@ -189,19 +202,30 @@ fn fetch(list: &Verified, get: &Get<'_>) -> Result<String, String> {
 }
 
 /// Makes `home`'s copy `list`'s, unless `kept` (`text` is `home`'s own file) and its record names this list
-/// already. A failure is logged, not returned: the verified bytes are in hand, and the game reads no copy rather
-/// than a wrong one.
-fn follow(home: &Path, list: &Verified, text: &str, kept: bool) {
+/// already. Under the folder's install lock the store is read again (`now`, no network), and only the record it
+/// holds then is written: an operation that read its list before another launcher stored a newer one, or a
+/// takedown, never writes its older list back. When the store holds another record (or none), the copy is cleared,
+/// unless it is that record already; the next operation fills it. A failure is logged, not returned: the verified
+/// bytes are in hand, and the game reads no copy rather than a wrong one.
+///
+/// Lock order: the game folder's lock, then the store's (`now` takes it shared). A store refresh holds its own lock
+/// and never takes a game folder's.
+fn follow(home: &Path, list: &Verified, text: &str, kept: bool, now: &Now<'_>) {
     let record = list.record();
     if kept && record::stored(home).ok().flatten() == Some(record.clone()) {
         return;
     }
-    match record::store(home, &record, text.as_bytes()) {
-        // For games from before v2, which read only this path.
-        Ok(()) => {
-            let _ = fs::write(home.join(super::CACHE), text);
-        }
-        Err(e) => eprintln!("Horizon: the game folder's registry index wasn't written: {e}"),
+    let written = crate::browser::lock_home(home)
+        .map_err(|e| format!("{}: {e}", home.display()))
+        .and_then(|_lock| match now().map(|now| now.record()) {
+            Ok(now) if now == record => record::store(home, &record, text.as_bytes())
+                // For games from before v2, which read only this path.
+                .map(|()| drop(fs::write(home.join(super::CACHE), text))),
+            Ok(now) if record::stored(home).ok().flatten().as_ref() == Some(&now) => Ok(()),
+            _ => record::clear(home),
+        });
+    if let Err(e) = written {
+        eprintln!("Horizon: the game folder's registry index wasn't written: {e}");
     }
 }
 
@@ -209,27 +233,23 @@ fn follow(home: &Path, list: &Verified, text: &str, kept: bool) {
 /// from the launcher's game folder. A pin whose file went (another launcher moved on and pruned it) is tried once
 /// more on a fresh snapshot. When the pinned index isn't on this computer, `home`'s copy is cleared.
 pub fn sync(home: &Path) -> Result<(Verified, String), String> {
-    sync_in(
-        &|| verified(crate::dist::snapshot(), home),
-        &crate::backend::game_home(),
-        home,
-    )
+    sync_in(&now, &crate::backend::game_home(), home)
 }
 
-/// [`sync`] by the lists `verify` reads, the launcher's game folder being `main`.
+/// [`sync`] by the store `now` reads, the launcher's game folder being `main`.
 pub(super) fn sync_in(
-    verify: &dyn Fn() -> Result<Verified, String>,
+    now: &Now<'_>,
     main: &Path,
     home: &Path,
 ) -> Result<(Verified, String), String> {
     let mut retried = false;
     loop {
-        let list = verify()?;
+        let list = verified(now(), home)?;
         let own = record::read(home, Some(&list.pin));
         let kept = own.is_ok();
         match own.or_else(|_| record::read(main, Some(&list.pin))) {
             Ok(text) => {
-                follow(home, &list, &text, kept);
+                follow(home, &list, &text, kept, now);
                 return Ok((list, text));
             }
             Err(e) if retried => {
