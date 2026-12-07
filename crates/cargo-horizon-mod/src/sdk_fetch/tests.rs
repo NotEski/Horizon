@@ -338,15 +338,21 @@ fn a_nightly_or_short_sha_is_found_in_the_releases_list() {
         "0123456789abcdef0123456789abcdef01234567"
     );
     // A Nightly whose SDK isn't listed (only a short-named tag), or a day with none.
-    assert!(listed_nightly(&tags, "nightly-2026-12-06")
-        .unwrap_err()
-        .contains("names 2"));
-    assert!(listed_nightly(&tags[1..2], "nightly")
-        .unwrap_err()
-        .contains("no SDK release for a build starting 89abcde"));
-    assert!(listed_nightly(&tags, "nightly-2026-12-07")
-        .unwrap_err()
-        .contains("offers no Nightly nightly-2026-12-07"));
+    assert!(
+        listed_nightly(&tags, "nightly-2026-12-06")
+            .unwrap_err()
+            .contains("names 2")
+    );
+    assert!(
+        listed_nightly(&tags[1..2], "nightly")
+            .unwrap_err()
+            .contains("no SDK release for a build starting 89abcde")
+    );
+    assert!(
+        listed_nightly(&tags, "nightly-2026-12-07")
+            .unwrap_err()
+            .contains("offers no Nightly nightly-2026-12-07")
+    );
     assert_eq!(
         sdk_starting(&tags, "fedcba98765").unwrap(),
         "fedcba9876543210fedcba9876543210fedcba98"

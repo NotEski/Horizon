@@ -7,11 +7,11 @@
 //! up.
 
 use crate::{api::Client, backup, engine, supervisor};
+use horizon_release_sign::{dist, dist_store::Snapshot};
 use horizon_server_launch::{
     self as launch, Install,
     config::{self, Config},
 };
-use horizon_release_sign::{dist, dist_store::Snapshot};
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -287,7 +287,8 @@ pub fn release(install: &Install, tag: Option<&str>) -> Result<Release, String> 
         .map(|base| base.to_string())
         .collect();
     let dir = install.root.join(".horizon").join("dist");
-    let snapshot = horizon_release_sign::dist_store::refresh(&dir, None, &built_in, fetch)?.snapshot;
+    let snapshot =
+        horizon_release_sign::dist_store::refresh(&dir, None, &built_in, fetch)?.snapshot;
     choose(&snapshot, &built_in, tag, &ASSETS, fetch)
 }
 
@@ -339,7 +340,10 @@ fn first_file<'a>(listed: &'a dist::Tag, candidates: &[&str]) -> Option<&'a dist
 }
 
 fn urls(bases: &[String], tag: &str, file: &str) -> Vec<String> {
-    bases.iter().map(|base| dist::fill(base, tag, file)).collect()
+    bases
+        .iter()
+        .map(|base| dist::fill(base, tag, file))
+        .collect()
 }
 
 fn by_name(
@@ -363,7 +367,9 @@ fn by_name(
                 Err(e) => why = e,
             }
         }
-        Err(format!("release {tag} isn't in Horizon's list or on its hosts ({why})"))
+        Err(format!(
+            "release {tag} isn't in Horizon's list or on its hosts ({why})"
+        ))
     };
     let sums = get(horizon_release_sign::SUMS)?;
     let signature = String::from_utf8_lossy(&get(signature)?).into_owned();
@@ -672,7 +678,7 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
         .current()
         .ok_or("the installer's `current` points at no release")?;
     let (tag, archive, downloaded) = match archive {
-        Some(_) if check => return Err("--check looks at Horizon's releases: drop --archive".into()),
+        Some(_) if check => return Err("--check reads the releases list: drop --archive".into()),
         Some(archive) => {
             let tag = version
                 .ok_or("--archive needs --version NAME: the release name to install it as")?;
@@ -1213,7 +1219,10 @@ mod tests {
     }
 
     const SERVER: &str = "horizon-server-linux-x86_64.tar.gz";
-    const BASES: [&str; 2] = ["https://one.test/{tag}/{file}", "https://two.test/{tag}/{file}"];
+    const BASES: [&str; 2] = [
+        "https://one.test/{tag}/{file}",
+        "https://two.test/{tag}/{file}",
+    ];
 
     fn hex(byte: char) -> String {
         byte.to_string().repeat(64)
@@ -1263,7 +1272,10 @@ mod tests {
         let snapshot = listing(
             &[
                 ("v0.2.97", &[SERVER]),
-                ("nightly-2026-12-06-bbbbbbb", &[SERVER, "horizon-macos-arm64.zip"]),
+                (
+                    "nightly-2026-12-06-bbbbbbb",
+                    &[SERVER, "horizon-macos-arm64.zip"],
+                ),
                 ("nightly-2026-12-07-ccccccc", &["horizon-macos-arm64.zip"]),
                 ("sdk-0123456789012345678901234567890123456789", &[SERVER]),
                 ("launcher@0.2.109", &[SERVER]),
@@ -1285,12 +1297,18 @@ mod tests {
             }
         );
         // The moving `nightly` means the newest; a listed tag by name takes its pin.
-        assert_eq!(choose(&snapshot, &[], Some("nightly"), &[SERVER], offline).unwrap(), chosen);
+        assert_eq!(
+            choose(&snapshot, &[], Some("nightly"), &[SERVER], offline).unwrap(),
+            chosen
+        );
         let older = choose(&snapshot, &[], Some("v0.2.97"), &[SERVER], offline).unwrap();
         assert_eq!((older.tag.as_str(), older.max_size), ("v0.2.97", 7));
         // The later of two Nightlies of one day.
         let same_day = listing(
-            &[("nightly-2026-12-06-aaaaaaa", &[SERVER]), ("nightly-2026-12-06-bbbbbbb", &[SERVER])],
+            &[
+                ("nightly-2026-12-06-aaaaaaa", &[SERVER]),
+                ("nightly-2026-12-06-bbbbbbb", &[SERVER]),
+            ],
             &key,
         );
         let later = choose(&same_day, &[], None, &[SERVER], offline).unwrap();
@@ -1301,8 +1319,14 @@ mod tests {
     fn musl_update_refuses_glibc_before_downloading() {
         let (key, _) = horizon_release_sign::SigningKey::generate().unwrap();
         let snapshot = listing(&[("nightly-2026-12-06-bbbbbbb", &[SERVER])], &key);
-        let error = choose(&snapshot, &[], None, assets_for("linux", "x86_64", true), offline)
-            .unwrap_err();
+        let error = choose(
+            &snapshot,
+            &[],
+            None,
+            assets_for("linux", "x86_64", true),
+            offline,
+        )
+        .unwrap_err();
         assert!(error.contains("no build for this computer"), "{error}");
     }
 
@@ -1328,7 +1352,11 @@ mod tests {
         // The hosts: the first base has nothing, the second serves `tag`'s files signed by `signer`
         // for `signed_for`.
         let hosts = |signer: &SigningKey, signed_for: &str, signature: &str| {
-            let (sums, line, file) = (sums.clone(), signer.sign(signed_for, sums.as_bytes()), signature.to_owned());
+            let (sums, line, file) = (
+                sums.clone(),
+                signer.sign(signed_for, sums.as_bytes()),
+                signature.to_owned(),
+            );
             move |url: &str, cap: usize| -> Result<Vec<u8>, String> {
                 assert_eq!(cap, MAX_SUMS);
                 let (host, rest) = url.trim_start_matches("https://").split_once('/').unwrap();
@@ -1340,27 +1368,79 @@ mod tests {
             }
         };
         let old = "nightly-2026-11-30-aaaaaaa";
-        let chosen = choose(&snapshot, &[], Some(old), &[SERVER], hosts(&key, old, "SHA256SUMS.v2.sig")).unwrap();
-        assert_eq!((chosen.tag.as_str(), chosen.sha256.clone()), (old, hex('d')));
+        let chosen = choose(
+            &snapshot,
+            &[],
+            Some(old),
+            &[SERVER],
+            hosts(&key, old, "SHA256SUMS.v2.sig"),
+        )
+        .unwrap();
+        assert_eq!(
+            (chosen.tag.as_str(), chosen.sha256.clone()),
+            (old, hex('d'))
+        );
         assert_eq!((chosen.max_size, chosen.urls.len()), (MAX_ARCHIVE, 2));
         // A release tag reads SHA256SUMS.sig.
-        let ok = choose(&snapshot, &[], Some("v0.2.90"), &[SERVER], hosts(&key, "v0.2.90", "SHA256SUMS.sig"));
+        let ok = choose(
+            &snapshot,
+            &[],
+            Some("v0.2.90"),
+            &[SERVER],
+            hosts(&key, "v0.2.90", "SHA256SUMS.sig"),
+        );
         assert_eq!(ok.unwrap().tag, "v0.2.90");
         // Another key, another tag's signature, or a Nightly's channel signature: refused.
-        assert!(choose(&snapshot, &[], Some(old), &[SERVER], hosts(&other, old, "SHA256SUMS.v2.sig")).is_err());
-        assert!(choose(&snapshot, &[], Some(old), &[SERVER], hosts(&key, "nightly-2026-12-07-ccccccc", "SHA256SUMS.v2.sig")).is_err());
-        assert!(choose(&snapshot, &[], Some(old), &[SERVER], hosts(&key, old, "SHA256SUMS.sig")).is_err());
+        assert!(
+            choose(
+                &snapshot,
+                &[],
+                Some(old),
+                &[SERVER],
+                hosts(&other, old, "SHA256SUMS.v2.sig")
+            )
+            .is_err()
+        );
+        assert!(
+            choose(
+                &snapshot,
+                &[],
+                Some(old),
+                &[SERVER],
+                hosts(&key, "nightly-2026-12-07-ccccccc", "SHA256SUMS.v2.sig")
+            )
+            .is_err()
+        );
+        assert!(
+            choose(
+                &snapshot,
+                &[],
+                Some(old),
+                &[SERVER],
+                hosts(&key, old, "SHA256SUMS.sig")
+            )
+            .is_err()
+        );
         // With no list, the built-in bases are asked.
         let mut bare = listing(&[], &key);
         bare.releases = None;
         let built_in = [BASES[1].to_string()];
-        let found = choose(&bare, &built_in, Some(old), &[SERVER], hosts(&key, old, "SHA256SUMS.v2.sig")).unwrap();
+        let found = choose(
+            &bare,
+            &built_in,
+            Some(old),
+            &[SERVER],
+            hosts(&key, old, "SHA256SUMS.v2.sig"),
+        )
+        .unwrap();
         assert_eq!(found.urls, vec![format!("https://two.test/{old}/{SERVER}")]);
     }
 
     #[test]
     fn a_download_takes_the_first_base_that_serves_the_pinned_bytes() {
-        let install = Install { root: scratch("download-bases") };
+        let install = Install {
+            root: scratch("download-bases"),
+        };
         let good = b"archive".to_vec();
         let release = Release {
             tag: "v1".into(),
@@ -1385,7 +1465,15 @@ mod tests {
         let error = download_with(&install, &bad, served).unwrap_err();
         assert!(error.contains("doesn't match its SHA-256"), "{error}");
         // A longer body is read only one byte past the size, so it fails the check however it ends.
-        let error = download_with(&install, &Release { urls: vec!["long".into()], ..release }, served).unwrap_err();
+        let error = download_with(
+            &install,
+            &Release {
+                urls: vec!["long".into()],
+                ..release
+            },
+            served,
+        )
+        .unwrap_err();
         assert!(error.contains("doesn't match its SHA-256 (got"), "{error}");
         assert!(!install.root.join("downloads/a.tar.gz.part").exists());
     }

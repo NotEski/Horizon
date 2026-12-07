@@ -263,7 +263,10 @@ pub(crate) fn keys() -> Vec<PublicKey> {
 pub(crate) enum Base {
     /// Horizon's download hosts, tried in order: URL templates with `{tag}` and `{file}`, and the
     /// folder holding the releases list read through them.
-    Dist { bases: Vec<String>, records: PathBuf },
+    Dist {
+        bases: Vec<String>,
+        records: PathBuf,
+    },
     /// `<url>/<release>/<file>`.
     Url(String),
     /// `<folder>/<release>/<file>`.
