@@ -575,7 +575,7 @@ pub(crate) fn fetch(
 fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Result<Index, String> {
     let staging = claim_staging(dir, build)?;
     let fetched = fetch_into(base, trust, build, &staging, api).and_then(|index| {
-        publish(&staging, dir)?;
+        publish(&staging, dir, build)?;
         Ok(index)
     });
     let _ = fs::remove_dir_all(&staging);
@@ -880,7 +880,7 @@ fn claim_staging(dir: &Path, build: &str) -> Result<PathBuf, String> {
 /// Swaps the verified, stamped entry `staging` in for the cache entry `dir` as one folder: the old
 /// entry is moved aside first and put back if the swap fails, so a stamp never covers a mix of old
 /// and new files. Of two calls swapping at once, each leaves a whole entry, and the last one stays.
-fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
+fn publish(staging: &Path, dir: &Path, build: &str) -> Result<(), String> {
     let mut aside = staging.as_os_str().to_owned();
     aside.push("-old");
     let aside = PathBuf::from(aside);
@@ -889,19 +889,40 @@ fn publish(staging: &Path, dir: &Path) -> Result<(), String> {
         if moved && fs::rename(&aside, dir).is_ok() {
             return Err(format!("{}: {e}", dir.display()));
         }
-        // Another call swapped its whole entry in meanwhile: that one stays.
-        if !dir.join(STAMP).is_file() {
-            return Err(format!("{}: {e}", dir.display()));
-        }
+        // Another call swapped its whole entry in meanwhile: that one stays if it is this build's.
+        taken_by(dir, build).map_err(|why| format!("{}: {e}; {why}", dir.display()))?;
     }
     let _ = fs::remove_dir_all(&aside);
     Ok(())
 }
 
-/// Moves the entry `dir` to `aside`, if there is one. A file made in it first dates the folder
-/// now, so another call's cleanup of day-old staging folders never takes it mid-swap.
+/// Whether the entry another call swapped in at `dir` is one this call may use: stamped for exactly
+/// `build`.
+fn taken_by(dir: &Path, build: &str) -> Result<(), String> {
+    match fs::read_to_string(dir.join(STAMP)) {
+        Ok(stamp) if stamp == build => Ok(()),
+        _ => Err("another command put a different SDK there meanwhile: run this again".into()),
+    }
+}
+
+/// Moves the entry `dir` to `aside`, if there is one. A new file made in it first dates the folder
+/// now, so another call's cleanup of day-old staging folders never takes it mid-swap. The file is
+/// made only where nothing is (`create_new`), so no existing file or link is ever opened.
 fn set_aside(dir: &Path, aside: &Path) -> Result<bool, String> {
-    let _ = fs::File::create(dir.join(".aside"));
+    let mut n = 0u64;
+    loop {
+        let marker = dir.join(format!(".aside-{}-{n}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", marker.display())),
+        }
+    }
     match fs::rename(dir, aside) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

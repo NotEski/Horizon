@@ -355,7 +355,7 @@ fn a_failed_swap_puts_the_old_entry_back() {
     fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
     let before = fs::read(dir.join(sdk::INDEX)).unwrap();
     // There is no staging folder to move in, so the second move fails.
-    publish(&dir.with_file_name(".gone"), &dir).unwrap_err();
+    publish(&dir.with_file_name(".gone"), &dir, BUILD).unwrap_err();
     assert_eq!(fs::read_to_string(dir.join(STAMP)).unwrap(), BUILD);
     assert_eq!(fs::read(dir.join(sdk::INDEX)).unwrap(), before);
     assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
@@ -449,4 +449,56 @@ fn an_entry_set_aside_outlives_the_cleanup() {
     let staging = claim_staging(&dir, BUILD).unwrap();
     assert!(aside.join(STAMP).is_file());
     fs::remove_dir(staging).unwrap();
+}
+
+/// Setting an entry aside dates it with a new file only: a link already in the marker's place,
+/// to a file outside the cache, is never opened, and that file stays as it was.
+#[cfg(unix)]
+#[test]
+fn setting_an_entry_aside_never_opens_a_link_in_it() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(
+        &Base::Folder(base.path().to_owned()),
+        &trusting(key),
+        BUILD,
+        &dir,
+        false,
+    )
+    .unwrap();
+    let outside = project.path().join("outside");
+    fs::write(&outside, b"keep me").unwrap();
+    for name in [
+        ".aside".to_owned(),
+        format!(".aside-{}-0", std::process::id()),
+    ] {
+        std::os::unix::fs::symlink(&outside, dir.join(name)).unwrap();
+    }
+    let aside = dir.with_file_name(format!(".{BUILD}-1-0-old"));
+    assert!(set_aside(&dir, &aside).unwrap());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+}
+
+/// After a lost swap, the entry another call put in place is taken only if it is stamped for
+/// exactly this build.
+#[test]
+fn a_lost_swap_takes_only_an_entry_of_this_build() {
+    let (base, key) = release(None);
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(
+        &Base::Folder(base.path().to_owned()),
+        &trusting(key),
+        BUILD,
+        &dir,
+        false,
+    )
+    .unwrap();
+    taken_by(&dir, BUILD).unwrap();
+    let other = "89abcdef0123456789abcdef0123456789abcdef";
+    let error = taken_by(&dir, other).unwrap_err();
+    assert!(error.contains("run this again"), "{error}");
+    fs::remove_file(dir.join(STAMP)).unwrap();
+    taken_by(&dir, BUILD).unwrap_err();
 }
