@@ -942,8 +942,12 @@ mod tests {
 
     #[test]
     fn the_bridge_refuses_a_relative_target() {
-        let refused = bridge_target(Some(backend::LAUNCHER_BINARY.into()), TAG, TAG);
-        assert!(refused.is_err_and(|e| e.contains(TARGET_ENV)));
+        // `Cargo.toml` is a file in the folder tests run in: relative, though it exists.
+        assert!(Path::new("Cargo.toml").is_file());
+        for relative in [backend::LAUNCHER_BINARY, "Cargo.toml"] {
+            let refused = bridge_target(Some(relative.into()), TAG, TAG);
+            assert!(refused.is_err_and(|e| e.contains(TARGET_ENV)));
+        }
     }
 
     /// A target that isn't there, or is a folder, is no launcher to replace.
