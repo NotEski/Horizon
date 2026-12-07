@@ -7,7 +7,10 @@
 //! up.
 
 use crate::{api::Client, backup, engine, supervisor};
-use horizon_release_sign::{dist, dist_store::Snapshot};
+use horizon_release_sign::{
+    dist,
+    dist_store::{Anchor, Snapshot},
+};
 use horizon_server_launch::{
     self as launch, Install,
     config::{self, Config},
@@ -288,7 +291,8 @@ pub fn release(install: &Install, tag: Option<&str>) -> Result<Release, String> 
         .collect();
     let dir = install.root.join(".horizon").join("dist");
     let snapshot =
-        horizon_release_sign::dist_store::refresh(&dir, None, &built_in, fetch)?.snapshot;
+        horizon_release_sign::dist_store::refresh(&dir, &Anchor::built_in(), &built_in, fetch)?
+            .snapshot;
     choose(&snapshot, &built_in, tag, &ASSETS, fetch)
 }
 

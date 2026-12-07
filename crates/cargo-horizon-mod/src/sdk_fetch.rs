@@ -354,7 +354,12 @@ impl Base {
             }
             Ok(body)
         };
-        let refreshed = horizon_release_sign::dist_store::refresh(records, None, bases, fetch)?;
+        let refreshed = horizon_release_sign::dist_store::refresh(
+            records,
+            &horizon_release_sign::dist_store::Anchor::built_in(),
+            bases,
+            fetch,
+        )?;
         let releases = refreshed.snapshot.releases()?;
         Ok(Some(releases.tags.iter().map(|t| t.tag.clone()).collect()))
     }
