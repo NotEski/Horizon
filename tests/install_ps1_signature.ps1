@@ -170,6 +170,7 @@ try {
     $r = Invoke-Case "unlisted" $P @{ Version = "nightly-2026-11-01-1111111" }; Test-Case "an unlisted tag is refused" $false "isn't in Horizon's releases list" $r
     $r = Invoke-Case "url" $P @{ Version = "v1/../x" }; Test-Case "a version that isn't a tag is refused" $false "isn't a release tag" $r
     $r = Invoke-Case "dots" $P @{ Version = ".." }; Test-Case "a version starting with a dot is refused" $false "isn't a release tag" $r
+    $r = Invoke-Case "empty" $P @{ Version = "" }; Test-Case "an empty version is refused" $false "isn't a release tag" $r
 
     # 3. Tampering: a payload changed after signing, a key install.ps1 doesn't trust, another kind's prefix.
     $ListFile = Join-Path (Get-Host "one.test") "dist\releases.json"

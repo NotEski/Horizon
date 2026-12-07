@@ -58,7 +58,7 @@ if [ -n "$ARCHIVE" ]; then
   # still names the release folder, so it must be a tag.
   [ -f "$ARCHIVE" ] || die "no archive $ARCHIVE"
   if [ "$VERSION" = latest ]; then TAG=local; else TAG=$VERSION; fi
-  case "$TAG" in .*|*[!A-Za-z0-9._@+-]*) die "$TAG isn't a release tag" ;; esac
+  case "$TAG" in ''|.*|*[!A-Za-z0-9._@+-]*) die "$TAG isn't a release tag" ;; esac
   ASSET=$(basename "$ARCHIVE")
   cp "$ARCHIVE" "$TMP/$ASSET"
 else
@@ -116,7 +116,7 @@ else
     *) TAG=$VERSION ;;
   esac
   [ -n "$TAG" ] || die "Horizon's releases list offers no Nightly for this computer"
-  case "$TAG" in .*|*[!A-Za-z0-9._@+-]*) die "the list names a tag that isn't one: $TAG" ;; esac
+  case "$TAG" in ''|.*|*[!A-Za-z0-9._@+-]*) die "the list names a tag that isn't one: $TAG" ;; esac
   EXPECT=
   for ASSET in $ASSETS; do
     LINE=$(awk -v t="$TAG" -v a="$ASSET" '$1 == t && $2 == a { print $3, $4; exit }' "$TMP/files")

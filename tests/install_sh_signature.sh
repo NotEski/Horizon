@@ -218,6 +218,12 @@ run archtag "$P" --archive "$W/mine.tar.gz" --version '../escape'; verdict archt
 [ ! -e "$W/case/archtag/inst/escape" ] || { echo "FAIL --archive wrote outside releases/"; fails=$((fails+1)); }
 run archive "$P" --archive "$W/mine.tar.gz" --version mybuild; verdict archive "--archive installs an archive you have" 0 ""
 [ "$(installed archive)" = "$OLD" ] || { echo "FAIL --archive didn't install mine.tar.gz"; fails=$((fails+1)); }
+# 6d. An empty version is no tag either: refused in the same folder, and the release installed there stays.
+d=$W/case/archive
+HOSTS=$W/hosts PATH="$W/fake:$P" HOME="$W/home" sh "$W/install.sh" --dir "$d/inst" --bin "$d/bin" \
+  --archive "$W/mine.tar.gz" --version '' > "$d/out-empty" 2>&1
+check "--archive with an empty version is refused" 1 "isn't a release tag" $? "$d/out-empty"
+[ -d "$d/inst/releases/mybuild" ] || { echo "FAIL an empty version removed the installed releases"; fails=$((fails+1)); }
 
 # 7. Without OpenSSL 3 nothing is installed: none at all, OpenSSL 1.1, LibreSSL (macOS).
 publish $OLD:$SERVER
