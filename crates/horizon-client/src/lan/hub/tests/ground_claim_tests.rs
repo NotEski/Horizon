@@ -296,6 +296,20 @@ fn to(y: f64, flags: u8) -> S {
     moved_to(0.0, y, flags)
 }
 
+/// A block placed on the top of `(0, 61, 0)`, at `(0, 62, 0)`: one the server may refuse, which
+/// would leave its client standing on a block only it has at `(0, 63, 0)`.
+fn placed() -> S {
+    S::UseItemOn(play::UseItemOn {
+        hand: 0,
+        pos: [0, 61, 0],
+        face: 1,
+        cursor: [0.5, 1.0, 0.5],
+        inside: false,
+        world_border: false,
+        sequence: 1,
+    })
+}
+
 /// The cells under a player at `(0, y, 0)` and the layer below them.
 fn under(y: i32) -> Vec<[i32; 3]> {
     [y, y - 1]
@@ -306,9 +320,9 @@ fn under(y: i32) -> Vec<[i32; 3]> {
 
 #[test]
 fn a_refused_ground_claim_is_told_the_blocks_under_the_claimed_spot() {
-    // A client on a block the server doesn't have (a ghost block): its claim is dropped, and it is
-    // told at once what is under the spot it claimed, not where the server had it before.
-    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    // A client on a block the server doesn't have (a ghost block it placed): its claim is dropped,
+    // and it is told at once what is under the spot it claimed, not where the server had it before.
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0), placed()]);
     hub.set_anticheat(quiet());
     assert_eq!(
         claim_the_ground(&mut hub, Vec::new()),
@@ -368,7 +382,7 @@ fn a_ground_claim_higher_on_cells_told_keeps_its_grace() {
     // A ghost slab, then the full block beside it: a step up on the cells already told. The step
     // is flagged, but the claims on at its height are not, within the repair's grace; a step down
     // on them moves nothing, and stays flagged.
-    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0), placed()]);
     hub.set_anticheat(quiet());
     hub.guests.update(0, |g| {
         g.sent_chunks = [(0, 0), (0, -1)].into_iter().collect()
@@ -459,7 +473,7 @@ fn an_edge_step_spends_no_repairs_grace() {
     // A claim that stood with nothing around the body (an edge step) is told the blocks under it,
     // but begins no repair: a refused claim soon after is flagged, and its own repair's grace runs
     // from there.
-    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0), placed()]);
     let mut config = quiet();
     config.ground.enabled = false;
     hub.set_anticheat(config);
@@ -508,9 +522,10 @@ fn a_burst_of_refused_claims_is_told_once_a_tick() {
 fn a_refused_claim_after_a_floating_one_in_a_tick_is_told() {
     // A lagged burst: a claim that stood with nothing around the body, then one refused lower.
     // The refused one is told its cells too, and begins its repair.
-    let (mut hub, rx) = standing_heard(Vec::new());
+    let (mut hub, rx) = standing_heard(vec![placed()]);
     hub.set_anticheat(quiet());
     hub.guests.update(0, |g| g.loading = false);
+    assert_eq!(claim_the_ground(&mut hub, Vec::new()), 0.0);
     let first = claim_the_ground(&mut hub, vec![on_the_ground(), to(63.0, 1)]);
     assert!(first > 0.9, "refused: {first}");
     let both: Vec<_> = under(63).into_iter().chain(under(62)).collect();
@@ -520,10 +535,11 @@ fn a_refused_claim_after_a_floating_one_in_a_tick_is_told() {
     assert!(again <= first, "in its repair's grace: {first} {again}");
 }
 
-/// A guest told the blocks under its refused claim at `(0, 63, 0)` on tick 11 (a repair begins):
-/// its hub, packets and the claim's `ground` level.
+/// A guest that placed a block the server refused, told the blocks under its refused claim at
+/// `(0, 63, 0)` on tick 11 (a repair's grace begins): its hub, packets and the claim's `ground`
+/// level.
 fn repaired() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>, f32) {
-    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0), placed()]);
     hub.set_anticheat(quiet());
     claim_the_ground(&mut hub, Vec::new());
     next_tick(&mut hub, 1);
@@ -571,14 +587,66 @@ fn a_claim_at_the_height_told_away_from_the_cells_told_is_flagged() {
 
 #[test]
 fn a_claim_in_another_level_has_no_grace() {
-    // It went to the Nether, the server with it, and stands at the same spot and height there.
-    let (mut hub, _rx, level) = repaired();
+    // It went to the Nether, the server with it, and claims the ground over the same cells there:
+    // flagged, and told those cells there, which it wasn't.
+    let (mut hub, rx, level) = repaired();
     hub.config.dimension = "minecraft:the_nether".into();
     hub.guests
         .update(0, |g| g.dimension = "minecraft:the_nether".into());
+    // It placed a block there first: a grace of its own, from that claim, not from the Overworld's
+    // repair (a tick older), however recent that repair's sends.
     next_tick(&mut hub, 1);
-    let there = claim_the_ground(&mut hub, vec![moved_to(0.1, 63.0, 1)]);
+    claim_the_ground(&mut hub, vec![placed()]);
+    let there = claim_the_ground(&mut hub, vec![to(62.5, 1)]);
     assert!(there > level, "flagged: {level} {there}");
+    assert_eq!(corrected(&rx), under(62), "told there");
+    // 21 ticks after the Overworld's repair began, 20 after this one.
+    next_tick(&mut hub, 20);
+    let later = claim_the_ground(&mut hub, vec![moved_to(0.1, 62.5, 1)]);
+    assert!(later <= there, "in its own grace: {there} {later}");
+}
+
+#[test]
+fn a_refused_claim_alone_begins_no_grace() {
+    // Claims of the ground over air without a block used there, on and on: each is flagged, with
+    // the pauses between them longer than a repair or not.
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    hub.set_anticheat(quiet());
+    claim_the_ground(&mut hub, Vec::new());
+    for (k, pause) in [1, 1, 1, 110, 1, 1].into_iter().enumerate() {
+        next_tick(&mut hub, pause);
+        // The level by then, decayed.
+        let before = claim_the_ground(&mut hub, Vec::new());
+        let x = 0.1 * k as f64;
+        let level = claim_the_ground(&mut hub, vec![moved_to(x, 63.0, 1)]);
+        assert!(level > before, "claim {k} flagged: {before} {level}");
+    }
+    assert!(!corrected(&rx).is_empty(), "told");
+    // A while later, a block used there: a ghost block it may stand on, and its repair's grace.
+    next_tick(&mut hub, 110);
+    claim_the_ground(&mut hub, vec![placed()]);
+    next_tick(&mut hub, 1);
+    let before = claim_the_ground(&mut hub, Vec::new());
+    let first = claim_the_ground(&mut hub, vec![moved_to(0.6, 63.0, 1)]);
+    assert!(first > before, "flagged: {before} {first}");
+    next_tick(&mut hub, 1);
+    let next = claim_the_ground(&mut hub, vec![moved_to(0.7, 63.0, 1)]);
+    assert!(next <= first, "in the grace: {first} {next}");
+    // Blocks used there again and again after that grace, each with its claims, for longer than a
+    // repair's gap: no new grace while it claims.
+    for k in 0..6 {
+        next_tick(&mut hub, 25);
+        claim_the_ground(&mut hub, vec![placed()]);
+        let before = claim_the_ground(&mut hub, Vec::new());
+        let x = 0.8 + 0.2 * f64::from(k);
+        let used = claim_the_ground(&mut hub, vec![moved_to(x, 63.0, 1)]);
+        next_tick(&mut hub, 1);
+        let after = claim_the_ground(&mut hub, vec![moved_to(x + 0.1, 63.0, 1)]);
+        assert!(
+            used > before && after > used,
+            "use {k} flagged: {before} {used} {after}"
+        );
+    }
 }
 
 #[test]

@@ -1,16 +1,22 @@
 //! Ghost blocks: a client standing on a block the server doesn't have (a placement or a break it
 //! predicted wrong) claims the ground with every move. The server tells it what is under the spot
-//! it claimed, and a little ahead of where it walks, and `ground` drops its claims at that height,
+//! it claimed, and a little ahead of where it walks. Where the client just used a block there (a
+//! placement the server may have refused, `block_used`), `ground` drops its claims at that height,
 //! on and around the cells it was told, without a flag for a round trip of a slow connection while
-//! it hears ([`GHOST_GRACE`]).
+//! it hears ([`GHOST_GRACE`]). All of it is the level's the guest is in: another's is forgotten.
+//! A block taken from under a client the server had standing on it is `ground`'s own grace.
 use super::*;
 
-/// Server ticks from the first send of a repair in which its ground claims are dropped without a
-/// flag (`Hub::anticheat_ground`): a round trip of a slow connection, for the client to hear what
+/// Server ticks from the send that begins a repair in which its ground claims are dropped without
+/// a flag (`Hub::anticheat_ground`): a round trip of a slow connection, for the client to hear what
 /// is under it and fall.
 pub(in crate::lan) const GHOST_GRACE: u64 = 20;
 
-/// A repair goes on while its sends are at most this many ticks apart.
+/// Ticks after a block use in which a refused claim on or beside its cells begins a repair's grace.
+const CAUSE: u64 = 40;
+
+/// A repair's grace begins only after this many ticks without a refused claim's send: a client that
+/// claims the ground on and on, using blocks under it now and then, is not given one each time.
 const REPAIR_GAP: u64 = 100;
 
 /// How far, in blocks across, a claim's cells may be from those a repair told and keep its grace.
@@ -48,13 +54,12 @@ impl Cells {
     }
 }
 
-/// A send of the blocks under a claim: its hub tick, cells, the height claimed, and the level.
+/// A send of the blocks under a claim: its hub tick, cells, and the height claimed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::lan) struct Sent {
     tick: u64,
     cells: Cells,
     y: f64,
-    level: u64,
 }
 
 /// Level `dimension`, as a number a `Sent` keeps.
@@ -65,12 +70,18 @@ fn level_of(dimension: &str) -> u64 {
     hasher.finish()
 }
 
-/// What a guest was told of the blocks under its ground claims the server didn't believe.
+/// What a guest was told of the blocks under its ground claims the server didn't believe, in one
+/// level.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::lan) struct ClaimBlocks {
-    /// The last send for a claim `ground` refused, and the hub tick its repair began.
+    /// The level all of this is in (`level_of`).
+    level: u64,
+    /// The last send for a claim `ground` refused, and the hub tick its repair's grace began.
     refused: Option<Sent>,
-    repair: u64,
+    repair: Option<u64>,
+    /// The hub tick of the guest's last block use and its two cells, the clicked one and the one
+    /// beside it, until a repair's grace takes it.
+    cause: Option<(u64, [[i32; 3]; 2])>,
     /// The last send for a claim that stood with nothing around the body (an edge step, or with
     /// `ground` off): it begins no repair.
     floating: Option<Sent>,
@@ -79,9 +90,46 @@ pub(in crate::lan) struct ClaimBlocks {
     last: Option<(u64, bool)>,
 }
 
+impl ClaimBlocks {
+    /// These in level `level`: what another level's were is forgotten.
+    fn in_level(&mut self, level: u64) -> &mut Self {
+        if self.level != level {
+            *self = Self {
+                level,
+                ..Self::default()
+            };
+        }
+        self
+    }
+}
+
 impl Hub {
+    /// Guest `i` used a block at `pos`, on face `face` (`Direction` id), as its packet says, within
+    /// its reach. Vanilla's handleUseItemOn tells its client what is at that cell and the one
+    /// beside it, whatever the use did: a placement the server refused leaves a block there that
+    /// only the client has. The cause a refused claim on or beside them in the next [`CAUSE`] ticks
+    /// begins a repair's grace for.
+    pub(in crate::lan) fn block_used(&mut self, i: usize, pos: [i32; 3], face: i32) {
+        let [x, y, z] = pos;
+        let beside = match face {
+            0 => [x, y - 1, z],
+            1 => [x, y + 1, z],
+            2 => [x, y, z - 1],
+            3 => [x, y, z + 1],
+            4 => [x - 1, y, z],
+            _ => [x + 1, y, z],
+        };
+        let tick = self.ticks;
+        self.guests.update(i, |g| {
+            if g.may_reach_block(pos) {
+                let level = level_of(&g.dimension);
+                g.claim_blocks.in_level(level).cause = Some((tick, [pos, beside]));
+            }
+        });
+    }
+
     /// Whether a claim of the ground at `to` from guest `i` is dropped without a flag: in the
-    /// first [`GHOST_GRACE`] ticks of a repair, in its level, at the height of the claim it was
+    /// first [`GHOST_GRACE`] ticks of a repair's grace, in its level, at the height of the claim it was
     /// last told about (or of a higher one since on the same cells), and on or beside the cells it
     /// was told. A client on a block the server doesn't have stands at that block's top until it
     /// hears; one claiming the ground through a fall (a no-fall) claims it lower every tick, and
@@ -98,9 +146,13 @@ impl Hub {
                     .any(|t| (c[0] - t[0]).abs() <= NEAR_TOLD && (c[2] - t[2]).abs() <= NEAR_TOLD)
             })
         };
-        claims.refused.is_some_and(|s| {
-            (s.y - to[1]).abs() < 1.0e-3 && s.level == level_of(&g.dimension) && near(&s)
-        }) && self.ticks.saturating_sub(claims.repair) <= GHOST_GRACE
+        claims.level == level_of(&g.dimension)
+            && claims
+                .refused
+                .is_some_and(|s| (s.y - to[1]).abs() < 1.0e-3 && near(&s))
+            && claims
+                .repair
+                .is_some_and(|r| self.ticks.saturating_sub(r) <= GHOST_GRACE)
     }
 
     /// Guest `i` claimed the ground at `to`, and `ground` refused it (`refused`), or it stood with
@@ -110,6 +162,10 @@ impl Hub {
     /// terrain view shows it. Cells all told in the last second not again, so a client hovering
     /// for good is not told them with every move. Its own timer:
     /// `force_send_player_support_blocks` keeps the game's.
+    ///
+    /// A refused claim on or beside the cells of a block use in the last [`CAUSE`] ticks begins a
+    /// repair's grace, once a use, and only [`REPAIR_GAP`] ticks after the last refused claim's
+    /// send: a claim alone begins none.
     pub(in crate::lan) fn send_blocks_under_claim(
         &mut self,
         i: usize,
@@ -117,7 +173,28 @@ impl Hub {
         refused: bool,
         ctx: &TickCtx,
     ) {
-        let (g, tick) = (&self.guests[i], self.ticks);
+        let tick = self.ticks;
+        let level = level_of(&self.guests[i].dimension);
+        let claimed = self.support_cells(i, to);
+        self.guests.update(i, |g| {
+            let claims = g.claim_blocks.in_level(level);
+            let caused = claims.cause.is_some_and(|(t, used)| {
+                tick <= t + CAUSE
+                    && used.iter().any(|u| {
+                        claimed.as_slice().iter().any(|c| {
+                            (c[0] - u[0]).abs() <= NEAR_TOLD
+                                && (c[1] - u[1]).abs() <= 1
+                                && (c[2] - u[2]).abs() <= NEAR_TOLD
+                        })
+                    })
+            });
+            let quiet = !claims.refused.is_some_and(|s| tick <= s.tick + REPAIR_GAP);
+            if refused && caused && quiet {
+                claims.repair = Some(tick);
+                claims.cause = None;
+            }
+        });
+        let g = &self.guests[i];
         // One send a tick, but a refused claim still goes out after a floating one: in a lagged
         // burst it would get neither its cells nor its repair.
         let sent_now = |(t, was_refused): (u64, bool)| t == tick && (was_refused || !refused);
@@ -185,19 +262,15 @@ impl Hub {
             tick,
             cells,
             y: to[1],
-            level: level_of(&g.dimension),
         });
         self.guests.update(i, |g| {
             let claims = &mut g.claim_blocks;
             claims.last = Some((tick, refused));
-            if !refused {
+            if refused {
+                claims.refused = sent;
+            } else {
                 claims.floating = sent;
-                return;
             }
-            if !claims.refused.is_some_and(|s| tick <= s.tick + REPAIR_GAP) {
-                claims.repair = tick;
-            }
-            claims.refused = sent;
         });
     }
 
