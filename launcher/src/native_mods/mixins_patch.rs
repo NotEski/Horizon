@@ -357,12 +357,16 @@ mod tests {
         // the archive is asked for; the second before any request at all.
         let other_line = serve(b"00  horizon-mixins.tar.gz\n", b"tool");
         let listed = releases(b"00  horizon-mixins.tar.gz\n", &[&other_line]);
-        let why = release_files(&listed, "t", dir.path())("horizon-mixins.tar.gz").unwrap_err();
+        let why = release_files(&listed, "t", dir.path())("horizon-mixins.tar.gz")
+            .err()
+            .unwrap();
         assert!(why.contains("at the list's pin"), "{why}");
         let unreachable = "https://127.0.0.1:9/{tag}/{file}".to_owned();
         let mut huge = releases(&sums, &[&unreachable]);
         huge.tags[0].files[0].size = LIMIT + 1;
-        let why = release_files(&huge, "t", dir.path())("horizon-mixins.tar.gz").unwrap_err();
+        let why = release_files(&huge, "t", dir.path())("horizon-mixins.tar.gz")
+            .err()
+            .unwrap();
         assert!(why.contains("larger than"), "{why}");
         assert!(left(dir.path()).is_empty());
     }
