@@ -269,10 +269,11 @@ impl Overrides {
             if let Some(dir) = to.parent() {
                 fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
             }
-            moved(&new.join(name), &to).map_err(|e| at(&to, e))?;
+            // Recorded first: a move across drives that fails late may have put it in already.
             if !there {
-                self.put.push((to, None));
+                self.put.push((to.clone(), None));
             }
+            moved(&new.join(name), &to).map_err(|e| at(&to, e))?;
         }
         Ok(())
     }
@@ -289,7 +290,10 @@ impl Overrides {
         for (to, kept) in self.put.iter().rev() {
             let undone = match kept {
                 Some(kept) => moved(kept, to),
-                None => crate::build_import::retried(|| fs::remove_file(to)),
+                None => crate::build_import::retried(|| match fs::remove_file(to) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    done => done,
+                }),
             };
             if let Err(e) = undone {
                 failed.push(at(to, e));
@@ -314,12 +318,57 @@ fn at(path: &Path, e: std::io::Error) -> String {
 /// `from` moved to `to`: renamed, tried again while Windows holds the file (a scanner), and copied
 /// then removed when the two are on different drives (a linked `resourcepacks/`).
 fn moved(from: &Path, to: &Path) -> std::io::Result<()> {
-    crate::build_import::retried(|| match fs::rename(from, to) {
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            fs::copy(from, to).and_then(|_| fs::remove_file(from))
+    crate::build_import::retried(
+        || match fault("rename", to).and_then(|()| fs::rename(from, to)) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copied_beside(from, to)
+                .and_then(|()| fault("remove", to))
+                .and_then(|()| fs::remove_file(from)),
+            done => done,
+        },
+    )
+}
+
+/// `from` copied into a new file beside `to`, then renamed over it: a copy that fails (a full
+/// drive) leaves nothing at `to`.
+fn copied_beside(from: &Path, to: &Path) -> std::io::Result<()> {
+    let dir = to.parent().unwrap_or(Path::new("."));
+    let mut copy = tempfile::Builder::new()
+        .prefix(".horizon-")
+        .tempfile_in(dir)?;
+    std::io::copy(&mut fs::File::open(from)?, copy.as_file_mut())?;
+    fault("copy", to)?;
+    fs::set_permissions(copy.path(), fs::metadata(from)?.permissions())?;
+    copy.persist(to).map(drop).map_err(|e| e.error)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's move to another drive: the file name moved there, and the step that fails.
+    static ACROSS: std::cell::RefCell<Option<(String, &'static str)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ok outside tests. In a test moving a file named as in [`ACROSS`], its rename crosses drives and
+/// its `step` fails.
+fn fault(step: &str, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let failing = ACROSS.with(|a| {
+            let a = a.borrow();
+            a.as_ref()
+                .filter(|(name, _)| to.ends_with(name))
+                .map(|(_, failing)| *failing)
+        });
+        match failing {
+            Some(_) if step == "rename" => Err(std::io::ErrorKind::CrossesDevices.into()),
+            Some(failing) if failing == step => Err(std::io::Error::other(step)),
+            _ => Ok(()),
         }
-        done => done,
-    })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (step, to);
+        Ok(())
+    }
 }
 
 /// Turns the game's command into the pack's profile: its own game folder (the player's
@@ -643,6 +692,39 @@ mod tests {
             "the player's too"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An override moved to another drive where nothing was, whose copy fails partway (a full
+    /// drive) or whose source can't be removed once it is in: the install fails and leaves
+    /// nothing there, and the player's `options.txt` is theirs again.
+    #[test]
+    fn a_failed_move_to_another_drive_leaves_nothing_behind() {
+        for step in ["copy", "remove"] {
+            let dir = scratch(&format!("across-{step}"));
+            let overrides = [OPTIONS[0], ("resourcepacks/Cozy Look.zip", "zip")];
+            let _ = registry_with(&dir, "1.0.0", true, "", &overrides);
+            let path = dir.join("cozy-1.0.0.hpack");
+            let work = dir.join("cozy");
+            let home = home(&work);
+            fs::create_dir_all(&home).unwrap();
+            fs::write(home.join("options.txt"), "the player's").unwrap();
+            ACROSS.with(|a| *a.borrow_mut() = Some(("Cozy Look.zip".into(), step)));
+            let put = Overrides::put_in(&path, &Modpack::read(&path).unwrap(), &work, &home);
+            ACROSS.with(|a| *a.borrow_mut() = None);
+            let error = put.err().expect("the install fails");
+            assert!(
+                error.ends_with(&format!("Cozy Look.zip: {step}")),
+                "{error}"
+            );
+            let left: Vec<_> = fs::read_dir(home.join("resourcepacks"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(left.is_empty(), "{step}: {left:?} left");
+            let options = fs::read_to_string(home.join("options.txt")).unwrap();
+            assert_eq!(options, "the player's");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// Two first installs of one pack at once: the second waits for the first, then finds its
