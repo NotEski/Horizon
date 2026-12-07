@@ -281,7 +281,8 @@ fn tried_bases(built_in: &[String], named: &[&String]) -> Vec<String> {
     bases
 }
 
-/// `bytes` written as `path`: a temporary file renamed over it, durable before this returns.
+/// `bytes` written as `path`: a temporary file renamed over it. On Unix the rename is durable
+/// before this returns; on Windows a power cut can still undo it (docs/security.md).
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension("json.new");
     let written = (|| {
