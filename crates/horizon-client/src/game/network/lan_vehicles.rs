@@ -157,6 +157,14 @@ impl Game<'_> {
             return Some((lo, hi, at(i.position)));
         }
         let id = u32::try_from(id).ok()?;
+        // The level's own `minecraft:interaction`: on a server this game holds the
+        // entity itself, with the width and height it was summoned with.
+        if let Some(o) = self.others.iter().find(|o| o.id == id)
+            && let Some(state) = o.interaction
+        {
+            let (lo, hi) = corners(state.bounds(o.position));
+            return Some((lo, hi, at(o.position)));
+        }
         if let Some(b) = self.boats.iter().find(|b| b.id == id) {
             let (lo, hi) = corners(b.bounds());
             return Some((lo, hi, at(b.position)));
@@ -222,13 +230,10 @@ impl Game<'_> {
     /// (`Entity.canAddPassenger`: a boat or minecart seats one player here).
     pub(super) fn ridden_by_guest(&self, vehicle: u32) -> bool {
         let other_guest = self.lan.as_ref().is_some_and(|h| {
-            h.hub
-                .guests
-                .iter()
-                .any(|g| {
-                    Some(g.conn) != self.lan_acting
-                        && self.guest_current_vehicle(g.conn) == Some(vehicle)
-                })
+            h.hub.guests.iter().any(|g| {
+                Some(g.conn) != self.lan_acting
+                    && self.guest_current_vehicle(g.conn) == Some(vehicle)
+            })
         });
         let host_rides = self.lan_acting.is_some() && self.host_current_vehicle() == Some(vehicle);
         other_guest || host_rides
@@ -263,6 +268,8 @@ impl Game<'_> {
         }
         let (keys, dead) = (input_keys(g.input), g.dead || g.health <= 0.0);
         let boat = self.boats.iter().position(|b| b.id == vehicle);
+        // Choose the seat before swapping this guest into the window player's slot.
+        let boat_seat = usize::from(boat.is_some() && !self.guest_controls_vehicle(conn, vehicle));
         let cart = self.carts.iter().any(|c| c.id == vehicle);
         let mount = self.mobs.iter().any(|m| m.id == vehicle);
         let cushion = self.cushions.iter().any(|c| c.id == vehicle);
@@ -327,7 +334,7 @@ impl Game<'_> {
                     game.dismount(i);
                     return None;
                 }
-                let p = game.player_boat_seat(i);
+                let p = game.boat_seat(i, boat_seat);
                 return Some([p.x, p.y, p.z]);
             }
             // The minecart moves with the rider's input, and lets it out when
@@ -400,7 +407,10 @@ impl Game<'_> {
             .boats
             .iter()
             .position(|b| b.id == vehicle)
-            .map(|i| (self.boats[i].position, self.player_boat_seat(i)))
+            .map(|i| {
+                let seat = usize::from(!self.guest_controls_vehicle(conn, vehicle));
+                (self.boats[i].position, self.boat_seat(i, seat))
+            })
             .or_else(|| {
                 self.carts
                     .iter()
@@ -738,6 +748,7 @@ impl Game<'_> {
             b.yaw = p.yaw;
             b.on_ground = p.on_ground;
         });
+        self.record_boat_end_portal_contact(id, old, reached, target, moved_box);
         // handleMoveVehicle's `vehicle.move` counts the fall
         // (AbstractBoat.checkFallDamage); the server's baseTick resets it in
         // water (updateFluidInteraction), which this boat's skipped tick
@@ -1770,8 +1781,7 @@ mod controller_tests {
         game.tick_lan_packets();
         host = game.lan.take().unwrap();
         assert_eq!(
-            host.hub.guests[0].known_movement,
-            [0.0; 3],
+            host.hub.guests[0].known_movement, [0.0; 3],
             "a client tick with no move of either has none"
         );
         game.lan = Some(host);

@@ -2848,6 +2848,7 @@ fn the_multiplayer_screens_have_their_own_ids() {
     );
     assert_eq!(
         M::Disconnected {
+            title: Default::default(),
             reason: Text::empty(),
             retry: None,
             lines: std::cell::Cell::new(1),
@@ -3079,5 +3080,30 @@ mod hidden_features {
             f.title.creation_packs().map(|(_, ids)| ids),
             Some(vec!["vanilla".to_owned(), "hidden".to_owned()])
         );
+    }
+}
+
+#[test]
+fn create_world_reads_the_seed_as_java_does() {
+    let mut fixture = Fixture::new();
+    fixture.title.enter_singleplayer();
+    for (typed, expected) in [
+        // Long.parseLong takes any Unicode decimal digit.
+        ("\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}", 12345),
+        ("\u{0661}\u{0662}\u{0663}", 123),
+        // String.trim strips ASCII spaces but keeps U+3000 and U+00A0, so those hash as
+        // text: "\u{3000}123".hashCode() and "123\u{a0}".hashCode().
+        (" 123 ", 123),
+        ("\u{3000}123", 366_120_498),
+        ("123\u{a0}", 1_509_550),
+    ] {
+        let Mode::Create { seed, .. } = &mut fixture.title.mode else {
+            panic!("creation")
+        };
+        *seed = typed.into();
+        let Action::Create { seed, .. } = fixture.title.create_action() else {
+            panic!("create")
+        };
+        assert_eq!(seed, Some(expected), "{typed:?}");
     }
 }
