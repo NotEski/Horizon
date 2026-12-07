@@ -591,21 +591,22 @@ fn keys_and_signatures_are_capped_before_anything_is_trusted() {
     let mut spec = world.spec(&nine_refs, (0, 0));
     assert!(Root::new(nine.iter().map(|k| k.public()).collect(), 1).is_err());
     let payload = roles_payload_unchecked(1, &spec);
-    assert!(
+    let capped = |payload: &[u8], signers: &[&SigningKey]| {
         world
             .genesis()
-            .next(&signed(Kind::Roles, &payload, &refs[..2]))
-            .is_err()
-    );
+            .next(&signed(Kind::Roles, payload, signers))
+            .unwrap_err()
+    };
+    let error = capped(&payload, &refs[..2]);
+    assert!(error.contains("more than 8 keys"), "{error}");
+    // Signed by nobody the trusted root lists, it is refused before its key lists are read.
+    let error = capped(&payload, &[&nine[0]]);
+    assert!(error.contains("root signatures"), "{error}");
     spec.root = &refs[..];
     spec.releases = public(&nine_refs);
     let payload = roles_payload_unchecked(1, &spec);
-    assert!(
-        world
-            .genesis()
-            .next(&signed(Kind::Roles, &payload, &refs[..2]))
-            .is_err()
-    );
+    let error = capped(&payload, &refs[..2]);
+    assert!(error.contains("more than 8 keys"), "{error}");
     // Eight of each still work.
     let eight_refs = &nine_refs[..dist::MAX_KEYS];
     spec.root = eight_refs;
