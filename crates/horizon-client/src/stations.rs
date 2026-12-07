@@ -311,7 +311,7 @@ pub fn hover_name(names: &crate::creative::Names, stack: &ItemStack) -> String {
         .data()
         .and_then(|d| d.written.as_ref())
         .map(|w| w.title.as_str())
-        .filter(|t| !t.trim().is_empty())
+        .filter(|t| !horizon_core::java_character::is_blank(t))
     {
         return title.to_owned();
     }
@@ -440,7 +440,7 @@ pub fn anvil_result(
         }
     }
     match name {
-        Some(n) if !n.trim().is_empty() => {
+        Some(n) if !horizon_core::java_character::is_blank(n) => {
             if n != hover_name {
                 naming_cost = 1;
                 price += 1;
@@ -676,9 +676,13 @@ pub enum Smithing {
 }
 #[derive(Clone, Debug)]
 pub struct Stonecutting {
+    /// Empty for a choice a client read from a server's packet.
     pub id: String,
     pub input: Ingredient,
     pub result: ItemStack,
+    /// A server's choice whose input names an item tag before this client
+    /// received the server's item tags: it lists for no input until they come.
+    pub waiting: bool,
 }
 /// One canonical parse shared by the station tables and the mod recipe view.
 #[derive(Clone, Debug)]
@@ -731,6 +735,7 @@ impl ParsedStationRecipe {
                 id,
                 input: Ingredient::parse(&v["ingredient"], items)?,
                 result: crate::crafting::Template::parse(&v["result"])?.create(),
+                waiting: false,
             })),
             _ => None,
         }
@@ -2331,6 +2336,7 @@ mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &stations,
+            stonecutting: None,
             enchantments: &e,
             names: &names,
             trade: None,

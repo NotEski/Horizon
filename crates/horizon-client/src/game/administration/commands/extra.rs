@@ -180,7 +180,7 @@ impl Game<'_> {
         if target == Some(player) {
             return Err(err("commands.spectate.self", &[]));
         }
-        if !self.spectator() {
+        if !self.target_spectator(player) {
             return Err(tr_error(
                 "commands.spectate.not_spectator",
                 &[self.target_name(player)],
@@ -705,33 +705,33 @@ impl Game<'_> {
 
     // ---- /kick ----------------------------------------------------------
 
-    /// `KickCommand.kickPlayers`: only guests of a published world can be
-    /// kicked; the owner never.
+    /// `KickCommand.kickPlayers`: the players the selector finds, only on a
+    /// published world, and the owner never.
     pub(super) fn cmd_kick(&mut self, ctx: &Context) -> R<i32> {
         let selector = match ctx.get("targets") {
             Some(Arg::Entity(s)) => Some(s.clone()),
             _ => None,
         };
-        // EntityArgument.getPlayers runs before the published check.
-        let host = self.entities(ctx, "targets", true).unwrap_or_default();
-        let guests: Vec<(u32, String)> = match (&self.lan, &selector) {
-            (Some(lan), Some(s)) => lan
-                .hub
-                .guests
-                .iter()
-                .filter(|g| {
-                    (g.participates_online() || g.is_fake())
-                        && lan.hub.singleplayer_owner != Some(g.uuid)
-                })
-                .filter(|g| match &s.player_name {
-                    Some(name) => g.name.eq_ignore_ascii_case(name),
-                    None => s.kind == 'a' || s.kind == 'e',
-                })
-                .map(|g| (g.conn, g.name.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
-        if host.is_empty() && guests.is_empty() {
+        // EntityArgument.getPlayers, and its not-found error, run before the
+        // published check.
+        let mut targets = self.entities(ctx, "targets", true).unwrap_or_default();
+        // A connectionless player a mod made (`Host::fake_player`) is no
+        // selector's player (`PlayerList`), though `/kick` reaches it as it
+        // reaches a guest.
+        if let Some(s) = &selector {
+            targets.extend(
+                self.lan
+                    .iter()
+                    .flat_map(|lan| lan.hub.guests.iter())
+                    .filter(|g| g.is_fake())
+                    .filter(|g| match &s.player_name {
+                        Some(name) => g.name.eq_ignore_ascii_case(name),
+                        None => s.kind == 'a' || s.kind == 'e',
+                    })
+                    .map(|g| Target::Guest(g.conn)),
+            );
+        }
+        if targets.is_empty() {
             return Err(err("argument.entity.notfound.player", &[]));
         }
         if self.lan.is_none() || (self.serving() && self.published_port().is_none()) {
@@ -753,13 +753,36 @@ impl Game<'_> {
             )]),
         };
         let mut count = 0;
-        for (conn, name) in guests {
+        for target in targets {
+            // A target is a guest of the hub: the one whose turn it is for the
+            // player in place, and none while the host's own player is in
+            // place (a LAN world's is the singleplayer owner).
+            let conn = match target {
+                Target::Guest(conn) => Some(conn),
+                Target::Player => self.lan_acting,
+                _ => None,
+            };
+            let Some(conn) = conn else { continue };
+            let Some((name, uuid)) = self.command_guest(conn).map(|g| (g.name.clone(), g.uuid))
+            else {
+                continue;
+            };
+            // KickCommand.kickPlayers: `isSingleplayerOwner` is never kicked,
+            // and a selector that found only them fails as if it found nobody.
+            if self
+                .lan
+                .as_ref()
+                .is_some_and(|l| l.hub.singleplayer_owner == Some(uuid))
+            {
+                continue;
+            }
             if let Some(lan) = self.lan.as_mut() {
                 lan.hub.kick(conn, tag.clone());
             }
+            // `KickCommand.kickPlayers` names them by `Player.getDisplayName`.
             self.feedback(Text::translate(
                 "commands.kick.success",
-                &[Text::literal(name), reason.clone()],
+                &[self.player_text(&name, uuid), reason.clone()],
             ));
             count += 1;
         }
@@ -859,6 +882,28 @@ impl Game<'_> {
                 }
             }
         }
+    }
+    /// `FetchProfileCommand.printForAvatar`: an avatar's own profile
+    /// (a player's `GameProfile`), reported as `reportResolvedProfile` does.
+    pub(in crate::game) fn report_avatar_profile(
+        &mut self,
+        id: u128,
+        name: &str,
+        properties: &[horizon_protocol::packets::login::Property],
+    ) {
+        let profile = ResolvedProfile {
+            id,
+            name: name.to_owned(),
+            properties: properties
+                .iter()
+                .map(|p| (p.name.clone(), p.value.clone(), p.signature.clone()))
+                .collect(),
+        };
+        self.report_resolved_profile(
+            "commands.fetchprofile.entity.success",
+            Text::literal(name),
+            &profile,
+        );
     }
     /// `FetchProfileCommand.reportResolvedProfile`: the profile as
     /// `ResolvableProfile.CODEC` encodes it (`id`, `name`, and `properties`
@@ -1249,3 +1294,10 @@ mod waypoint_icon_save_tests {
         assert_eq!(Game::waypoint_icon_from_saved(Some(&no_style)), None);
     }
 }
+
+#[cfg(test)]
+#[path = "spectate_tests.rs"]
+mod spectate_tests;
+
+#[cfg(test)]
+mod kick_selector_tests;
