@@ -154,14 +154,12 @@ impl Fixture {
     }
 }
 
-/// A base of list bases `template` (no keys, no pins): served on the loopback in tests.
-fn served(template: String) -> Base {
+/// A base of list bases `template` under a current list holding `fixture`'s keys (no pins):
+/// served on the loopback in tests.
+fn served(fixture: &Fixture, template: String) -> Base {
     Base {
         from: Source::Listed(vec![template]),
-        keys: Vec::new(),
-        kept_keys: Vec::new(),
-        listed: Vec::new(),
-        checked: false,
+        ..fixture.base()
     }
 }
 
@@ -280,10 +278,10 @@ fn a_stopped_download_ends_as_cancelled_and_keeps_nothing() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = served(format!(
-        "http://{}/{{tag}}/{{file}}",
-        listener.local_addr().unwrap()
-    ));
+    let base = served(
+        &fixture,
+        format!("http://{}/{{tag}}/{{file}}", listener.local_addr().unwrap()),
+    );
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
@@ -337,10 +335,10 @@ fn a_failed_request_while_stopping_ends_as_cancelled() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = served(format!(
-        "http://{}/{{tag}}/{{file}}",
-        listener.local_addr().unwrap()
-    ));
+    let base = served(
+        &fixture,
+        format!("http://{}/{{tag}}/{{file}}", listener.local_addr().unwrap()),
+    );
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.read(&mut [0; 4096]);
