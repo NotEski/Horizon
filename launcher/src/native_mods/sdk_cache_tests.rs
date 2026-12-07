@@ -123,7 +123,7 @@ impl Fixture {
             from: Source::Folder(self.scratch.path().join("base")),
             keys: self.keys().to_vec(),
             listed: Vec::new(),
-            current: false,
+            checked: false,
         }
     }
 
@@ -159,7 +159,7 @@ fn served(template: String) -> Base {
         from: Source::Listed(vec![template]),
         keys: Vec::new(),
         listed: Vec::new(),
-        current: false,
+        checked: false,
     }
 }
 
@@ -842,15 +842,76 @@ fn a_refusal_offers_the_way_on_its_text_promises() {
 
 /// An SDK's checksums must be signed by the current roles' release keys: not the launcher keys,
 /// not the root, and nothing at all before there are roles. (Tests run without the debug key.)
+/// Roles whose list is missing, superseded or damaged still hold them.
 #[test]
 fn sdk_checksums_need_the_current_release_keys() {
     let keys = crate::dist::tests::Keys::new();
     let mut snapshot = keys.snapshot(serde_json::json!([]));
     assert_eq!(keys_from(Some(&snapshot)), [keys.releases.public()]);
     assert!(keys_from(None).is_empty());
-    // Roles with no current list behind them (missing or damaged) give the reader nothing.
     snapshot.releases = None;
-    assert!(keys_from(Some(&snapshot)).is_empty());
+    assert_eq!(keys_from(Some(&snapshot)), [keys.releases.public()]);
+}
+
+/// A superseded or damaged list leaves today's roles readable: what is kept is checked against
+/// their release keys, with no list pins. Only before there are roles is it used as it is.
+#[test]
+fn kept_entries_follow_todays_roles_without_a_current_list() {
+    use horizon_release_sign::dist::Record;
+    let fixture = Fixture::new();
+    let roles = crate::dist::tests::Keys::new();
+    let base_dir = fixture.scratch.path().join("base");
+    let kept = fixture.scratch.path().join("versions");
+    let version = "nightly-2026-12-06-0123456";
+    let index = index_of(&[], rust_toolchain::VERSION).to_json();
+    publish(
+        &base_dir,
+        version,
+        version,
+        &roles.releases,
+        index.as_bytes(),
+        &[],
+    );
+    let signed_by = |keys: Vec<PublicKey>| Base {
+        keys,
+        ..fixture.base()
+    };
+    let ok = build_of_in(&kept, version, &signed_by(vec![roles.releases.public()]));
+    assert_eq!(ok.unwrap(), COMMIT);
+    fs::remove_dir_all(&base_dir).unwrap();
+    // The reader under `snapshot`, reading from the fixture's folder.
+    let read_under = |snapshot: crate::dist::Snapshot| {
+        let _held = super::super::Operation::with(Ok(snapshot));
+        let base = reader();
+        build_of_in(
+            &kept,
+            version,
+            &Base {
+                from: fixture.base().from,
+                ..base.clone()
+            },
+        )
+        .map(|commit| (base, commit))
+    };
+    let mut superseded = roles.snapshot(serde_json::json!([]));
+    superseded.releases = Some(Record::Superseded { epoch: 0 });
+    let (base, commit) = read_under(superseded).unwrap();
+    assert!(base.checked && base.listed.is_empty());
+    assert_eq!(commit, COMMIT);
+    let mut damaged = roles.snapshot(serde_json::json!([]));
+    damaged.releases = Some(Record::Damaged("test".into()));
+    assert_eq!(read_under(damaged).unwrap().1, COMMIT);
+    // Roles rotated since, the list superseded: not used from the cache.
+    let mut rotated = crate::dist::tests::Keys::new().snapshot(serde_json::json!([]));
+    rotated.releases = Some(Record::Superseded { epoch: 0 });
+    assert!(read_under(rotated).is_err());
+    // The bare built-in root: no roles to check by, so as it always was.
+    let mut bare = roles.snapshot(serde_json::json!([]));
+    bare.roles = horizon_release_sign::dist::Roles::from_root(roles.root());
+    bare.releases = None;
+    let (base, commit) = read_under(bare).unwrap();
+    assert!(!base.checked);
+    assert_eq!(commit, COMMIT);
 }
 
 /// A Nightly the lists offer is published under its full version only: its index is read there.
@@ -1117,7 +1178,7 @@ fn a_kept_build_id_follows_the_current_list() {
     let current = |listed, keys| Base {
         listed,
         keys,
-        current: true,
+        checked: true,
         ..fixture.base()
     };
     let read = |base: &Base| build_of_in(&kept, version, base);
@@ -1164,7 +1225,7 @@ fn stamped_slices_follow_the_current_list() {
     let current = |listed, keys| Base {
         listed,
         keys,
-        current: true,
+        checked: true,
         ..fixture.base()
     };
     assert!(fetch(&current(vec![], fixture.keys().to_vec())).is_ok());

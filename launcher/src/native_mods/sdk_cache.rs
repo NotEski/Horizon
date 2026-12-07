@@ -242,14 +242,15 @@ pub fn known_name(commit: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Base {
     from: Source,
-    /// The current roles' release keys (and the debug build's extra key): none without a current
-    /// releases list.
+    /// The current roles' release keys (and the debug build's extra key): none before there are
+    /// roles past the built-in root.
     keys: Vec<PublicKey>,
     /// The current releases list's tags: what it names is taken at its pins.
     listed: Vec<horizon_release_sign::dist::Tag>,
-    /// Whether a releases list is current: then what is kept is used only while it or today's
-    /// roles still vouch for it; without one, as it is.
-    current: bool,
+    /// Whether roles past the built-in root are readable, with or without a current list: then
+    /// what is kept is used only while that list or today's release keys still vouch for it;
+    /// without them, as it is.
+    checked: bool,
 }
 
 /// One place SDK files are asked from.
@@ -410,11 +411,12 @@ impl Base {
 
 /// The base SDKs are read from in this operation: [`BASE_VAR`], else the bases the current
 /// releases list names; vouched for by that list's pins and the current release keys (and, in a
-/// debug build, `HORIZON_SDK_TRUSTED_KEY`'s). Without a current list nothing is vouched for, so
-/// only what is kept already is used.
+/// debug build, `HORIZON_SDK_TRUSTED_KEY`'s). Without a current list only those keys vouch, and
+/// without roles nothing does, so only what is kept already is used.
 pub(super) fn reader() -> Base {
     let lists = super::lists();
-    let releases = lists.as_ref().as_ref().ok().and_then(|s| s.releases().ok());
+    let snapshot = lists.as_ref().as_ref().ok();
+    let releases = snapshot.and_then(|s| s.releases().ok());
     let from = Source::parse(
         std::env::var_os(BASE_VAR),
         releases.map(|r| r.bases.clone()).unwrap_or_default(),
@@ -425,18 +427,18 @@ pub(super) fn reader() -> Base {
             Err(why) if !matches!(from, Source::Folder(_)) => Source::Refused(why),
             _ => from,
         },
-        keys: keys_from(lists.as_ref().as_ref().ok()),
+        keys: keys_from(snapshot),
         listed: releases.map(|r| r.tags.clone()).unwrap_or_default(),
-        current: releases.is_some(),
+        // A superseded or damaged list still has readable roles: their keys check what is kept.
+        checked: snapshot.is_some_and(|s| s.roles.epoch > 0),
     }
 }
 
-/// The keys an SDK's checksums must be signed by: the current roles' `releases` keys while their
-/// releases list is current, plus the debug build's extra key.
+/// The keys an SDK's checksums must be signed by: the current roles' `releases` keys, whatever
+/// their releases list's state, plus the debug build's extra key.
 fn keys_from(snapshot: Option<&crate::dist::Snapshot>) -> Vec<PublicKey> {
     let built_in = horizon_release_sign::trusted_keys_for(crate::backend::REPO);
     let mut keys = snapshot
-        .filter(|s| s.releases().is_ok())
         .map(|s| s.roles.releases.clone())
         .unwrap_or_default();
     keys.extend(
@@ -723,14 +725,14 @@ pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Re
     };
     let kept = sdk.dir.join(NAME);
     let listed = sdk.index.asset(NAME).map_err(|r| refused(r.to_string()))?;
-    if base.current {
+    if base.checked {
         trusted(sdk, base, NAME)?;
     }
     let bytes = match fs::read(&kept) {
         // Kept only once verified; a size that changed since is fetched again.
         Ok(bytes) if bytes.len() as u64 == listed.size => bytes,
         _ => {
-            if !base.current {
+            if !base.checked {
                 trusted(sdk, base, NAME)?;
             }
             let bytes = base
@@ -949,9 +951,9 @@ fn fetch_into(
     let parent = into.parent().expect("a slice folder has a parent");
     crate::native_cache::checked_tree(&crate::backend::build_dir(), parent)
         .map_err(|error| Refusal::Cache(super::cache_error(error)))?;
-    // With a current list, a stamped slice too is used only while that list and today's roles
-    // still vouch for it; without one, the stamp alone serves, offline.
-    if base.current {
+    // With readable roles, a stamped slice too is used only while today's list and release keys
+    // still vouch for it; without them, the stamp alone serves, offline.
+    if base.checked {
         trusted(sdk, base, name)?;
     }
     if stamp_holds(sdk, name, into) {
@@ -974,7 +976,7 @@ fn fetch_into(
     let stamp = stamp_path(into);
     let tag = tag(sdk.commit());
     let start = fetched.done;
-    if !base.current {
+    if !base.checked {
         trusted(sdk, base, name)?;
     }
     let (archive, downloaded) = match base.local(&tag, name) {
@@ -1156,14 +1158,14 @@ fn build_of_in(kept: &Path, version: &str, base: &Base) -> Result<String, Refusa
     // channel only: the version's own prefix, checked whole, names it, never a release's title.
     let channel = horizon_release_sign::Channel::of(version)
         .filter(|channel| horizon_release_sign::is_build(*channel, version));
-    // Kept with the index it was read from and its proof. With a current list it is used only
-    // while that list or today's roles still vouch for that index; without one, as it is.
+    // Kept with the index it was read from and its proof. With readable roles it is used only
+    // while today's list or release keys still vouch for that index; without them, as it is.
     let file = kept.join(version);
     let proof = kept.join(format!("{version}.proof"));
     if let Ok(text) = fs::read_to_string(&file) {
         let commit = text.trim();
         if super::is_revision(commit)
-            && (!base.current || kept_vouched(base, version, channel, &proof, commit))
+            && (!base.checked || kept_vouched(base, version, channel, &proof, commit))
         {
             return Ok(commit.to_owned());
         }
