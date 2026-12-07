@@ -1600,6 +1600,15 @@ fn tool(rust: &Toolchain, rev: &str, progress: &impl Fn(Step)) -> Result<PathBuf
     Ok(bin)
 }
 
+/// The current list's digest of the Horizon source at `revision`.
+fn source_pin(revision: &str) -> Result<String, String> {
+    listed(|snapshot| {
+        Ok(pinned_object(snapshot, &format!("horizon@{revision}"))?
+            .sha256
+            .clone())
+    })
+}
+
 /// The file in a cache folder naming the list's digest of what the folder was made from.
 const PIN: &str = ".pin";
 
@@ -1664,7 +1673,7 @@ fn source(revision: &str) -> Result<PathBuf, String> {
 fn source_until(revision: &str, stop: &dyn Fn() -> Result<(), String>) -> Result<PathBuf, String> {
     let dir = root().join("source").join(revision);
     let key = format!("horizon@{revision}");
-    let pin = listed(|snapshot| Ok(pinned_object(snapshot, &key)?.sha256.clone()))?;
+    let pin = source_pin(revision)?;
     if made_under(&dir, &pin) {
         crate::storage::mark_used(&dir).map_err(cache_error)?;
         return Ok(dir);

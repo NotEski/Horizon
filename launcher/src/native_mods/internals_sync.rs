@@ -157,7 +157,7 @@ fn catalog_for_mod(folder: &Path, cache_root: &Path) -> Result<PathBuf, Error> {
     catalog_for_mod_with(
         folder,
         cache_root,
-        super::source,
+        (super::source_pin, super::source),
         |bundle, prepared, input, fresh| {
             let rust = rust_toolchain::install(|_| {})?;
             let tool = super::tool(&rust, &bundle.native().mixins, &|_| {})?;
@@ -175,7 +175,10 @@ fn catalog_for_mod(folder: &Path, cache_root: &Path) -> Result<PathBuf, Error> {
 fn catalog_for_mod_with(
     folder: &Path,
     cache_root: &Path,
-    source: impl FnOnce(&str) -> Result<PathBuf, String>,
+    (pin, source): (
+        impl FnOnce(&str) -> Result<String, String>,
+        impl FnOnce(&str) -> Result<PathBuf, String>,
+    ),
     apply: impl FnOnce(&super::Bundle, &Path, &Path, &Path) -> Result<(), String>,
 ) -> Result<PathBuf, Error> {
     let bundle = super::bundle_in(folder)?.ok_or_else(|| "not a native mod project".to_owned())?;
@@ -193,13 +196,19 @@ fn catalog_for_mod_with(
     } else {
         "game"
     });
-    if !bundle.needs_mixins() && game.join(".discovery-ready").is_file() {
-        return Ok(game);
-    }
-    let source = source(&native.horizon).map_err(|reason| Error::SourceUnavailable {
+    let unavailable = |reason| Error::SourceUnavailable {
         revision: native.horizon.clone(),
         reason,
-    })?;
+    };
+    // Reused only when made from the source the current list pins, as the source tree is.
+    let pin = pin(&native.horizon).map_err(unavailable)?;
+    if !bundle.needs_mixins()
+        && game.join(".discovery-ready").is_file()
+        && super::made_under(&game, &pin)
+    {
+        return Ok(game);
+    }
+    let source = source(&native.horizon).map_err(unavailable)?;
     let fresh = cache.join("game.new");
     if fresh.exists() {
         fs::remove_dir_all(&fresh).map_err(|e| e.to_string())?;
@@ -223,6 +232,7 @@ fn catalog_for_mod_with(
             commit: native.horizon.clone(),
         },
     )?;
+    fs::write(fresh.join(super::PIN), &pin).map_err(|e| e.to_string())?;
     fs::write(fresh.join(".discovery-ready"), "").map_err(|e| e.to_string())?;
     if game.exists() {
         fs::remove_dir_all(&game).map_err(|e| e.to_string())?;
