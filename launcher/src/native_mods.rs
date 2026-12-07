@@ -766,7 +766,8 @@ fn pinned_object<'a>(
 ) -> Result<&'a horizon_release_sign::dist::Object, String> {
     snapshot.releases()?.objects.get(key).ok_or_else(|| {
         trf(
-            "{key} is a source Horizon's releases list doesn't pin, so it isn't used until a              list does.",
+            "{key} is a source Horizon's releases list doesn't pin, so it isn't used until a \
+             list does.",
             &[("key", key)],
         )
     })

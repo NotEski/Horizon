@@ -1808,7 +1808,8 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
         Cmd::Update { check } => update(check, as_json)?,
         Cmd::DistReset => {
             eprintln!(
-                "Dropping Horizon's saved update lists: the launcher accepts the lists its hosts                  serve now, even ones older than those it had."
+                "Dropping Horizon's saved update lists: the launcher accepts the lists its hosts \
+                serve now, even ones older than those it had."
             );
             horizon_launcher::dist::reset()?;
             horizon_launcher::dist::refresh()?;

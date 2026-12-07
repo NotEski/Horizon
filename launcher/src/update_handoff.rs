@@ -283,32 +283,21 @@ fn wait_for_window(limit: Duration) {
     let _ = rx.recv_timeout(limit);
 }
 
+/// The handoff is an operation of its own, on its own snapshot: a staged update goes in only while
+/// the releases list still offers it, proven again with today's roles ([`backend::offered_stage`]).
 fn install(staged: &Staged) -> Result<(), String> {
-    still_offered(&crate::dist::snapshot()?, staged)?;
+    let work = backend::update_work_dir();
+    let snapshot = crate::dist::snapshot()?;
+    let staged = backend::offered_stage(&snapshot, &work, staged, &backend::own_tag())
+        .map_err(|why| format!("{} was not installed: {why}", staged.tag))?;
     let target = backend::update_target();
     install_locked(
         &backend::update_lock_file(&target),
         || backend::installed_launcher_version(&target),
-        staged,
-        &backend::update_work_dir(),
+        &staged,
+        &work,
         backend::place_staged,
     )
-}
-
-/// The handoff is an operation of its own, on its own snapshot: a staged update goes in only while
-/// the releases list still offers exactly those bytes for this platform.
-fn still_offered(snapshot: &crate::dist::Snapshot, staged: &Staged) -> Result<(), String> {
-    let offered = snapshot.releases()?.tag(&staged.tag).and_then(|tag| {
-        tag.file(backend::launcher_asset()?)
-            .filter(|file| file.sha256 == staged.sha256)
-    });
-    match offered {
-        Some(_) => Ok(()),
-        None => Err(format!(
-            "{} is no longer offered by Horizon's releases list, so it was not installed.",
-            staged.tag
-        )),
-    }
 }
 
 /// [`install_over`] under the update lock ([`backend::lock_update`]), with the version in place
@@ -382,24 +371,70 @@ mod tests {
     /// bytes is not installed.
     #[test]
     fn a_staged_update_the_list_no_longer_offers_is_not_installed() {
+        use horizon_release_sign::{sha256_hex, sums_file, SIGNATURE, SUMS};
         let Some(asset) = backend::launcher_asset() else {
             return;
         };
-        let keys = crate::dist::tests::Keys::new();
-        let offered = |sha256: String| {
-            keys.snapshot(serde_json::json!([{
-                "tag": "launcher@9.0.0", "title": "", "sums": "0".repeat(64),
-                "files": [{"name": asset, "sha256": sha256, "size": 1}]
-            }]))
+        const TAG: &str = "launcher@9.0.0";
+        let (keys, rotated) = (
+            crate::dist::tests::Keys::new(),
+            crate::dist::tests::Keys::new(),
+        );
+        let sums = sums_file(&[(asset.into(), sha256_hex(b"launcher"))]);
+        let tags = |sha256: String| {
+            serde_json::json!([{
+                "tag": TAG, "title": "", "sums": sha256_hex(sums.as_bytes()),
+                "files": [{"name": asset, "sha256": sha256, "size": 8}]
+            }])
         };
+        let work = tempfile::tempdir().unwrap();
+        let stage = backend::new_stage_folder(work.path()).unwrap();
+        fs::write(stage.join(SUMS), &sums).unwrap();
+        fs::write(
+            stage.join(SIGNATURE),
+            keys.launcher.sign(TAG, sums.as_bytes()),
+        )
+        .unwrap();
         let staged = Staged {
-            tag: "launcher@9.0.0".into(),
-            payload: PathBuf::new(),
+            tag: TAG.into(),
+            payload: stage.join("download.tar.gz"),
+            // What started the handoff says nothing: the pin does.
             sha256: "a".repeat(64),
         };
-        assert_eq!(still_offered(&offered("a".repeat(64)), &staged), Ok(()));
-        assert!(still_offered(&offered("b".repeat(64)), &staged).is_err());
-        assert!(still_offered(&keys.snapshot(serde_json::json!([])), &staged).is_err());
+        let check = |snapshot, staged: &Staged, own: &str| {
+            backend::offered_stage(&snapshot, work.path(), staged, own)
+        };
+        let pinned = keys.snapshot(tags(sha256_hex(b"launcher")));
+        let ok = check(pinned, &staged, "launcher@0.1.0").unwrap();
+        assert_eq!(ok.sha256, sha256_hex(b"launcher"));
+        // The launcher key was rotated after staging: the same pins, another launcher key.
+        let refused = check(
+            rotated.snapshot(tags(sha256_hex(b"launcher"))),
+            &staged,
+            "launcher@0.1.0",
+        );
+        assert!(refused.is_err());
+        // The list now pins other bytes, or no longer names it; or it isn't newer than this one.
+        assert!(check(
+            keys.snapshot(tags("b".repeat(64))),
+            &staged,
+            "launcher@0.1.0"
+        )
+        .is_err());
+        assert!(check(
+            keys.snapshot(serde_json::json!([])),
+            &staged,
+            "launcher@0.1.0"
+        )
+        .is_err());
+        let pinned = || keys.snapshot(tags(sha256_hex(b"launcher")));
+        assert!(check(pinned(), &staged, TAG).is_err());
+        // A payload outside a stage this launcher made.
+        let elsewhere = Staged {
+            payload: work.path().join("download.tar.gz"),
+            ..staged.clone()
+        };
+        assert!(check(pinned(), &elsewhere, "launcher@0.1.0").is_err());
     }
 
     /// A failure is shown to the launcher it failed to replace, and not to one already at that

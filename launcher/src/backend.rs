@@ -694,9 +694,10 @@ fn release_list_with(fresh: bool) -> Result<crate::dist::Snapshot, String> {
     } else {
         Ok(())
     };
+    // An invalid `HORIZON_DIST` fails both the same way: said once.
     crate::dist::snapshot().map_err(|e| match refreshed {
-        Err(why) => format!("{e} ({why})"),
-        Ok(()) => e,
+        Err(why) if why != e => format!("{e} ({why})"),
+        _ => e,
     })
 }
 
@@ -1242,19 +1243,17 @@ impl Pinned {
 
 /// `name` of the listed `tag`: its `SHA256SUMS` must be the one the list pins, and the file is
 /// taken at the list's SHA-256 and size.
-fn listed_file(
+pub(crate) fn listed_file(
     bases: &[String],
     tag: &horizon_release_sign::dist::Tag,
     name: &str,
 ) -> Result<Pinned, String> {
-    tag.check_sums(&tag_file(bases, &tag.tag, horizon_release_sign::SUMS)?)?;
+    let sums = horizon_release_sign::SUMS;
+    crate::dist::small_from(bases, &tag.tag, sums, crate::dist::MAX_SUMS, |b| {
+        tag.check_sums(b)
+    })?
+    .ok_or_else(|| format!("{} has no {sums} on Horizon's download hosts.", tag.tag))?;
     pinned_file(bases, tag, name)
-}
-
-/// The small file `name` of `tag` from the first of `bases` that has it.
-fn tag_file(bases: &[String], tag: &str, name: &str) -> Result<Vec<u8>, String> {
-    crate::dist::small_from(bases, tag, name, crate::dist::MAX_SUMS)?
-        .ok_or_else(|| format!("{tag} has no {name} on Horizon's download hosts."))
 }
 
 fn pinned_file(
@@ -1288,23 +1287,29 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> 
     let (asset, fallback) = assets.map_or((ASSET, GAME_FALLBACK), |(asset, fallback)| {
         (Some(asset), fallback)
     });
-    let asset = asset_installed(release, asset, fallback).ok_or_else(|| {
+    let no_build = || {
         crate::i18n::trf(
             "{tag} has no build for the selected game architecture.",
             &[("tag", tag)],
         )
         .to_string()
-    })?;
+    };
     let snapshot = crate::dist::snapshot()?;
     let (listed, releases) = (
         release.nightly.as_deref().unwrap_or(tag),
         snapshot.releases()?,
     );
     let pinned = match releases.tag(listed) {
-        Some(entry) => listed_file(&releases.bases, entry, asset)?,
-        None if release_selection::is_snapshot(listed) => {
-            release_selection::by_name(&releases.bases, &snapshot.roles.releases, listed, asset)?
+        Some(entry) => {
+            let name = listed_asset(entry, asset, fallback).ok_or_else(no_build)?;
+            listed_file(&releases.bases, entry, name)?
         }
+        None if release_selection::is_snapshot(listed) => release_selection::by_name(
+            &releases.bases,
+            &snapshot.roles.releases,
+            listed,
+            (asset.ok_or_else(no_build)?, fallback),
+        )?,
         None => return Err(format!("{tag} is not a Horizon release.")),
     };
     install_as(
@@ -1315,24 +1320,17 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> 
     )
 }
 
-/// The asset `release` installs from: the fallback when [`game_releases_with`] took it (its file
-/// name ends the download address), so the signed checksum checked is that file's.
-fn asset_installed<'a>(
-    release: &Release,
+/// The archive the listed `entry` installs from on this computer: `asset`, else `fallback` (the
+/// x64 build on Windows ARM64), as the list's own pins name them.
+fn listed_asset<'a>(
+    entry: &horizon_release_sign::dist::Tag,
     asset: Option<&'a str>,
     fallback: Option<&'a str>,
 ) -> Option<&'a str> {
-    let file = release
-        .asset
-        .as_ref()
-        .and_then(|(url, _)| url.rsplit('/').next());
-    if fallback.is_some_and(|name| file == Some(name)) {
-        fallback
-    } else if asset.is_some_and(|name| file == Some(name)) {
-        asset
-    } else {
-        None
-    }
+    [asset, fallback]
+        .into_iter()
+        .flatten()
+        .find(|name| entry.file(name).is_some())
 }
 
 mod developer_play;
@@ -4171,21 +4169,15 @@ pub fn place_checked(
         .find(|path| path.is_file())
         .ok_or_else(not_staged)?;
     horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
+    // What goes in is found in the checked bytes again; only whether it is the archive itself (an
+    // AppImage) comes from the stage.
     let payload = if staged.payload == archive {
         archive
     } else {
-        let inside = staged
-            .payload
-            .strip_prefix(stage.join(UNPACKED))
-            .map_err(|_| not_staged())?;
         let fresh = stage.join("checked");
         let _ = fs::remove_dir_all(&fresh);
         unpack(&archive, &archive.to_string_lossy(), &fresh)?;
-        let payload = fresh.join(inside);
-        if !payload.exists() {
-            return Err("The download has no launcher binary.".into());
-        }
-        payload
+        launcher_in(&fresh)?
     };
     place(&Staged {
         payload,
@@ -4233,58 +4225,99 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
     {
         return Ok(None);
     }
-    let pinned = launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag())?;
+    let asset = launcher_asset().unwrap_or_default();
+    let (pinned, proof) =
+        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
     let stage = new_stage_folder(&work)?;
-    let staged = fill_stage(&stage, &release.tag, &pinned, &progress);
+    // The proof stays with the stage: the handoff checks it again with the roles of its day.
+    let staged = [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE]
+        .iter()
+        .zip(&proof)
+        .try_for_each(|(name, bytes)| fs::write(stage.join(name), bytes))
+        .map_err(|e| e.to_string())
+        .and_then(|()| fill_stage(&stage, &release.tag, &pinned, &progress));
     if staged.is_err() {
         let _ = fs::remove_dir_all(&stage);
     }
     staged.map(Some)
 }
 
-/// The launcher archive of `tag` for this platform, as the snapshot offers it: a launcher
-/// strictly newer than `own`, its `SHA256SUMS` the one the list pins and signed for the tag by the
-/// launcher keys.
+/// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
+/// the `SHA256SUMS` and signature that prove it. Each base's pair is checked together: a wrong
+/// pair gives way to the next base.
 pub(crate) fn launcher_pinned(
     snapshot: &crate::dist::Snapshot,
     tag: &str,
     own: &str,
-) -> Result<Pinned, String> {
+    asset: &str,
+) -> Result<(Pinned, [Vec<u8>; 2]), String> {
+    let (entry, file) = offered_launcher(snapshot, tag, own, asset)?;
     let bases = &snapshot.releases()?.bases;
-    launcher_pinned_with(
-        snapshot,
-        tag,
-        own,
-        launcher_asset().unwrap_or_default(),
-        |name| tag_file(bases, tag, name),
-    )
+    let names = [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE];
+    let proof = crate::dist::small_set_from(bases, tag, &names, crate::dist::MAX_SUMS, |files| {
+        let [sums, signature] = [&files[0], &files[1]].map(|f| f.clone().unwrap_or_default());
+        let text = String::from_utf8_lossy(&signature);
+        entry.check_launcher_sums(file, &sums, &text, &snapshot.roles)?;
+        Ok([sums, signature])
+    })?
+    .ok_or_else(|| format!("{tag} is on none of Horizon's download hosts."))?;
+    Ok((pinned_file(bases, entry, asset)?, proof))
 }
 
-fn launcher_pinned_with(
-    snapshot: &crate::dist::Snapshot,
+/// `tag` and its file `asset` when the snapshot offers them as an update for the launcher `own`:
+/// only a strictly newer launcher the list names.
+fn offered_launcher<'a>(
+    snapshot: &'a crate::dist::Snapshot,
     tag: &str,
     own: &str,
     asset: &str,
-    fetch: impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<Pinned, String> {
+) -> Result<
+    (
+        &'a horizon_release_sign::dist::Tag,
+        &'a horizon_release_sign::dist::File,
+    ),
+    String,
+> {
     let not_offered = || format!("{tag} is not a launcher update Horizon's releases list offers.");
     if launcher_version(tag).is_none() || compare_launcher_versions(tag, own).is_le() {
         return Err(not_offered());
     }
-    let releases = snapshot.releases()?;
-    let entry = releases.tag(tag).ok_or_else(not_offered)?;
-    let file = entry.file(asset).ok_or_else(not_offered)?;
-    let sums = fetch(horizon_release_sign::SUMS)?;
-    let signature = fetch(horizon_release_sign::SIGNATURE)?;
+    let entry = snapshot.releases()?.tag(tag).ok_or_else(not_offered)?;
+    Ok((entry, entry.file(asset).ok_or_else(not_offered)?))
+}
+
+/// `staged` as the handoff's own snapshot still offers it to the launcher `own`: the stage's
+/// `SHA256SUMS` and signature checked again with today's roles, and the archive's SHA-256 taken
+/// from the list's pin, never from whoever started the handoff.
+pub(crate) fn offered_stage(
+    snapshot: &crate::dist::Snapshot,
+    work: &Path,
+    staged: &Staged,
+    own: &str,
+) -> Result<Staged, String> {
+    let stage = stage_folder(work, &staged.payload).ok_or_else(|| {
+        format!(
+            "{} is not a launcher update this launcher downloaded.",
+            staged.payload.display()
+        )
+    })?;
+    let asset = launcher_asset().unwrap_or_default();
+    let (entry, file) = offered_launcher(snapshot, &staged.tag, own, asset)?;
+    let read = |name| fs::read(stage.join(name)).map_err(|e| e.to_string());
+    let signature = read(horizon_release_sign::SIGNATURE)?;
+    let sums = read(horizon_release_sign::SUMS)?;
     entry.check_launcher_sums(
         file,
         &sums,
         &String::from_utf8_lossy(&signature),
         &snapshot.roles,
     )?;
-    pinned_file(&releases.bases, entry, asset)
+    Ok(Staged {
+        sha256: file.sha256.clone(),
+        ..staged.clone()
+    })
 }
 
 fn fill_stage(
@@ -4316,17 +4349,21 @@ fn fill_stage(
     }
     let unpacked = stage.join(UNPACKED);
     unpack(&archive, url, &unpacked)?;
-    // A launcher inside Horizon.app replaces the whole bundle (its Info.plist, icon and
-    // signature belong with the binary); a bare binary, as older launchers are, only the binary,
-    // which the macOS archive also holds (Horizon.app/Contents/MacOS/horizon-launcher).
+    staged(launcher_in(&unpacked)?)
+}
+
+/// What takes this launcher's place from the unpacked archive `unpacked`. A launcher inside
+/// Horizon.app replaces the whole bundle (its Info.plist, icon and signature belong with the
+/// binary); a bare binary, as older launchers are, only the binary, which the macOS archive also
+/// holds (Horizon.app/Contents/MacOS/horizon-launcher).
+fn launcher_in(unpacked: &Path) -> Result<PathBuf, String> {
     if app_bundle(exe_path()).is_some() {
-        if let Some(new) = find_app(&unpacked) {
-            return staged(new);
+        if let Some(new) = find_app(unpacked) {
+            return Ok(new);
         }
     }
-    let binary =
-        find_file(&unpacked, LAUNCHER_BINARY).ok_or("The download has no launcher binary.")?;
-    staged(binary)
+    find_file(unpacked, LAUNCHER_BINARY)
+        .ok_or_else(|| "The download has no launcher binary.".into())
 }
 
 /// Puts a [`stage_update`]d launcher where this one runs from: the AppImage, the `.app` bundle
@@ -4666,48 +4703,50 @@ mod tests {
         let keys = crate::dist::tests::Keys::new();
         let asset = "horizon-launcher-linux-x86_64.tar.gz";
         let sums = sums_file(&[(asset.into(), sha256_hex(b"launcher"))]);
-        let snapshot = keys.snapshot(serde_json::json!([{
-            "tag": TAG, "title": TAG, "sums": sha256_hex(sums.as_bytes()),
-            "files": [{"name": asset, "sha256": sha256_hex(b"launcher"), "size": 8}]
-        }]));
-        let serve = |sums: String, signature: String| {
-            move |name: &str| -> Result<Vec<u8>, String> {
-                Ok(match name {
-                    horizon_release_sign::SUMS => sums.clone(),
-                    _ => signature.clone(),
-                }
-                .into_bytes())
-            }
-        };
-        let pinned = |own: &str, tag: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>| {
-            launcher_pinned_with(&snapshot, tag, own, asset, fetch)
-        };
-        let good = serve(sums.clone(), keys.launcher.sign(TAG, sums.as_bytes()));
-        let ok = pinned("launcher@0.2.0", TAG, &good).unwrap();
-        assert_eq!(ok.sha256, sha256_hex(b"launcher"));
-        assert_eq!(ok.size, Some(8));
-        // Signed by the launcher key, but not the SHA256SUMS the list pins.
         let other = sums_file(&[(asset.into(), sha256_hex(b"other"))]);
-        let unpinned = serve(other.clone(), keys.launcher.sign(TAG, other.as_bytes()));
-        assert!(pinned("launcher@0.2.0", TAG, &unpinned).is_err());
+        let serve = |sums: &str, signature: String| {
+            crate::dist::tests::serve(vec![
+                (format!("{TAG}/SHA256SUMS"), sums.as_bytes().to_vec()),
+                (format!("{TAG}/SHA256SUMS.sig"), signature.into_bytes()),
+            ])
+        };
+        let snapshot = |pinned: &str, bases: Vec<String>| {
+            let tags = serde_json::json!([{
+                "tag": TAG, "title": TAG, "sums": sha256_hex(pinned.as_bytes()),
+                "files": [{"name": asset, "sha256": sha256_hex(b"launcher"), "size": 8}]
+            }]);
+            keys.snapshot_at(tags, &bases.iter().collect::<Vec<_>>())
+        };
+        let pinned = |snapshot: &crate::dist::Snapshot, own: &str, tag: &str| {
+            launcher_pinned(snapshot, tag, own, asset)
+        };
+        let good = serve(&sums, keys.launcher.sign(TAG, sums.as_bytes()));
+        let listed = snapshot(&sums, vec![good.clone()]);
+        let (ok, proof) = pinned(&listed, "launcher@0.2.0", TAG).unwrap();
+        assert_eq!((ok.sha256, ok.size), (sha256_hex(b"launcher"), Some(8)));
+        assert_eq!(proof[0], sums.as_bytes());
+        // Signed by the launcher key, but not the SHA256SUMS the list pins.
+        let unpinned = serve(&other, keys.launcher.sign(TAG, other.as_bytes()));
+        let at = |pinned_sums: &str, base: &String| snapshot(pinned_sums, vec![base.clone()]);
+        assert!(pinned(&at(&sums, &unpinned), "launcher@0.2.0", TAG).is_err());
         // The pinned, launcher-signed SHA256SUMS names other bytes for the file than the list.
-        let mismatch = keys.snapshot(serde_json::json!([{
-            "tag": TAG, "title": TAG, "sums": sha256_hex(other.as_bytes()),
-            "files": [{"name": asset, "sha256": sha256_hex(b"launcher"), "size": 8}]
-        }]));
-        assert!(launcher_pinned_with(&mismatch, TAG, "launcher@0.2.0", asset, &unpinned).is_err());
+        assert!(pinned(&at(&other, &unpinned), "launcher@0.2.0", TAG).is_err());
         // The pinned SHA256SUMS signed by a key that isn't a launcher key, or for another tag.
         for signature in [
             keys.releases.sign(TAG, sums.as_bytes()),
             keys.launcher.sign("launcher@0.3.1", sums.as_bytes()),
         ] {
-            assert!(pinned("launcher@0.2.0", TAG, &serve(sums.clone(), signature)).is_err());
+            let base = serve(&sums, signature);
+            assert!(pinned(&at(&sums, &base), "launcher@0.2.0", TAG).is_err());
         }
+        // A base whose pair doesn't verify gives way to the next.
+        let both = snapshot(&sums, vec![unpinned, good]);
+        assert!(pinned(&both, "launcher@0.2.0", TAG).is_ok());
         // Only a strictly newer launcher, and only one the list offers.
         for own in ["launcher@0.3.0", "launcher@0.4.0"] {
-            assert!(pinned(own, TAG, &good).is_err(), "{own}");
+            assert!(pinned(&listed, own, TAG).is_err(), "{own}");
         }
-        assert!(pinned("launcher@0.2.0", "launcher@0.3.1", &good).is_err());
+        assert!(pinned(&listed, "launcher@0.2.0", "launcher@0.3.1").is_err());
     }
 
     /// A listed build installs only from the `SHA256SUMS` the list pins, at the list's SHA-256
@@ -4757,18 +4796,25 @@ mod tests {
                 ),
             ])]
         };
+        let by_name = |bases: &[String], key: &SigningKey, names| {
+            release_selection::by_name(bases, &[key.public()], SNAPSHOT, names)
+        };
         let bases = served(key.sign(SNAPSHOT, sums.as_bytes()));
-        let pinned =
-            release_selection::by_name(&bases, &[key.public()], SNAPSHOT, "horizon.zip").unwrap();
+        let pinned = by_name(&bases, &key, ("horizon.zip", None)).unwrap();
         assert_eq!((pinned.sha256, pinned.size), (sha256_hex(b"game"), None));
-        assert!(
-            release_selection::by_name(&bases, &[other.public()], SNAPSHOT, "horizon.zip").is_err()
-        );
+        assert!(by_name(&bases, &other, ("horizon.zip", None)).is_err());
         let elsewhere = served(key.sign("snapshot-2026-11-12-aaaaaaa", sums.as_bytes()));
-        assert!(
-            release_selection::by_name(&elsewhere, &[key.public()], SNAPSHOT, "horizon.zip")
-                .is_err()
+        assert!(by_name(&elsewhere, &key, ("horizon.zip", None)).is_err());
+        // A base whose pair doesn't verify gives way to the next.
+        let both = [elsewhere[0].clone(), bases[0].clone()];
+        assert_eq!(
+            by_name(&both, &key, ("horizon.zip", None)).unwrap().sha256,
+            sha256_hex(b"game")
         );
+        // On Windows ARM64, the x64 build from the same signed sums when there is no ARM64 one.
+        let fallback = by_name(&bases, &key, ("horizon-arm64.zip", Some("horizon.zip"))).unwrap();
+        assert_eq!(fallback.name, "horizon.zip");
+        assert!(by_name(&bases, &key, ("horizon-arm64.zip", None)).is_err());
     }
 
     /// The newest Nightly the list offers is the current build; older ones are rollbacks.
@@ -5517,9 +5563,10 @@ pub fn {f}("
             })
             .collect();
         assert_eq!(urls, [Some(arm), Some(x64), None]);
+        let tags = listed(&list);
         let installs: Vec<_> = releases
             .iter()
-            .map(|r| asset_installed(r, Some(arm), Some(x64)))
+            .map(|r| listed_asset(tags.tag(&r.tag).unwrap(), Some(arm), Some(x64)))
             .collect();
         assert_eq!(installs, [Some(arm), Some(x64), None]);
 
@@ -5636,15 +5683,13 @@ pub fn {f}("
                 .collect::<Vec<_>>(),
             [Some(arm), Some(x64), None]
         );
-        assert_eq!(
-            asset_installed(&arm_choice[0], Some(arm), Some(x64)),
-            Some(arm)
-        );
-        assert_eq!(
-            asset_installed(&arm_choice[1], Some(arm), Some(x64)),
-            Some(x64)
-        );
-        assert_eq!(asset_installed(&arm_choice[2], Some(arm), Some(x64)), None);
+        let tags = listed(&list);
+        let installed = |release: &Release, asset, fallback| {
+            listed_asset(tags.tag(&release.tag).unwrap(), asset, fallback)
+        };
+        assert_eq!(installed(&arm_choice[0], Some(arm), Some(x64)), Some(arm));
+        assert_eq!(installed(&arm_choice[1], Some(arm), Some(x64)), Some(x64));
+        assert_eq!(installed(&arm_choice[2], Some(arm), Some(x64)), None);
 
         let x64_choice = game_releases_with(&listed(&list), Some(x64), None);
         assert!(x64_choice.iter().take(2).all(|release| release
@@ -5654,10 +5699,28 @@ pub fn {f}("
             .0
             .ends_with(x64)));
         assert_eq!(
-            asset_installed(&arm_choice[0], Some(x64), None),
-            None,
-            "a stale ARM64 release selection must not install under an x64 choice"
+            installed(&arm_choice[0], Some(x64), None),
+            Some(x64),
+            "the choice at install time picks the file, never the release's shown address"
         );
+        assert_eq!(installed(&arm_choice[1], Some(arm), None), None);
+    }
+
+    /// The file installed is chosen from the list's pins, whatever the bases' addresses look like.
+    #[test]
+    fn a_base_with_the_file_in_its_query_still_installs() {
+        let name = "horizon-linux-x86_64.tar.gz";
+        let mut releases = listed(&serde_json::json!([
+            {"tag_name": "v2026.11.05", "assets": [{"name": name, "size": 1}]}
+        ]));
+        releases.bases = vec!["https://m.example/download/{tag}?file={file}".into()];
+        let shown = game_releases_with(&releases, Some(name), None);
+        assert_eq!(
+            shown[0].asset.as_ref().unwrap().0,
+            format!("https://m.example/download/v2026.11.05?file={name}")
+        );
+        let entry = releases.tag("v2026.11.05").unwrap();
+        assert_eq!(listed_asset(entry, Some(name), None), Some(name));
     }
 
     #[test]

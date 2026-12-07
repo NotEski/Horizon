@@ -40,37 +40,56 @@ pub(super) fn snapshot(tag: &str) -> Result<Vec<Release>, String> {
     }])
 }
 
-/// `asset` of the snapshot `tag`, fetched by name from `bases`: its `SHA256SUMS` signed for exactly
-/// that version by `keys` (the current release keys), the file bounded by
+/// The snapshot `tag`'s archive `asset`, else `fallback` (the x64 build on Windows ARM64), fetched
+/// by name from `bases`: its `SHA256SUMS` signed for exactly that version by `keys` (the current
+/// release keys), each base's pair checked together, the file bounded by
 /// [`crate::dist::MAX_BY_NAME`]. No record.
 pub(super) fn by_name(
     bases: &[String],
     keys: &[horizon_release_sign::PublicKey],
     tag: &str,
-    asset: &str,
+    (asset, fallback): (&str, Option<&str>),
 ) -> Result<Pinned, String> {
-    let fetch = |name| crate::dist::small_from(bases, tag, name, crate::dist::MAX_SUMS);
-    let sums = fetch(horizon_release_sign::SUMS)?;
-    let signature = fetch(horizon_release_sign::SIGNATURE_V2)?
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    let sha256 = horizon_release_sign::build_digest(
-        Channel::Snapshot,
+    use horizon_release_sign::{SIGNATURE_V2, SUMS};
+    let (name, sha256) = crate::dist::small_set_from(
+        bases,
         tag,
-        asset,
-        sums.as_deref(),
-        signature.as_deref(),
-        keys,
-    )?;
+        &[SUMS, SIGNATURE_V2],
+        crate::dist::MAX_SUMS,
+        |f| {
+            let signature = f[1].as_deref().map(String::from_utf8_lossy);
+            let digest = |name: &str| {
+                let (sums, signature) = (f[0].as_deref(), signature.as_deref());
+                horizon_release_sign::build_digest(
+                    Channel::Snapshot,
+                    tag,
+                    name,
+                    sums,
+                    signature,
+                    keys,
+                )
+                .map(|sha256| (name.to_owned(), sha256))
+            };
+            digest(asset).or_else(|why| fallback.map_or(Err(why), digest))
+        },
+    )?
+    .ok_or_else(|| format!("{tag} has no {SUMS} on Horizon's download hosts."))?;
     Ok(Pinned {
         bases: bases.to_vec(),
         tag: tag.to_owned(),
-        name: asset.to_owned(),
+        name,
         sha256,
         size: None,
     })
 }
 
 pub(super) fn by_tag<'a>(releases: &'a [Release], tag: &str) -> Option<&'a Release> {
+    // `nightly` names the newest Nightly the list offers that this computer can install.
+    if tag == horizon_release_sign::NIGHTLY {
+        return releases
+            .iter()
+            .find(|r| r.asset.is_some() && Channel::of(&r.tag) == Some(Channel::Nightly));
+    }
     releases
         .iter()
         .find(|release| release.tag == tag || release.nightly.as_deref() == Some(tag))
@@ -121,6 +140,26 @@ mod tests {
         assert_eq!(snapshot("nightly").unwrap().len(), 0);
         assert_eq!(snapshot("v0.2.81").unwrap().len(), 0);
         assert!(snapshot("snapshot-../../x").is_err());
+    }
+
+    #[test]
+    fn nightly_names_the_newest_installable_listed_nightly() {
+        let asset = "horizon-linux-x86_64.tar.gz";
+        let tag = |tag: &str, assets| serde_json::json!({"tag_name": tag, "assets": assets});
+        let releases = game_releases_with(
+            &crate::backend::tests::listed(&serde_json::json!([
+                tag(
+                    "nightly-2026-11-09-1111111",
+                    serde_json::json!([{"name": asset, "size": 1}])
+                ),
+                tag(VERSION, serde_json::json!([{"name": asset, "size": 1}])),
+                tag("nightly-2026-11-11-2222222", serde_json::json!([])),
+            ])),
+            Some(asset),
+            None,
+        );
+        let newest = by_tag(&releases, "nightly").unwrap();
+        assert_eq!(newest.nightly.as_deref(), Some(VERSION));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use horizon_release_sign::dist::{Envelope, Kind, Record, Roles, Root};
+use horizon_release_sign::dist::{Body, Envelope, Kind, Record, Roles, Root};
 use horizon_release_sign::SigningKey;
 use serde_json::json;
 use std::fs;
@@ -66,6 +66,18 @@ impl Keys {
         self.snapshot_of(json!({"tags": tags, "bases": ["https://dl.example/{tag}/{file}"]}))
     }
 
+    /// [`Keys::snapshot`] whose list names `bases`: the tests' plain-http ones too, which a signed
+    /// list can't name.
+    pub(crate) fn snapshot_at(&self, tags: serde_json::Value, bases: &[&String]) -> Snapshot {
+        let mut snapshot = self.snapshot(tags);
+        if let Some(Record::Current(list)) = &mut snapshot.releases {
+            if let Body::Releases(releases) = &mut list.body {
+                releases.bases = bases.iter().map(|b| (*b).clone()).collect();
+            }
+        }
+        snapshot
+    }
+
     /// What an operation starts from with these roles and a list with `body`.
     pub(crate) fn snapshot_of(&self, body: serde_json::Value) -> Snapshot {
         let roles = Roles::from_root(self.root()).next(&self.roles(1)).unwrap();
@@ -121,6 +133,7 @@ fn folder(name: &str) -> PathBuf {
 
 #[test]
 fn an_invalid_dist_override_is_refused_never_replaced_by_the_default() {
+    let bases_from = |value: Option<&str>| super::bases_from(value.map(OsStr::new));
     assert_eq!(
         bases_from(None).unwrap(),
         ["https://dl.playhorizon.dev/{tag}/{file}"]
@@ -145,6 +158,12 @@ fn an_invalid_dist_override_is_refused_never_replaced_by_the_default() {
     ] {
         assert!(bases_from(Some(bad)).is_err(), "{bad:?}");
     }
+    // A value that isn't text is refused too, never read as unset.
+    #[cfg(unix)]
+    let odd = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&[0x68, 0xff]).to_owned();
+    #[cfg(windows)]
+    let odd = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+    assert!(super::bases_from(Some(&odd)).is_err());
 }
 
 #[test]
@@ -161,6 +180,16 @@ fn at_most_refuses_a_body_past_its_limit() {
         .to_string()
         .contains("longer than 5 bytes"));
     assert!(body.len() <= 5);
+    // Exactly: a short body is refused too.
+    let mut body = Vec::new();
+    AtMost::exactly(&b"12345"[..], 5, "u")
+        .read_to_end(&mut body)
+        .unwrap();
+    let short = AtMost::exactly(&b"1234"[..], 5, "u").read_to_end(&mut Vec::new());
+    assert!(short
+        .unwrap_err()
+        .to_string()
+        .contains("shorter than 5 bytes"));
 }
 
 #[test]
@@ -169,7 +198,12 @@ fn only_a_list_older_than_14_days_shows_a_notice() {
     let day = 86_400;
     let at = unix_seconds("2026-12-01T00:00:00Z").unwrap();
     assert_eq!(at, 1_796_083_200);
-    assert_eq!(stale_notice(signed, at + 14 * day + day - 1), None);
+    assert_eq!(stale_notice(signed, at + 14 * day), None);
+    // Past 14 days by a second: the notice, with the age it shows rounded down.
+    assert_eq!(
+        stale_notice(signed, at + 14 * day + 1).as_deref(),
+        Some("Horizon's update list is 14 days old.")
+    );
     assert_eq!(
         stale_notice(signed, at + 15 * day).as_deref(),
         Some("Horizon's update list is 15 days old.")
@@ -181,6 +215,8 @@ fn only_a_list_older_than_14_days_shows_a_notice() {
         "2026-12-01T00:00:00+01:00",
         "yesterday",
         "2026-13-01T00:00:00Z",
+        "0000-01-01T00:00:00Z",
+        "0000-02-29T00:00:00Z",
     ] {
         assert_eq!(stale_notice(Some(odd), at + 100 * day), None, "{odd}");
     }
@@ -308,6 +344,9 @@ fn a_file_comes_from_the_first_base_with_its_pinned_bytes() {
     fs::remove_file(&to).unwrap();
     let why = get(&[&right, &longer], Some(8)).unwrap_err();
     assert!(why.contains("longer than 8 bytes"), "{why}");
+    // Its SHA-256 matches, but a size-bearing pin needs exactly that many bytes.
+    let why = get(&[&right], Some(10)).unwrap_err();
+    assert!(why.contains("shorter than 10 bytes"), "{why}");
     assert!(get(&[&wrong], None).is_err());
     assert!(get(&[&missing], Some(9)).is_err());
     assert!(!to.exists());
@@ -320,12 +359,55 @@ fn a_file_comes_from_the_first_base_with_its_pinned_bytes() {
 fn a_small_file_is_read_whole_only_within_its_limit() {
     let base = serve(vec![("t/SHA256SUMS".to_owned(), b"123456".to_vec())]);
     let bases = [base];
+    let any = |_: &[u8]| Ok(());
     assert_eq!(
-        small_from(&bases, "t", "SHA256SUMS", 6).unwrap().unwrap(),
+        small_from(&bases, "t", "SHA256SUMS", 6, any)
+            .unwrap()
+            .unwrap(),
         b"123456"
     );
-    assert!(small_from(&bases, "t", "SHA256SUMS", 5).is_err());
-    assert_eq!(small_from(&bases, "t", "other", 6).unwrap(), None);
+    assert!(small_from(&bases, "t", "SHA256SUMS", 5, any).is_err());
+    assert_eq!(small_from(&bases, "t", "other", 6, any).unwrap(), None);
+}
+
+/// A copy its check refuses gives way to the next base; with none left, the refusal is said.
+#[test]
+fn a_wrong_small_file_falls_over_to_the_next_base() {
+    let copy = |bytes: &[u8]| serve(vec![("t/SHA256SUMS".to_owned(), bytes.to_vec())]);
+    let (wrong, right, missing) = (copy(b"wrong"), copy(b"right"), serve(Vec::new()));
+    let check = |bytes: &[u8]| match bytes {
+        b"right" => Ok(()),
+        _ => Err("not the pinned copy".to_owned()),
+    };
+    let read = |bases: &[&String]| {
+        let bases: Vec<String> = bases.iter().map(|b| (*b).clone()).collect();
+        small_from(&bases, "t", "SHA256SUMS", 1 << 10, check)
+    };
+    assert_eq!(
+        read(&[&missing, &wrong, &right]).unwrap().unwrap(),
+        b"right"
+    );
+    assert_eq!(read(&[&wrong]).unwrap_err(), "not the pinned copy");
+    assert_eq!(read(&[&missing]).unwrap(), None);
+}
+
+/// The records folder is this account's alone on Unix: made 0700, and one another account could
+/// write is refused. (Tests run as one user, so the other-owner case isn't exercised here.)
+#[cfg(unix)]
+#[test]
+fn the_records_folder_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("private").join("dist");
+    private_dir(&dir).unwrap();
+    let mode = |dir: &Path| fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    for open in [0o770, 0o707, 0o777] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(open)).unwrap();
+        let why = private_dir(&dir).unwrap_err();
+        assert!(why.contains("chmod 700"), "{why}");
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    private_dir(&dir).unwrap();
 }
 
 /// The launcher's agent refuses plain http (redirects use the same check); tests turn it off only

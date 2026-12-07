@@ -51,7 +51,7 @@ pub(super) fn tool(rust: &Toolchain, progress: &impl Fn(Step)) -> Result<PathBuf
     let target = rust.host.target;
     let snapshot = crate::dist::snapshot()?;
     let tag = mixins_tool::release_tag();
-    let get = release_files(snapshot.releases()?, &tag);
+    let get = release_files(snapshot.releases()?, &tag, &dir);
     let from_source = FROM_SOURCE.load(Ordering::Relaxed);
     let get: Get = &get;
     let got = install(&dir, target, (!from_source).then_some(get), &|| {
@@ -224,25 +224,34 @@ fn prebuilt(dir: &Path, target: &str, get: Get) -> Result<bool, String> {
 
 /// The files of the tool's release `tag` as `releases` offers it. An unlisted release is no
 /// release. A listed one's SHA256SUMS must be the one the list pins, which makes its line for the
-/// archive the pin the archive is checked against.
+/// archive the pin the archive is checked against; the archive itself is read at the list's pin,
+/// exactly its size, from the first base that serves those bytes (downloaded into `dir`).
 fn release_files<'a>(
     releases: &'a horizon_release_sign::dist::Releases,
     tag: &'a str,
+    dir: &'a Path,
 ) -> impl Fn(&str) -> Result<Option<Box<dyn Read>>, String> + 'a {
     move |name| {
         let Some(listed) = releases.tag(tag) else {
             return Ok(None);
         };
         let bases = &releases.bases;
-        if name == SUMS {
-            let sums = crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT)?;
-            if let Some(sums) = &sums {
-                listed.check_sums(sums)?;
-            }
-            return Ok(sums.map(|b| Box::new(std::io::Cursor::new(b)) as Box<dyn Read>));
-        }
-        Ok(crate::dist::open_from(bases, tag, name)?
-            .map(|(_, response)| Box::new(response.into_reader()) as Box<dyn Read>))
+        let bytes = if name == SUMS {
+            crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT, |b| listed.check_sums(b))?
+        } else if let Some(file) = listed.file(name) {
+            // This launcher's own folder, removed however this returns.
+            let staging = tempfile::Builder::new()
+                .prefix(STAGING)
+                .tempdir_in(dir)
+                .map_err(|e| e.to_string())?;
+            let path = staging.path().join("archive");
+            let pin = (name, file.sha256.as_str(), Some(file.size));
+            crate::dist::download(bases, tag, pin, &path, &|_| {}, &|| Ok(()))?;
+            Some(fs::read(&path).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        Ok(bytes.map(|b| Box::new(std::io::Cursor::new(b)) as Box<dyn Read>))
     }
 }
 
@@ -252,41 +261,55 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     /// The prebuilt tool's checksums count only when they are the ones the list pins for its
-    /// tag, and a tag the list doesn't name has no files at all.
+    /// tag, its archive only at the list's pin, and a tag the list doesn't name has no files at
+    /// all. A base whose copy is wrong gives way to the next.
     #[test]
     fn a_prebuilt_tool_comes_only_from_the_sums_the_list_pins() {
         let sums = b"0123  horizon-mixins.tar.gz\n".to_vec();
-        let base = crate::dist::tests::serve(vec![
-            ("t/SHA256SUMS".to_owned(), sums.clone()),
-            ("t/horizon-mixins.tar.gz".to_owned(), b"tool".to_vec()),
-        ]);
-        let releases = |pin: &[u8]| horizon_release_sign::dist::Releases {
+        let serve = |sums: &[u8], tool: &[u8]| {
+            crate::dist::tests::serve(vec![
+                ("t/SHA256SUMS".to_owned(), sums.to_vec()),
+                ("t/horizon-mixins.tar.gz".to_owned(), tool.to_vec()),
+            ])
+        };
+        let (wrong, right) = (serve(b"other sums", b"tool!"), serve(&sums, b"tool"));
+        let releases = |pin: &[u8], bases: &[&String]| horizon_release_sign::dist::Releases {
             tags: vec![horizon_release_sign::dist::Tag {
                 tag: "t".to_owned(),
                 title: String::new(),
                 sums: horizon_release_sign::sha256_hex(pin),
-                files: Vec::new(),
+                files: vec![horizon_release_sign::dist::File {
+                    name: "horizon-mixins.tar.gz".to_owned(),
+                    sha256: horizon_release_sign::sha256_hex(b"tool"),
+                    size: 4,
+                }],
             }],
             objects: Default::default(),
             links: serde_json::Value::Null,
-            bases: vec![base.clone()],
+            bases: bases.iter().map(|b| (*b).clone()).collect(),
         };
         let read = |got: Option<Box<dyn Read>>| {
             let mut bytes = Vec::new();
             got.unwrap().read_to_end(&mut bytes).unwrap();
             bytes
         };
+        let dir = tempfile::tempdir().unwrap();
 
-        let pinned = releases(&sums);
-        let get = release_files(&pinned, "t");
+        let pinned = releases(&sums, &[&wrong, &right]);
+        let get = release_files(&pinned, "t", dir.path());
         assert_eq!(read(get(SUMS).unwrap()), sums);
         assert_eq!(read(get("horizon-mixins.tar.gz").unwrap()), b"tool");
+        assert!(get("other.tar.gz").unwrap().is_none());
+        let only_wrong = releases(&sums, &[&wrong]);
+        assert!(release_files(&only_wrong, "t", dir.path())(SUMS).is_err());
+        assert!(release_files(&only_wrong, "t", dir.path())("horizon-mixins.tar.gz").is_err());
 
-        let other = releases(b"other sums");
-        assert!(release_files(&other, "t")(SUMS).is_err());
-        let get = release_files(&pinned, "u");
+        let other = releases(b"no such sums", &[&right]);
+        assert!(release_files(&other, "t", dir.path())(SUMS).is_err());
+        let get = release_files(&pinned, "u", dir.path());
         assert!(get(SUMS).unwrap().is_none());
         assert!(get("horizon-mixins.tar.gz").unwrap().is_none());
+        assert!(left(dir.path()).is_empty());
     }
 
     const TARGET: &str = "x86_64-unknown-linux-gnu";

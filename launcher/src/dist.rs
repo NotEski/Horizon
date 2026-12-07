@@ -3,6 +3,7 @@
 //! downloads that try each base until the pinned bytes arrive.
 use crate::backend;
 use horizon_release_sign::{dist, dist_store};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -18,16 +19,19 @@ const STALE_DAYS: u64 = 14;
 /// The bases lists are first fetched from: [`DIST_VAR`], else `DIST_BASES`. An invalid value is
 /// refused, never replaced by the default.
 pub fn built_in_bases() -> Result<Vec<String>, String> {
-    bases_from(std::env::var(DIST_VAR).ok().as_deref())
+    bases_from(std::env::var_os(DIST_VAR).as_deref())
 }
 
-fn bases_from(value: Option<&str>) -> Result<Vec<String>, String> {
+fn bases_from(value: Option<&OsStr>) -> Result<Vec<String>, String> {
     let Some(value) = value else {
         return Ok(horizon_addresses::DIST_BASES
             .iter()
             .map(|b| (*b).to_owned())
             .collect());
     };
+    let value = value.to_str().ok_or_else(|| {
+        format!("{DIST_VAR} is not valid text: nothing is downloaded until it is fixed or removed.")
+    })?;
     let bases: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
     match bases
         .iter()
@@ -42,11 +46,12 @@ fn bases_from(value: Option<&str>) -> Result<Vec<String>, String> {
     }
 }
 
-/// `inner`, refused as soon as it goes past `limit` bytes.
+/// `inner`, refused as soon as it goes past `limit` bytes, and with `exact` when it ends short.
 pub(crate) struct AtMost<R> {
     inner: R,
     left: u64,
     limit: u64,
+    exact: bool,
     url: String,
 }
 
@@ -56,7 +61,16 @@ impl<R: Read> AtMost<R> {
             inner,
             left: limit,
             limit,
+            exact: false,
             url: url.to_owned(),
+        }
+    }
+
+    /// `inner`, which must be exactly `size` bytes long.
+    pub(crate) fn exactly(inner: R, size: u64, url: &str) -> Self {
+        Self {
+            exact: true,
+            ..Self::new(inner, size, url)
         }
     }
 }
@@ -71,6 +85,12 @@ impl<R: Read> Read for AtMost<R> {
             .unwrap_or(usize::MAX)
             .clamp(1, buf.len());
         let n = self.inner.read(&mut buf[..room])?;
+        if n == 0 && self.exact && self.left > 0 {
+            return Err(std::io::Error::other(format!(
+                "{} is shorter than {} bytes",
+                self.url, self.limit
+            )));
+        }
         if n as u64 > self.left {
             return Err(std::io::Error::other(format!(
                 "{} is longer than {} bytes",
@@ -123,7 +143,7 @@ pub fn starting_roles() -> Result<dist::Roles, String> {
 /// stays.
 pub fn refresh() -> Result<(), String> {
     let built_in = built_in_bases()?;
-    dist_store::refresh(&record_dir(), &Anchor::built_in(), &built_in, |url, cap| {
+    dist_store::refresh(&store()?, &Anchor::built_in(), &built_in, |url, cap| {
         let response = open(url)?.ok_or_else(|| format!("{url} answered 404"))?;
         let mut body = Vec::new();
         AtMost::new(response.into_reader(), cap as u64, url)
@@ -134,22 +154,30 @@ pub fn refresh() -> Result<(), String> {
     .map(drop)
 }
 
-/// The records as they are now, for one operation.
+/// The records as they are now, for one operation. With an invalid [`DIST_VAR`] there are none:
+/// nothing is downloaded from a saved list's bases instead.
 pub fn snapshot() -> Result<Snapshot, String> {
-    dist_store::snapshot(&record_dir(), &Anchor::built_in())
+    built_in_bases()?;
+    dist_store::snapshot(&store()?, &Anchor::built_in())
 }
 
 /// `horizon-launcher dist-reset`: removes the list records and a roles checkpoint that no longer
 /// verifies; a readable checkpoint stays, so the next refresh walks on from it. Nothing is
 /// downloaded again before that refresh brings a list.
 pub fn reset() -> Result<(), String> {
-    reset_in(&record_dir(), &Anchor::built_in())
+    reset_in(&store()?, &Anchor::built_in())
 }
 
 fn reset_in(dir: &Path, anchor: &Anchor) -> Result<(), String> {
     let state = dist_store::state_dir(dir, anchor);
     std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
-    let lock = std::fs::File::create(state.join(".lock")).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".lock"))
+        .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     let mut gone = vec!["releases.json", "registry.json"];
     if dist_store::starting_roles(dir, anchor).is_err() {
@@ -171,11 +199,51 @@ pub fn record_dir() -> PathBuf {
     backend::data_dir().join("dist")
 }
 
+/// [`record_dir`], made ready by [`private_dir`].
+fn store() -> Result<PathBuf, String> {
+    let dir = record_dir();
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Creates `dir` if missing, on Unix private to this account (mode 0700). An existing `dir` that
+/// another account could write (group- or world-writable, or another user's) is refused: whoever
+/// can write it can replace the roles checkpoint.
+fn private_dir(dir: &Path) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(failed(e)),
+            _ => {}
+        }
+        let meta = std::fs::symlink_metadata(dir).map_err(failed)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_dir() || meta.uid() != me || meta.permissions().mode() & 0o022 != 0 {
+            return Err(crate::i18n::trf(
+                "{dir} could be changed by another account, so Horizon's signed lists can't be \
+                 kept there: make it a folder of your own that only you can write \
+                 (`chmod 700 {dir}`).",
+                &[("dir", &dir.display().to_string())],
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    Ok(())
+}
+
 /// The notice a list signed at `issued_at` shows when it is more than [`STALE_DAYS`] old at `now`
 /// (Unix seconds). Its age only shows: nothing is refused for it.
 pub fn stale_notice(issued_at: Option<&str>, now: u64) -> Option<String> {
-    let days = now.checked_sub(unix_seconds(issued_at?)?)? / 86_400;
-    (days > STALE_DAYS).then(|| {
+    let age = now.checked_sub(unix_seconds(issued_at?)?)?;
+    let days = age / 86_400;
+    (age > STALE_DAYS * 86_400).then(|| {
         crate::i18n::trf(
             "Horizon's update list is {days} days old.",
             &[("days", &days.to_string())],
@@ -197,7 +265,7 @@ fn unix_seconds(text: &str) -> Option<u64> {
     }
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, min, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || s > 60 {
+    if y == 0 || !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || s > 60 {
         return None;
     }
     // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
@@ -227,25 +295,60 @@ pub fn open_from(
     failed.map_or(Ok(None), Err)
 }
 
-/// `(tag, name)` whole from the first of `bases` that has it, at most `limit` bytes.
+/// `(tag, name)` whole, at most `limit` bytes, from the first of `bases` whose copy `check`
+/// accepts; a base whose copy is refused gives way to the next.
 pub fn small_from(
     bases: &[String],
     tag: &str,
     name: &str,
     limit: u64,
+    check: impl Fn(&[u8]) -> Result<(), String>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Some((url, response)) = open_from(bases, tag, name)? else {
-        return Ok(None);
-    };
-    let mut body = Vec::new();
-    AtMost::new(response.into_reader(), limit, &url)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("Download interrupted: {e}"))?;
-    Ok(Some(body))
+    small_set_from(bases, tag, &[name], limit, |mut files| {
+        let body = files.remove(0).unwrap_or_default();
+        check(&body).map(|()| body)
+    })
 }
 
-/// Saves `(tag, name)` as `to` from the first of `bases` whose bytes have `sha256` and are `size`
-/// long (None: any length up to [`MAX_BY_NAME`]); a base that fails gives way to the next.
+/// The files `names` of `tag`, read whole from one base at a time (each at most `limit` bytes;
+/// None where that base has no such file), until `check` accepts what one base served. A base
+/// without the first name is passed over. None when no base has it; else the last refusal.
+pub fn small_set_from<T>(
+    bases: &[String],
+    tag: &str,
+    names: &[&str],
+    limit: u64,
+    check: impl Fn(Vec<Option<Vec<u8>>>) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let read = |base: &String, name: &str| -> Result<Option<Vec<u8>>, String> {
+        let url = dist::fill(base, tag, name);
+        let Some(response) = open(&url)? else {
+            return Ok(None);
+        };
+        let mut body = Vec::new();
+        AtMost::new(response.into_reader(), limit, &url)
+            .read_to_end(&mut body)
+            .map_err(|e| format!("Download interrupted: {e}"))?;
+        Ok(Some(body))
+    };
+    let mut failed = None;
+    for base in bases {
+        let files: Result<Vec<_>, String> = names.iter().map(|name| read(base, name)).collect();
+        let checked = files.and_then(|files| match files[0] {
+            None => Ok(None),
+            Some(_) => check(files).map(Some),
+        });
+        match checked {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    failed.map_or(Ok(None), Err)
+}
+
+/// Saves `(tag, name)` as `to` from the first of `bases` whose bytes have `sha256` and are exactly
+/// `size` long (None: any length up to [`MAX_BY_NAME`]); a base that fails gives way to the next.
 /// `stop` is asked before each chunk ([`backend::save_checked_until`]).
 pub fn download(
     bases: &[String],
@@ -262,7 +365,10 @@ pub fn download(
         let saved = open(&url).and_then(|r| {
             let r = r.ok_or_else(|| format!("{url} answered 404"))?;
             let shown = size.or_else(|| r.header("Content-Length")?.parse().ok());
-            let reader = AtMost::new(r.into_reader(), size.unwrap_or(MAX_BY_NAME), &url);
+            let reader = match size {
+                Some(size) => AtMost::exactly(r.into_reader(), size, &url),
+                None => AtMost::new(r.into_reader(), MAX_BY_NAME, &url),
+            };
             backend::save_checked_until(
                 reader,
                 shown.unwrap_or(0),
