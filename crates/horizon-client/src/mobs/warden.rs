@@ -9,7 +9,7 @@ use super::{
     path::PathType,
     warden_brain::{self, Brain},
 };
-use crate::health::DamageLevel;
+use crate::health::{Attack, DamageLevel, mob_source};
 use crate::sculk::{self, Context, Info};
 use horizon_core::{
     geometry::{Vec3, trig::Mth},
@@ -351,6 +351,8 @@ pub fn register(m: &mut Mob) {
     };
     m.extra.warden = Some(Box::new(st));
     m.ai.nav.can_float = true;
+    // Warden.createNavigation: its PathFinder's `distance` is `distanceToXZ`.
+    m.ai.nav.horizontal_step_cost = true;
     m.set_malus(PathType::UnpassableRail, 0.0);
     m.set_malus(PathType::Damaging, 8.0);
     m.set_malus(PathType::PowderSnow, 8.0);
@@ -513,16 +515,16 @@ pub fn accepts_damage(m: &Mob, source: &Damage) -> bool {
     !(digging_or_emerging(m) && !source.kind.bypasses_invulnerability())
 }
 /// `Warden.hurtServer`'s reaction, handled at the warden's next tick.
-pub fn hurt(m: &mut Mob, source: &Damage) {
+pub fn hurt(m: &mut Mob, source: &Damage, attack: &Attack) {
     if m.no_ai || digging_or_emerging(m) {
         return;
     }
-    // `DamageSource.isDirect`: the causing entity is the direct one. A source
-    // whose factory names a projectile (an arrow, a firework rocket, a thrown
-    // potion, a llama's spit) is not, and neither is a blast of something else
-    // than its causing entity (a primed TNT, an end crystal).
-    let direct = !m.indirect_blast
-        && !crate::health::names_its_projectile(crate::health::damage_type(source.kind, false));
+    // `DamageSource.isDirect`: the direct entity is the causing one, whatever the type. A hit
+    // through a projectile (an arrow, a firework rocket, a thrown potion, a llama's spit) is
+    // not, and neither is a blast of something else than its causing entity (a primed TNT, an
+    // end crystal).
+    let hit = mob_source(source, attack);
+    let direct = hit.direct == hit.causing && !m.indirect_blast;
     if let Some(st) = m.extra.warden.as_mut() {
         st.hurt_by.push((source.attacker, direct));
     }
@@ -1150,6 +1152,7 @@ pub fn emissive_layers(m: &Mob, partial: f32) -> [(&'static str, &'static str, f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::DamageKind;
 
     /// `Entity.playSound` checks `isSilent`: a `Silent:1b` warden summoned
     /// out of the ground still growled (#8835).
@@ -1168,6 +1171,48 @@ mod tests {
         };
         assert_eq!(sounds(false), 1);
         assert_eq!(sounds(true), 0);
+    }
+
+    /// `Warden.hurtServer`'s `source.isDirect()`: a thrown trident's causing
+    /// entity (its owner) is not its direct one, so the hit is not direct.
+    #[test]
+    fn a_trident_projectile_hit_is_not_direct() {
+        let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        register(&mut m);
+        let attack = Attack {
+            projectile: Some(2),
+            projectile_is_arrow: true,
+            ..Default::default()
+        };
+        let source = Damage {
+            kind: DamageKind::Trident,
+            attacker: Some(Who::Mob(1)),
+            ..Damage::of(DamageKind::Trident)
+        };
+        hurt(&mut m, &source, &attack);
+        let st = m.extra.warden.as_ref().expect("a warden's state");
+        assert_eq!(st.hurt_by, [(Some(Who::Mob(1)), false)]);
+    }
+
+    /// `/damage ... minecraft:trident by @s` makes the player both the direct
+    /// and the causing entity, so the far warden targets them at once.
+    #[test]
+    fn a_command_trident_hit_by_its_own_player_is_direct() {
+        let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        register(&mut m);
+        let attack = Attack {
+            attacker: 1,
+            direct: Some(1),
+            ..Default::default()
+        };
+        let source = Damage {
+            kind: DamageKind::Trident,
+            attacker: Some(Who::Player),
+            ..Damage::of(DamageKind::Trident)
+        };
+        hurt(&mut m, &source, &attack);
+        let st = m.extra.warden.as_ref().expect("a warden's state");
+        assert_eq!(st.hurt_by, [(Some(Who::Player), true)]);
     }
 
     /// `Warden.hurtServer` targets its attacker at once from any range only
@@ -1227,7 +1272,12 @@ mod tests {
             let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
             register(&mut m);
             m.indirect_blast = indirect_blast;
-            hurt(&mut m, &source);
+            // Every hit here that isn't direct and isn't a blast comes through a projectile.
+            let attack = Attack {
+                projectile: (!direct && !indirect_blast).then_some(3),
+                ..Default::default()
+            };
+            hurt(&mut m, &source, &attack);
             let st = m.extra.warden.as_ref().unwrap();
             assert_eq!(st.hurt_by, [(source.attacker, direct)], "{what}");
         }
