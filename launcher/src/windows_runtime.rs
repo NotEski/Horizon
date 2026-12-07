@@ -127,7 +127,17 @@ fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
     // --resources still names the installed version's own resources.
     for entry in fs::read_dir(source)? {
         let entry = entry?;
-        if entry.file_name() == crate::backend::CLIENT || entry.file_name() == ".local" {
+        // A lease registry stays in the launcher's data folder: the game reads the nearest one
+        // above it, and a copy in the slot would hide the one the launcher registered it in.
+        if [
+            crate::backend::CLIENT,
+            ".local",
+            "run-leases",
+            "run-records",
+        ]
+        .iter()
+        .any(|skipped| entry.file_name() == *skipped)
+        {
             continue;
         }
         let to = game.join(entry.file_name());

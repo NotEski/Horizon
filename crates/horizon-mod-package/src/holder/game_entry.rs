@@ -107,7 +107,7 @@ fn acquire_standalone(
         .iter()
         .map(|(path, complete)| Snapshot::capture(path, *complete))
         .collect::<io::Result<Vec<_>>>()?;
-    let claims = acquire_snapshots(&registry, &snapshots)?;
+    let claims = acquire_snapshots(&registry, &data, &snapshots)?;
     Ok(Some(Acquired {
         _record: None,
         _capture: None,
@@ -686,20 +686,20 @@ mod tests {
         );
         std::fs::rename(install.join(".installed"), install.join("old-marker")).unwrap();
         std::fs::write(install.join(".installed"), b"").unwrap();
-        assert!(acquire_snapshots(&registry, &[snapshot]).is_err());
+        assert!(acquire_snapshots(&registry, root.path(), &[snapshot]).is_err());
         let snapshot = Snapshot::capture(&install, true).unwrap();
         #[cfg(windows)]
         {
             // Retained Windows directory handles exclude replacement itself.
             assert!(std::fs::rename(&install, root.path().join("old-install")).is_err());
-            assert!(acquire_snapshots(&registry, &[snapshot]).is_ok());
+            assert!(acquire_snapshots(&registry, root.path(), &[snapshot]).is_ok());
         }
         #[cfg(unix)]
         {
             std::fs::rename(&install, root.path().join("old-install")).unwrap();
             std::fs::create_dir(&install).unwrap();
             std::fs::write(install.join(".installed"), b"").unwrap();
-            assert!(acquire_snapshots(&registry, &[snapshot]).is_err());
+            assert!(acquire_snapshots(&registry, root.path(), &[snapshot]).is_err());
         }
     }
 
@@ -707,8 +707,11 @@ mod tests {
     fn refusals_name_the_folder_as_the_player_knows_it() {
         let folder = Path::new(r"\\?\C:\Horizon\versions\nightly");
         assert_eq!(
-            unregistered(folder),
-            r"C:\Horizon\versions\nightly isn't registered by the launcher. Start Horizon with the launcher's Play button."
+            unregistered(folder, Path::new(r"\\?\C:\Horizon")),
+            format!(
+                r"C:\Horizon\versions\nightly isn't registered in C:\Horizon{}run-leases. Your launcher is probably too old: install the newest from https://playhorizon.dev/download, then start Horizon with its Play button.",
+                std::path::MAIN_SEPARATOR
+            )
         );
         assert_eq!(
             busy(Some(Path::new(r"\\?\UNC\server\share\game"))),
