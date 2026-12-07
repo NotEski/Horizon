@@ -116,7 +116,8 @@ Releases are moving to a host-independent scheme: a few signed lists say what ex
 and any host only serves the bytes. This section says what is enforced today and what is not.
 
 **How it works.**
-- **Root.** A small set of offline root keys signs only *roles* files, with a threshold (2 of 3 by default).
+- **Root.** The root signs only *roles* files, with a threshold of its keys. Today it is one key (1 of 1); shared
+  custody later is a root rotation, which needs no new launcher.
 - **Roles.** `roles-<epoch>.json` names the root itself, the keys of each role, and a lowest accepted sequence
   number for each list. A client accepts only the next epoch. That file needs the previous root's threshold and,
   when the root changes, the new root's threshold too, each counted over distinct keys. Roles files are kept for
@@ -131,7 +132,7 @@ and any host only serves the bytes. This section says what is enforced today and
   acceptance.
 
 **Enforced today: nothing.** `horizon-release-sign` has the verifier (`horizon_release_sign::dist`), a client's
-record store (`dist_store`), the root's public keys (`root-keys.txt`, 2 of 3) and the tools to make, sign and check
+record store (`dist_store`), the root's public key (`root-keys.txt`, 1 of 1) and the tools to make, sign and check
 lists (`make-list`, `sign-list`, `verify-list`), with tests. No launcher, server, game or install script reads the
 lists yet. Downloads are still checked as
 "Signed updates" describes above. Later merge requests switch each client over.
@@ -149,7 +150,7 @@ lists yet. Downloads are still checked as
 
 | Key | Signs | Held by |
 | --- | --- | --- |
-| Root keys | roles files only | the owner, until the custodians are named; then one per custodian, kept apart. Public halves in `root-keys.txt` |
+| Root key | roles files only | the owner, with one backup copy kept apart. Its public half is in `root-keys.txt` |
 | Release key | game, SDK and tool `SHA256SUMS`, and the releases list | the owner, until GitLab CI's protected `release` environment takes it; the owner then keeps a backup |
 | Launcher key | launcher updates' `SHA256SUMS` | the owner, until a protected CI environment used only by the launcher pipeline takes it |
 | Registry key | the registry list | the owner, until a horizon-mods CI sign job separate from every job that builds submitted mods takes it |

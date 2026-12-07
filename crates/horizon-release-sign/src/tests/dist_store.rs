@@ -93,14 +93,9 @@ fn title(snapshot: &Snapshot) -> String {
 }
 
 #[test]
-fn the_built_in_root_is_two_of_the_three_root_keys() {
-    let keys = crate::parse_keys(
-        "M552DlGPycMhcT7WEZ9xWhkUE+tAUO1KSNOx1sdQ9lU=\n\
-         AeZhUMQib8YcHsy3pzz8SiH18bTYl39N8/1lM89FtvY=\n\
-         d+WGgpaMbJBv8XuzYIpwBv6ABx4uIerQZokmbync/Qc=",
-    )
-    .unwrap();
-    assert_eq!(root(), Root::new(keys, 2).unwrap());
+fn the_built_in_root_is_the_one_root_key() {
+    let keys = crate::parse_keys("M552DlGPycMhcT7WEZ9xWhkUE+tAUO1KSNOx1sdQ9lU=").unwrap();
+    assert_eq!(root(), Root::new(keys, 1).unwrap());
     // With nothing stored and nothing embedded, the start is the built-in root at epoch 0.
     let roles = starting_roles(&folder("root"), None).unwrap();
     assert_eq!((roles.epoch, roles.root), (0, root()));
