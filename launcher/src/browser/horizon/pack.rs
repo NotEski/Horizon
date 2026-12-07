@@ -96,6 +96,19 @@ fn install_in(
     let work = dir.join(&p.id);
     let _game = crate::game_shader_api::for_home(&home(&work));
     let v = newest(index, p)?;
+    // One install of the pack at a time (another launcher, or the window and the CLI): a second
+    // waits, then finds the first's record and updates it.
+    let lock = dir.join(format!(".{}.lock", p.id));
+    let _profile = fs::create_dir_all(dir)
+        .and_then(|()| {
+            fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock)
+        })
+        .and_then(|file| file.lock().map(|()| file))
+        .map_err(|e| format!("{}: {e}", lock.display()))?;
     let fresh = !work.exists();
     let result = install_version_in(index, local, p, v, &work, progress);
     if result.is_err() && fresh {
@@ -170,9 +183,6 @@ fn install_version_in(
     if first {
         overrides = Some(Overrides::put_in(&path, &pack, work, &home)?);
     }
-    archive
-        .persist(&kept)
-        .map_err(|e| format!("{}: {e}", kept.display()))?;
     let record = Installed {
         id: p.id.clone(),
         name: p.name.clone(),
@@ -188,21 +198,30 @@ fn install_version_in(
         pending.persist(&manifest)?;
         Ok(())
     };
-    write_record().map_err(|e| format!("{}: {e}", manifest.display()))?;
-    if let Some(overrides) = &mut overrides {
-        overrides.done = true;
+    let finished = archive
+        .persist(&kept)
+        .map_err(|e| format!("{}: {e}", kept.display()))
+        .and_then(|_| write_record().map_err(|e| format!("{}: {e}", manifest.display())));
+    match (finished, overrides) {
+        (Err(e), Some(overrides)) => Err(overrides.undo(e)),
+        (finished, overrides) => {
+            if let Some(overrides) = overrides {
+                overrides.done();
+            }
+            finished.map(|()| record)
+        }
     }
-    Ok(record)
 }
 
-/// A pack's overrides put into its profile, undone when dropped before the install is done: what
-/// they added goes again, and each file of the player's one replaced gets its own bytes back.
+/// A pack's overrides put into its profile, until the install is done ([`Overrides::done`]) or
+/// fails ([`Overrides::undo`]). Their folder is removed only then, so the player's files kept in
+/// it outlive a crash; nothing ever removes another install's.
 struct Overrides {
-    /// Where they were unpacked (`new/`), and the player's files they replaced (`old/`).
-    stage: Option<tempfile::TempDir>,
+    /// Where they were unpacked (`new/`), and the player's files they replaced (`old/`, each
+    /// under its own path).
+    stage: PathBuf,
     /// Each file put in, and where the player's file it replaced was kept.
     put: Vec<(PathBuf, Option<PathBuf>)>,
-    done: bool,
 }
 
 impl Overrides {
@@ -210,19 +229,25 @@ impl Overrides {
     /// can't be unpacked changes nothing in it, then moves each into `home`. A file there is moved
     /// aside first; anything else there refuses the pack.
     fn put_in(path: &Path, pack: &Modpack, work: &Path, home: &Path) -> Result<Self, String> {
-        let at = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
         let stage = tempfile::Builder::new()
             .prefix(".overrides-")
             .tempdir_in(work)
-            .map_err(|e| at(work, e))?;
-        let (new, old) = (stage.path().join("new"), stage.path().join("old"));
-        Modpack::extract_overrides(path, &new)?;
+            .map_err(|e| at(work, e))?
+            .keep();
         let mut done = Overrides {
-            stage: Some(stage),
+            stage,
             put: Vec::new(),
-            done: false,
         };
-        for (n, name) in pack.overrides.iter().enumerate() {
+        match done.put_each(path, pack, home) {
+            Ok(()) => Ok(done),
+            Err(e) => Err(done.undo(e)),
+        }
+    }
+
+    fn put_each(&mut self, path: &Path, pack: &Modpack, home: &Path) -> Result<(), String> {
+        let (new, old) = (self.stage.join("new"), self.stage.join("old"));
+        Modpack::extract_overrides(path, &new)?;
+        for name in &pack.overrides {
             let to = home.join(name);
             let there = match fs::symlink_metadata(&to) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -234,50 +259,67 @@ impl Overrides {
                     ))
                 }
                 Ok(_) => {
-                    fs::create_dir_all(&old).map_err(|e| at(&old, e))?;
-                    let kept = old.join(n.to_string());
-                    fs::rename(&to, &kept).map_err(|e| at(&to, e))?;
-                    done.put.push((to.clone(), Some(kept)));
+                    let kept = old.join(name);
+                    fs::create_dir_all(kept.parent().unwrap_or(&old)).map_err(|e| at(&old, e))?;
+                    moved(&to, &kept).map_err(|e| at(&to, e))?;
+                    self.put.push((to.clone(), Some(kept)));
                     true
                 }
             };
             if let Some(dir) = to.parent() {
                 fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
             }
-            fs::rename(new.join(name), &to).map_err(|e| at(&to, e))?;
+            moved(&new.join(name), &to).map_err(|e| at(&to, e))?;
             if !there {
-                done.put.push((to, None));
+                self.put.push((to, None));
             }
         }
-        Ok(done)
+        Ok(())
     }
-}
 
-impl Drop for Overrides {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
+    fn done(self) {
+        let _ = fs::remove_dir_all(&self.stage);
+    }
+
+    /// `error` once what was put in is taken back out: what the overrides added goes again, and
+    /// each file of the player's one replaced gets its own bytes back. One that can't stays in the
+    /// overrides' folder, which the error names.
+    fn undo(self, error: String) -> String {
         let mut failed = Vec::new();
         for (to, kept) in self.put.iter().rev() {
             let undone = match kept {
-                Some(kept) => fs::rename(kept, to),
-                None => fs::remove_file(to),
+                Some(kept) => moved(kept, to),
+                None => crate::build_import::retried(|| fs::remove_file(to)),
             };
             if let Err(e) = undone {
-                failed.push(format!("{}: {e}", to.display()));
+                failed.push(at(to, e));
             }
         }
-        if !failed.is_empty() {
-            // What couldn't be put back stays where it was kept, for the player.
-            let stage = self.stage.take().map(tempfile::TempDir::keep);
-            eprintln!(
-                "The pack's settings weren't all taken back out: {} (the player's files are in {})",
-                failed.join("; "),
-                stage.map_or_else(String::new, |s| s.display().to_string())
-            );
+        if failed.is_empty() {
+            self.done();
+            return error;
         }
+        format!(
+            "{error}. The pack's settings weren't all taken back out ({}): the player's files are in {}",
+            failed.join("; "),
+            self.stage.join("old").display()
+        )
     }
+}
+
+fn at(path: &Path, e: std::io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+
+/// `from` moved to `to`: renamed, tried again while Windows holds the file (a scanner), and copied
+/// then removed when the two are on different drives (a linked `resourcepacks/`).
+fn moved(from: &Path, to: &Path) -> std::io::Result<()> {
+    crate::build_import::retried(|| match fs::rename(from, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            fs::copy(from, to).and_then(|_| fs::remove_file(from))
+        }
+        done => done,
+    })
 }
 
 /// Turns the game's command into the pack's profile: its own game folder (the player's
@@ -560,6 +602,85 @@ mod tests {
         assert_eq!(options, "the player's");
         assert!(!added, "what it added went again");
         assert_eq!(left, 1, "the folder in the archive's way, nothing staged");
+    }
+
+    /// Two first installs of one pack at once: the second waits for the first, then finds its
+    /// record and updates the pack, so the settings the player changed meanwhile stay.
+    #[test]
+    fn a_second_install_waits_for_the_first_and_updates_it() {
+        let dir = scratch("two-installs");
+        let index = registry(&dir, true, "");
+        let packs = dir.join("horizon-packs");
+        let options = home(&packs.join("cozy")).join("options.txt");
+        let (index, packs, options) = (&index, &packs, &options);
+        std::thread::scope(|s| {
+            let (fetching, at_fetch) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let first = s.spawn(move || {
+                let once = std::sync::Once::new();
+                install_in(index, true, "cozy", packs, &|_, _| {
+                    once.call_once(|| {
+                        fetching.send(()).unwrap();
+                        wait.recv().unwrap();
+                    })
+                })
+            });
+            at_fetch.recv().unwrap();
+            let (started, at_start) = std::sync::mpsc::channel();
+            let second = s.spawn(move || {
+                let once = std::sync::Once::new();
+                install_in(index, true, "cozy", packs, &|_, _| {
+                    once.call_once(|| {
+                        fs::create_dir_all(options.parent().unwrap()).unwrap();
+                        fs::write(options, "the player's change").unwrap();
+                        started.send(()).unwrap();
+                    })
+                })
+            });
+            assert!(
+                at_start
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .is_err(),
+                "the second install ran while the first did"
+            );
+            go.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read_to_string(options).unwrap(), "the player's change");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The overrides go into a folder the profile links to another drive (`/dev/shm`, a tmpfs),
+    /// where a rename can't reach: a failed first install puts the player's file there back,
+    /// and the next one puts the pack's in.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_install_reaches_a_folder_on_another_drive() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("other-drive");
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        let other = tempfile::tempdir_in("/dev/shm");
+        let Some(other) = other.ok().filter(|o| device(o.path()) != device(&dir)) else {
+            eprintln!("skipped: no /dev/shm on a drive of its own");
+            return;
+        };
+        let overrides = [OPTIONS[0], ("resourcepacks/Cozy Look.zip", "zip")];
+        let index = registry_with(&dir, "1.0.0", true, "", &overrides);
+        let packs = dir.join("horizon-packs");
+        let home = home(&packs.join("cozy"));
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(other.path(), home.join("resourcepacks")).unwrap();
+        let pack = other.path().join("Cozy Look.zip");
+        fs::write(&pack, "the player's").unwrap();
+        let in_the_way = packs.join("cozy/cozy-1.0.0.hpack");
+        fs::create_dir_all(&in_the_way).unwrap();
+        install_in(&index, true, "cozy", &packs, &|_, _| {}).unwrap_err();
+        assert_eq!(fs::read_to_string(&pack).unwrap(), "the player's");
+        fs::remove_dir(&in_the_way).unwrap();
+        install_in(&index, true, "cozy", &packs, &|_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(&pack).unwrap(), "zip");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
