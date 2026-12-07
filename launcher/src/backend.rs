@@ -3834,9 +3834,10 @@ pub(crate) fn launcher_version_within(path: &Path, limit: std::time::Duration) -
     if !status.success() {
         return None;
     }
-    let out = read
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?;
+    // A run that ended just before the limit still gets a moment to hand its output over. A
+    // process it started that holds the output doesn't hold this call any longer than that.
+    let grace = deadline.saturating_duration_since(Instant::now());
+    let out = read.recv_timeout(grace.max(Duration::from_secs(1))).ok()?;
     parse_version_output(&String::from_utf8_lossy(&out)).map(String::from)
 }
 
@@ -8284,6 +8285,38 @@ pub fn {f}("
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(dir.join("elsewhere")).unwrap(), "kept");
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A version run that ends just before its limit still answers, though a process it left
+    /// behind holds its output a moment longer; one holding it for long doesn't hold the call.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_run_that_ends_in_time_is_heard_out() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let dir =
+            std::env::temp_dir().join(format!("horizon-launcher-grace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("horizon-launcher");
+        let run = |holds: &str| {
+            let body = format!(
+                "#!/bin/sh\necho 'horizon-launcher 0.2.109-mirror.4'\nsleep {holds} &\nexit 0\n"
+            );
+            fs::write(&script, body).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let started = Instant::now();
+            let version = launcher_version_within(&script, Duration::from_millis(500));
+            (version, started.elapsed())
+        };
+        // Ends at once; its output closes 0.7 s later, after the limit but within the grace.
+        let (version, _) = run("0.7");
+        assert_eq!(version.as_deref(), Some("0.2.109-mirror.4"));
+        // Its output stays open for 5 s: given up after the grace.
+        let (version, took) = run("5");
+        assert_eq!(version, None);
+        assert!(took < Duration::from_secs(3), "{took:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
