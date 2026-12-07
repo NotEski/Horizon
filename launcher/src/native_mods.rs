@@ -767,8 +767,17 @@ thread_local! {
 pub struct Operation(bool);
 
 impl Operation {
+    /// Refreshes the lists, unless an outer operation on this thread already holds them: an
+    /// operation started under the build lease or turn reads, never fetches.
     pub fn start() -> Self {
-        Self::with(crate::backend::release_list())
+        Self::starting(crate::backend::release_list)
+    }
+
+    fn starting(read: impl FnOnce() -> Lists) -> Self {
+        match LISTS.with(|held| held.borrow().is_some()) {
+            true => Self(false),
+            false => Self::with(read()),
+        }
     }
 
     fn with(lists: Lists) -> Self {
@@ -2788,6 +2797,8 @@ pub fn build_then<R>(
     if let Err(error) = require_consent() {
         return deliver(Err(error));
     }
+    // Refreshed before the turn and lease are taken: nothing waits behind its fetch.
+    let _lists = Operation::start();
     let (_turn, cache) = match build_turn(&progress) {
         Ok(turn) => turn,
         Err(error) => return deliver(Err(error)),
@@ -2889,6 +2900,7 @@ pub fn build_server(
 ) -> Result<PathBuf, Failed> {
     require_consent()?;
     CANCEL.store(false, Ordering::Relaxed);
+    let _lists = Operation::start();
     // Only the command line exports a server: its errors are already the command line's words.
     logged(String::clone, &progress, |cache| {
         // Native mods turned off while this waited for the lease end it before anything.
@@ -4676,6 +4688,8 @@ mod tests {
                 assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
             }
             assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            // Under an outer operation (a build holding its lease), a start fetches nothing.
+            let _under_lease = Operation::starting(|| panic!("refreshed under the lease"));
             assert!(listed(|s| Ok(s.roles.epoch)).is_ok());
         }
         assert!(!std::rc::Rc::ptr_eq(&lists(), &lists()));

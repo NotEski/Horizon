@@ -4,8 +4,8 @@ use super::*;
 /// Plan enabled native mods for an instance. Worker-only filesystem and release reads.
 pub fn routes(home: &Path, base: Option<&str>) -> Result<Routes, Failed> {
     require_consent()?;
-    let _turn = check_turn()?;
     let _lists = Operation::start();
+    let _turn = check_turn()?;
     let Some(folder) = stage_installed(home, root().join(CHECKED))? else {
         return Ok(Routes::default());
     };
@@ -136,8 +136,8 @@ pub struct UpdateCheck {
 /// or Nightly `to`. Worker-only: it reads releases.
 pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
     require_consent()?;
-    let _turn = check_turn()?;
     let _lists = Operation::start();
+    let _turn = check_turn()?;
     let found = match stage_installed(home, root().join(CHECKED))? {
         Some(folder) => scan_bundles(&folder)?,
         None => Vec::new(),

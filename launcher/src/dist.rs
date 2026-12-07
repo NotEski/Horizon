@@ -33,14 +33,21 @@ fn bases_from(value: Option<&OsStr>) -> Result<Vec<String>, String> {
         format!("{DIST_VAR} is not valid text: nothing is downloaded until it is fixed or removed.")
     })?;
     let bases: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
-    match bases
-        .iter()
-        .find(|b| !b.starts_with("https://") || !b.contains("{tag}") || !b.contains("{file}"))
-    {
+    // Checked as it is used, filled: an https address with a host and no user part.
+    let bad = |base: &&String| {
+        let url = dist::fill(base, "t", "f");
+        let host = url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next());
+        !host.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+            || !base.contains("{tag}")
+            || !base.contains("{file}")
+    };
+    match bases.iter().find(bad) {
         _ if bases.is_empty() => Err(format!("{DIST_VAR} names no base.")),
         Some(bad) => Err(format!(
-            "{DIST_VAR} has {bad:?}, which is not an https:// address with {{tag}} and {{file}}: \
-             nothing is downloaded until it is fixed or removed."
+            "{DIST_VAR} has {bad:?}, which is not an https:// address with a host, {{tag}} and \
+             {{file}}: nothing is downloaded until it is fixed or removed."
         )),
         None => Ok(bases),
     }
@@ -158,7 +165,15 @@ pub fn refresh() -> Result<(), String> {
 /// nothing is downloaded from a saved list's bases instead.
 pub fn snapshot() -> Result<Snapshot, String> {
     built_in_bases()?;
-    dist_store::snapshot(&store()?, &Anchor::built_in())
+    snapshot_in(&record_dir())
+}
+
+/// The records in `dir`, read only: a missing `dir` is the empty state ([`refresh`] makes it).
+fn snapshot_in(dir: &Path) -> Result<Snapshot, String> {
+    if dir.exists() {
+        private_dir(dir)?;
+    }
+    dist_store::snapshot(dir, &Anchor::built_in())
 }
 
 /// `horizon-launcher dist-reset`: removes the list records and a roles checkpoint that no longer
@@ -359,11 +374,13 @@ pub fn download(
     stop: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let (name, sha256, size) = pin;
-    let mut failed = format!("{tag}/{name} is on none of Horizon's download hosts.");
+    let mut failed = nowhere(tag, name);
     for base in bases {
         let url = dist::fill(base, tag, name);
         let saved = open(&url).and_then(|r| {
-            let r = r.ok_or_else(|| format!("{url} answered 404"))?;
+            let Some(r) = r else {
+                return Ok(false);
+            };
             let shown = size.or_else(|| r.header("Content-Length")?.parse().ok());
             let reader = match size {
                 Some(size) => AtMost::exactly(r.into_reader(), size, &url),
@@ -378,9 +395,11 @@ pub fn download(
                 progress,
                 stop,
             )
+            .map(|()| true)
         });
         match saved {
-            Ok(()) => return Ok(()),
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
             Err(e) => {
                 stop()?;
                 failed = e;
@@ -388,6 +407,11 @@ pub fn download(
         }
     }
     Err(failed)
+}
+
+/// [`download`]'s error when every base answered that it has no `(tag, name)`, and only then.
+pub fn nowhere(tag: &str, name: &str) -> String {
+    format!("{tag}/{name} is on none of Horizon's download hosts.")
 }
 
 #[cfg(test)]

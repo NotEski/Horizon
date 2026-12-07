@@ -258,6 +258,8 @@ enum Source {
     Url(String),
     /// `<folder>/<tag>/<file>`.
     Folder(PathBuf),
+    /// No network request at all: `HORIZON_DIST` is invalid, and this is why.
+    Refused(String),
 }
 
 /// Why a file couldn't be read from a base.
@@ -312,6 +314,7 @@ impl Source {
             Self::Url(template) => opened(crate::backend::get_unless_missing(
                 &horizon_release_sign::dist::fill(template, tag, name),
             )),
+            Self::Refused(why) => Err(Unread::Failed(why.clone())),
             Self::Folder(folder) => {
                 let path = folder.join(tag).join(name);
                 match fs::File::open(&path) {
@@ -354,9 +357,14 @@ impl Base {
         }
     }
 
+    /// The current list's entry for `tag`.
+    fn listed_tag(&self, tag: &str) -> Option<&horizon_release_sign::dist::Tag> {
+        self.listed.iter().find(|t| t.tag == tag)
+    }
+
     /// The pin the current list gives the file `name` of `tag`.
     fn pin(&self, tag: &str, name: &str) -> Option<&horizon_release_sign::dist::File> {
-        self.listed.iter().find(|t| t.tag == tag)?.file(name)
+        self.listed_tag(tag)?.file(name)
     }
 
     /// The small files `names` of `tag` (each at most `limit` bytes; None where a place has no
@@ -404,11 +412,16 @@ impl Base {
 pub(super) fn reader() -> Base {
     let lists = super::lists();
     let releases = lists.as_ref().as_ref().ok().and_then(|s| s.releases().ok());
+    let from = Source::parse(
+        std::env::var_os(BASE_VAR),
+        releases.map(|r| r.bases.clone()).unwrap_or_default(),
+    );
     Base {
-        from: Source::parse(
-            std::env::var_os(BASE_VAR),
-            releases.map(|r| r.bases.clone()).unwrap_or_default(),
-        ),
+        // An invalid `HORIZON_DIST` sends nothing, not even to an SDK address of its own.
+        from: match crate::dist::built_in_bases() {
+            Err(why) if !matches!(from, Source::Folder(_)) => Source::Refused(why),
+            _ => from,
+        },
         keys: keys_from(lists.as_ref().as_ref().ok()),
         listed: releases.map(|r| r.tags.clone()).unwrap_or_default(),
     }
@@ -512,19 +525,19 @@ fn index_in(root: &Path, base: &Base, commit: &str) -> Result<Sdk, Refusal> {
     if let Ok(bytes) = fs::read(dir.join(INDEX)) {
         // Written only once verified: read as the same checks would, without the signature.
         if let Ok(mut sdk) = checked(&bytes, commit, dir.clone()) {
-            sdk.vouched = vouched(base, commit, &dir, &sdk.sha256);
+            sdk.vouched = vouched(base, commit, &dir, &bytes);
             return Ok(sdk);
         }
     }
     fetched(base, commit, dir)
 }
 
-/// Whether today's list or roles vouch for the index `sha256` kept in `dir`: the list's pin when
+/// Whether today's list or roles vouch for the index `bytes` kept in `dir`: the list's pin when
 /// it names the SDK, else the `SHA256SUMS` and signature kept beside it, signed for
 /// `sdk-<commit>` by the current release keys.
-fn vouched(base: &Base, commit: &str, dir: &Path, sha256: &str) -> bool {
+fn vouched(base: &Base, commit: &str, dir: &Path, bytes: &[u8]) -> bool {
     if let Some(pin) = base.pin(&tag(commit), INDEX) {
-        return pin.sha256 == sha256;
+        return pinned(bytes, pin).is_ok();
     }
     let read = |name: &str| fs::read(dir.join(name)).ok();
     let signature = read(SIGNATURE).map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -535,7 +548,7 @@ fn vouched(base: &Base, commit: &str, dir: &Path, sha256: &str) -> bool {
         signature.as_deref(),
         &base.keys,
     )
-    .is_ok_and(|signed| signed == sha256)
+    .is_ok_and(|signed| signed == sha256(bytes))
 }
 
 /// Build `commit`'s index fetched afresh and kept in `dir`: at the list's pin when the list names
@@ -603,6 +616,23 @@ fn pinned(bytes: &[u8], pin: &horizon_release_sign::dist::File) -> Result<(), St
             "{name} is not the file Horizon's releases list pins",
             &[("name", &pin.name)],
         )),
+    }
+}
+
+/// The index's entry for the file `name` of `sdk`, which must be the list's pin where the list
+/// pins that file.
+fn agrees(sdk: &Sdk, base: &Base, name: &str) -> Result<(), Refusal> {
+    let refused = |why: String| Refusal::Refused {
+        build: sdk.shown(),
+        why,
+    };
+    let asset = sdk.index.asset(name).map_err(|r| refused(r.to_string()))?;
+    match base.pin(&tag(sdk.commit()), name) {
+        Some(pin) if pin.sha256 != asset.sha256 || pin.size != asset.size => Err(refused(trf(
+            "{name} is not the file Horizon's releases list pins",
+            &[("name", name)],
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -686,6 +716,7 @@ pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Re
         // Kept only once verified; a size that changed since is fetched again.
         Ok(bytes) if bytes.len() as u64 == listed.size => bytes,
         _ => {
+            agrees(sdk, base, NAME)?;
             vouch(sdk, base)?;
             let bytes = base
                 .small_set(
@@ -923,6 +954,7 @@ fn fetch_into(
     let stamp = stamp_path(into);
     let tag = tag(sdk.commit());
     let start = fetched.done;
+    agrees(sdk, base, name)?;
     vouch(sdk, base)?;
     let (archive, downloaded) = match base.local(&tag, name) {
         Some(path) => (path, None),
@@ -1129,8 +1161,11 @@ fn build_of_in(kept: &Path, version: &str, base: &Base) -> Result<String, Refusa
     let mut last = Refusal::NoSdk {
         build: version.to_owned(),
     };
-    // A version the list names is read at its pin, from its own tag.
-    if let Some(pin) = base.pin(version, INDEX) {
+    // A version the list names is read at its pin, from its own tag, and nowhere else.
+    if let Some(listed) = base.listed_tag(version) {
+        let pin = listed.file(INDEX).ok_or_else(|| Refusal::NoSdk {
+            build: version.to_owned(),
+        })?;
         let found = base.small_set(
             version,
             &[INDEX],
@@ -1145,7 +1180,8 @@ fn build_of_in(kept: &Path, version: &str, base: &Base) -> Result<String, Refusa
             },
             |unread| unread_as(unread, version),
         )?;
-        bytes = found;
+        let missing = || refused(sdk::Refusal::Missing(vec![INDEX.into()]).to_string());
+        bytes = Some(found.ok_or_else(missing)?);
     }
     for tag in tags.iter().filter(|_| bytes.is_none()) {
         match signed_game_index(base, tag, version, channel) {

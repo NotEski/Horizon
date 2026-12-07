@@ -124,6 +124,15 @@ pub(crate) fn serve(files: Vec<(String, Vec<u8>)>) -> String {
     base
 }
 
+/// Reading the records never makes their folder: a missing one is the empty state.
+#[test]
+fn a_snapshot_makes_no_folder() {
+    let dir = folder("read-only").join("dist");
+    let snapshot = snapshot_in(&dir).unwrap();
+    assert!(snapshot.releases.is_none());
+    assert!(!dir.exists());
+}
+
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("launcher-dist-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -155,6 +164,10 @@ fn an_invalid_dist_override_is_refused_never_replaced_by_the_default() {
         "https://a.example/{tag}",
         "https://a.example/{file}",
         "https://a.example/{tag}/{file} ftp://b/{tag}/{file}",
+        // Filled, these name no host, or carry a user part.
+        "https://?tag={tag}&file={file}",
+        "https:///{tag}/{file}",
+        "https://user@a.example/{tag}/{file}",
     ] {
         assert!(bases_from(Some(bad)).is_err(), "{bad:?}");
     }

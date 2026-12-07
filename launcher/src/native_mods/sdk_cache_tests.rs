@@ -991,3 +991,100 @@ fn a_wrong_sdk_copy_falls_over_to_the_next_base() {
     )
     .unwrap();
 }
+
+/// A version the list names is read only at its pin: with that index gone from every host, an
+/// index signed for the same version elsewhere is not taken instead.
+#[test]
+fn a_listed_version_whose_pinned_index_is_gone_is_refused() {
+    let fixture = Fixture::new();
+    let base_dir = fixture.scratch.path().join("base");
+    let kept = fixture.scratch.path().join("versions");
+    let version = "nightly-2026-12-06-0123456";
+    let index = index_of(&[], rust_toolchain::VERSION).to_json();
+    publish(
+        &base_dir,
+        "nightly-2026-12-06",
+        version,
+        &fixture.key,
+        index.as_bytes(),
+        &[],
+    );
+    let base = Base {
+        listed: vec![listed_tag(version, index.as_bytes())],
+        ..fixture.base()
+    };
+    assert!(matches!(
+        build_of_in(&kept, version, &base),
+        Err(Refusal::Refused { .. })
+    ));
+    // Unlisted, the historical tags still serve it.
+    assert_eq!(
+        build_of_in(&kept, version, &fixture.base()).unwrap(),
+        COMMIT
+    );
+}
+
+/// A listed SDK's files must be the ones the list pins: an index naming another slice is refused
+/// before any download, and a kept index whose size isn't the pin's is not vouched for.
+#[test]
+fn a_listed_sdk_must_agree_with_the_lists_pins() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    let prebuilt = fixture.scratch.path().join("prebuilt");
+    let fetch = |base: &Base| {
+        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
+        slices_in(
+            &prebuilt,
+            &sdk,
+            base,
+            Route::Api,
+            TRIPLE,
+            Side::Client,
+            &|_| {},
+            &|| Ok(()),
+        )
+    };
+    let slice = sdk.index.asset(&runtime()).unwrap();
+    let mut other = listed_tag(&tag(COMMIT), b"");
+    other.files[0] = horizon_release_sign::dist::File {
+        name: runtime(),
+        sha256: "0".repeat(64),
+        size: slice.size,
+    };
+    let refused = fetch(&Base {
+        listed: vec![other],
+        ..fixture.base()
+    })
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("releases list pins"),
+        "{refused}"
+    );
+    // The kept index at its digest but another size: fetched again at the pin, and refused.
+    let bytes = fs::read(fixture.kept().join(COMMIT).join(INDEX)).unwrap();
+    let mut longer = listed_tag(&tag(COMMIT), &bytes);
+    longer.files[0].size += 1;
+    let base = Base {
+        listed: vec![longer],
+        ..fixture.base()
+    };
+    assert!(!index_in(&fixture.kept(), &base, COMMIT).unwrap().vouched);
+    assert!(fetch(&base).is_err());
+    let package = Package::at(&prebuilt.join(format!("{COMMIT}-{TRIPLE}")));
+    assert!(!stamp_path(&package.runtime).exists());
+}
+
+/// An invalid `HORIZON_DIST` sends no SDK request: every read is refused with its reason.
+#[test]
+fn a_refused_override_sends_no_sdk_request() {
+    let fixture = Fixture::new();
+    let base = Base {
+        from: Source::Refused("HORIZON_DIST is invalid".into()),
+        ..fixture.base()
+    };
+    let refused = index_in(&fixture.kept(), &base, COMMIT).unwrap_err();
+    assert!(
+        refused.to_string().contains("HORIZON_DIST is invalid"),
+        "{refused}"
+    );
+}

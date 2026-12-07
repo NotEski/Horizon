@@ -254,6 +254,20 @@ fn release_files<'a>(
         let bytes = if name == SUMS {
             crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT, |b| listed.check_sums(b))?
         } else if let Some(file) = listed.file(name) {
+            if file.size > LIMIT {
+                return Err(format!("{name} is larger than {LIMIT} bytes."));
+            }
+            // Its line in the pinned SHA256SUMS must be the list's pin, before any download.
+            let line =
+                crate::dist::small_from(bases, tag, SUMS, SUMS_LIMIT, |b| listed.check_sums(b))?
+                    .and_then(|b| {
+                        super::prebuilt::expected_sum(&String::from_utf8_lossy(&b), name)
+                    });
+            if line.as_deref() != Some(file.sha256.as_str()) {
+                return Err(format!(
+                    "{tag}'s {SUMS} doesn't name {name} at the list's pin."
+                ));
+            }
             // This launcher's own folder, removed however this returns.
             let staging = tempfile::Builder::new()
                 .prefix(STAGING)
@@ -261,7 +275,11 @@ fn release_files<'a>(
                 .map_err(|e| e.to_string())?;
             let path = staging.path().join("archive");
             let pin = (name, file.sha256.as_str(), Some(file.size));
-            crate::dist::download(bases, tag, pin, &path, &|_| {}, &|| Ok(()))?;
+            match crate::dist::download(bases, tag, pin, &path, &|_| {}, &|| Ok(())) {
+                // No host has it: the tool is built from its pinned source instead.
+                Err(e) if e == crate::dist::nowhere(tag, name) => return Ok(None),
+                other => other?,
+            }
             Some(fs::read(&path).map_err(|e| e.to_string())?)
         } else {
             None
@@ -280,7 +298,8 @@ mod tests {
     /// all. A base whose copy is wrong gives way to the next.
     #[test]
     fn a_prebuilt_tool_comes_only_from_the_sums_the_list_pins() {
-        let sums = b"0123  horizon-mixins.tar.gz\n".to_vec();
+        let line = horizon_release_sign::sha256_hex(b"tool");
+        let sums = format!("{line}  horizon-mixins.tar.gz\n").into_bytes();
         let serve = |sums: &[u8], tool: &[u8]| {
             crate::dist::tests::serve(vec![
                 ("t/SHA256SUMS".to_owned(), sums.to_vec()),
@@ -324,6 +343,27 @@ mod tests {
         let get = release_files(&pinned, "u", dir.path());
         assert!(get(SUMS).unwrap().is_none());
         assert!(get("horizon-mixins.tar.gz").unwrap().is_none());
+        assert!(left(dir.path()).is_empty());
+
+        // An archive no host has: a source build, not an error.
+        let no_archive = crate::dist::tests::serve(vec![("t/SHA256SUMS".to_owned(), sums.clone())]);
+        let listed = releases(&sums, &[&no_archive]);
+        assert!(
+            release_files(&listed, "t", dir.path())("horizon-mixins.tar.gz")
+                .unwrap()
+                .is_none()
+        );
+        // A sums line that isn't the list's pin, and a pin past the limit, are refused before
+        // the archive is asked for; the second before any request at all.
+        let other_line = serve(b"00  horizon-mixins.tar.gz\n", b"tool");
+        let listed = releases(b"00  horizon-mixins.tar.gz\n", &[&other_line]);
+        let why = release_files(&listed, "t", dir.path())("horizon-mixins.tar.gz").unwrap_err();
+        assert!(why.contains("at the list's pin"), "{why}");
+        let unreachable = "https://127.0.0.1:9/{tag}/{file}".to_owned();
+        let mut huge = releases(&sums, &[&unreachable]);
+        huge.tags[0].files[0].size = LIMIT + 1;
+        let why = release_files(&huge, "t", dir.path())("horizon-mixins.tar.gz").unwrap_err();
+        assert!(why.contains("larger than"), "{why}");
         assert!(left(dir.path()).is_empty());
     }
 
