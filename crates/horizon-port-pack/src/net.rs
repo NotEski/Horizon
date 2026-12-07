@@ -237,26 +237,22 @@ pub fn parse(spec: &str) -> Option<ureq::Proxy> {
         None => spec.to_owned(),
     };
     match ureq::Proxy::new(&address) {
-        Ok(proxy) => Some(proxy),
-        Err(_) => {
+        Ok(proxy) if !has_path(&address) => Some(proxy),
+        _ => {
             say(REJECTED);
             None
         }
     }
 }
 
-/// `spec` as it may be shown: a user name and password in it become `***`. The launcher's settings
-/// show an address that can't be used, and a proxy's credentials don't belong there. Everything up
-/// to the last `@` is the credentials, so a password with an unescaped `/` or `@` is hidden too.
-pub fn redacted(spec: &str) -> String {
-    let (scheme, rest) = match spec.split_once("://") {
-        Some((scheme, rest)) => (format!("{scheme}://"), rest),
-        None => (String::new(), spec),
-    };
-    match rest.rfind('@') {
-        Some(at) => format!("{scheme}***@{}", &rest[at + 1..]),
-        None => spec.to_owned(),
-    }
+/// Whether a proxy address goes on past its host and port: a path other than `/`, a query or a
+/// fragment. No proxy needs one, and `ureq` keeps it in the host it resolves, so a lookup's error
+/// would quote it. The credentials end at the last `@`, so a password may hold any of `/?#`.
+fn has_path(address: &str) -> bool {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    rest.find(['/', '?', '#'])
+        .is_some_and(|at| !matches!(&rest[at..], "" | "/"))
 }
 
 /// Whether `url` is reached without the proxy: a local address, or a host `NO_PROXY` names. The
@@ -360,10 +356,23 @@ fn bare(host: &str) -> String {
 /// Said once, however many downloads follow: a wrong address is one thing to report, not one
 /// report per file.
 fn say(what: &str) {
+    use std::io::Write as _;
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("{what}");
+        // A failed write is ignored: `eprintln!` would panic when stderr is closed, and the
+        // download still has to go on without the proxy.
+        let _ = writeln!(warnings(), "{what}");
     }
+}
+
+/// Where warnings go: stderr. A test run captures `eprint!`, not writes to stderr, so only the
+/// child run that reads them (`a_rejected_proxy_setting_is_never_printed`) writes there.
+fn warnings() -> Box<dyn std::io::Write> {
+    #[cfg(test)]
+    if std::env::var_os(tests::CHILD).is_none() {
+        return Box::new(std::io::sink());
+    }
+    Box::new(std::io::stderr())
 }
 
 /// The lock, even after a thread panicked while holding it: an address lost to a panic is worse
@@ -381,26 +390,6 @@ mod tests {
     fn alone() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
         lock(&TURN)
-    }
-
-    #[test]
-    fn credentials_are_not_shown() {
-        assert_eq!(redacted("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
-        assert_eq!(redacted("proxy.local:3128"), "proxy.local:3128");
-        assert_eq!(
-            redacted("http://user:pass@proxy.local:3128"),
-            "http://***@proxy.local:3128"
-        );
-        assert_eq!(
-            redacted("socks5://u:p@10.0.0.1:1080"),
-            "socks5://***@10.0.0.1:1080"
-        );
-        assert_eq!(
-            redacted("user:pass@proxy.local:3128"),
-            "***@proxy.local:3128"
-        );
-        assert_eq!(redacted("http://u:p/a@ss@proxy:1"), "http://***@proxy:1");
-        assert_eq!(redacted("http://user:pass@"), "http://***@");
     }
 
     #[test]
@@ -510,13 +499,35 @@ mod tests {
         assert!(parse("socks3://127.0.0.1:7890").is_none());
     }
 
+    #[test]
+    fn a_proxy_address_with_a_path_or_query_is_refused() {
+        for spec in [
+            "http://proxy.local:3128/?code=SECRET",
+            "http://proxy.local?code=SECRET",
+            "http://proxy.local:3128/path",
+            "http://proxy.local:3128#SECRET",
+            "socks5h://u:p@proxy.local:1080/x",
+        ] {
+            assert!(parse(spec).is_none(), "{spec}");
+        }
+        for spec in [
+            "http://proxy.local:3128/",
+            "http://u:p/a?b#c@proxy.local:3128",
+            "socks5h://proxy.local:1080",
+        ] {
+            assert!(parse(spec).is_some(), "{spec}");
+        }
+    }
+
     /// Set in the child run of the test below: it parses the setting there, where nothing else
-    /// has printed the once-only warning yet.
-    const CHILD: &str = "HORIZON_NET_REJECTED_PROXY_CHILD";
+    /// has printed the once-only warning yet. Only that run writes warnings to stderr.
+    pub(super) const CHILD: &str = "HORIZON_NET_REJECTED_PROXY_CHILD";
 
     #[test]
     fn a_rejected_proxy_setting_is_never_printed() {
         if std::env::var_os(CHILD).is_some() {
+            // `ureq` takes this one; the warning is for its query.
+            assert!(parse("http://user:SECRET@proxy.invalid:1080/?code=SECRET").is_none());
             assert!(parse("socks3://user:SECRET@proxy.invalid:1080/?code=SECRET").is_none());
             return;
         }

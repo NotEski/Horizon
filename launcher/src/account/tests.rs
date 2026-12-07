@@ -2651,7 +2651,7 @@ fn the_card_and_the_log_never_have_the_url() {
         format!("http://127.0.0.1:{refused}/ms/token?code=SECRET"),
     ];
     for url in urls {
-        let Err(ureq::Error::Transport(e)) = request_to("GET", &url).call() else {
+        let Err(ureq::Error::Transport(e)) = request_to("GET", &url).inner.call() else {
             panic!("{url} answered");
         };
         let (shown, logged) = transport_failure("Xbox Live", &e);
@@ -2907,16 +2907,74 @@ fn a_service_host_on_this_computer_points_at_the_hosts_file() {
     assert_eq!(
         send(request_to("POST", &url), None, "Microsoft").unwrap_err(),
         format!(
-            "Could not reach Microsoft: localhost points to this computer, probably through the \
-             hosts file ({file}). Remove its lines for localhost there, then try again."
+            "Could not reach Microsoft: localhost resolves to this computer. Check the hosts file \
+             ({file}) and any DNS blocker or VPN."
         )
+    );
+}
+
+/// A resolver that answers every name with `addr` and counts how often it is asked.
+fn counting(addr: SocketAddr) -> (impl ureq::Resolver, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let resolver = move |_: &str| -> std::io::Result<Vec<SocketAddr>> {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![addr])
+    };
+    (resolver, calls)
+}
+
+#[test]
+fn the_hint_comes_from_the_addresses_the_request_tried() {
+    let here = SocketAddr::from(([127, 0, 0, 1], refused_port()));
+    let (resolver, calls) = counting(here);
+    let request = request_through(resolver, None, "POST", "http://xsts.test/xsts/authorize");
+    assert_eq!(
+        send(request, None, "XSTS").unwrap_err(),
+        format!(
+            "Could not reach XSTS: xsts.test resolves to this computer. Check the hosts file \
+             ({}) and any DNS blocker or VPN.",
+            if cfg!(windows) {
+                r"C:\Windows\System32\drivers\etc\hosts"
+            } else {
+                "/etc/hosts"
+            }
+        )
+    );
+    // The request's own lookup, and none after the failure.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_request_through_a_proxy_gets_no_hosts_file_hint() {
+    // The proxy is refused; its address is loopback, but the service's name was never looked up.
+    let port = refused_port();
+    let (resolver, _) = counting(SocketAddr::from(([127, 0, 0, 1], port)));
+    let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).unwrap();
+    let request = request_through(
+        resolver,
+        Some(proxy),
+        "POST",
+        "http://xsts.test/xsts/authorize",
+    );
+    assert_eq!(
+        send(request, None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the connection was refused. Check your internet connection."
     );
 }
 
 #[test]
 fn only_a_host_name_resolving_here_alone_blames_the_hosts_file() {
     let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-    for here in [["127.0.0.1"], ["127.5.6.7"], ["::1"], ["0.0.0.0"], ["::"]] {
+    for here in [
+        ["127.0.0.1"],
+        ["127.5.6.7"],
+        ["::1"],
+        ["0.0.0.0"],
+        ["::"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:0.0.0.0"],
+    ] {
         assert!(points_here(&here.map(ip)), "{here:?}");
     }
     assert!(points_here(&[ip("127.0.0.1"), ip("::1")]));

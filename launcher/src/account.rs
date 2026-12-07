@@ -122,17 +122,69 @@ fn builder() -> ureq::AgentBuilder {
         .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
 }
 
+/// A sign-in request and what its agent was built with: whether it goes through the player's
+/// proxy, and the addresses its resolver returned. A failure is diagnosed from those, so from the
+/// addresses the request tried, with no second lookup.
+struct Request {
+    inner: ureq::Request,
+    proxied: bool,
+    resolved: Resolved,
+}
+
+/// The addresses a request's resolver returned last.
+type Resolved = std::sync::Arc<Mutex<Vec<std::net::IpAddr>>>;
+
+impl Request {
+    fn set(self, header: &str, value: &str) -> Self {
+        Self {
+            inner: self.inner.set(header, value),
+            ..self
+        }
+    }
+}
+
+/// A resolver that keeps the addresses it returned.
+struct Recording<R>(R, Resolved);
+
+impl<R: ureq::Resolver> ureq::Resolver for Recording<R> {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let addrs = self.0.resolve(netloc)?;
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) =
+            addrs.iter().map(SocketAddr::ip).collect();
+        Ok(addrs)
+    }
+}
+
 /// A request to `url`: the launcher's user agent, a 20 s timeout, and the player's proxy when one
 /// is set (`proxy`), since a sign-in has to get out the way downloads do.
-fn request_to(method: &str, url: &str) -> ureq::Request {
-    crate::proxy::agent(builder(), url)
-        .build()
-        .request(method, url)
+fn request_to(method: &str, url: &str) -> Request {
+    request_through(Interleaved(System), crate::proxy::for_url(url), method, url)
+}
+
+/// `request_to` with its resolver and proxy given. The proxy is decided here, once: a setting
+/// changed later doesn't change what this request's failure means.
+fn request_through(
+    resolver: impl ureq::Resolver + 'static,
+    proxy: Option<ureq::Proxy>,
+    method: &str,
+    url: &str,
+) -> Request {
+    let resolved = Resolved::default();
+    let proxied = proxy.is_some();
+    let mut agent = builder().resolver(Recording(resolver, resolved.clone()));
+    if let Some(proxy) = proxy {
+        agent = agent.proxy(proxy);
+    }
+    Request {
+        inner: agent.build().request(method, url),
+        proxied,
+        resolved,
+    }
 }
 
 /// One request's result: the status and the JSON body (empty when there is none). Transport
 /// errors name the service, never the URL's query or the request.
-fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
+fn send(request: Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
     send_logging_to(&mut log(), request, body, service)
 }
 
@@ -156,13 +208,17 @@ fn log_line(line: std::fmt::Arguments) {
 /// player still needs the card.
 fn send_logging_to(
     log: &mut dyn std::io::Write,
-    request: ureq::Request,
+    request: Request,
     body: Option<Body>,
     service: &str,
 ) -> Result<(u16, Value), String> {
-    // The service's own host, kept to look up again; the URL itself is never shown or logged.
+    let Request {
+        inner: request,
+        proxied,
+        resolved,
+    } = request;
+    // The service's own host, for the card; the URL itself is never shown or logged.
     let host = request.request_url().ok().map(|u| u.host().to_owned());
-    let proxied = crate::proxy::for_url(request.url()).is_some();
     let result = match body {
         None => request.call(),
         Some(Body::Form(fields)) => request.send_form(&fields),
@@ -173,11 +229,13 @@ fn send_logging_to(
         Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(e)) => {
             let (mut shown, mut logged) = transport_failure(service, &e);
-            if let Some(host) = host.filter(|h| !proxied && maybe_hosts_file(&e, h)) {
-                if points_here(&resolve(&host)) {
-                    shown = hosts_file_card(service, &host);
-                    logged += "; loopback";
-                }
+            let resolved = resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // Through a proxy, the addresses are the proxy's and the hosts file isn't consulted.
+            if let Some(host) =
+                host.filter(|h| !proxied && maybe_hosts_file(&e, h) && points_here(&resolved))
+            {
+                shown = hosts_file_card(service, &host);
+                logged += "; loopback";
             }
             let _ = writeln!(log, "Horizon: {logged}");
             return Err(shown);
@@ -201,20 +259,18 @@ fn maybe_hosts_file(e: &ureq::Transport, host: &str) -> bool {
         .is_err()
 }
 
-/// `host`'s addresses, looked up once more; none when the lookup fails.
-fn resolve(host: &str) -> Vec<std::net::IpAddr> {
-    (host, 443)
-        .to_socket_addrs()
-        .map(|addrs| addrs.map(|a| a.ip()).collect())
-        .unwrap_or_default()
-}
-
-/// Whether every address is this computer (`127.0.0.0/8`, `::1`) or none (`0.0.0.0`, `::`).
+/// Whether every address is this computer (`127.0.0.0/8`, `::1`) or none (`0.0.0.0`, `::`), the
+/// IPv4 ones in their IPv6-mapped form (`::ffff:127.0.0.1`) too.
 fn points_here(addrs: &[std::net::IpAddr]) -> bool {
-    !addrs.is_empty() && addrs.iter().all(|a| a.is_loopback() || a.is_unspecified())
+    !addrs.is_empty()
+        && addrs
+            .iter()
+            .map(|a| a.to_canonical())
+            .all(|a| a.is_loopback() || a.is_unspecified())
 }
 
-/// The card for a service host that resolves to this computer.
+/// The card for a service host that resolved to this computer: what was seen and where to look.
+/// A VPN or a DNS blocker can answer so too, so nothing tells the player to remove lines.
 fn hosts_file_card(service: &str, host: &str) -> String {
     let file = if cfg!(windows) {
         r"C:\Windows\System32\drivers\etc\hosts"
@@ -222,8 +278,8 @@ fn hosts_file_card(service: &str, host: &str) -> String {
         "/etc/hosts"
     };
     format!(
-        "Could not reach {service}: {host} points to this computer, probably through the hosts \
-         file ({file}). Remove its lines for {host} there, then try again."
+        "Could not reach {service}: {host} resolves to this computer. Check the hosts file \
+         ({file}) and any DNS blocker or VPN."
     )
 }
 
@@ -631,7 +687,7 @@ fn minecraft_token(ep: &Endpoints, xtoken: &str) -> Result<(String, u64), String
     }
 }
 
-fn bearer(request: ureq::Request, token: &str) -> ureq::Request {
+fn bearer(request: Request, token: &str) -> Request {
     request.set("Authorization", &format!("Bearer {token}"))
 }
 
