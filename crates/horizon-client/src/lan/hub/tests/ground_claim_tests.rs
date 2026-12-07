@@ -303,6 +303,35 @@ fn a_ground_claim_lower_every_tick_has_no_grace() {
 }
 
 #[test]
+fn a_ground_claim_higher_on_cells_told_keeps_its_grace() {
+    // A ghost slab, then the full block beside it: a step up on the cells already told. The step
+    // is flagged, but the claims on at its height are not, within the repair's grace; a step down
+    // on them moves nothing, and stays flagged.
+    let (mut hub, rx) = standing_heard(vec![to(63.5, 0)]);
+    hub.set_anticheat(quiet());
+    hub.guests.update(0, |g| {
+        g.sent_chunks = [(0, 0), (0, -1)].into_iter().collect()
+    });
+    claim_the_ground(&mut hub, Vec::new());
+    let _ = sent(&rx);
+    next_tick(&mut hub, 1);
+    let slab = claim_the_ground(&mut hub, vec![to(62.5, 1)]);
+    assert!(slab > 0.9, "refused: {slab}");
+    assert_eq!(corrected(&rx).len(), 4, "the tracked cells told");
+    next_tick(&mut hub, 1);
+    let step = claim_the_ground(&mut hub, vec![moved_to(-0.1, 63.0, 1)]);
+    next_tick(&mut hub, 1);
+    let on = claim_the_ground(&mut hub, vec![moved_to(-0.2, 63.0, 1)]);
+    assert!(step > slab && on <= step, "{slab} {step} {on}");
+    next_tick(&mut hub, 1);
+    let down = claim_the_ground(&mut hub, vec![moved_to(-0.3, 62.5, 1)]);
+    next_tick(&mut hub, 1);
+    let below = claim_the_ground(&mut hub, vec![moved_to(-0.4, 62.5, 1)]);
+    assert!(down > on && below > down, "{on} {down} {below}");
+    assert!(corrected(&rx).is_empty(), "nothing told again");
+}
+
+#[test]
 fn a_floating_ground_claim_is_told_the_blocks_under_it() {
     // With the ground check off, a claim with nothing around the body stands, and the client is
     // told what is under it.

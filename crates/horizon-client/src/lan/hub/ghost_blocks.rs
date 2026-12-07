@@ -69,8 +69,9 @@ pub(in crate::lan) struct ClaimBlocks {
 impl Hub {
     /// Whether a claim of the ground at height `y` from guest `i` is dropped without a flag: in
     /// the first [`GHOST_GRACE`] ticks of a repair, at the height of the claim it was last told
-    /// about. A client on a block the server doesn't have stands at that block's top until it
-    /// hears; one claiming the ground through a fall (a no-fall) claims it lower every tick.
+    /// about, or of a higher one since on the same cells. A client on a block the server doesn't
+    /// have stands at that block's top until it hears; one claiming the ground through a fall (a
+    /// no-fall) claims it lower every tick.
     pub(in crate::lan) fn ghost_grace(&self, i: usize, y: f64) -> bool {
         let claims = &self.guests[i].claim_blocks;
         claims.refused.is_some_and(|s| (s.y - y).abs() < 1.0e-3)
@@ -138,7 +139,19 @@ impl Hub {
                 .all(|c| s.cells.as_slice().contains(c));
             tick < s.tick + RESEND && all
         };
-        if cells.len == 0 || before.is_some_and(told) {
+        if cells.len == 0 {
+            return;
+        }
+        if before.is_some_and(told) {
+            // Higher on cells it was told (a ghost slab or stair), the grace moves up with the
+            // claim, in the same window; lower would be a fall it claims the ground through.
+            if refused && before.is_some_and(|s| to[1] > s.y) {
+                self.guests.update(i, |g| {
+                    if let Some(s) = &mut g.claim_blocks.refused {
+                        s.y = to[1];
+                    }
+                });
+            }
             return;
         }
         let conn = g.conn;
