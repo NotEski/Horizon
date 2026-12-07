@@ -460,10 +460,11 @@ mod tests {
         let error =
             proc_macro("horizon-mod-api={path='../../../.horizon/sdk/api/crates/horizon-mod-api'}")
                 .unwrap_err();
-        assert!(
-            error.starts_with("src/crates/helper: a proc-macro crate can't depend on the mod API"),
-            "{error}"
+        let refused = format!(
+            "{}: a proc-macro crate can't depend on the mod API",
+            crate_dir.display()
         );
+        assert!(error.starts_with(&refused), "{error}");
         proc_macro("itoa='1'").unwrap();
 
         // The root crate still names its SDK from the mod's folder, and queues its local crates.
