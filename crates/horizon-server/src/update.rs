@@ -523,7 +523,7 @@ fn download_with<R: Read>(
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
-        if stale && entry.file_name().to_string_lossy().starts_with('.') {
+        if stale && is_staging(&entry.file_name().to_string_lossy()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -540,6 +540,15 @@ fn download_with<R: Read>(
         }
     }
     Err(why)
+}
+
+/// Whether `name` is one [`staging`] makes: `.<pid>-<n>-<asset>`.
+fn is_staging(name: &str) -> bool {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix('.')
+        .and_then(|rest| rest.split_once('-'))
+        .and_then(|(pid, rest)| Some((pid, rest.split_once('-')?)))
+        .is_some_and(|(pid, (n, asset))| number(pid) && number(n) && !asset.is_empty())
 }
 
 /// A downloaded archive, removed however the update ends.
@@ -1636,7 +1645,12 @@ mod tests {
         let folder = install.root.join("downloads");
         std::fs::create_dir_all(&folder).unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
-        for (name, age) in [(".1-0-old.tar.gz", 2 * day), (".2-0-young.tar.gz", day / 2)] {
+        for (name, age) in [
+            (".1-0-old.tar.gz", 2 * day),
+            (".2-0-young.tar.gz", day / 2),
+            (".keep", 2 * day),
+            (".1-x-other", 2 * day),
+        ] {
             let file = std::fs::File::create(folder.join(name)).unwrap();
             file.set_modified(std::time::SystemTime::now() - age)
                 .unwrap();
@@ -1655,6 +1669,9 @@ mod tests {
         .unwrap();
         assert!(!folder.join(".1-0-old.tar.gz").exists());
         assert!(folder.join(".2-0-young.tar.gz").exists());
+        // Old dot files the updater didn't make stay.
+        assert!(folder.join(".keep").exists());
+        assert!(folder.join(".1-x-other").exists());
     }
 
     /// Two updates at once each check and keep only the bytes they downloaded: one that fails while
