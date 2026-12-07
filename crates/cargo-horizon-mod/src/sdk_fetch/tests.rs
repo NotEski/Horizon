@@ -353,6 +353,12 @@ fn a_nightly_or_short_sha_is_found_in_the_releases_list() {
             .unwrap_err()
             .contains("offers no Nightly nightly-2026-12-07")
     );
+    // `sdk-89abcde` names no full build, so it is never one.
+    assert!(
+        sdk_starting(&tags, "89abcde")
+            .unwrap_err()
+            .contains("no SDK release for a build starting 89abcde")
+    );
     assert_eq!(
         sdk_starting(&tags, "fedcba98765").unwrap(),
         "fedcba9876543210fedcba9876543210fedcba98"
@@ -394,6 +400,12 @@ fn a_file_comes_from_the_first_host_that_has_it() {
     };
     assert_eq!(base.read("sdk-x", "SHA256SUMS", 64).unwrap(), b"sums");
     let asked = server.join().unwrap();
-    assert!(asked[0].starts_with("GET /one/sdk-x/SHA256SUMS "), "{asked:?}");
-    assert!(asked[1].starts_with("GET /two/sdk-x/SHA256SUMS "), "{asked:?}");
+    assert!(
+        asked[0].starts_with("GET /one/sdk-x/SHA256SUMS "),
+        "{asked:?}"
+    );
+    assert!(
+        asked[1].starts_with("GET /two/sdk-x/SHA256SUMS "),
+        "{asked:?}"
+    );
 }
