@@ -149,27 +149,51 @@ pub(crate) fn discover_folder_with(
                 continue;
             }
         };
-        if path.is_dir() && folder_metadata_present(&path) {
-            packs.push(DataPack {
-                id: format!("file/{name}"),
-                source: ResourceSource::directory(path),
-                selection: None,
-            });
+        let id = format!("file/{name}");
+        let source = if path.is_dir() && folder_metadata_present(&path) {
+            ResourceSource::directory(path)
         } else if path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().ends_with(".zip"))
             && let Ok(z) = Zip::open(&path)
             && z.contains("pack.mcmeta")
         {
+            ResourceSource::opened_archive(z)
+        } else {
+            continue;
+        };
+        if let Some(source) = with_overlays(&id, source) {
             packs.push(DataPack {
-                id: format!("file/{name}"),
-                source: ResourceSource::opened_archive(z),
+                id,
+                source,
                 selection: None,
             });
         }
     }
     packs.sort_by(|a, b| a.id.cmp(&b.id));
     packs
+}
+/// `Pack.readPackMetadata` and `Pack.open`: the pack's resources with the
+/// `overlays` entries that apply to the data pack format laid over its base
+/// (`OverlayedPackResources`), so every reader of the pack sees them. None
+/// when the overlay section does not parse: vanilla then drops the pack.
+fn with_overlays(id: &str, base: ResourceSource) -> Option<ResourceSource> {
+    let meta = base
+        .read("pack.mcmeta")
+        .ok()
+        .and_then(|bytes| crate::packs::parse_meta(&bytes))
+        .unwrap_or_default();
+    let overlays = match crate::packs::overlays_for(&meta, horizon_core::version::DATA_PACK_FORMAT)
+    {
+        Ok(overlays) => overlays,
+        Err(error) => {
+            log::warn!("Failed to read pack {id} metadata: {error}");
+            return None;
+        }
+    };
+    ResourceSource::overlaid(base, &overlays)
+        .inspect_err(|error| log::warn!("Failed to open pack {id}: {error}"))
+        .ok()
 }
 /// `Pack.readPackMetadata`: even its fallback codec requires a pack section
 /// and description. Keep this folder gate separate from format compatibility
@@ -200,9 +224,13 @@ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
     for e in entries.flatten() {
         let path = e.path();
         if path.join("pack.mcmeta").exists() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            let Some(source) = with_overlays(&id, ResourceSource::directory(path)) else {
+                continue;
+            };
             let mut pack = DataPack {
-                id: e.file_name().to_string_lossy().into_owned(),
-                source: ResourceSource::directory(path),
+                id,
+                source,
                 selection: None,
             };
             let meta = pack.mcmeta();
@@ -862,6 +890,9 @@ impl DataStore {
         conditions: Option<&horizon_world::conditions::LoadConditions>,
     ) -> Self {
         let mut s = Self::default();
+        // Ids with an entry in `s.errors`, so an override scans the errors only
+        // when a lower pack's copy of that function failed.
+        let mut failed_functions = std::collections::BTreeSet::<String>::new();
         for pack in packs {
             // `tags` walks the whole tags tree, so a `tags/function` file is
             // listed by both kinds: handle every file once.
@@ -901,14 +932,28 @@ impl DataStore {
                 {
                     s.files.entry(id).or_default().push(bytes);
                 }
-                if let Some(id) = resource_id(&f, "function", ".mcfunction")
-                    && let Some(bytes) = pack.read(&f)
-                {
-                    match parse_function(&id, &String::from_utf8_lossy(&bytes)) {
+                if let Some(id) = resource_id(&f, "function", ".mcfunction") {
+                    // `ServerFunctionLibrary.reload` compiles only the top
+                    // pack's file (`listMatchingResources`): when it cannot be
+                    // read or fails `CommandFunction.fromLines`, the function
+                    // is gone, and a lower pack's copy or error never counts.
+                    s.functions.remove(&id);
+                    if failed_functions.remove(&id) {
+                        s.errors.retain(|(old, _)| old != &id);
+                    }
+                    match pack
+                        .source
+                        .read(&f)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| parse_function(&id, &String::from_utf8_lossy(&bytes)))
+                    {
                         Ok(func) => {
                             s.functions.insert(id, func);
                         }
-                        Err(e) => s.errors.push((id, e)),
+                        Err(e) => {
+                            failed_functions.insert(id.clone());
+                            s.errors.push((id, e));
+                        }
                     }
                 } else if let Some(id) = resource_id(&f, "tags/function", ".json")
                     && let Some(bytes) = pack.read(&f)
@@ -1368,6 +1413,56 @@ pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]
     selected_ids(packs.iter(), &enabled)
 }
 
+/// `MinecraftServer.configurePackRepository`'s safe mode (a dedicated server's `--safeMode`):
+/// this load selects `vanilla` alone, then the feature packs the world's saved flags force
+/// (`enableForcedFeaturePacks`) and the packs a source requires. Writes the `datapacks.json`
+/// that makes `enabled_ids` give exactly that (every pack of `packs` disabled, the world's
+/// own selection ignored) and returns what the file held before, `None` when there was none,
+/// for the caller to put back if the load fails: vanilla saves nothing then.
+pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Option<Vec<u8>>> {
+    let file = world.join("datapacks.json");
+    let before = match std::fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let disabled: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
+    std::fs::create_dir_all(world)?;
+    replace_file(
+        &file,
+        serde_json::json!({"enabled": [], "disabled": disabled})
+            .to_string()
+            .as_bytes(),
+    )?;
+    Ok(before)
+}
+
+/// Write `file` through a sibling and rename it over, so a failed write leaves the old
+/// file whole.
+fn replace_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, file))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// `Main.main`'s `access.saveDataTag` after a safe-mode load: the selection that loaded
+/// (`enabled`, as `enabled_ids` gave it) with no pack disabled, because safe mode's
+/// `getSelectedPacks` runs with `disableInactive = false`. The next normal start therefore finds
+/// the world's own packs as new ones and loads them again (`configurePackRepository`'s
+/// "Found new data pack"), while a feature pack only the old selection had stays off.
+pub fn save_safe_mode_selection(world: &Path, enabled: &[String]) -> std::io::Result<()> {
+    let empty: [&str; 0] = [];
+    replace_file(
+        &world.join("datapacks.json"),
+        serde_json::json!({"enabled": enabled, "disabled": empty})
+            .to_string()
+            .as_bytes(),
+    )
+}
+
 /// Rebuild a data-pack selection, preserving its order and inserting required packs.
 pub fn selected_ids<'a>(
     packs: impl Iterator<Item = &'a DataPack>,
@@ -1568,6 +1663,41 @@ mod tests {
         assert_eq!(store.slot_source_errors.len(), 1);
         assert_eq!(store.slot_source_errors[0].0, "test:other");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `--safeMode` loads `vanilla` alone whatever the world selected, then saves that selection
+    /// with nothing disabled, so a normal start loads the world's packs again (vanilla's
+    /// `configurePackRepository` with `disableInactive = false` in safe mode).
+    #[test]
+    fn safe_mode_loads_no_world_pack_and_saves_nothing_disabled() {
+        let dir = std::env::temp_dir().join(format!("horizon-safe-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for name in ["broken", "fine"] {
+            let pack = dir.join("datapacks").join(name);
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"","pack_format":15}}"#,
+            )
+            .unwrap();
+        }
+        let saved = r#"{"enabled":["file/fine","file/broken"],"disabled":[]}"#;
+        std::fs::write(dir.join("datapacks.json"), saved).unwrap();
+        let packs = discover(&dir);
+        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/fine", "file/broken"]);
+
+        let before = select_safe_mode(&dir, &packs).unwrap();
+        assert_eq!(before.as_deref(), Some(saved.as_bytes()));
+        let loaded = enabled_ids(&dir, &packs, &[]);
+        assert!(loaded.is_empty(), "{loaded:?}");
+
+        save_safe_mode_selection(&dir, &loaded).unwrap();
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("datapacks.json")).unwrap()).unwrap();
+        assert_eq!(file, serde_json::json!({"enabled": [], "disabled": []}));
+        // The next normal start finds both packs as new ones, in name order.
+        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/broken", "file/fine"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2079,6 +2209,151 @@ mod tests {
         let dollar = &store.functions["t:dollar"];
         assert_eq!(dollar.parameters, ["who"]);
         assert!(store.functions.contains_key("t:plain"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlays_that_match_the_data_format_lie_over_the_pack() {
+        // `Pack.readPackMetadata` keeps the `overlays` entries for the data pack
+        // format, and `OverlayedPackResources` reads the last of them first.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |p: &str, t: &str| {
+            let path = dir.path().join("datapacks").join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        write(
+            "ov/pack.mcmeta",
+            r#"{"pack":{"description":"base","min_format":[94,0],"max_format":[200,0]},
+                "overlays":{"entries":[
+                    {"min_format":[94,0],"max_format":[200,0],"directory":"new"},
+                    {"min_format":[95,0],"max_format":[100,0],"directory":"old"},
+                    {"min_format":121,"max_format":121,"directory":"newer"}]}}"#,
+        );
+        write("ov/data/ov/function/hello.mcfunction", "say base");
+        write("ov/data/ov/function/kept.mcfunction", "say kept");
+        write(
+            "ov/new/pack.mcmeta",
+            r#"{"pack":{"description":"overlay"}}"#,
+        );
+        write("ov/new/data/ov/function/hello.mcfunction", "say overlay");
+        write("ov/new/data/ov/function/only.mcfunction", "say only");
+        write("ov/new/data/ov/function/both.mcfunction", "say new");
+        write("ov/newer/data/ov/function/both.mcfunction", "say newer");
+        write("ov/old/data/ov/function/kept.mcfunction", "say old");
+        // An overlay section the codec refuses drops the pack.
+        write(
+            "broken/pack.mcmeta",
+            r#"{"pack":{"description":"broken","min_format":94,"max_format":200},
+                "overlays":{"entries":[{"min_format":94,"max_format":200,"directory":"a/b"}]}}"#,
+        );
+        write("broken/data/broken/function/f.mcfunction", "say broken");
+
+        let packs = discover(dir.path());
+        assert_eq!(
+            packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["file/ov"]
+        );
+        assert_eq!(packs[0].description(), "base");
+        let store = DataStore::load(&[&packs[0]]);
+        let said = |id: &str| store.functions.get(id).map(|f| f.lines.clone());
+        let say = |text: &str| Some(vec![FunctionLine::Command(format!("say {text}"))]);
+        assert_eq!(said("ov:hello"), say("overlay"));
+        assert_eq!(said("ov:only"), say("only"));
+        assert_eq!(said("ov:both"), say("newer"));
+        assert_eq!(said("ov:kept"), say("kept"));
+        assert_eq!(store.functions.len(), 4);
+    }
+
+    #[test]
+    fn an_overlay_cannot_leave_its_pack() {
+        // `DIR_VALIDATOR` accepts `..`: the overlay must not read the folder
+        // that holds the pack.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |p: &str, t: &str| {
+            let path = dir.path().join("datapacks").join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        write(
+            "up/pack.mcmeta",
+            r#"{"pack":{"description":"up","min_format":[94,0],"max_format":[200,0]},
+                "overlays":{"entries":[{"min_format":[94,0],"max_format":[200,0],"directory":".."}]}}"#,
+        );
+        write("up/data/up/function/own.mcfunction", "say own");
+        write("data/up/function/outside.mcfunction", "say outside");
+
+        let packs = discover(dir.path());
+        assert_eq!(
+            packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["file/up"]
+        );
+        let store = DataStore::load(&[&packs[0]]);
+        assert!(store.functions.contains_key("up:own"));
+        assert!(!store.functions.contains_key("up:outside"));
+    }
+
+    #[test]
+    fn only_the_top_packs_function_file_counts() {
+        let dir = std::env::temp_dir().join(format!("hz-datapack-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |pack: &str, p: &str, t: &str| {
+            let path = dir.join("datapacks").join(pack).join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        for pack in ["lib", "patch"] {
+            write(
+                pack,
+                "pack.mcmeta",
+                "{\"pack\":{\"description\":\"\",\"pack_format\":1}}",
+            );
+        }
+        write("lib", "data/lib/function/tick.mcfunction", "say lib\n");
+        write("lib", "data/lib/function/greet.mcfunction", "say lib\n");
+        write(
+            "lib",
+            "data/lib/function/fixed.mcfunction",
+            "say broken \\\n",
+        );
+        write(
+            "patch",
+            "data/lib/function/tick.mcfunction",
+            "say patch \\\n",
+        );
+        write("patch", "data/lib/function/greet.mcfunction", "$say hi\n");
+        write("patch", "data/lib/function/fixed.mcfunction", "say fixed\n");
+        let packs = discover(&dir);
+        let pack = |id: &str| packs.iter().find(|p| p.id == id).unwrap();
+        let store = DataStore::load(&[pack("file/lib"), pack("file/patch")]);
+        // The higher pack's broken override removes the function.
+        for (id, error) in [
+            ("lib:tick", "Line continuation at end of file"),
+            ("lib:greet", "No variables in macro"),
+        ] {
+            assert!(
+                !store.functions.contains_key(id),
+                "{id} kept the lower copy"
+            );
+            assert!(
+                store
+                    .errors
+                    .iter()
+                    .any(|(e, m)| e == id && m.contains(error)),
+                "{id} has no load error: {:?}",
+                store.errors
+            );
+        }
+        // A lower pack's broken copy, overridden, is never compiled.
+        assert_eq!(
+            store.functions["lib:fixed"].lines,
+            [FunctionLine::Command("say fixed".into())]
+        );
+        assert!(
+            !store.errors.iter().any(|(e, _)| e == "lib:fixed"),
+            "{:?}",
+            store.errors
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

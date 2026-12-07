@@ -25,6 +25,24 @@ use horizon_world::registry::BlockStateId;
 use mod_api::client::particles::PositionSource;
 use std::collections::HashSet;
 
+/// An entity standing on a block for `stepOn`: the event's source, its
+/// position, and for a dropped item its thrower's UUID (`ItemEntity.getOwner`).
+#[derive(Clone, Copy)]
+struct Standing {
+    source: EventSource,
+    thrower: Option<[i32; 4]>,
+    at: [f64; 3],
+}
+impl Standing {
+    fn of(source: EventSource, p: Vec3) -> Self {
+        Self {
+            source,
+            thrower: None,
+            at: [p.x, p.y, p.z],
+        }
+    }
+}
+
 pub const HELP: &[&str] = &[
     "sculk                          sculk listeners, the warning level and the darkness blend",
     "sculk charge X Y Z AMOUNT      a mob dying there with that much experience (the nearest catalyst takes it)",
@@ -138,6 +156,41 @@ const LISTENING_MOB_REACH: f64 = 24.0;
 
 fn dist_sqr_f(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
+}
+
+/// The source of a blast's `minecraft:explode` (`ServerExplosion.source`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::game) struct BlastEventSource {
+    /// The entity `level.explode` was given: a creeper, a primed TNT, a wind
+    /// charge, a fireball; none for a bed or a respawn anchor.
+    pub source: Option<EventSource>,
+    /// That projectile's live owner (`Projectile.getOwner`).
+    pub owner: Option<Who>,
+    /// The LAN guest `Who::Player` stands for in `source` or `owner`.
+    pub guest: Option<u32>,
+    /// `source` is the mob blowing itself up (a creeper): it is still alive
+    /// in vanilla's level while its blast goes off (`Creeper.explodeCreeper`
+    /// discards it after), though it may have left the mob list already.
+    pub exploding: bool,
+}
+impl BlastEventSource {
+    /// A blast set off by `source` itself.
+    pub(in crate::game) fn of(source: EventSource) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::default()
+        }
+    }
+    /// A blast of the projectile `id`, shot by `owner` (`guest` when a LAN
+    /// guest shot it).
+    pub(in crate::game) fn projectile(id: u32, owner: Option<Who>, guest: Option<u32>) -> Self {
+        Self {
+            source: Some(EventSource::Entity(id)),
+            owner,
+            guest: guest.filter(|_| owner == Some(Who::Player)),
+            exploding: false,
+        }
+    }
 }
 
 /// Where each mob is in `Game::mobs` while the mobs' events are posted, for
@@ -501,17 +554,35 @@ impl Game<'_> {
 
     /// `LevelChunk.setBlockState`: finish sculk placement before a command
     /// or `BlockItem.updateCustomBlockEntityTag` loads saved entity fields.
-    pub(super) fn sculk_place_entity(&mut self, state: BlockStateId) -> bool {
-        self.sculk_prepare();
+    /// Call `sculk_prepare` before the block write so it is recorded.
+    pub(super) fn sculk_place_entity(&mut self, key: (i32, i32, i32), state: BlockStateId) -> bool {
         if self.kind_of_state(state.0) == 0 {
             return false;
         }
-        self.sculk_sync_writes();
+        self.sculk_sync_writes_at(Some(key));
         true
     }
 
     fn sculk_sync_writes(&mut self) {
-        let writes = std::mem::take(&mut self.world.watched_writes);
+        self.sculk_sync_writes_at(None);
+    }
+
+    fn sculk_sync_writes_at(&mut self, only: Option<(i32, i32, i32)>) {
+        let writes = match only {
+            None => std::mem::take(&mut self.world.watched_writes),
+            Some(target) => {
+                let mut matched = Vec::new();
+                self.world.watched_writes.retain(|write| {
+                    if write.0 == target {
+                        matched.push(*write);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                matched
+            }
+        };
         for (key, old, new) in writes {
             let (old_kind, new_kind) = (self.kind_of_state(old), self.kind_of_state(new));
             if old_kind == new_kind {
@@ -700,6 +771,16 @@ impl Game<'_> {
             Some(EventSource::Entity(id)) => self.entity_event_context(id, state),
             _ => self.who_context(source.and_then(EventSource::actor), state),
         }
+    }
+    /// `ctx` with `owner` as its projectile's owner (`VibrationInfo`'s
+    /// `getProjectileOwner`), which `SculkShriekerBlockEntity.tryGetPlayer`
+    /// resolves to the player who shot it.
+    fn with_projectile_owner(&self, mut ctx: Context, owner: Option<Who>) -> Context {
+        if owner.is_some() {
+            ctx.owner = owner;
+            ctx.player |= owner == Some(Who::Player) || self.rides_player(owner);
+        }
+        ctx
     }
     /// `LivingEntity.onEquipItem`'s game event for a mob: EQUIP when the new
     /// stack is equippable in that slot, UNEQUIP when the slot is emptied.
@@ -930,14 +1011,33 @@ impl Game<'_> {
             self.post_game_event_with(event, at, |g| g.who_context(Some(who), None));
         }
     }
-    /// `LevelEvent::GameEvent` from the block behaviour library.
+    /// `Entity.gameEvent` of the ender dragon, a living entity kept outside
+    /// `mobs`: `GameEvent.Context.of(dragon)` with no block state.
+    pub(in crate::game) fn post_dragon_event(
+        &mut self,
+        event: &'static str,
+        id: u32,
+        at: [f64; 3],
+    ) {
+        let ctx = Context {
+            source: Some(EventSource::Entity(id)),
+            living: true,
+            ..Context::default()
+        };
+        self.post_game_event(event, at, ctx);
+    }
+    /// `LevelEvent::GameEvent` from the block behaviour library. The acting player is its
+    /// source unless vanilla posts it with none: a lever-powered note block's
+    /// `NoteBlock.neighborChanged` plays `playNote(null, …)`, so a shrieker doesn't
+    /// shriek and a warden gains no anger (#20789).
     pub(super) fn sculk_level_event(
         &mut self,
         pos: BlockPos,
         event: &'static str,
         state: Option<BlockStateId>,
+        sourceless: bool,
     ) {
-        let who = self.sculk.actor;
+        let who = if sourceless { None } else { self.sculk.actor };
         self.post_block_game_event(event, [pos.x, pos.y, pos.z], who, state);
     }
 
@@ -1271,7 +1371,7 @@ impl Game<'_> {
                         e.last_frequency = frequency;
                     }
                     let power = sculk::redstone_strength(distance, radius);
-                    self.activate_sensor(key, info.source, power, frequency)?;
+                    self.activate_sensor(key, info.source, info.owner, power, frequency)?;
                 }
             }
             SculkKind::Shrieker => {
@@ -1289,10 +1389,15 @@ impl Game<'_> {
         matches!(who, Some(Who::Mob(id)) if self.mobs.iter().any(|m| m.id == id && m.rider.is_some()))
     }
     /// `SculkSensorBlock.activate`.
+    ///
+    /// The vibration's entity is the source of the events it sets off, so a
+    /// projectile's owner rides along with them as well (`new VibrationInfo`
+    /// takes `getProjectileOwner` from it again).
     fn activate_sensor(
         &mut self,
         key: (i32, i32, i32),
         source: Option<EventSource>,
+        owner: Option<Who>,
         power: i32,
         frequency: i32,
     ) -> Result<()> {
@@ -1307,6 +1412,7 @@ impl Game<'_> {
                 let state = self.world.block(relative.0, relative.1, relative.2);
                 if self.state_is(&self.sculk.tables.resonator, state) {
                     let ctx = self.event_source_context(source, Some(state));
+                    let ctx = self.with_projectile_owner(ctx, owner);
                     self.post_game_event(
                         sculk::RESONANCE[frequency as usize - 1],
                         center(relative),
@@ -1322,22 +1428,61 @@ impl Game<'_> {
             }
         }
         let ctx = self.event_source_context(source, None);
+        let ctx = self.with_projectile_owner(ctx, owner);
         self.post_game_event(sculk::TENDRILS_CLICKING, center(key), ctx);
         self.with_level(|b, level, ticks| b.sculk_sensor_click(level, ticks, pos));
         self.process_level_events()
     }
     /// `SculkSensorBlock.stepOn` and `SculkShriekerBlock.stepOn`: standing on
-    /// them is heard (or seen) every tick.
+    /// them is heard (or seen) every tick. `Entity.applyEffectsFromBlocks`
+    /// calls `stepOn` for every grounded entity it is called for, not only
+    /// for the living: `ItemEntity.tick`, `ExperienceOrb.tick` and
+    /// `PrimedTnt.tick` too, and an armor stand's `LivingEntity.aiStep` while
+    /// it has physics (`ArmorStand.hasPhysics`). Those tick only in
+    /// entity-ticking chunks.
     fn sculk_step_on(&mut self) {
         if self.sculk.index.set.is_empty() {
             return;
         }
         self.sculk_step_on_player();
-        let mut standing: Vec<(Who, [f64; 3])> = Vec::new();
+        let mut standing: Vec<Standing> = Vec::new();
         for m in &self.mobs {
             if m.alive() && m.on_ground {
-                standing.push((Who::Mob(m.id), [m.position.x, m.position.y, m.position.z]));
+                standing.push(Standing::of(Who::Mob(m.id).into(), m.position));
             }
+        }
+        let ticking = self.entity_ticking_area();
+        let ticks_at = |p: Vec3| ticking(p.x.floor() as i32, p.z.floor() as i32);
+        for i in self
+            .dropped
+            .iter()
+            .filter(|i| i.on_ground && ticks_at(i.position))
+        {
+            standing.push(Standing {
+                thrower: i.thrower,
+                ..Standing::of(EventSource::Entity(i.id), i.position)
+            });
+        }
+        for o in self
+            .orbs
+            .iter()
+            .filter(|o| o.on_ground && ticks_at(o.position))
+        {
+            standing.push(Standing::of(EventSource::Entity(o.id), o.position));
+        }
+        for t in self
+            .tnts
+            .iter()
+            .filter(|t| t.on_ground && ticks_at(t.position))
+        {
+            standing.push(Standing::of(EventSource::Entity(t.id), t.position));
+        }
+        for a in self
+            .armor_stands
+            .iter()
+            .filter(|a| !a.marker && !a.no_gravity && a.on_ground && ticks_at(a.position))
+        {
+            standing.push(Standing::of(EventSource::Entity(a.id), a.position));
         }
         self.sculk_stand_on(&standing);
     }
@@ -1350,12 +1495,16 @@ impl Game<'_> {
         if let Some(p) = self.player.as_ref()
             && p.ground.on_ground
         {
-            let at = [p.position.x, p.position.y, p.position.z];
-            self.sculk_stand_on(&[(Who::Player, at)]);
+            self.sculk_stand_on(&[Standing::of(EventSource::Player, p.position)]);
         }
     }
-    fn sculk_stand_on(&mut self, standing: &[(Who, [f64; 3])]) {
-        for &(who, at) in standing {
+    fn sculk_stand_on(&mut self, standing: &[Standing]) {
+        for &Standing {
+            source,
+            thrower,
+            at,
+        } in standing
+        {
             // getOnPosLegacy: 0.2 below the feet.
             let key = (
                 at[0].floor() as i32,
@@ -1366,7 +1515,8 @@ impl Game<'_> {
                 continue;
             }
             let state = self.world.block(key.0, key.1, key.2);
-            let is_warden = matches!(who, Who::Mob(id)
+            let who = source.actor();
+            let is_warden = matches!(who, Some(Who::Mob(id))
                 if self.mobs.iter().any(|m| m.id == id && m.species() == Species::Warden));
             match self.kind_of_state(state.0) {
                 KIND_SENSOR | KIND_CALIBRATED => {
@@ -1384,14 +1534,16 @@ impl Game<'_> {
                     let d = [at[0] - dest[0], at[1] - dest[1], at[2] - dest[2]];
                     let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
                     let time = self.world.game_time;
-                    let source_uuid = self.vibration_uuid(Some(who));
+                    let source_uuid = self.vibration_uuid(who);
                     if let Some(e) = self.sculk_entity(key) {
+                        // forceScheduleVibration: no isValidVibration, so a
+                        // wool item or a dampening entity is heard too.
                         e.vibration.schedule(
                             Info {
                                 event: "minecraft:step",
                                 distance,
                                 pos: at,
-                                source: Some(who.into()),
+                                source: Some(source),
                                 owner: None,
                                 source_uuid,
                                 owner_uuid: None,
@@ -1400,12 +1552,25 @@ impl Game<'_> {
                         );
                     }
                 }
-                KIND_SHRIEKER => {
-                    let by_player = who == Who::Player || self.rides_player(Some(who));
-                    if by_player {
-                        let _ = self.try_shriek(key, true);
+                KIND_SHRIEKER => match (who, thrower) {
+                    // SculkShriekerBlockEntity.tryGetPlayer: the player, the
+                    // player riding a mob, or the player who threw an item.
+                    (Some(who), _) => {
+                        if who == Who::Player || self.rides_player(Some(who)) {
+                            let _ = self.try_shriek(key, true);
+                        }
                     }
-                }
+                    (None, Some(uuid)) => {
+                        let mut found = false;
+                        self.for_each_player(|g| {
+                            if !found && g.acting_uuid() == uuid {
+                                found = true;
+                                let _ = g.try_shriek(key, true);
+                            }
+                        });
+                    }
+                    (None, None) => {}
+                },
                 _ => {}
             }
         }
@@ -1987,13 +2152,71 @@ impl Game<'_> {
         owner: Option<Who>,
         at: [f64; 3],
     ) {
+        self.projectile_source_event("minecraft:projectile_land", id, owner, at);
+    }
+    /// An event of the projectile `id` itself (`Context.of(this)`): the
+    /// projectile is its source and the shooter its owner, also once the
+    /// projectile has been discarded (`ShulkerBullet.destroy`).
+    pub(in crate::game) fn projectile_source_event(
+        &mut self,
+        event: &'static str,
+        id: u32,
+        owner: Option<Who>,
+        at: [f64; 3],
+    ) {
         let ctx = Context {
             source: (id != 0).then_some(EventSource::Entity(id)),
             owner,
             player: owner == Some(Who::Player) || self.rides_player(owner),
             ..Context::default()
         };
-        self.post_game_event("minecraft:projectile_land", at, ctx);
+        self.post_game_event(event, at, ctx);
+    }
+    /// `ServerExplosion.explode`'s `level.gameEvent(source, EXPLODE, center)`:
+    /// the entity the blast was set off by is the source, and a projectile's
+    /// owner comes with it (`VibrationInfo.getProjectileOwner`), so a shrieker
+    /// answers a player's wind charge or sent-back fireball and a warden gets
+    /// angry at the shooter. A blast of a guest's posts as theirs, outside
+    /// their turn too; once they have left it names no player.
+    pub(in crate::game) fn explode_event(&mut self, at: [f64; 3], mut blast: BlastEventSource) {
+        if let Some(conn) = blast.guest.take()
+            && self.lan_acting != Some(conn)
+            && (blast.source == Some(EventSource::Player) || blast.owner == Some(Who::Player))
+        {
+            if self
+                .as_guest(conn, |g| g.explode_event(at, blast))
+                .is_some()
+            {
+                return;
+            }
+            blast.source = blast.source.filter(|s| *s != EventSource::Player);
+            blast.owner = blast.owner.filter(|o| *o != Who::Player);
+        }
+        let ctx = self.event_source_context(blast.source, None);
+        let mut ctx = self.with_projectile_owner(ctx, blast.owner);
+        // A creeper out of the list is still a living source a warden may
+        // target (`Warden.canTargetEntity` while it explodes).
+        if blast.exploding
+            && let Some(EventSource::Mob(id)) = blast.source
+            && self.mob_slot(id).is_none()
+        {
+            ctx.targetable = true;
+        }
+        self.post_game_event("minecraft:explode", at, ctx);
+    }
+    /// The explode source of the projectile `id`: its owner while that is
+    /// still there (`Projectile.getOwner`), `guest` the player who shot it.
+    pub(in crate::game) fn projectile_blast_event(
+        &self,
+        id: u32,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> BlastEventSource {
+        let owner = owner.filter(|o| match *o {
+            Who::Mob(m) => self.mobs.iter().any(|mob| mob.id == m && !mob.removed),
+            Who::Player => true,
+        });
+        BlastEventSource::projectile(id, owner, guest)
     }
     /// A projectile's own event (`gameEvent(event)`, `Context.of(this, state)`):
     /// its owner as the projectile's owner, `state` the affected state. A
@@ -2900,6 +3123,68 @@ mod tests {
         });
     }
 
+    /// `ServerExplosion.explode` posts `explode` from the wind charge, with its
+    /// shooter as the projectile's owner; the sensor that hears it relays
+    /// both (`SculkSensorBlock.activate`), so the shrieker beside it answers
+    /// the player (`SculkShriekerBlockEntity.tryGetPlayer`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_players_wind_charge_blast_sets_off_a_shrieker_through_a_sensor() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::chunk::Chunk;
+        use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.sculk_prepare();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = game.pack.assets.registry;
+            let sensor = registry.default_state("minecraft:sculk_sensor").unwrap();
+            let shrieker = registry.default_state("minecraft:sculk_shrieker").unwrap();
+            game.world.set(1, 64, 1, sensor).unwrap();
+            game.world.set(3, 64, 1, shrieker).unwrap();
+            game.sculk_sync_index();
+
+            let at = Vec3::new(6.5, 64.0, 1.5);
+            let mut charge = Projectile::new(ProjectileKind::WindCharge, at, Some(Who::Player));
+            charge.id = 900;
+            charge.previous = at;
+            game.wind_charge_hit(
+                &charge,
+                Hit::Block {
+                    pos: [6, 63, 1],
+                    at,
+                    face: [0, 1, 0],
+                },
+            )
+            .unwrap();
+            let (info, _) = game
+                .sculk_entity((1, 64, 1))
+                .unwrap()
+                .vibration
+                .selector
+                .current
+                .unwrap();
+            assert_eq!(info.event, "minecraft:explode");
+            assert_eq!(info.source, Some(EventSource::Entity(900)));
+            assert_eq!(info.owner, Some(Who::Player));
+
+            for _ in 0..20 {
+                game.world.game_time += 1;
+                game.tick_sculk_block((1, 64, 1), true).unwrap();
+                game.tick_sculk_block((3, 64, 1), true).unwrap();
+            }
+            let state = game.world.block(3, 64, 1);
+            assert!(
+                game.shrieker_shrieking(state),
+                "the shrieker answers the player"
+            );
+        });
+    }
+
     /// Places a sculk sensor at (6, 64, 4), moves the vehicle the test put in
     /// the level 0.4 blocks along x each tick from x 0.5 at height `y`, and
     /// returns what the sensor heard: the event and its source.
@@ -3052,6 +3337,118 @@ mod tests {
                 .unwrap();
             assert_eq!(info.event, "minecraft:step");
             assert_eq!(info.source, Some(Who::Player.into()));
+        });
+    }
+
+    /// A grounded test world around chunk (0, 0), with the player standing
+    /// off to the side so the chunk is entity-ticking.
+    fn step_on_world(game: &mut Game<'_>) {
+        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
+        use std::sync::Arc;
+        game.options.dedicated = Some(Vec::new());
+        game.sculk_prepare();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 70.0, 8.5)).unwrap());
+        game.update_chunk_tickets();
+        assert!(game.entity_ticking_area()(1, 1));
+    }
+
+    /// `SculkSensorBlock.stepOn` through `Entity.applyEffectsFromBlocks`: a
+    /// dropped item and an experience orb lying on a sensor schedule a step,
+    /// with the entity as its source.
+    #[test]
+    #[ignore = "daily"]
+    fn items_and_orbs_lying_on_a_sensor_step_on_it() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{entities::ExperienceOrb, items::ItemStack};
+
+        with_game(|game| {
+            step_on_world(game);
+            let sensor = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:sculk_sensor")
+                .unwrap();
+            game.world.set(1, 64, 1, sensor).unwrap();
+            game.world.set(4, 64, 4, sensor).unwrap();
+            game.sculk_sync_index();
+            let item = game
+                .spawn_item(
+                    ItemStack::new("minecraft:white_wool", 1),
+                    [1.5, 64.5, 1.5],
+                    [0.0; 3],
+                    0,
+                )
+                .unwrap();
+            game.dropped.last_mut().unwrap().on_ground = true;
+            let mut orb = ExperienceOrb::new(9_001, Vec3::new(4.5, 64.5, 4.5), Vec3::ZERO, 3);
+            orb.on_ground = true;
+            game.orbs.push(orb);
+
+            game.sculk_step_on();
+            for (key, id) in [((1, 64, 1), item), ((4, 64, 4), 9_001)] {
+                let (info, _) = game
+                    .sculk_entity(key)
+                    .unwrap()
+                    .vibration
+                    .selector
+                    .current
+                    .expect("the entity lying on the sensor is heard");
+                assert_eq!(info.event, "minecraft:step");
+                assert_eq!(info.source, Some(EventSource::Entity(id)));
+            }
+        });
+    }
+
+    /// `SculkShriekerBlock.stepOn`'s `tryGetPlayer`: an item the player threw
+    /// onto a shrieker makes it shriek; an orb, owned by nobody, does not.
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_its_thrower_dropped_on_a_shrieker_sets_it_off() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{entities::ExperienceOrb, items::ItemStack};
+
+        with_game(|game| {
+            step_on_world(game);
+            let shrieker = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:sculk_shrieker")
+                .unwrap();
+            game.world.set(1, 64, 1, shrieker).unwrap();
+            game.sculk_sync_index();
+            let shrieking = |game: &Game<'_>| {
+                let state = game.world.block(1, 64, 1);
+                game.shrieker_shrieking(state)
+            };
+            let mut orb = ExperienceOrb::new(9_001, Vec3::new(1.5, 64.5, 1.5), Vec3::ZERO, 3);
+            orb.on_ground = true;
+            game.orbs.push(orb);
+            game.sculk_step_on();
+            assert!(!shrieking(game), "an orb names no player");
+
+            game.orbs.clear();
+            game.spawn_item(
+                ItemStack::new("minecraft:stone", 1),
+                [1.5, 64.5, 1.5],
+                [0.0; 3],
+                0,
+            )
+            .unwrap();
+            let thrower = game.acting_uuid();
+            let dropped = game.dropped.last_mut().unwrap();
+            dropped.on_ground = true;
+            dropped.thrower = Some(thrower);
+            game.sculk_step_on();
+            assert!(shrieking(game), "the thrower's item sets the shrieker off");
         });
     }
 
