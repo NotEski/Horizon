@@ -355,8 +355,9 @@ impl Outputs {
 /// Linux: no staged file may stand in for a system library the game loads. `staged` are the files
 /// this build installs beside the game; `game` are the prebuilt game's executable and libraries.
 /// A staged file the game would load instead: named as, or with the soname of, a library the
-/// game needs and doesn't ship (`$ORIGIN` comes before the system's folders). A file that isn't an
-/// ELF library can't be loaded as one.
+/// game needs and doesn't ship (`$ORIGIN` comes before the system's folders). The name is checked
+/// before the contents: the loader maps segments, and loads files whose sections `object` can't
+/// read, so an ELF file it can't read is refused too. A file that isn't ELF can't be loaded.
 pub(super) fn shadows(staged: &[PathBuf], game: &[PathBuf]) -> Result<(), String> {
     let name = |file: &Path| {
         file.file_name()
@@ -372,19 +373,32 @@ pub(super) fn shadows(staged: &[PathBuf], game: &[PathBuf]) -> Result<(), String
                 .filter(|needed| !shipped.contains(needed)),
         );
     }
+    let stand_in = |file: &Path, library: &str| {
+        format!(
+            "Native runtime output {} would stand in for {library}, a system library the game loads",
+            file.display()
+        )
+    };
     for file in staged {
-        let Ok(dynamic) = elf_dynamic(file) else {
-            continue;
-        };
-        if let Some(library) = [name(file), dynamic.soname]
-            .into_iter()
-            .flatten()
-            .find(|library| system.contains(library))
+        if let Some(library) = name(file).filter(|name| system.contains(name)) {
+            return Err(stand_in(file, &library));
+        }
+        let mut magic = [0; 4];
+        if fs::File::open(file)
+            .and_then(|mut opened| std::io::Read::read_exact(&mut opened, &mut magic))
+            .is_err()
+            || magic != *b"\x7fELF"
         {
-            return Err(format!(
-                "Native runtime output {} would stand in for {library}, a system library the game loads",
+            continue;
+        }
+        let dynamic = elf_dynamic(file).map_err(|error| {
+            format!(
+                "Native runtime output {} is an unreadable native library: {error}",
                 file.display()
-            ));
+            )
+        })?;
+        if let Some(soname) = dynamic.soname.filter(|soname| system.contains(soname)) {
+            return Err(stand_in(file, &soname));
         }
     }
     Ok(())
