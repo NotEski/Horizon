@@ -43,19 +43,19 @@ plan are in [server.md](server.md).
 Linux (x86-64) and macOS (Apple Silicon or Intel):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh
+curl -fsSL https://gitlab.com/horizon-rust/horizon/-/raw/main/packaging/server/install.sh | sh
 ```
 
 Windows (x64 or ARM64), in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex
+irm https://gitlab.com/horizon-rust/horizon/-/raw/main/packaging/server/install.ps1 | iex
 ```
 
 The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It downloads
-the current Horizon Nightly from GitHub (the only build Horizon ships;
+the current Horizon Nightly from GitLab (the only build Horizon ships;
 `--version` picks another), checks it against the release's signature when OpenSSL 3 is installed (on Windows, Git
-for Windows includes it), else against the SHA-256 GitHub publishes, and never asks for sudo or administrator rights. It installs:
+for Windows includes it), else against the SHA-256 GitLab publishes, and never asks for sudo or administrator rights. It installs:
 
 - the release in `~/.local/share/horizon/releases/<version>` (Windows: `%LOCALAPPDATA%\Horizon`), with
   `current` pointing at the one in use;
@@ -118,7 +118,10 @@ horizon-server init --eula --world survival --seed 12345 --port 25565 --whitelis
 
 `--no-whitelist` turns the whitelist off, and `--offline` turns online mode off (see "Before you start").
 The players you add are looked up as Minecraft accounts in online mode, and get offline UUIDs on an offline
-server, as vanilla does.
+server, as vanilla does. A lookup Mojang's services don't answer (they rate-limit busy addresses, often a host's,
+with HTTP 429) is tried three times, 750 ms apart, as vanilla's bulk lookup does; if it still fails, `init` says
+so ("Couldn't look up Alex: Mojang's services are rate-limiting this address...") rather than that the player
+doesn't exist. The same goes for `op`, `whitelist add` and `ban` while the server is stopped.
 
 Start the server in the foreground, with the console on your terminal (Ctrl-C stops it cleanly):
 
@@ -148,6 +151,11 @@ command takes `--dir FOLDER` to work on a server folder from elsewhere.
 You edit one file. The server writes vanilla's `server.properties` from it before every start, so the game
 reads exactly what a vanilla server reads, and a vanilla server folder works as it is.
 
+Unlike vanilla's `Settings.loadFromFile`, the dedicated game treats `server.properties` as empty only
+when it is missing. If the file cannot be read for another reason, the game stops startup (including
+`--initSettings`) or skips saving a runtime setting instead of replacing the file with defaults. The
+error names the path so you can check the file and its permissions.
+
 ```toml
 [server]
 motd = "A Minecraft Server"
@@ -173,6 +181,9 @@ seed = ""                    # empty: a random seed on the first start
 game_mode = "survival"
 difficulty = "easy"
 hardcore = false
+level_type = "minecraft:normal"  # a new world's preset: minecraft:flat, large_biomes, amplified, single_biome_surface
+generator_settings = "{}"    # a JSON object; minecraft:flat reads its layers and biome from it
+generate_structures = true
 
 # Any other server.properties key, spelled as vanilla spells it:
 [properties]
@@ -493,7 +504,7 @@ for a kick, only the reason `multiplayer.disconnect.server_shutdown` is held; ba
 player as they are.
 
 It is not a general proxy: one game, the one this server runs, and no routing (for several servers, see
-[#7484](https://github.com/horizon-rust/horizon/issues/7484)). Clients of an older release (`accept_older_clients`)
+[#7484](https://gitlab.com/horizon-rust/horizon/-/issues/7484)). Clients of an older release (`accept_older_clients`)
 can't join through it. The game's own port is private: a login that doesn't come from the proxy is refused.
 
 The server restarts the game by itself if it crashes: after 5 s, then waiting longer each time, up to 5
@@ -528,7 +539,8 @@ so, with an Update button that runs `horizon-server update` (section 5), and sho
 horizon-server panel
 ```
 
-prints a login link that works once, for 10 minutes. The panel listens on `127.0.0.1:8130`, this computer
+prints a login link that works once, for 10 minutes. A sign-in lasts for its browser tab, until it goes 12
+hours unused or for 7 days at most; then make a new link. The panel listens on `127.0.0.1:8130`, this computer
 only. To reach it from your other devices:
 
 - put your tailnet address in `[panel] bind` (for example `bind = "100.101.102.103:8130"`), or
@@ -806,7 +818,7 @@ No image is published: build one from the repository. The image holds none of Mi
 folder you prepared (step 2) read-only.
 
 ```sh
-git clone https://github.com/horizon-rust/horizon && cd horizon
+git clone https://gitlab.com/horizon-rust/horizon && cd horizon
 docker build -f packaging/server/Dockerfile -t horizon-server .
 
 docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
@@ -819,7 +831,7 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 - `HORIZON_EULA=true` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA) for this server. Without it
   the container stops and says why.
 - The first start writes `/data/server.toml` from `HORIZON_EULA`, `HORIZON_WORLD`, `HORIZON_SEED`,
-  `HORIZON_PORT`, `HORIZON_WHITELIST`, `HORIZON_PLAYERS`, `HORIZON_OP` and `HORIZON_ONLINE`. Later starts use
+  `HORIZON_LEVEL_TYPE`, `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`, `HORIZON_WHITELIST`, `HORIZON_PLAYERS`, `HORIZON_OP` and `HORIZON_ONLINE`. Later starts use
   the file.
 - The mounted folder must come from release v2026.10.17.07 or newer (see step 2).
 - Manage it with `docker exec horizon horizon-server status` (and `cmd`, `backup`, `logs`, ...).
@@ -831,7 +843,7 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 ## 10. How fast is it
 
 The latest bot benchmark compares Horizon with vanilla 26.3, Paper and Fabric + Lithium:
-[benchmarks/server-four-way-2026-10-19](https://github.com/horizon-rust/horizon/blob/main/benchmarks/server-four-way-2026-10-19/README.md).
+[benchmarks/server-four-way-2026-10-19](https://gitlab.com/horizon-rust/horizon/-/blob/main/benchmarks/server-four-way-2026-10-19/README.md).
 It ran release v2026.10.19 on a 4-thread laptop CPU (i7-7500U), with 1 to 50 players walking, exploring and
 standing around spawn, the bots on another machine. All four servers did the same work. Against
 Pumpkin: [performance/server-vs-pumpkin.md](performance/server-vs-pumpkin.md). In short:
@@ -925,4 +937,4 @@ the next start, and is the same switch as the environment variables `HORIZON_DAB
   open in your firewall. On a tailnet, use the server's tailnet address.
 - **It keeps restarting**: `horizon-server status` shows the last crash and `horizon-server logs -n 200` the log
   before it. Crash reports are in `crash-reports/`.
-- Report problems at <https://github.com/horizon-rust/horizon/issues>, with the end of the log.
+- Report problems at <https://gitlab.com/horizon-rust/horizon/-/issues>, with the end of the log.

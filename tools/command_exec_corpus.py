@@ -30,6 +30,30 @@ def setup(*commands):
     return [cmd(c, False) for c in commands]
 
 
+def gone(target):
+    """The guard that a chunk's unload saved and dropped `target`, read while the chunk is out (#16772).
+
+    `/execute unless loaded` alone doesn't prove it: `ExecuteCommand.isChunkLoaded` wants ENTITY_TICKING, and the
+    entities stay loaded while any ticket keeps the chunk FULL (`PersistentEntitySectionManager.processUnloads`
+    unloads only HIDDEN chunks). A command that reaches the chunk (`ServerChunkCache.getChunkFutureMainThread`)
+    adds a `TicketType.UNKNOWN` ticket at FULL, and `ServerChunkCache.tick` purges none while `/tick freeze`
+    holds: unloaded frozen, the second read is of the same live entity. So these groups unload unfrozen and
+    freeze only before the chunk comes back."""
+    return cmd(f'/execute unless entity {target}', expect_result=1)
+
+
+# Feedback names: an item summoned with no item reads as air; a named ominous
+# item spawner is called by its CustomName.
+SUMMON_NAME_CASES = [
+    cmd('/summon minecraft:item 4.5 210 4.5'),
+    cmd('/summon minecraft:item 4.5 210 4.5 {}'),
+    cmd('/kill @e[type=minecraft:item]'),
+    cmd('/summon minecraft:ominous_item_spawner 4.5 210 8.5 {CustomName:"sw",Tags:["n"]}'),
+    cmd('/tp @e[type=minecraft:ominous_item_spawner,tag=n] 4.5 215 8.5'),
+    cmd('/kill @e[type=minecraft:ominous_item_spawner,tag=n]'),
+]
+
+
 def weather_predicate_cases():
     return [('any', None, None), ('rain', True, None), ('dry', False, None),
             ('thunder', None, True), ('quiet', None, False),
@@ -761,6 +785,7 @@ def entities():
         cmd('/summon minecraft:ominous_item_spawner 4.5 210 8.5'),
         cmd('/data get entity @e[type=minecraft:ominous_item_spawner,limit=1] item'),
         cmd('/kill @e[type=minecraft:ominous_item_spawner]'),
+        *SUMMON_NAME_CASES,
         cmd('/summon minecraft:ominous_item_spawner 4.5 210 8.5 {spawn_item_after_ticks:5L}'),
         {'op': 'tick', 'n': 10},
         cmd('/execute if entity @e[type=minecraft:ominous_item_spawner]'),
@@ -900,6 +925,9 @@ def scores():
         cmd('/scoreboard objectives setdisplay list harness'),
         cmd('/scoreboard objectives setdisplay sidebar harness'),
         cmd('/scoreboard objectives modify harness displayname "Shown"'),
+        cmd('/scoreboard objectives modify harness displayname {"text":"Shown"}'),
+        cmd('/scoreboard objectives modify harness displayname {"text":"Shown","bold":true}'),
+        cmd('/scoreboard objectives modify harness displayname [{"text":"Shown","bold":true}]'),
         cmd('/scoreboard objectives modify harness rendertype hearts'),
         cmd('/execute store result score @s harness run scoreboard players get @s harness'),
         cmd('/execute if score @s harness matches 15'),
@@ -1345,7 +1373,8 @@ def vehicle_saved_ground_and_fall():
 
     AbstractBoat.checkFallDamage resets the fall on the ground and adds the drop off it; a cart that loads on
     the ground slows as one on the ground does. Read after summoning, after one and five ticks, after an
-    unload and reload (frozen, so only the save and the load count), and three ticks later.
+    unload and reload (frozen from before the load, so only the save and the load count), and three ticks
+    later.
     """
     x0, y0, z0 = 3264, 300, 3264
     chunk = [[x0 >> 4, z0 >> 4]]
@@ -1373,8 +1402,9 @@ def vehicle_saved_ground_and_fall():
     reads()
     ops.append({'op': 'tick', 'n': 4})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('000030e5-0000-0000-0000-000100000001'), cmd('/tick freeze', False),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 3}]
@@ -1388,7 +1418,8 @@ def ravager_saved_movement_speed():
     """Ravager.aiStep sets the movement_speed base to 0.0 while biting, stunned or roaring, then lerps it back
     toward 0.3. The instance exists only from that first aiStep (AttributeMap.getInstance makes it lazily), and
     AttributeMap.pack saves it with the current base, so a reloaded ravager keeps its speed. Read after
-    summoning, after one and five ticks, after an unload and reload (frozen), and two ticks later.
+    summoning, after one and five ticks, after an unload and reload (frozen from before the load), and two
+    ticks later.
     """
     x0, y0, z0 = 3904, 300, 3904
     chunk = [[x0 >> 4, z0 >> 4]]
@@ -1408,8 +1439,9 @@ def ravager_saved_movement_speed():
     reads()
     ops.append({'op': 'tick', 'n': 4})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('@e[tag=rav_speed_0,limit=1]'), cmd('/tick freeze', False),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 2}]
@@ -2005,7 +2037,19 @@ def loot_world_pack_tables():
         cmd('/function parity:pack_loot_give'),
         cmd('/clear @s minecraft:emerald 0'),
         cmd('/loot give @s loot parity:missing'),
-        *setup('/clear @s', '/setblock 2 220 2 minecraft:air'),
+        # An int provider's constant is read by Codec.INT, which cuts 2.5 to 2.
+        *setup('/clear @s'),
+        cmd('/loot give @s loot parity:pack_fraction'),
+        cmd('/clear @s minecraft:emerald 0'),
+        # EnchantedCountIncreaseFunction: grow(Math.round(level * count)), so 5 + round(-1.5) is 4.
+        *setup('/clear @s', '/kill @e[type=minecraft:endermite]',
+               '/summon minecraft:endermite 2.5 221 2.5 {NoAI:1b,Tags:["pack_round"]}',
+               '/item replace entity @s weapon.mainhand with minecraft:iron_sword'
+               '[minecraft:enchantments={"minecraft:looting":1}]'),
+        cmd('/loot give @s kill @e[type=minecraft:endermite,tag=pack_round,limit=1]'),
+        cmd('/clear @s minecraft:emerald 0'),
+        *setup('/clear @s', '/tp @e[type=minecraft:endermite,tag=pack_round] 2.5 -100 2.5',
+               '/setblock 2 220 2 minecraft:air'),
     ]
 
 
@@ -2116,6 +2160,7 @@ def dispensed_spawn_egg_persistence():
     # Unload the chunk (saving its mobs), then load it again.
     ops += [*setup(f'/forceload remove {x} {z} {x + 15} {z + 15}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+            gone(f'@e[type=minecraft:pig,x={x},y={y - 8},z={z},dx=16,dy=24,dz=16,limit=1]'),
             *setup(f'/forceload add {x} {z} {x + 15} {z + 15}'),
             {'op': 'wait_chunks', 'chunks': [[x >> 4, z >> 4]]}]
     ops += reads()
@@ -3716,6 +3761,7 @@ def experience_orb_saved_value():
     # Unload the chunk (saving its entities), then load it again.
     ops += [*setup(f'/forceload remove {x} {z}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+            gone('0000c0de-0000-0000-0000-000000000001'),
             *setup(f'/forceload add {x} {z}'), {'op': 'wait_chunks', 'chunks': [[x >> 4, z >> 4]]},
             {'op': 'tick', 'n': 2}]
     ops += reads()
@@ -3841,6 +3887,7 @@ def ominous_spawner_saved_motion():
     # Unload the chunk (saving its entities), then load it again.
     ops += [*setup(f'/forceload remove {x} {z}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+            gone('0000c0df-0000-0000-0000-000000000001'),
             *setup(f'/forceload add {x} {z}'), {'op': 'wait_chunks', 'chunks': [[x >> 4, z >> 4]]}]
     ops += reads()
     return ops + setup(f'/kill @e[type=minecraft:ominous_item_spawner,x={x},y={y - 8},z={z},dx=16,dy=24,dz=16]',
@@ -5379,6 +5426,7 @@ def entity_ticking_gate():
     # The chunk stays loaded for a while after it stops ticking entities.
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('000031e1-0000-0000-0000-000100000001'),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops.append({'op': 'tick', 'n': 3})
@@ -5420,6 +5468,7 @@ def summoned_eye_of_ender():
     ops.append({'op': 'tick', 'n': 50})
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone(last),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     ops.append(cmd(f'/data get entity {last} Pos'))
     ops.append({'op': 'tick', 'n': 80})
@@ -5512,6 +5561,7 @@ def sulfur_cube_size_attributes():
             ops += setup(f'/forceload remove {x} {z}')
             ops.append({'op': 'tick', 'n': 60})
             ops.append(cmd(f'/execute unless loaded {x} 300 {z}', expect_result=1))
+            ops.append(gone('00000000-0000-0000-0000-031500000001'))
             ops += setup(f'/forceload add {x} {z}')
             ops.append({'op': 'wait_chunks', 'chunks': chunk})
         for uuid in uuids:
@@ -6608,6 +6658,15 @@ def advancement_loot_fixtures(group_names):
         tables['parity:pack_loot'] = {'type': 'minecraft:chest', 'pools': [{'rolls': 1, 'entries': [
             {'type': 'minecraft:item', 'name': 'minecraft:emerald',
              'modifier': {'type': 'minecraft:set_count', 'count': 3}}]}]}
+        tables['parity:pack_fraction'] = {'type': 'minecraft:chest', 'pools': [{'rolls': 1, 'entries': [
+            {'type': 'minecraft:item', 'name': 'minecraft:emerald',
+             'modifier': {'type': 'minecraft:set_count', 'count': 2.5}}]}]}
+        # No other group summons an endermite, so its table is this group's to replace.
+        tables['minecraft:entities/endermite'] = {'type': 'minecraft:entity', 'pools': [{'rolls': 1, 'entries': [
+            {'type': 'minecraft:item', 'name': 'minecraft:emerald', 'modifier': [
+                {'type': 'minecraft:set_count', 'count': 5},
+                {'type': 'minecraft:enchanted_count_increase', 'enchantment': 'minecraft:looting',
+                 'count': -1.5}]}]}]}
     try:
         from . import player_food_predicate_corpus as player_food
     except ImportError:
@@ -7342,6 +7401,7 @@ def end_crystal_saved_fall():
     # The chunk saves and drops its entities, then loads them back.
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             {**cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1), 'guard': True},
+            gone('0000394f-0000-0000-0000-000100000001'),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': ring}]
     reads()
     # A new crystal where the third (OnGround:3b, fall_distance:4.0d) was.
@@ -7405,7 +7465,8 @@ def loaded_health_above_max():
     to the max health the saved `attributes` leave. A saved Health Boost doesn't raise that bound: its
     modifier comes back after the read. A slime's saved attributes replace its size's
     (`AbstractCubeMob.readAdditionalSaveData` sets the size first). Read after summoning, after a tick,
-    after an unload and reload (frozen, so only the save and the load count), and two ticks later."""
+    after an unload and reload (frozen from before the load, so only the save and the load count), and two
+    ticks later."""
     x0, y0, z0 = 3840, 260, 3776
     chunk = [[x0 >> 4, z0 >> 4]]
     leader = '{id:"minecraft:leader_zombie_bonus",amount:50.0d,operation:"add_value"}'
@@ -7441,8 +7502,9 @@ def loaded_health_above_max():
     reads()
     ops.append({'op': 'tick', 'n': 1})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('0000410e-0000-0000-0000-000100000001'), cmd('/tick freeze', False),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 2}]
@@ -7781,6 +7843,7 @@ def ominous_spawner_loaded_entity_fields():
     ops += reads() + [{'op': 'tick', 'n': 1}] + reads()
     ops += [*setup(f'/forceload remove {x0} {z0}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('0000396c-0000-0000-0000-000100000001'),
             *setup(f'/forceload add {x0} {z0}'), {'op': 'wait_chunks', 'chunks': [[x0 >> 4, z0 >> 4]]}]
     return ops + reads() + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
                                  f'/forceload remove {x0} {z0}')
@@ -8375,6 +8438,47 @@ def text_component_key_order():
                        expect_result=1))
         ops.append(cmd(f'/data get entity 00004074-0000-0001-0000-{n:04x}00000001 Item.components'))
     return ops + setup('/tick unfreeze', '/data remove storage horizon:key_order name', f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                       f'/forceload remove {x0} {z0}')
+
+def primed_tnt_base_fields():
+    """PrimedTnt keeps Entity's own fields: Entity.load sets the saved Rotation (setXRot clamps xRot % 360 to
+    +-90, then setRot takes both % 360), PrimedTnt.tick's handlePortal counts PortalCooldown down, and
+    applyEffectsFromBlocks sets a fire immune entity's Fire to -getFireImmuneTicks(), 0, every tick
+    (PrimedTnt.tick never runs baseTick). Read before a tick, after /data merge, after a tick, and after the
+    chunk is unloaded and loaded again."""
+    x0, y0, z0 = 5664, 250, 5664
+    chunk = [[(x0 >> 4) + dx, (z0 >> 4) + dz] for dx in range(-2, 3) for dz in range(-2, 3)]
+    ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk},
+           cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256)]
+    cases = ['Rotation:[-170.5f,-90.0f],Fire:40s,PortalCooldown:1200',
+             'Rotation:[45.0f,135.0f],Fire:-20s,PortalCooldown:3',
+             'Rotation:[400.0f,-400.0f],HasVisualFire:1b']
+    for n, extra in enumerate(cases, 1):
+        ops.append(cmd(f'/summon tnt {x0 + 3 * n}.5 {y0} {z0 + 8}.5 {{UUID:[I;16530,0,{n},1],fuse:400,{extra}}}',
+                       expect_result=1))
+
+    def reads():
+        for n, _ in enumerate(cases, 1):
+            for key in ('Rotation', 'Fire', 'PortalCooldown'):
+                ops.append(cmd(f'/data get entity 00004092-0000-0000-0000-{n:04x}00000001 {key}'))
+
+    reads()
+    # /data merge runs Entity.load on the live TNT: the same angles, and the merged PortalCooldown, from a portal
+    # state or none.
+    ops.append(cmd('/data merge entity 00004092-0000-0000-0000-000100000001 {PortalCooldown:0}'))
+    ops.append(cmd('/data merge entity 00004092-0000-0000-0000-000300000001 {Rotation:[400.0f,135.0f],PortalCooldown:50}'))
+    # getIntOr takes any numeric tag, on a live portal state (TNT 2) or none (TNT 1).
+    ops.append(cmd('/data merge entity 00004092-0000-0000-0000-000200000001 {PortalCooldown:40s}'))
+    ops.append(cmd('/data merge entity 00004092-0000-0000-0000-000100000001 {PortalCooldown:7.9d}'))
+    reads()
+    ops.append({'op': 'tick', 'n': 1})
+    reads()
+    ops.extend([cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+                cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+                cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}])
+    reads()
+    return ops + setup(f'/kill @e[type=tnt,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 + 4} {z0 + 15} air',
                        f'/forceload remove {x0} {z0}')
 
 def orb_fall_distance():
@@ -9038,6 +9142,7 @@ def groups():
         ('vehicle saved ground and fall', vehicle_saved_ground_and_fall()),
         ('ravager saved movement speed', ravager_saved_movement_speed()),
         ('text component key order', text_component_key_order()),
+        ('primed tnt base fields', primed_tnt_base_fields()),
         # Last: it leaves the player in other food than it found.
         (player_food.GROUP, player_food.cases(cmd, setup)),
     ]
