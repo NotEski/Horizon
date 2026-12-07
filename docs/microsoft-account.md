@@ -28,12 +28,12 @@ no Microsoft sign-in"); release builds have it.
    `api.minecraftservices.com/authentication/login_with_xbox` (HTTP 403, "Invalid app registration")
    until Mojang approves them. Apply with the form linked from https://aka.ms/mce-reviewappid
    (Minecraft Java "App ID review"), giving the client ID above, the app name, the project URL
-   (https://github.com/horizon-rust/horizon) and a short description ("open-source Minecraft Java
+   (https://gitlab.com/horizon-rust/horizon) and a short description ("open-source Minecraft Java
    Edition client written in Rust; signs players in to join online-mode servers"). Approval takes
    days to weeks; sign-in fails at the Minecraft step with "This app is not approved by Mojang yet"
    until then.
 3. **Where the ID goes**:
-   - Release builds: the GitHub repository variable (not a secret: client IDs are public)
+   - Release builds: the GitLab repository variable (not a secret: client IDs are public)
      `HORIZON_MSA_CLIENT_ID`; the launcher's build reads it with `option_env!` at compile time.
    - Any build, at run time: the environment variable `HORIZON_MSA_CLIENT_ID` overrides the built-in
      value (empty or unset = not configured).
@@ -315,7 +315,7 @@ player renderer. Until a skin arrives the default skin for the UUID shows (as to
 26.3's dedicated servers default to `enforce-secure-profile=true`. A client without a chat session
 can join and play, but every chat message and signed command argument is refused with "Chat
 disabled due to missing profile public key. Please try reconnecting." (`SignedMessageChain.Decoder.unsigned`).
-To chat on such servers the game (`auth.rs`, `game/remote_chat.rs`, `horizon_protocol::secure_chat`):
+To chat on such servers the game (`auth.rs`, `game/network/remote_chat.rs`, `horizon_protocol::secure_chat`):
 
 - fetches the profile key pair from the services `player/getCertificates` endpoint with the Minecraft
   token, on a background thread at start and on each join (AccountProfileKeyPairManager): the PKCS#8
@@ -337,11 +337,11 @@ To chat on such servers the game (`auth.rs`, `game/remote_chat.rs`, `horizon_pro
 that issues certificates: online mode with `enforce-secure-profile=true` (signed chat logged as secure,
 a `/msg` whisper delivered, a message flushed from Chat Delay still counted as seen, nothing refused) and
 offline mode (unsigned chat, as before). Both also click commands: `sendUnattendedCommand`'s confirmations
-(`game/remote_chat.rs`) ask before anything but a plain command, and a clicked command with a message argument
+(`game/network/remote_chat.rs`) ask before anything but a plain command, and a clicked command with a message argument
 only reaches the chat box, for the player to send.
 
 Chat from other players is checked as vanilla's client does (`ClientPacketListener.handlePlayerChat`,
-`game/remote.rs`, `secure_chat::MessageValidator`): a wrong global chat index disconnects, and a sender
+`game/network/remote/mod.rs`, `secure_chat::MessageValidator`): a wrong global chat index disconnects, and a sender
 with no list entry or a message its validator refuses shows the red, italic `chat.validation_error`. A
 chat session the services' profile-key keys vouch for makes a keyed validator (the key not past its
 expiry plus 8 hours, the signature, the chain); anything else makes the fallback, which accepts unsigned
@@ -366,7 +366,7 @@ X.509 key parsing, AES/CFB8 vectors (already in `horizon-protocol`), the session
 age, deletion), the error mapping. Launcher: the whole token chain against a local mock of the
 Microsoft, Xbox and Minecraft endpoints, and the keychain abstraction with an in-memory backend.
 
-## PR plan
+## MR plan
 
 - (a) Game: online-mode handshake, encryption, session join, session file, harness (15/15 checks
   against vanilla 26.3 on macOS).

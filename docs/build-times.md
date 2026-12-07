@@ -1,13 +1,13 @@
 # Build times
 
 `tools/build_times.py` measures how long Horizon takes to build, the same way on any checkout, so that two
-machines or two commits can be compared. It exists for [#3916](https://github.com/horizon-rust/horizon/issues/3916)
+machines or two commits can be compared. It exists for [#3916](https://gitlab.com/horizon-rust/horizon/-/issues/3916)
 (a leaner codebase that builds faster): the crate split needs a number before and a number after.
 It only measures. It does not change the build.
 
 ## What it measures
 
-Every build is the one a developer runs, `cargo build --locked -p horizon-client --profile <profile> --timings`
+Every build is the one a developer runs, `cargo build --locked -p horizon-game --profile <profile> --timings`
 (the game and `horizon-ctl`), in a target folder of its own.
 
 - **Cold:** a build from an empty target folder, for the `dev` and `fast` profiles. Its timings page gives the

@@ -11,9 +11,9 @@ places it in the design system; `candidates/` keeps the two alternatives that we
 |------|------|
 | `icon.svg` | the app icon on the 16 grid: the full square with 22 % corners (Windows, Linux, favicons) |
 | `icon-macos.svg` | the same tile on Apple's 1024 grid (824 px tile, 185 px corners, transparent margin) |
-| `avatar.svg` | full-bleed square for services that round or crop the image (GitHub, Discord) |
+| `avatar.svg` | full-bleed square for services that round or crop the image (GitLab, Discord) |
 | `mark.svg`, `mark-dark.svg` | the mark alone, for light and for dark backgrounds |
-| `social/card.html` | the GitHub social preview, as a page |
+| `social/card.html` | the social preview card (link previews), as a page |
 
 ## Generated (don't edit)
 
@@ -28,7 +28,7 @@ places it in the design system; `candidates/` keeps the two alternatives that we
 | `crates/horizon-theme/icons/horizon-64.png` | the game window's icon at run time (X11 and Windows title bars, `window::icon`) |
 | `web/favicon.svg`, `web/favicon-32.png`, `web/apple-touch-icon.png` | the website (its `npm run assets` copies them into its `public/`) |
 | `icon-1024.png`, `icon-macos-1024.png` | previews, store listings |
-| `social/github-avatar-500.png` | GitHub: the organisation or account avatar |
+| `social/github-avatar-500.png` | GitLab: the organisation or account avatar |
 
 The page in `social/` is a screenshot, at their exact size, with Playwright, from the repository's root:
 
@@ -37,18 +37,28 @@ d=$(mktemp -d) && npm install --prefix "$d" playwright && npx --prefix "$d" play
 NODE_PATH="$d/node_modules" node -e 'const {chromium}=require("playwright");(async()=>{const b=await chromium.launch();for(const[f,w,h,o]of[["card",1280,640,"github-social-1280x640"]]){const p=await b.newPage({viewport:{width:w,height:h}});await p.goto("file://"+require("path").resolve("docs/media/brand/social/"+f+".html"));await p.waitForTimeout(300);await p.screenshot({path:"docs/media/brand/social/"+o+".png"})}await b.close()})()'
 ```
 
-## The README banner
+## The README title
 
-`docs/media/banner.webp` (1600x600) is the website's hero, a screenshot of playhorizon.dev in its
-dark theme. The navbar, the hero's buttons, its version line and its lede are hidden first, so the
-banner carries no launcher version and no harness count (the README's prose owns the count), and
-nothing in it goes stale. The crop starts 56 px above the kicker and ends at the hero's bottom
-edge. With Playwright, from the repository's root:
+`docs/media/readme/title-dark.png` and `title-light.png` (764x176, shown 320 px wide) are the app icon
+(`docs/media/icon-256.png`, at 176 px) beside the word "Horizon" in Geist Medium at 150 px
+(`crates/horizon-theme/fonts/Geist-Medium.ttf`), on a transparent background: `#f0f6fc` text for GitLab's
+dark theme, `#1f2328` for its light one. The README picks one with `<picture>`.
 
-```sh
-d=$(mktemp -d) && npm install --prefix "$d" playwright && npx --prefix "$d" playwright install chromium
-NODE_PATH="$d/node_modules" node -e 'const {chromium}=require("playwright");(async()=>{const b=await chromium.launch();const p=await b.newPage({viewport:{width:1600,height:1000}});await p.goto("https://playhorizon.dev/",{waitUntil:"networkidle"});await p.click(".theme-toggle");await p.waitForTimeout(1200);await p.evaluate(()=>{for(const s of ["header",".hero-actions",".download-meta",".lede"]){const e=document.querySelector(s);if(e)e.style.display="none"}});await p.waitForTimeout(400);await p.screenshot({path:"docs/media/banner.webp",clip:{x:0,y:136,width:1600,height:600}});await b.close()})()'
-```
+`docs/media/banner.webp` (1600x600) headed the README before; it is a screenshot of the website's earlier
+hero and is kept as it was.
+
+## The README screenshot
+
+`docs/media/readme/hero-lookout.webp` (1600x900) is a frame of a real three-player session: a host with its
+world open to LAN and two guests, all started with `horizon-ctl launch --offscreen` at 1920x1080 on a 125 %
+display and reduced to 1600x900. The world's seed is `4815162342`; the far terrain distance is 384 chunks and
+the render distance 32. The lookout at `311 125 603` in the Overworld was built for the picture; the camera
+sneaks at `312.1 125 603.2` and faces yaw 66, pitch 15. Players are in survival with the HUD on, as a
+player's own screenshot would be. The creeper was summoned behind the sneaking player with a long fuse
+(`{ignited:1b,Fuse:1200s}`) and the frame taken about a second later, while it swells and flashes.
+
+`docs/media/readme/signs.webp` is the three signs cut out of the earlier picture with the dragon, so they
+fill the README's width.
 
 ## Drawn in code
 
@@ -58,9 +68,8 @@ NODE_PATH="$d/node_modules" node -e 'const {chromium}=require("playwright");(asy
 
 ## Uploading (the accounts are Ludovic's)
 
-- **GitHub avatar**: github.com/settings/profile (or the organisation's settings), *Edit* the
-  picture, upload `social/github-avatar-500.png`.
-- **GitHub social preview**: the repository's *Settings › General › Social preview › Edit*,
-  upload `social/github-social-1280x640.png`.
+- **GitLab avatar**: the group's (or project's) *Settings › General › Avatar*, upload
+  `social/github-avatar-500.png`. GitLab has no social preview image; `social/github-social-1280x640.png` stays
+  for sites that ask for one.
 - **Discord** (the server icon and banner, Kira's avatar): they live in the private kira repo since 2026-10-15
   (`assets/`, its README's "Discord brand assets"): this repo holds only the game, the launcher and the website.
