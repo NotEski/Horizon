@@ -3783,19 +3783,25 @@ fn parse_version_output(out: &str) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-/// How long a launcher's `--version` may take. A launcher answers at once; a file that hasn't
-/// answered by then is not counted as one.
-const VERSION_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// The version of the launcher binary now at `path`, which is not this process's once another
-/// update (the command line, another window) has replaced the file.
+/// update (the command line, another window) has replaced the file. It waits for the answer
+/// however long it takes: an update that couldn't read a newer launcher in place would put an
+/// older one over it.
 pub(crate) fn installed_launcher_version(path: &Path) -> Option<String> {
-    launcher_version_within(path, VERSION_PROBE_LIMIT)
+    let mut cmd = crate::process::command(path);
+    crate::update_handoff::without_handoff_env(&mut cmd)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    parse_version_output(&String::from_utf8_lossy(&out.stdout)).map(String::from)
 }
 
-/// [`installed_launcher_version`], waiting at most `limit`. Only a run that ends in time and
-/// succeeds answers: one still running then is killed and reaped, and neither it nor a failed run
-/// counts, whatever it printed.
+/// [`installed_launcher_version`] for a file that must prove it is a launcher (the mirror bridge,
+/// which refuses whatever doesn't answer). Only a run that ends within `limit` and succeeds
+/// answers: one still running then is killed and reaped, and neither it nor a failed run counts,
+/// whatever it printed. The limit covers that process only: a process it started may outlive
+/// this call.
 pub(crate) fn launcher_version_within(path: &Path, limit: std::time::Duration) -> Option<String> {
     use std::time::{Duration, Instant};
     let mut cmd = crate::process::command(path);
@@ -3846,7 +3852,7 @@ fn replace_binary(new: &Path, exe: &Path, before_swap: SwapCheck) -> std::io::Re
         std::io::Error::new(std::io::ErrorKind::NotFound, "the launcher has no folder")
     })?;
     let name = exe.file_name().unwrap_or_default().to_string_lossy();
-    let temp = dir.join(format!(".{name}.update-{}", std::process::id()));
+    let temp = dir.join(format!(".{}", copy_name(&name)));
     let mode = fs::metadata(exe).map_or(0o755, |m| m.permissions().mode() | 0o111);
     copy_to_new(new, &temp)?;
     let result = fs::set_permissions(&temp, fs::Permissions::from_mode(mode))
@@ -3874,7 +3880,7 @@ fn replace_binary(new: &Path, exe: &Path, before_swap: SwapCheck) -> std::io::Re
     })?;
     let name = exe.file_name().unwrap_or_default().to_string_lossy();
     let pid = std::process::id();
-    let temp = dir.join(format!("{name}.update-{pid}"));
+    let temp = dir.join(copy_name(&name));
     let old = dir.join(format!(
         "{name}.old-{pid}-{}",
         MOVED.fetch_add(1, Ordering::Relaxed)
@@ -3903,6 +3909,16 @@ fn replace_binary(new: &Path, exe: &Path, before_swap: SwapCheck) -> std::io::Re
 
 /// What [`replace_binary`] does with the copy about to take the launcher's place.
 type SwapCheck<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+/// The name of the copy that takes `name`'s place, new for each attempt: this process's id and
+/// the time (`<name>.update-<pid>-<nanoseconds>`), so a copy a killed update left behind never
+/// stands in the way.
+fn copy_name(name: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{name}.update-{}-{now}", std::process::id())
+}
 
 /// Copies `new` to `temp`, a new file: anything already at `temp`, a link included, is refused
 /// and left as it is, never followed or written through.
@@ -3966,7 +3982,8 @@ pub(crate) fn lock_update(lock: &Path) -> Result<fs::File, String> {
 }
 
 /// Deletes the binaries earlier self-updates moved aside (`replace_binary`), and the copies of an
-/// update that stopped before its new binary took its place (`<name>.update-<pid>`). The one the
+/// update that stopped before its new binary took its place (`<name>.update-<pid>-<nanoseconds>`,
+/// or `<name>.update-<pid>` from older launchers). The one the
 /// launcher just restarted from is still exiting, so this keeps trying for a few seconds in the
 /// background; one that stays in use (another launcher window) goes on a later start.
 #[cfg(windows)]
@@ -3989,7 +4006,7 @@ pub fn remove_replaced_binaries() {
 }
 
 /// One pass of [`remove_replaced_binaries`]: true when nothing is left. Nothing goes while a
-/// launcher holds the update lock, whose `.update-<pid>` copy and the `.old-` file it would put
+/// launcher holds the update lock, whose `.update-` copy and the `.old-` file it would put
 /// back after a failure are in use.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn remove_replaced_once(dir: &Path, name: &str, own_pid: u32, lock: &Path) -> bool {
@@ -4010,11 +4027,16 @@ pub(crate) fn remove_replaced_once(dir: &Path, name: &str, own_pid: u32, lock: &
     let old = format!("{name}.old-");
     let update = format!("{name}.update-");
     let own = format!("{update}{own_pid}");
+    // This process's copies: `<own>` and, one per attempt, `<own>-<nanoseconds>` ([`copy_name`]).
+    let is_own = |file: &str| {
+        file.strip_prefix(&own)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
     let mut left = false;
     for entry in entries.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.starts_with(&old) || (file.starts_with(&update) && file != own) {
+        if file.starts_with(&old) || (file.starts_with(&update) && !is_own(&file)) {
             left |= fs::remove_file(entry.path()).is_err();
         }
     }
@@ -8246,7 +8268,7 @@ pub fn {f}("
     }
 
     /// A link already where the new launcher's copy goes is refused, not followed: the file it
-    /// points to and the launcher stay as they are.
+    /// points to stays as it is, and so does the link.
     #[cfg(unix)]
     #[test]
     fn a_link_where_the_copy_goes_is_not_followed() {
@@ -8254,17 +8276,34 @@ pub fn {f}("
             std::env::temp_dir().join(format!("horizon-launcher-link-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("horizon-launcher");
-        fs::write(&exe, "old").unwrap();
         fs::write(dir.join("elsewhere"), "kept").unwrap();
-        let link = dir.join(format!(".horizon-launcher.update-{}", std::process::id()));
+        let link = dir.join(format!(".{}", copy_name("horizon-launcher")));
         std::os::unix::fs::symlink(dir.join("elsewhere"), &link).unwrap();
         fs::write(dir.join("new"), "new").unwrap();
-        let refused = replace_binary(&dir.join("new"), &exe, &|_| Ok(())).unwrap_err();
+        let refused = copy_to_new(&dir.join("new"), &link).unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(dir.join("elsewhere")).unwrap(), "kept");
-        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
-        assert!(fs::symlink_metadata(&exe).unwrap().is_file());
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A copy an earlier update left under its process's name (one that was killed, whose id this
+    /// process now has) doesn't stop the next replacement, and is left as it is.
+    #[test]
+    fn a_left_over_copy_does_not_stop_the_next_update() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-launcher-leftover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("horizon-launcher");
+        fs::write(&exe, "old").unwrap();
+        let name = format!("horizon-launcher.update-{}", std::process::id());
+        let left = dir.join(if cfg!(unix) { format!(".{name}") } else { name });
+        fs::write(&left, "left over").unwrap();
+        fs::write(dir.join("new"), "new").unwrap();
+        replace_binary(&dir.join("new"), &exe, &|_| Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&left).unwrap(), "left over");
         let _ = fs::remove_dir_all(&dir);
     }
 

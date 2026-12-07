@@ -300,7 +300,7 @@ pub fn run() -> Option<i32> {
                         own: &own,
                         running: &running,
                     },
-                    backend::installed_launcher_version,
+                    bridge_version,
                     backend::place_staged_at,
                 ),
                 Err(e) => Bridged {
@@ -411,6 +411,17 @@ fn restart_target(bridge: &Result<Option<PathBuf>, String>, startable: bool) -> 
         Ok(Some(target)) => startable.then(|| target.clone()),
         Err(_) => None,
     }
+}
+
+/// How long the bridge waits for the target's `--version`. A mirror launcher answers at once; a
+/// file that hasn't by then is not taken for one.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
+/// The version of the launcher the bridge would replace: only from a run that ends in time and
+/// succeeds ([`backend::launcher_version_within`]). Main's own route waits as long as it takes
+/// ([`backend::installed_launcher_version`]).
+fn bridge_version(target: &Path) -> Option<String> {
+    backend::launcher_version_within(target, PROBE_LIMIT)
 }
 
 /// The SHA-256 of the binary this process runs: through the running image itself on Linux
@@ -1069,10 +1080,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let name = "horizon-launcher.exe";
         let lock = backend::update_lock_file(&dir.join(name));
-        let aside = [format!("{name}.old-7-0"), format!("{name}.update-7")];
+        let aside = [
+            format!("{name}.old-7-0"),
+            format!("{name}.update-7"),
+            format!("{name}.update-7-123"),
+        ];
         for file in &aside {
             fs::write(dir.join(file), b"x").unwrap();
         }
+        // This process's own copy (pid 1 here) stays.
+        let own = format!("{name}.update-1-5");
+        fs::write(dir.join(&own), b"x").unwrap();
         fs::write(dir.join(name), b"the launcher").unwrap();
         let held = backend::lock_update(&lock).unwrap();
         assert!(!backend::remove_replaced_once(&dir, name, 1, &lock));
@@ -1083,7 +1101,7 @@ mod tests {
         drop(held);
         assert!(backend::remove_replaced_once(&dir, name, 1, &lock));
         assert!(aside.iter().all(|file| !dir.join(file).exists()));
-        assert!(dir.join(name).exists() && lock.exists());
+        assert!(dir.join(name).exists() && lock.exists() && dir.join(own).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1353,7 +1371,7 @@ mod tests {
     fn the_bridge_refuses_a_file_that_is_no_launcher() {
         let (work, target, staged) = bridge_stage("bridge-no-launcher");
         fs::write(&target, b"notes, not a launcher").unwrap();
-        let done = bridged_reading(&staged, &target, &work, backend::installed_launcher_version);
+        let done = bridged_reading(&staged, &target, &work, bridge_version);
         assert!(done.result.is_err());
         assert!(!done.startable);
         assert_eq!(fs::read(&target).unwrap(), b"notes, not a launcher");
@@ -1397,14 +1415,14 @@ mod tests {
     fn the_bridge_refuses_a_launcher_whose_version_run_fails() {
         let (work, target, staged) = bridge_stage("bridge-version-fails");
         let script = script_target(&target, "exit 3");
-        let done = bridged_reading(&staged, &target, &work, backend::installed_launcher_version);
+        let done = bridged_reading(&staged, &target, &work, bridge_version);
         assert!(done
             .result
             .is_err_and(|e| e.contains("not a mirror launcher")));
         assert!(!done.startable);
         assert_eq!(fs::read(&target).unwrap(), script);
         script_target(&target, "exit 0");
-        let done = bridged_reading(&staged, &target, &work, backend::installed_launcher_version);
+        let done = bridged_reading(&staged, &target, &work, bridge_version);
         assert_eq!(done.result, Ok(()));
         assert_eq!(fs::read(&target).unwrap(), NEW_LAUNCHER);
         let _ = fs::remove_dir_all(work);
@@ -1435,6 +1453,35 @@ mod tests {
             .result
             .is_err_and(|e| e.contains("not a mirror launcher")));
         assert!(!done.startable);
+        assert_eq!(fs::read(&target).unwrap(), script);
+        let _ = fs::remove_dir_all(work);
+    }
+
+    /// The usual handoff reads the launcher in place as main always has, without the bridge's
+    /// limits: whatever its `--version` prints, however that run ends. A newer launcher there that
+    /// answers so is still in place, and the older stage never goes over it.
+    #[cfg(unix)]
+    #[test]
+    fn the_usual_route_reads_the_launcher_in_place_without_the_bridge_limits() {
+        use std::os::unix::fs::PermissionsExt;
+        let (work, _, staged) = stage("usual-route-newer");
+        let target = work.join(backend::LAUNCHER_BINARY);
+        let script = b"#!/bin/sh\necho 'horizon-launcher 0.3.0'\nexit 3\n";
+        fs::write(&target, script).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let placed = std::cell::Cell::new(false);
+        let done = install_locked(
+            &backend::update_lock_file(&target),
+            || backend::installed_launcher_version(&target),
+            &staged,
+            &work,
+            |_| {
+                placed.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(done, Ok(()));
+        assert!(!placed.get(), "nothing goes over a newer launcher");
         assert_eq!(fs::read(&target).unwrap(), script);
         let _ = fs::remove_dir_all(work);
     }
