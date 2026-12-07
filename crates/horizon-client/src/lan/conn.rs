@@ -6,6 +6,7 @@
 //! network threads ([`io_pool`]): they forward decoded packets to the game
 //! thread, frame, compress and encrypt what the game queues, and keep the
 //! keep-alive schedule on their own so a long tick never times a client out.
+mod cauldron_wire;
 mod payloads;
 use super::config_payloads::ConfigIo;
 use super::{
@@ -52,6 +53,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// sockets would otherwise take for 30 s each. Configuration and play keep [`READ_TIMEOUT`] (a
 /// resource pack downloads in configuration).
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the configuration steps a client completes by itself (answering the known packs,
+/// the content check, finishing) may wait on it in all. Vanilla has no such limit, but its
+/// players in configuration hold no place in the player list; here an admitted login holds one
+/// from `try_admit` on, and each packet renews [`READ_TIMEOUT`], so a client that only answered
+/// pings or sent stray packets would hold it for good. The steps that wait on the player (the
+/// code of conduct, the resource pack prompt) and the server's own work don't count.
+const CONFIGURATION_LIMIT: Duration = Duration::from_secs(120);
 /// Vanilla's server-side disconnect during login is a JSON component.
 fn login_disconnect(c: &mut Connection, reason: &horizon_core::nbt::Tag) {
     let json = component_json(reason);
@@ -287,6 +295,8 @@ impl Undrained {
 #[derive(Clone)]
 pub struct PlayerSender {
     payload_transport: Arc<Transport>,
+    /// This guest has not matched the content registry that declares this optional type.
+    hidden_cauldron_kind: Option<i32>,
     /// What the player's network thread has handed the hub and the hub hasn't taken yet.
     pub undrained: Arc<Undrained>,
     /// The bytes of the bodies sent and not framed yet.
@@ -380,6 +390,7 @@ impl PlayerSender {
             to: To::Channel(tx),
             wire: None,
             payload_transport: Transport::empty(),
+            hidden_cauldron_kind: None,
             datapack_offer: None,
             announced: Arc::default(),
             viewed_levels: Default::default(),
@@ -408,6 +419,7 @@ impl PlayerSender {
         let inspect = outbox.clone();
         let sender = Self {
             payload_transport: transport,
+            hidden_cauldron_kind: None,
             undrained: Arc::default(),
             pending,
             held: Arc::default(),
@@ -439,6 +451,7 @@ impl PlayerSender {
             to: To::Disabled,
             wire: None,
             payload_transport: Transport::empty(),
+            hidden_cauldron_kind: None,
             datapack_offer: None,
             announced: Arc::default(),
             viewed_levels: Default::default(),
@@ -540,6 +553,9 @@ impl PlayerSender {
         if matches!(self.to, To::Disabled) {
             return;
         }
+        let Some(body) = cauldron_wire::project(body, self.hidden_cauldron_kind) else {
+            return;
+        };
         if !self.reserve_body(io_pool::charge(body.retained())) {
             self.close();
             return;
@@ -589,7 +605,9 @@ impl PlayerSender {
         }
         let mut held = self.held();
         for body in bodies {
-            let body = body.into();
+            let Some(body) = cauldron_wire::project(body.into(), self.hidden_cauldron_kind) else {
+                continue;
+            };
             if !self.reserve_body(io_pool::charge(body.retained())) {
                 self.close();
                 return;
@@ -779,6 +797,9 @@ pub(super) fn serve(
 ) -> Result<(), String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     // LegacyQueryHandler, ahead of the frame decoder while status is on.
+    // A socket that sends nothing would otherwise hold the peek, and its thread and place, for
+    // good: the login's own timeout is set before it.
+    let _ = stream.set_read_timeout(Some(LOGIN_TIMEOUT));
     let mut first = [0u8; 1];
     if shared.enable_status() && stream.peek(&mut first).is_ok_and(|n| n == 1) && first[0] == 0xFE {
         return serve_legacy(stream, &shared);
@@ -1340,6 +1361,8 @@ fn serve_login(
         lost(shared, &user, &text);
         return Ok(());
     }
+    // A player's place now: a full server no longer closes this connection to make room.
+    shared.admitted();
     // Holds the admitted uuid until the login reaches play. A panic in a mod listener or in a
     // later login step drops it, which releases the uuid.
     let mut admitted = Admission::new(shared.as_ref(), uuid);
@@ -1437,6 +1460,7 @@ fn forward(
 
 struct Parts {
     payload_transport: Arc<Transport>,
+    hidden_cauldron_kind: Option<i32>,
     uuid: u128,
     name: String,
     properties: Vec<login::Property>,
@@ -1564,8 +1588,9 @@ fn login_and_configure(
     )?;
     let mut info = ClientInformation::new(10);
     let mut brand = String::from("vanilla");
+    let mut automatic = CONFIGURATION_LIMIT;
     let known_pack = loop {
-        let (id, payload) = c.recv().map_err(e)?;
+        let (id, payload) = recv_within(c, &mut automatic)?;
         let Some(packet) = receive_configuration(
             c,
             id,
@@ -1730,7 +1755,7 @@ fn login_and_configure(
         send(c, cfg::Clientbound::Ping(cfg::Ping { id: 0 }))?;
         let mut content_match = false;
         loop {
-            let (id, payload) = c.recv().map_err(e)?;
+            let (id, payload) = recv_within(c, &mut automatic)?;
             let Some(packet) = receive_configuration(
                 c,
                 id,
@@ -1829,7 +1854,7 @@ fn login_and_configure(
     }
     send(c, cfg::Clientbound::FinishConfiguration(Empty))?;
     loop {
-        let (id, payload) = c.recv().map_err(e)?;
+        let (id, payload) = recv_within(c, &mut automatic)?;
         let Some(packet) = receive_configuration(
             c,
             id,
@@ -1852,9 +1877,16 @@ fn login_and_configure(
     payload_transport.finish_configuration()?;
     let channels = std::mem::take(&mut c.channels);
     c.finish()?;
+    let hidden_cauldron_kind = if brand == "horizon" && sync.content_identity.is_some() {
+        None // the identity challenge had to pass before configuration could finish
+    } else {
+        use crate::block_entity_types::{WATER_CAULDRON, type_for};
+        type_for(WATER_CAULDRON).and_then(|kind| sync.id("minecraft:block_entity_type", kind))
+    };
     Ok(Some(Parts {
         channels,
         payload_transport,
+        hidden_cauldron_kind,
         uuid,
         name: name.to_owned(),
         properties,
@@ -1862,6 +1894,30 @@ fn login_and_configure(
         brand,
         datapack_offer,
     }))
+}
+
+/// The next packet of a configuration step the client completes by itself, its wait taken from
+/// `left`, what is left of [`CONFIGURATION_LIMIT`]: the read waits no longer than that. The
+/// integrated server's own player, over memory, has no limit.
+fn recv_within(c: &mut ConfigIo<'_>, left: &mut Duration) -> Result<(i32, Vec<u8>), String> {
+    let e = |e: horizon_protocol::Error| e.to_string();
+    if c.is_memory() {
+        return c.recv().map_err(e);
+    }
+    if left.is_zero() {
+        return Err("configuration took too long".into());
+    }
+    let shortened = *left < READ_TIMEOUT;
+    if shortened {
+        c.reader.set_read_timeout(Some(*left)).map_err(e)?;
+    }
+    let start = Instant::now();
+    let packet = c.recv();
+    *left = left.saturating_sub(start.elapsed());
+    if shortened {
+        c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
+    }
+    packet.map_err(e)
 }
 
 fn send_payload_control(
@@ -2243,7 +2299,6 @@ fn play(
         shared.release(parts.uuid);
         return;
     };
-    shared.entered_play();
     let pending = Arc::new(AtomicUsize::new(0));
     let outbox = match io_pool::Outbox::new(pending.clone(), !c.is_memory()) {
         Ok(outbox) => outbox,
@@ -2268,6 +2323,7 @@ fn play(
         to: To::Pool(outbox.clone(), watch.clone()),
         wire: Some(c.reader.counters.clone()),
         payload_transport: parts.payload_transport.clone(),
+        hidden_cauldron_kind: parts.hidden_cauldron_kind,
         datapack_offer: parts.datapack_offer.map(Into::into),
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
@@ -3095,6 +3151,35 @@ mod tests {
             .unwrap();
         let announced = io.channels.announced.as_ref().map(|list| list.list());
         assert_eq!(announced, Some(vec!["voicechat:secret".to_owned()]));
+    }
+
+    /// A client that keeps sending packets but never finishes a configuration step it completes
+    /// by itself runs out of the steps' allowance, however often it sends.
+    #[test]
+    fn a_trickle_of_packets_does_not_stretch_the_configuration_steps() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut client = Connection::from_stream(TcpStream::connect(address).unwrap()).unwrap();
+            let pong = cfg::Serverbound::Pong(cfg::Ping { id: 1 }).encode();
+            while client.send(&pong).is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Connection::from_stream(stream).unwrap();
+        server.reader.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, Transport::empty(), events).unwrap();
+        let mut left = Duration::from_millis(300);
+        let start = Instant::now();
+        let mut read = 0;
+        while recv_within(&mut io, &mut left).is_ok() {
+            read += 1;
+            assert!(start.elapsed() < Duration::from_secs(5), "never ran out");
+        }
+        assert!(read > 1, "the packets were read: {read}");
+        assert!(left.is_zero());
     }
 
     #[test]
@@ -4402,6 +4487,7 @@ mod outgoing_budget_tests {
                 .unwrap();
         PlayerSender {
             payload_transport: Transport::empty(),
+            hidden_cauldron_kind: None,
             undrained: Arc::default(),
             pending,
             held: Arc::default(),
