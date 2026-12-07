@@ -48,6 +48,19 @@ fn roles_payload(epoch: u64, spec: &Spec) -> Vec<u8> {
     .unwrap()
 }
 
+/// A roles payload as a signer could write it, without `make_payload`'s checks.
+fn roles_payload_unchecked(epoch: u64, spec: &Spec) -> Vec<u8> {
+    let body = json!({
+        "format": 2, "role": "roles", "epoch": epoch, "seq": 0,
+        "root": {"keys": public(spec.root), "threshold": spec.threshold},
+        "releases": spec.releases,
+        "launcher": spec.launcher,
+        "registry": spec.registry,
+        "floors": {"releases": spec.floors.0, "registry": spec.floors.1},
+    });
+    body.to_string().into_bytes()
+}
+
 fn signed(kind: Kind, payload: &[u8], signers: &[&SigningKey]) -> Vec<u8> {
     let mut envelope = Envelope::new(payload);
     for key in signers {
@@ -542,19 +555,66 @@ fn a_launcher_needs_its_list_pin_and_the_launcher_key() {
     let tag = body.tag("launcher@0.2.109").unwrap();
     assert!(body.tag("launcher@0.2.110").is_none());
     assert_eq!(tag.file("launcher.zip").unwrap().size, 12);
+    let pin = tag.file("launcher.zip").unwrap();
     let by_launcher = world.launcher.sign(&tag.tag, SUMS);
-    tag.check_launcher_sums(SUMS, &by_launcher, &roles).unwrap();
+    tag.check_launcher_sums(pin, SUMS, &by_launcher, &roles)
+        .unwrap();
+    // An authentic, launcher-signed SHA256SUMS, but a pin the releases list alone vouches for.
+    for (name, sha256) in [("launcher.zip", "cd".repeat(32)), ("other.zip", "ab".repeat(32))] {
+        let conflicting = dist::File {
+            name: name.into(),
+            sha256,
+            size: 12,
+        };
+        assert!(
+            tag.check_launcher_sums(&conflicting, SUMS, &by_launcher, &roles)
+                .is_err()
+        );
+    }
     // Signed by the launcher key, but not the SHA256SUMS the list pins.
     let other = b"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd  launcher.zip\n";
     let other_sig = world.launcher.sign(&tag.tag, other);
-    assert!(tag.check_launcher_sums(other, &other_sig, &roles).is_err());
+    assert!(tag.check_launcher_sums(pin, other, &other_sig, &roles).is_err());
     assert!(tag.check_sums(other).is_err());
     tag.check_sums(SUMS).unwrap();
     // The pinned SHA256SUMS signed by the releases key, or for another tag.
     let by_releases = world.releases.sign(&tag.tag, SUMS);
-    assert!(tag.check_launcher_sums(SUMS, &by_releases, &roles).is_err());
+    assert!(tag.check_launcher_sums(pin, SUMS, &by_releases, &roles).is_err());
     let other_tag = world.launcher.sign("launcher@0.2.108", SUMS);
-    assert!(tag.check_launcher_sums(SUMS, &other_tag, &roles).is_err());
+    assert!(tag.check_launcher_sums(pin, SUMS, &other_tag, &roles).is_err());
+}
+
+#[test]
+fn keys_and_signatures_are_capped_before_anything_is_trusted() {
+    let world = World::new();
+    let refs = world.root_refs();
+    // Nine root keys, or nine releases keys: refused even when the trusted root signed.
+    let nine = keys(dist::MAX_KEYS + 1);
+    let nine_refs: Vec<&SigningKey> = nine.iter().collect();
+    let mut spec = world.spec(&nine_refs, (0, 0));
+    assert!(Root::new(nine.iter().map(|k| k.public()).collect(), 1).is_err());
+    let payload = roles_payload_unchecked(1, &spec);
+    assert!(world.genesis().next(&signed(Kind::Roles, &payload, &refs[..2])).is_err());
+    spec.root = &refs[..];
+    spec.releases = public(&nine_refs);
+    let payload = roles_payload_unchecked(1, &spec);
+    assert!(world.genesis().next(&signed(Kind::Roles, &payload, &refs[..2])).is_err());
+    // Eight of each still work.
+    let eight_refs = &nine_refs[..dist::MAX_KEYS];
+    spec.root = eight_refs;
+    spec.releases = public(eight_refs);
+    spec.threshold = 1;
+    let payload = roles_payload_unchecked(1, &spec);
+    let signers = [refs[0], refs[1], eight_refs[0]];
+    assert!(world.genesis().next(&signed(Kind::Roles, &payload, &signers)).is_ok());
+    // One signature too many is refused before any is checked.
+    let mut envelope = Envelope::new(&releases_payload(1, 5, "t"));
+    for _ in 0..dist::MAX_SIGNATURES {
+        envelope.sign(Kind::Releases, &world.releases).unwrap();
+    }
+    assert!(Envelope::parse(&envelope.to_bytes()).is_ok());
+    envelope.sign(Kind::Releases, &world.releases).unwrap();
+    assert!(Envelope::parse(&envelope.to_bytes()).is_err());
 }
 
 #[test]
@@ -757,6 +817,14 @@ fn the_tool_makes_signs_and_verifies_a_dist_folder() {
     )))
     .unwrap();
     assert_eq!(out, "roles: epoch 1\nreleases: epoch 1 seq 2\n");
+    // A next roles file that can't be read fails the check rather than ending the chain.
+    std::fs::create_dir(dir.join("roles-2.json")).unwrap();
+    assert!(
+        !tool(&["verify-list", "--root", "root-keys.txt", "."], &dir)
+            .status
+            .success()
+    );
+    std::fs::remove_dir(dir.join("roles-2.json")).unwrap();
     // Signed by a key the roles don't list for releases.
     make("releases", "3", "releases-body.json", "releases.json");
     ok(tool(

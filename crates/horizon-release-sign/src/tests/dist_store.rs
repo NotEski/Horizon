@@ -32,15 +32,32 @@ struct Chain {
 }
 
 impl Chain {
-    /// A chain whose root this test thread's client builds in.
     fn new() -> Self {
-        let chain = Self {
+        Self {
             root: key(),
             releases: key(),
-        };
-        let root = Root::new(vec![chain.root.public()], 1).unwrap();
-        TEST_ROOT.with(|r| *r.borrow_mut() = Some(root));
-        chain
+        }
+    }
+
+    fn root(&self) -> Root {
+        Root::new(vec![self.root.public()], 1).unwrap()
+    }
+
+    /// A client built with this chain's root and `files` as its built-in roles.
+    fn anchor(&self, files: &[Vec<u8>]) -> Anchor<'static> {
+        let links: Vec<&'static [u8]> = files
+            .iter()
+            .map(|f| &*Box::leak(f.clone().into_boxed_slice()))
+            .collect();
+        Anchor {
+            root: self.root(),
+            chain: Box::leak(links.into_boxed_slice()),
+        }
+    }
+
+    /// The folder this chain's client keeps its state in under `dir`.
+    fn state(&self, dir: &Path) -> PathBuf {
+        self.anchor(&[]).folder(dir)
     }
 
     fn roles(&self, epoch: u64, floor: u64) -> Vec<u8> {
@@ -101,7 +118,7 @@ fn the_built_in_root_is_the_one_root_key() {
     let keys = crate::parse_keys("M552DlGPycMhcT7WEZ9xWhkUE+tAUO1KSNOx1sdQ9lU=").unwrap();
     assert_eq!(root(), Root::new(keys, 1).unwrap());
     // With nothing stored and nothing embedded, the start is the built-in root at epoch 0.
-    let roles = starting_roles(&folder("root"), None).unwrap();
+    let roles = starting_roles(&folder("root"), &Anchor::built_in()).unwrap();
     assert_eq!((roles.epoch, roles.root), (0, root()));
 }
 
@@ -116,15 +133,15 @@ fn a_refresh_follows_the_roles_and_stores_the_newest_list() {
         "releases.json",
         chain.releases(2, 5, "five", &[PRIMARY]),
     );
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     // Nothing stored yet: nothing to download by.
-    assert!(snapshot(&dir, Some(&embedded)).unwrap().releases().is_err());
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    assert!(snapshot(&dir, &anchor).unwrap().releases().is_err());
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(done.roles, WalkEnd::Current);
     assert_eq!(done.snapshot.roles.epoch, 2);
     assert_eq!(title(&done.snapshot), "five");
     // A later operation reads the same records without fetching anything.
-    let later = snapshot(&dir, Some(&embedded)).unwrap();
+    let later = snapshot(&dir, &anchor).unwrap();
     assert_eq!((later.roles.epoch, title(&later).as_str()), (2, "five"));
 }
 
@@ -132,20 +149,20 @@ fn a_refresh_follows_the_roles_and_stores_the_newest_list() {
 fn the_same_seq_with_other_bytes_is_refused_and_the_record_kept() {
     let chain = Chain::new();
     let dir = folder("conflict");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     hosts.put(
         PRIMARY,
         "releases.json",
         chain.releases(1, 3, "first", &[PRIMARY]),
     );
-    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     hosts.put(
         PRIMARY,
         "releases.json",
         chain.releases(1, 3, "other", &[PRIMARY]),
     );
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "first");
     assert_eq!(done.refused.len(), 1, "{:?}", done.refused);
     // An older seq is refused too; a newer one rises.
@@ -154,14 +171,14 @@ fn the_same_seq_with_other_bytes_is_refused_and_the_record_kept() {
         "releases.json",
         chain.releases(1, 2, "older", &[PRIMARY]),
     );
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "first");
     hosts.put(
         PRIMARY,
         "releases.json",
         chain.releases(1, 4, "newer", &[PRIMARY]),
     );
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "newer");
 }
 
@@ -169,20 +186,20 @@ fn the_same_seq_with_other_bytes_is_refused_and_the_record_kept() {
 fn a_damaged_record_blocks_downloads_and_a_refresh_leaves_it() {
     let chain = Chain::new();
     let dir = folder("damaged");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     hosts.put(
         PRIMARY,
         "releases.json",
         chain.releases(1, 1, "one", &[PRIMARY]),
     );
-    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
-    let path = dir.join("releases.json");
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let path = chain.state(&dir).join("releases.json");
     let mut bytes = fs::read(&path).unwrap();
     let at = bytes.len() / 2;
     bytes[at] ^= 1;
     fs::write(&path, &bytes).unwrap();
-    let error = snapshot(&dir, Some(&embedded))
+    let error = snapshot(&dir, &anchor)
         .unwrap()
         .releases()
         .unwrap_err();
@@ -192,7 +209,7 @@ fn a_damaged_record_blocks_downloads_and_a_refresh_leaves_it() {
         "releases.json",
         chain.releases(1, 2, "two", &[PRIMARY]),
     );
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert!(done.snapshot.releases().is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
@@ -201,45 +218,48 @@ fn a_damaged_record_blocks_downloads_and_a_refresh_leaves_it() {
 fn a_damaged_roles_checkpoint_fails_closed() {
     let chain = Chain::new();
     let dir = folder("damaged-roles");
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(chain.state(&dir)).unwrap();
     let mut roles = chain.roles(2, 0);
     let at = roles.len() / 2;
     roles[at] ^= 1;
-    fs::write(dir.join("roles.json"), roles).unwrap();
-    let error = snapshot(&dir, Some(&chain.roles(1, 0))).unwrap_err();
+    fs::write(chain.state(&dir).join("roles.json"), roles).unwrap();
+    let error = snapshot(&dir, &chain.anchor(&[chain.roles(1, 0)])).unwrap_err();
     assert!(error.contains("roles.json is damaged"), "{error}");
 }
 
 #[test]
-fn a_stored_checkpoint_is_where_the_roles_start() {
+fn the_higher_of_the_checkpoint_and_the_built_in_chain_is_where_the_roles_start() {
     let chain = Chain::new();
     let dir = folder("stored-checkpoint");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("roles.json"), chain.roles(3, 0)).unwrap();
-    assert_eq!(
-        starting_roles(&dir, Some(&chain.roles(1, 0)))
-            .unwrap()
-            .epoch,
-        3
-    );
-    assert_eq!(starting_roles(&dir, None).unwrap().epoch, 3);
+    let one = chain.anchor(&[chain.roles(1, 0)]);
+    let two = chain.anchor(&[chain.roles(1, 0), chain.roles(2, 0)]);
+    // Nothing stored: the end of the built-in chain.
+    assert_eq!(starting_roles(&dir, &two).unwrap().epoch, 2);
+    fs::create_dir_all(chain.state(&dir)).unwrap();
+    fs::write(chain.state(&dir).join("roles.json"), chain.roles(3, 0)).unwrap();
+    // A checkpoint above the chain's end wins, whatever the chain's length.
+    assert_eq!(starting_roles(&dir, &one).unwrap().epoch, 3);
+    assert_eq!(starting_roles(&dir, &chain.anchor(&[])).unwrap().epoch, 3);
+    // A longer chain that passes the checkpoint wins.
+    let four = chain.anchor(&(1..=4).map(|e| chain.roles(e, 0)).collect::<Vec<_>>());
+    assert_eq!(starting_roles(&dir, &four).unwrap().epoch, 4);
 }
 
 #[test]
 fn a_new_epoch_supersedes_the_old_list_until_its_own_arrives() {
     let chain = Chain::new();
     let dir = folder("superseded");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     hosts.put(
         PRIMARY,
         "releases.json",
         chain.releases(1, 9, "old", &[PRIMARY]),
     );
-    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     // The new roles arrive before the publisher re-signed the list: nothing to download by.
     hosts.put(PRIMARY, "roles-2.json", chain.roles(2, 0));
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(
         done.snapshot.releases,
         Some(Record::Superseded { epoch: 1 })
@@ -251,7 +271,7 @@ fn a_new_epoch_supersedes_the_old_list_until_its_own_arrives() {
         "releases.json",
         chain.releases(2, 0, "new", &[PRIMARY]),
     );
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "new");
 }
 
@@ -259,7 +279,7 @@ fn a_new_epoch_supersedes_the_old_list_until_its_own_arrives() {
 fn a_capped_walk_keeps_its_last_epoch_and_resumes_from_it() {
     let chain = Chain::new();
     let dir = folder("capped");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     let last = 2 + dist::MAX_STEPS as u64;
     for epoch in 2..=last {
@@ -269,10 +289,10 @@ fn a_capped_walk_keeps_its_last_epoch_and_resumes_from_it() {
             chain.roles(epoch, 0),
         );
     }
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(done.roles, WalkEnd::Capped);
     assert_eq!(done.snapshot.roles.epoch, last - 1);
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(done.roles, WalkEnd::Current);
     assert_eq!(done.snapshot.roles.epoch, last);
 }
@@ -281,7 +301,7 @@ fn a_capped_walk_keeps_its_last_epoch_and_resumes_from_it() {
 fn a_cold_start_with_the_primary_blocked_recovers_through_the_second_base() {
     let chain = Chain::new();
     let dir = folder("second-base");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     hosts.put(SECOND, "roles-2.json", chain.roles(2, 0));
     hosts.put(
@@ -290,7 +310,7 @@ fn a_cold_start_with_the_primary_blocked_recovers_through_the_second_base() {
         chain.releases(2, 1, "second", &[PRIMARY, SECOND]),
     );
     let bases = built_in(&[PRIMARY, SECOND]);
-    let done = refresh(&dir, Some(&embedded), &bases, hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &bases, hosts.fetch()).unwrap();
     assert_eq!(
         (done.snapshot.roles.epoch, title(&done.snapshot).as_str()),
         (2, "second")
@@ -301,14 +321,14 @@ fn a_cold_start_with_the_primary_blocked_recovers_through_the_second_base() {
 fn a_list_named_base_is_tried_after_the_built_in_ones() {
     let chain = Chain::new();
     let dir = folder("named-base");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     hosts.put(
         PRIMARY,
         "releases.json",
         chain.releases(1, 1, "one", &[PRIMARY, SECOND]),
     );
-    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     // The primary goes away; the base the stored list names still serves the next list.
     let mut hosts = Hosts::default();
     hosts.put(
@@ -316,7 +336,7 @@ fn a_list_named_base_is_tried_after_the_built_in_ones() {
         "releases.json",
         chain.releases(1, 2, "two", &[SECOND]),
     );
-    let done = refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
     assert_eq!(title(&done.snapshot), "two");
 }
 
@@ -341,7 +361,7 @@ fn the_built_in_bases_keep_their_tries() {
 fn the_highest_copy_the_bases_serve_is_stored() {
     let chain = Chain::new();
     let dir = folder("highest");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut hosts = Hosts::default();
     hosts.put(
         PRIMARY,
@@ -355,7 +375,7 @@ fn the_highest_copy_the_bases_serve_is_stored() {
     );
     let done = refresh(
         &dir,
-        Some(&embedded),
+        &anchor,
         &built_in(&[PRIMARY, SECOND]),
         hosts.fetch(),
     )
@@ -367,9 +387,9 @@ fn the_highest_copy_the_bases_serve_is_stored() {
 fn every_fetch_is_capped_at_an_envelope() {
     let chain = Chain::new();
     let dir = folder("cap");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut caps = Vec::new();
-    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), |_, cap| {
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), |_, cap| {
         caps.push(cap);
         Err("404".into())
     })
@@ -385,10 +405,10 @@ fn every_fetch_is_capped_at_an_envelope() {
 fn a_refresh_holds_the_folders_lock() {
     let chain = Chain::new();
     let dir = folder("lock");
-    let embedded = chain.roles(1, 0);
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
     let mut held = Vec::new();
-    refresh(&dir, Some(&embedded), &built_in(&[PRIMARY]), |_, _| {
-        let other = fs::File::open(dir.join(LOCK_FILE)).unwrap();
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), |_, _| {
+        let other = fs::File::open(chain.state(&dir).join(LOCK_FILE)).unwrap();
         held.push(other.try_lock().is_err());
         Err("404".into())
     })
@@ -396,7 +416,7 @@ fn a_refresh_holds_the_folders_lock() {
     assert!(!held.is_empty() && held.iter().all(|&h| h), "{held:?}");
     // Released once the refresh is done.
     assert!(
-        fs::File::open(dir.join(LOCK_FILE))
+        fs::File::open(chain.state(&dir).join(LOCK_FILE))
             .unwrap()
             .try_lock()
             .is_ok()
@@ -408,14 +428,89 @@ fn embedded_roles_signed_by_another_root_are_refused() {
     let other = Chain::new();
     let chain = Chain::new();
     let dir = folder("other-root");
-    let forged = other.roles(1, 0);
-    let error = starting_roles(&dir, Some(&forged)).unwrap_err();
+    let forged = chain.anchor(&[other.roles(1, 0)]);
+    let error = starting_roles(&dir, &forged).unwrap_err();
     assert!(error.contains("the built-in roles"), "{error}");
-    assert!(snapshot(&dir, Some(&forged)).is_err());
-    assert_eq!(
-        starting_roles(&dir, Some(&chain.roles(1, 0)))
-            .unwrap()
-            .epoch,
-        1
-    );
+    assert!(snapshot(&dir, &forged).is_err());
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    assert_eq!(starting_roles(&dir, &anchor).unwrap().epoch, 1);
+}
+
+#[test]
+fn a_new_root_starts_clean_and_the_same_root_keeps_its_state() {
+    let old = Chain::new();
+    let new = Chain::new();
+    let dir = folder("new-root");
+    let mut hosts = Hosts::default();
+    hosts.put(PRIMARY, "roles-2.json", old.roles(2, 0));
+    hosts.put(PRIMARY, "releases.json", old.releases(2, 7, "old", &[PRIMARY]));
+    let old_anchor = old.anchor(&[old.roles(1, 0)]);
+    refresh(&dir, &old_anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    // The same root with a longer built-in chain keeps the checkpoint and the record.
+    let longer = old.anchor(&[old.roles(1, 0), old.roles(2, 0)]);
+    let kept = snapshot(&dir, &longer).unwrap();
+    assert_eq!((kept.roles.epoch, title(&kept).as_str()), (2, "old"));
+    // A client built with a new root ignores the old root's checkpoint and records, and takes
+    // the new root's lists.
+    let new_anchor = new.anchor(&[new.roles(1, 0)]);
+    let fresh = snapshot(&dir, &new_anchor).unwrap();
+    assert_eq!((fresh.roles.epoch, fresh.releases.is_none()), (1, true));
+    let mut hosts = Hosts::default();
+    hosts.put(PRIMARY, "releases.json", new.releases(1, 1, "new", &[PRIMARY]));
+    let done = refresh(&dir, &new_anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    assert_eq!((done.snapshot.roles.epoch, title(&done.snapshot).as_str()), (1, "new"));
+    assert_ne!(old.root().digest(), new.root().digest());
+}
+
+#[test]
+fn a_superseded_lists_bases_are_still_tried() {
+    let chain = Chain::new();
+    let dir = folder("superseded-bases");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let mut hosts = Hosts::default();
+    hosts.put(PRIMARY, "releases.json", chain.releases(1, 1, "one", &[SECOND]));
+    refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    // The built-in host goes away. The named host has the roles bump but not yet the new list.
+    let mut hosts = Hosts::default();
+    hosts.put(SECOND, "roles-2.json", chain.roles(2, 0));
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    assert_eq!(done.snapshot.releases, Some(Record::Superseded { epoch: 1 }));
+    // Once it has the new list, the superseded list's base still leads there.
+    hosts.put(SECOND, "releases.json", chain.releases(2, 1, "two", &[SECOND]));
+    let done = refresh(&dir, &anchor, &built_in(&[PRIMARY]), hosts.fetch()).unwrap();
+    assert_eq!(title(&done.snapshot), "two");
+}
+
+#[test]
+fn a_snapshot_waits_for_a_refresh_to_finish() {
+    let chain = Chain::new();
+    let dir = folder("snapshot-lock");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let state = chain.state(&dir);
+    fs::create_dir_all(&state).unwrap();
+    let writer = lock_file(&state).unwrap();
+    writer.lock().unwrap();
+    let (sent, read) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || sent.send(snapshot(&dir, &anchor).is_ok()).unwrap());
+    let waited = read.recv_timeout(std::time::Duration::from_millis(300));
+    assert!(waited.is_err(), "the snapshot didn't wait for the lock");
+    drop(writer);
+    assert!(read.recv().unwrap());
+    reader.join().unwrap();
+}
+
+#[test]
+fn an_oversized_stored_file_is_read_only_up_to_the_cap() {
+    let chain = Chain::new();
+    let dir = folder("oversized");
+    let anchor = chain.anchor(&[chain.roles(1, 0)]);
+    let path = chain.state(&dir).join("releases.json");
+    fs::create_dir_all(chain.state(&dir)).unwrap();
+    fs::write(&path, vec![b' '; dist::MAX_ENVELOPE + 10]).unwrap();
+    assert_eq!(read_envelope(&path).unwrap().len(), dist::MAX_ENVELOPE + 1);
+    assert!(matches!(
+        snapshot(&dir, &anchor).unwrap().releases,
+        Some(Record::Damaged(_))
+    ));
+    let _ = fs::remove_dir_all(dir);
 }

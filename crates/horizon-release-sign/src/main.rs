@@ -22,6 +22,7 @@
 //! lists no key; once it lists one, anything launchers would refuse fails the release.
 
 use horizon_release_sign::dist::{self, Envelope, Kind, Roles, Root, WalkEnd};
+use horizon_release_sign::dist_store;
 use horizon_release_sign::{SIGNATURE, SUMS, Sha256, SigningKey, parse_keys, verify};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -214,6 +215,15 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A local envelope, read no further than an envelope may be long; None when there is no file.
+fn envelope_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match dist_store::read_envelope(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Writes an unsigned envelope of the body file to stdout.
 fn make_list(args: &[String]) -> Result<(), String> {
     let (kind, rest) = kind_of(args)?;
@@ -235,7 +245,8 @@ fn sign_list(args: &[String]) -> Result<(), String> {
     let path = path_arg(&rest, "envelope file")?;
     let key = std::fs::read_to_string(&key_file).map_err(|e| format!("{key_file}: {e}"))?;
     let key = SigningKey::from_base64(&key)?;
-    let mut envelope = Envelope::parse(&read(&path)?)?;
+    let bytes = envelope_file(&path)?.ok_or(format!("{}: no such file", path.display()))?;
+    let mut envelope = Envelope::parse(&bytes)?;
     envelope.sign(kind, &key)?;
     std::fs::write(&path, envelope.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -247,11 +258,19 @@ fn verify_list(args: &[String]) -> Result<(), String> {
     let root = std::fs::read_to_string(&root).map_err(|e| format!("{root}: {e}"))?;
     let mut roles = Roles::from_root(Root::parse(&root)?);
     loop {
+        let mut failed = None;
         let walk = dist::walk(roles, |epoch| {
-            read(&folder.join(format!("roles-{epoch}.json")))
-                .into_iter()
-                .collect()
+            match envelope_file(&folder.join(format!("roles-{epoch}.json"))) {
+                Ok(bytes) => bytes.into_iter().collect(),
+                Err(e) => {
+                    failed = Some(e);
+                    Vec::new()
+                }
+            }
         });
+        if let Some(e) = failed {
+            return Err(e);
+        }
         roles = walk.roles;
         match walk.end {
             WalkEnd::Current => break,
@@ -266,10 +285,10 @@ fn verify_list(args: &[String]) -> Result<(), String> {
     let mut lists = 0;
     for kind in [Kind::Releases, Kind::Registry] {
         let path = folder.join(format!("{}.json", kind.name()));
-        if !path.exists() {
+        let Some(bytes) = envelope_file(&path)? else {
             continue;
-        }
-        let list = dist::check_list(kind, &read(&path)?, &roles)
+        };
+        let list = dist::check_list(kind, &bytes, &roles)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         println!("{}: epoch {} seq {}", kind.name(), list.epoch, list.seq);
         lists += 1;

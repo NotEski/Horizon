@@ -139,12 +139,18 @@ lists yet. Downloads are still checked as
 
 **What the scheme does not do, even when live:**
 - A host can withhold new lists (a freeze). Clients show how old their list is but keep using it.
+- A host that withholds a roles bump keeps the previous epoch's role keys usable on clients that have not seen the
+  bump: fresh installs and clients that haven't refreshed since. If one of those keys leaked, whoever holds it can
+  sign new lists for that epoch, and since they set the list's date, no staleness notice shows. Launchers built
+  after a bump carry the roles chain up to it.
 - A client that has never seen a list trusts the first valid one, down to the floor its built-in roles name.
 - A revocation that arrives while an install or update is running applies to the next one.
 - A new roles epoch makes the previous epoch's lists unusable, so the publisher signs both lists again in the
   same publish. Until it does, clients refuse new downloads.
 - A stored roles checkpoint is checked against its own root when it is read back. That proves the file is
   intact, not that it was trusted: whoever can write a player's data folder can already replace the launcher.
+  Checkpoints and lists are kept in a folder named for the client's built-in root, so a launcher built with a new
+  root starts over from its own roles.
 
 **Who holds which key** (by role):
 
@@ -167,7 +173,7 @@ lists yet. Downloads are still checked as
   after a maintainer has read them and added `run-parity`.
 - **A leaked key**: its holder rotates it (docs/release-flow.md, "Signed checksums"). Launchers older than the new
   key then refuse new versions until players download the launcher again. Once clients read the signed lists
-  (below), a rotation is a new roles file instead.
+  (above), a rotation is a new roles file instead.
 
 ## What this doesn't solve
 

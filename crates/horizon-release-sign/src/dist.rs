@@ -23,6 +23,10 @@ pub const FORMAT: u64 = 2;
 pub const MAX_ENVELOPE: usize = 4 << 20;
 /// The most roles epochs one refresh verifies; the next refresh resumes from the last one.
 pub const MAX_STEPS: usize = 64;
+/// The most keys a root or a role lists, and the most signatures an envelope carries: room for a
+/// rotation between two full roots, small enough to bound the work before anything is trusted.
+pub const MAX_KEYS: usize = 8;
+pub const MAX_SIGNATURES: usize = 2 * MAX_KEYS;
 
 /// What a signed file is: its message prefix, its `role`, and which keys sign it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +79,12 @@ impl Envelope {
         if bytes.len() > MAX_ENVELOPE {
             return Err(format!("larger than {MAX_ENVELOPE} bytes"));
         }
-        serde_json::from_slice(bytes).map_err(|e| format!("not a signed envelope ({e})"))
+        let envelope: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("not a signed envelope ({e})"))?;
+        if envelope.signatures.len() > MAX_SIGNATURES {
+            return Err(format!("more than {MAX_SIGNATURES} signatures"));
+        }
+        Ok(envelope)
     }
 
     pub fn payload(&self) -> Result<Vec<u8>, String> {
@@ -171,8 +180,12 @@ pub struct Root {
 }
 
 impl Root {
-    /// Refuses a key listed twice and a threshold of 0 or above the key count.
+    /// Refuses more than [`MAX_KEYS`] keys, a key listed twice, and a threshold of 0 or above the
+    /// key count.
     pub fn new(keys: Vec<PublicKey>, threshold: usize) -> Result<Self, String> {
+        if keys.len() > MAX_KEYS {
+            return Err(format!("the root lists more than {MAX_KEYS} keys"));
+        }
         if keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k)) {
             return Err("the root lists a key twice".into());
         }
@@ -207,6 +220,19 @@ impl Root {
 
     fn signed(&self, envelope: &Envelope, payload: &[u8]) -> bool {
         envelope.signers(Kind::Roles, payload, &self.keys) >= self.threshold
+    }
+
+    /// SHA-256 of the root's sorted keys and threshold: the same root gives the same digest
+    /// whatever order its file lists the keys in.
+    pub fn digest(&self) -> String {
+        let mut keys = self.keys.clone();
+        keys.sort();
+        let mut text = format!("threshold {}\n", self.threshold);
+        for key in keys {
+            text.push_str(&STANDARD.encode(key));
+            text.push('\n');
+        }
+        sha256_hex(text.as_bytes())
     }
 }
 
@@ -246,6 +272,9 @@ struct RolesBody {
 }
 
 fn keys_of(list: &[String]) -> Result<Vec<PublicKey>, String> {
+    if list.len() > MAX_KEYS {
+        return Err(format!("a role lists more than {MAX_KEYS} keys"));
+    }
     parse_keys(&list.join("\n"))
 }
 
@@ -289,16 +318,17 @@ impl Roles {
     pub fn next(&self, bytes: &[u8]) -> Result<Roles, String> {
         let envelope = Envelope::parse(bytes)?;
         let payload = envelope.payload()?;
-        let roles = roles_body(&payload, bytes.to_vec())?;
         let want = self.epoch.checked_add(1).ok_or("no epoch follows")?;
-        if roles.epoch != want {
-            return Err(format!("it is epoch {}, not {want}", roles.epoch));
-        }
+        // The trusted root's signatures first, so nobody else's file gets parsed any further.
         if !self.root.signed(&envelope, &payload) {
             return Err(format!(
                 "epoch {want} lacks epoch {}'s root signatures",
                 self.epoch
             ));
+        }
+        let roles = roles_body(&payload, bytes.to_vec())?;
+        if roles.epoch != want {
+            return Err(format!("it is epoch {}, not {want}", roles.epoch));
         }
         if !roles.root.signed(&envelope, &payload) {
             return Err(format!("epoch {want} lacks its own root's signatures"));
@@ -308,7 +338,7 @@ impl Roles {
 
     /// A stored checkpoint read back: its own root's threshold must have signed it. That proves
     /// the file is intact, not that it was trusted: only [`Roles::next`] makes a checkpoint.
-    pub fn checkpoint(bytes: &[u8]) -> Result<Roles, String> {
+    pub(crate) fn checkpoint(bytes: &[u8]) -> Result<Roles, String> {
         let envelope = Envelope::parse(bytes)?;
         let payload = envelope.payload()?;
         let roles = roles_body(&payload, bytes.to_vec())?;
@@ -517,6 +547,24 @@ fn parse_body(kind: Kind, payload: &[u8]) -> Result<Body, String> {
     }
 }
 
+/// The bases a list names.
+pub(crate) fn bases(body: &Body) -> &[String] {
+    match body {
+        Body::Releases(r) => &r.bases,
+        Body::Registry(r) => &r.bases,
+    }
+}
+
+/// The bases a stored list of `kind` names, without checking its signature: hints of where to
+/// fetch from, since whatever a base serves is verified.
+pub(crate) fn hinted_bases(kind: Kind, bytes: &[u8]) -> Vec<String> {
+    Envelope::parse(bytes)
+        .and_then(|e| e.payload())
+        .and_then(|p| parse_body(kind, &p))
+        .map(|body| bases(&body).to_vec())
+        .unwrap_or_default()
+}
+
 /// `base` filled in for one fetch: `(tag, file)`, `("objects", sha256)` or `("dist", name)`, each
 /// percent-encoded so list data supplies path components, never URL syntax.
 pub fn fill(base: &str, tag: &str, file: &str) -> String {
@@ -558,16 +606,31 @@ impl Tag {
         }
     }
 
-    /// A launcher's `SHA256SUMS`: the one this tag pins, and signed for the tag by `roles`'
-    /// launcher keys.
+    /// A launcher download's pin, `file` (from [`Tag::file`]): the tag's `SHA256SUMS` must be the
+    /// one it pins, signed for the tag by `roles`' launcher keys, and list `file` with the same
+    /// sha256. So the releases key alone can't point a launcher update at other bytes.
     pub fn check_launcher_sums(
         &self,
+        file: &File,
         sums: &[u8],
         signature: &str,
         roles: &Roles,
     ) -> Result<(), String> {
         self.check_sums(sums)?;
-        crate::verify(&self.tag, sums, signature, &roles.launcher).map(drop)
+        let signed = crate::verify(&self.tag, sums, signature, &roles.launcher)?;
+        if signed
+            .iter()
+            .any(|(name, hex)| *name == file.name && *hex == file.sha256)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} in {} is not what its launcher-signed {} lists",
+                file.name,
+                self.tag,
+                crate::SUMS
+            ))
+        }
     }
 }
 
@@ -641,8 +704,8 @@ pub fn accept(
 #[derive(Debug, PartialEq, Eq)]
 pub enum Record {
     Current(List),
-    /// Intact but signed under an older epoch: it authorises nothing until a list of the current
-    /// epoch is accepted, which any list of the current epoch outranks.
+    /// Its header names an older epoch (its signature is not checked, as the keys of that epoch
+    /// may be gone): it authorises nothing, and any list of the current epoch outranks it.
     Superseded {
         epoch: u64,
     },

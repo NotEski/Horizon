@@ -1,18 +1,25 @@
-//! A client's stored dist state (docs/security.md, "Signed lists"): one folder holding the roles
-//! checkpoint and the releases and registry records, raised by [`refresh`] and read once per
-//! operation by [`snapshot`]. The transport is the caller's: every fetch goes through its closure,
-//! which must stop reading past the cap it is given.
+//! A client's stored dist state (docs/security.md, "Signed lists"): the roles checkpoint and the
+//! releases and registry records, raised by [`refresh`] and read once per operation by
+//! [`snapshot`]. The transport is the caller's: every fetch goes through its closure, which must
+//! stop reading past the cap it is given.
 //!
-//! Records are the verified envelopes as served. They only rise, each written to a temporary file
-//! and renamed into place while the folder's lock is held, so readers never see half a file and
-//! two refreshes never lower one another's record.
+//! The state lives in a folder named for the trust anchor's root, so a client built with another
+//! root starts clean rather than following state its own root never vouched for. Records are the
+//! verified envelopes as served. They only rise, each written to a temporary file and renamed into
+//! place while the folder's lock is held, so readers never see half a file and two refreshes never
+//! lower one another's record.
 
 use crate::dist::{self, Kind, List, Record, Registry, Releases, Roles, Root, WalkEnd};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The root built into every client: its keys and how many must sign a roles file.
 const ROOT_KEYS: &str = include_str!("../root-keys.txt");
+
+/// The signed roles files built into every client, `roles-1.json` first. Empty until the first
+/// roles are signed; each later file is one more `include_bytes!` line.
+const BUILT_IN_CHAIN: &[&[u8]] = &[];
 
 /// The most bases one list is tried from, the built-in ones first.
 pub const MAX_BASES: usize = 4;
@@ -27,43 +34,78 @@ pub fn root() -> Root {
     Root::parse(ROOT_KEYS).expect("root-keys.txt parses (a test checks it)")
 }
 
-/// The root `embedded` roles must be signed by: [`root`], or in tests the one this thread set.
-#[cfg(not(test))]
-fn trusted_root() -> Root {
-    root()
+/// What a client trusts before it has fetched anything: a root, and the roles files it builds in,
+/// `roles-1.json` first, each verified from the root with [`Roles::next`].
+#[derive(Clone, Debug)]
+pub struct Anchor<'a> {
+    pub root: Root,
+    pub chain: &'a [&'a [u8]],
 }
 
-#[cfg(test)]
-thread_local! {
-    static TEST_ROOT: std::cell::RefCell<Option<Root>> = const { std::cell::RefCell::new(None) };
+impl Anchor<'static> {
+    /// The anchor every Horizon client ships: [`root`] and the built-in roles files.
+    pub fn built_in() -> Self {
+        Self {
+            root: root(),
+            chain: BUILT_IN_CHAIN,
+        }
+    }
 }
 
-#[cfg(test)]
-fn trusted_root() -> Root {
-    TEST_ROOT.with(|r| r.borrow().clone()).unwrap_or_else(root)
+impl Anchor<'_> {
+    /// The roles at the end of the built-in chain.
+    fn roles(&self) -> Result<Roles, String> {
+        self.chain
+            .iter()
+            .try_fold(Roles::from_root(self.root.clone()), |roles, bytes| {
+                roles
+                    .next(bytes)
+                    .map_err(|e| format!("the built-in roles: {e}"))
+            })
+    }
+
+    /// The anchor's state folder under `dir`: named for its root alone, so a longer built-in chain
+    /// keeps the records it has.
+    fn folder(&self, dir: &Path) -> PathBuf {
+        dir.join(&self.root.digest()[..16])
+    }
+}
+
+/// A stored file's bytes, at most [`dist::MAX_ENVELOPE`] + 1 of them, so a file too large for
+/// an envelope is refused by its parser without being read whole.
+pub fn read_envelope(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(dist::MAX_ENVELOPE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The file at `path`, or None when there is none.
+fn read_stored(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match read_envelope(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn record_file(kind: Kind) -> String {
     format!("{}.json", kind.name())
 }
 
-/// The roles an operation starts from: the stored checkpoint when there is one, else the built-in
-/// roles (`embedded`, the signed `roles-1.json` a client builds in, which the built-in root must
-/// have signed; else the built-in root at epoch 0). A checkpoint that is there but no longer
-/// verifies fails closed, and so do embedded roles the built-in root didn't sign.
-pub fn starting_roles(dir: &Path, embedded: Option<&[u8]>) -> Result<Roles, String> {
-    let root = Roles::from_root(trusted_root());
-    let built_in = match embedded {
-        Some(bytes) => root
-            .next(bytes)
-            .map_err(|e| format!("the built-in roles: {e}"))?,
-        None => root,
-    };
-    let path = dir.join(ROLES_FILE);
-    let stored = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(built_in),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+/// The roles an operation starts from: the stored checkpoint or the end of the anchor's chain,
+/// whichever has the higher epoch. A checkpoint that is there but no longer verifies fails closed,
+/// and so does a built-in chain its root didn't sign.
+pub fn starting_roles(dir: &Path, anchor: &Anchor) -> Result<Roles, String> {
+    starting_roles_in(&anchor.folder(dir), anchor)
+}
+
+fn starting_roles_in(state: &Path, anchor: &Anchor) -> Result<Roles, String> {
+    let built_in = anchor.roles()?;
+    let path = state.join(ROLES_FILE);
+    let Some(stored) = read_stored(&path)? else {
+        return Ok(built_in);
     };
     let stored = Roles::checkpoint(&stored).map_err(|e| {
         format!(
@@ -71,13 +113,17 @@ pub fn starting_roles(dir: &Path, embedded: Option<&[u8]>) -> Result<Roles, Stri
             path.display()
         )
     })?;
-    // The embedded roles are epoch 1, and a stored checkpoint is always 1 or later.
-    Ok(stored)
+    Ok(if stored.epoch > built_in.epoch {
+        stored
+    } else {
+        built_in
+    })
 }
 
 /// The stored state one operation uses from start to end.
 #[derive(Debug)]
 pub struct Snapshot {
+    /// The anchor's state folder.
     pub dir: PathBuf,
     pub roles: Roles,
     /// `None` when no list of that kind was ever stored.
@@ -130,24 +176,43 @@ impl Snapshot {
     }
 }
 
-fn read_record(dir: &Path, kind: Kind, roles: &Roles) -> Result<Option<Record>, String> {
-    let path = dir.join(record_file(kind));
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(dist::read_record(kind, &bytes, roles))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+fn read_record(state: &Path, kind: Kind, roles: &Roles) -> Result<Option<Record>, String> {
+    Ok(read_stored(&state.join(record_file(kind)))?
+        .map(|bytes| dist::read_record(kind, &bytes, roles)))
 }
 
-/// The stored state as it is now, read once at the start of an operation.
-pub fn snapshot(dir: &Path, embedded: Option<&[u8]>) -> Result<Snapshot, String> {
-    let roles = starting_roles(dir, embedded)?;
+/// The anchor's state folder, created, with its lock file open. The file is never truncated, so
+/// opening it doesn't disturb a lock another process holds.
+fn lock_file(state: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    let path = state.join(LOCK_FILE);
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The stored state, read by a caller that holds the folder's lock.
+fn load(state: &Path, anchor: &Anchor) -> Result<Snapshot, String> {
+    let roles = starting_roles_in(state, anchor)?;
     Ok(Snapshot {
-        dir: dir.to_owned(),
-        releases: read_record(dir, Kind::Releases, &roles)?,
-        registry: read_record(dir, Kind::Registry, &roles)?,
+        dir: state.to_owned(),
+        releases: read_record(state, Kind::Releases, &roles)?,
+        registry: read_record(state, Kind::Registry, &roles)?,
         roles,
     })
+}
+
+/// The stored state as it is now, read once at the start of an operation, under the folder's lock
+/// so it never mixes files from before and after a refresh.
+pub fn snapshot(dir: &Path, anchor: &Anchor) -> Result<Snapshot, String> {
+    let state = anchor.folder(dir);
+    let lock = lock_file(&state)?;
+    lock.lock_shared()
+        .map_err(|e| format!("{}: {e}", state.join(LOCK_FILE).display()))?;
+    load(&state, anchor)
 }
 
 /// What a refresh did: the state after it, how the roles walk ended, and each copy refused.
@@ -177,7 +242,7 @@ fn tried_bases(built_in: &[String], named: &[&String]) -> Vec<String> {
     bases
 }
 
-/// `bytes` written as `path`: a temporary file renamed over it.
+/// `bytes` written as `path`: a temporary file renamed over it, durable before this returns.
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension("json.new");
     let written = (|| {
@@ -185,7 +250,12 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)
+        fs::rename(&temporary, path)?;
+        // The rename is durable once the folder is synced. NTFS journals the rename itself, and
+        // Windows can't open a folder as a file to sync it.
+        #[cfg(unix)]
+        fs::File::open(path.parent().expect("a record has a folder"))?.sync_all()?;
+        Ok::<(), std::io::Error>(())
     })();
     written.map_err(|e| {
         let _ = fs::remove_file(&temporary);
@@ -193,36 +263,40 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Raises the records in `dir` from the bases: walks the roles chain from the starting roles, then
-/// takes each list's highest copy accepted under them. `fetch(url, cap)` returns the body, or an
-/// error for a base without it; it must refuse a body past `cap` bytes. A refused copy keeps the
-/// record and is named in [`Refreshed::refused`]; a damaged record is left for its owner to
-/// repair. The folder is created if it is missing.
+/// Raises the anchor's records under `dir` from the bases: walks the roles chain from the starting
+/// roles, then takes each list's highest copy accepted under them. `fetch(url, cap)` returns the
+/// body, or an error for a base without it; it must refuse a body past `cap` bytes. A refused copy
+/// keeps the record and is named in [`Refreshed::refused`]; a damaged record is left for its owner
+/// to repair. The folder is created if it is missing.
 pub fn refresh(
     dir: &Path,
-    embedded: Option<&[u8]>,
+    anchor: &Anchor,
     built_in: &[String],
     mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Result<Refreshed, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let lock_path = dir.join(LOCK_FILE);
-    let lock = fs::File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let state = anchor.folder(dir);
+    let lock = lock_file(&state)?;
     lock.lock()
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        .map_err(|e| format!("{}: {e}", state.join(LOCK_FILE).display()))?;
 
-    let before = snapshot(dir, embedded)?;
-    let named: Vec<&String> = [&before.releases, &before.registry]
-        .into_iter()
-        .filter_map(|record| match record {
-            Some(Record::Current(list)) => Some(list),
-            _ => None,
-        })
-        .flat_map(|list| match &list.body {
-            dist::Body::Releases(r) => r.bases.iter(),
-            dist::Body::Registry(r) => r.bases.iter(),
-        })
-        .collect();
-    let bases = tried_bases(built_in, &named);
+    let before = load(&state, anchor)?;
+    // Bases are transport only: what they serve is verified under the current roles. So a list
+    // the roles have superseded still points at hosts worth trying.
+    let mut named: Vec<String> = Vec::new();
+    for (kind, record) in [
+        (Kind::Releases, &before.releases),
+        (Kind::Registry, &before.registry),
+    ] {
+        match record {
+            Some(Record::Current(list)) => named.extend(dist::bases(&list.body).iter().cloned()),
+            Some(Record::Superseded { .. }) => {
+                let bytes = read_stored(&state.join(record_file(kind)))?.unwrap_or_default();
+                named.extend(dist::hinted_bases(kind, &bytes));
+            }
+            _ => {}
+        }
+    }
+    let bases = tried_bases(built_in, &named.iter().collect::<Vec<_>>());
     let mut copies = |name: &str| -> Vec<Vec<u8>> {
         bases
             .iter()
@@ -235,13 +309,13 @@ pub fn refresh(
         copies(&format!("roles-{epoch}.json"))
     });
     if walk.roles.epoch > start {
-        store(&dir.join(ROLES_FILE), &walk.roles.bytes)?;
+        store(&state.join(ROLES_FILE), &walk.roles.bytes)?;
     }
     let roles = walk.roles;
 
     let mut refused = Vec::new();
     for kind in [Kind::Releases, Kind::Registry] {
-        let record = match read_record(dir, kind, &roles)? {
+        let record = match read_record(&state, kind, &roles)? {
             Some(Record::Damaged(_)) => continue,
             Some(Record::Current(list)) => Some(list),
             Some(Record::Superseded { .. }) | None => None,
@@ -263,11 +337,11 @@ pub fn refresh(
         if let Some(list) = best
             && record.as_ref().is_none_or(|r| r.bytes != list.bytes)
         {
-            store(&dir.join(record_file(kind)), &list.bytes)?;
+            store(&state.join(record_file(kind)), &list.bytes)?;
         }
     }
 
-    let snapshot = snapshot(dir, embedded)?;
+    let snapshot = load(&state, anchor)?;
     drop(lock);
     Ok(Refreshed {
         snapshot,
