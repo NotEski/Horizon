@@ -324,7 +324,8 @@ mod tests {
             .find(|line| line.starts_with("Horizon: "))
             .unwrap_or_else(|| panic!("{stderr}"));
         // The registry it read, and the fix for the usual cause: a launcher too old to
-        // register the folder it starts the game from (#21353).
+        // register the folder it starts the game from (#21353). A current launcher can meet
+        // the refusal too, so the update is conditional.
         let read = shown(&data.canonicalize().unwrap().join("run-leases"));
         assert!(
             line.contains(&format!(" isn't registered in {read}. ")),
@@ -332,7 +333,7 @@ mod tests {
         );
         assert!(
             line.ends_with(
-                "Your launcher is probably too old: install the newest from \
+                "If your launcher isn't the newest, install it from \
                  https://playhorizon.dev/download, then start Horizon with its Play button."
             ),
             "{stderr}"
@@ -709,7 +710,7 @@ mod tests {
         assert_eq!(
             unregistered(folder, Path::new(r"\\?\C:\Horizon")),
             format!(
-                r"C:\Horizon\versions\nightly isn't registered in C:\Horizon{}run-leases. Your launcher is probably too old: install the newest from https://playhorizon.dev/download, then start Horizon with its Play button.",
+                r"C:\Horizon\versions\nightly isn't registered in C:\Horizon{}run-leases. If your launcher isn't the newest, install it from https://playhorizon.dev/download, then start Horizon with its Play button.",
                 std::path::MAIN_SEPARATOR
             )
         );
