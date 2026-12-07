@@ -293,10 +293,10 @@ pub fn release(install: &Install, tag: Option<&str>) -> Result<Release, String> 
         .map(|base| base.to_string())
         .collect();
     let dir = install.root.join(".horizon").join("dist");
-    horizon_release_sign::dist_store::private_dir(&dir)?;
+    let anchor = Anchor::built_in();
+    horizon_release_sign::dist_store::private_dir(&dir, &anchor)?;
     let snapshot =
-        horizon_release_sign::dist_store::refresh(&dir, &Anchor::built_in(), &built_in, fetch)?
-            .snapshot;
+        horizon_release_sign::dist_store::refresh(&dir, &anchor, &built_in, fetch)?.snapshot;
     choose(&snapshot, &built_in, tag, &ASSETS, fetch)
 }
 
@@ -530,6 +530,15 @@ fn download_with<R: Read>(
     Err(why)
 }
 
+/// A downloaded archive, removed however the update ends.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// A new file in `folder` for one download of `asset`, created exclusively: two updates never
 /// write, check or unpack one another's bytes. Its name ends with `asset`, which `unpack` reads the
 /// archive's format from.
@@ -733,7 +742,7 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
     let current = install
         .current()
         .ok_or("the installer's `current` points at no release")?;
-    let (tag, archive, downloaded) = match archive {
+    let (tag, archive, staged) = match archive {
         Some(_) if check => return Err("--check reads the releases list: drop --archive".into()),
         Some(archive) => {
             let tag = version
@@ -742,7 +751,7 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 "Installing {} as {tag} unverified: an archive you name is yours to check.",
                 archive.display()
             );
-            (tag, archive, false)
+            (tag, archive, None)
         }
         None => {
             let release = release(&install, version.as_deref())?;
@@ -776,6 +785,10 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 println!("Already on the newest release ({current}).");
                 return Ok(());
             }
+            if release.tag == current {
+                println!("Already on {current}.");
+                return Ok(());
+            }
             if newer(&current, &release.tag) {
                 // Asked for by --version: a rollback is allowed, never done without saying so.
                 println!(
@@ -785,7 +798,7 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             }
             println!("Downloading Horizon {} ({})...", release.tag, release.asset);
             let archive = download(&install, &release)?;
-            (release.tag, archive, true)
+            (release.tag, archive.clone(), Some(Staged(archive)))
         }
     };
     if tag == current {
@@ -793,9 +806,7 @@ pub fn command(dir: &Path, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let unpacked = unpack(&install, &archive, &tag);
-    if downloaded {
-        let _ = std::fs::remove_file(&archive);
-    }
+    drop(staged);
     unpacked?;
     switch_to(dir, &install, &tag, timeout)
 }
@@ -1559,7 +1570,7 @@ mod tests {
             }))
         };
         let path = download_with(&install, &release, served).unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), good);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
         // None serves it: refused, and nothing is left behind.
         let mut bad = release.clone();
         bad.urls.truncate(3);
@@ -1598,6 +1609,9 @@ mod tests {
             1,
             "only the first good download stays: {left:?}"
         );
+        // An update's archive goes however it ends.
+        drop(Staged(path.clone()));
+        assert!(!path.exists());
     }
 
     /// Two updates at once each check and keep only the bytes they downloaded: one that fails while

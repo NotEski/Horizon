@@ -182,8 +182,8 @@ pub(crate) fn repin(project: &Path, build: &str) -> Result<(), String> {
 }
 
 /// The build id `text` names: a full sha as written; `nightly` or `nightly-<date>` through the newest
-/// such Nightly the releases list offers (else through that Nightly's `sdk.json`); a short sha
-/// through the releases listed.
+/// such Nightly the releases list offers (a `HORIZON_SDK_BASE` override: through that Nightly's
+/// `sdk.json`); a short sha through the releases listed.
 pub(crate) fn resolve(base: &Base, trust: &Trust, text: &str) -> Result<String, String> {
     let hex = |s: &str| {
         s.chars()
@@ -203,6 +203,12 @@ pub(crate) fn resolve(base: &Base, trust: &Trust, text: &str) -> Result<String, 
         });
     if nightly && let Some(list) = &trust.list {
         return listed_nightly(&base.hosts(trust), list, text);
+    }
+    if nightly && let Base::Dist { .. } = base {
+        // An unsigned pointer could name an older, separately signed SDK.
+        return Err(format!(
+            "only Horizon's signed releases list names Nightly {text}, and its hosts offer none yet: pin a build instead (--horizon <full sha>)"
+        ));
     }
     if nightly {
         let bytes = first(&base.hosts(trust), |host| {
@@ -314,8 +320,8 @@ impl Trust {
             Base::Dist { records, .. } => records.clone(),
             _ => records(),
         };
-        dist_store::private_dir(&records)?;
         let anchor = Anchor::built_in();
+        dist_store::private_dir(&records, &anchor)?;
         let mut snapshot = dist_store::snapshot(&records, &anchor)?;
         if let Base::Dist { bases, .. } = base
             && (refresh || snapshot.roles.epoch == 0)
@@ -450,14 +456,35 @@ impl Host<'_> {
     /// The release's file the releases list pins: exactly its size and SHA-256.
     fn read_pinned(&self, release: &str, pin: &dist::File) -> Result<Vec<u8>, String> {
         let bytes = self.read(release, &pin.name, pin.size)?;
-        if bytes.len() as u64 != pin.size || format!("{:x}", Sha256::digest(&bytes)) != pin.sha256 {
-            return Err(format!(
-                "{release}: its {} is not the one Horizon's releases list pins",
-                pin.name
-            ));
-        }
+        matches_pin(release, pin, &bytes)?;
         Ok(bytes)
     }
+}
+
+fn matches_pin(release: &str, pin: &dist::File, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 != pin.size || format!("{:x}", Sha256::digest(bytes)) != pin.sha256 {
+        return Err(format!(
+            "{release}: its {} is not the one Horizon's releases list pins",
+            pin.name
+        ));
+    }
+    Ok(())
+}
+
+/// A file the releases list pins for a listed SDK must be the one its `sdk.json` pins too.
+fn agrees(listed: Option<&dist::Tag>, index: &Index, name: &str) -> Result<(), String> {
+    let Some(pin) = listed.and_then(|entry| entry.file(name)) else {
+        return Ok(());
+    };
+    let tag = format!("sdk-{}", index.build.commit);
+    let asset = index.asset(name).map_err(|e| format!("{tag}: {e}"))?;
+    if asset.size != pin.size || asset.sha256 != pin.sha256 {
+        return Err(format!(
+            "{tag}: Horizon's releases list and its {} pin different {name} files",
+            sdk::INDEX
+        ));
+    }
+    Ok(())
 }
 
 /// `url` from Horizon's hosts, refused past `limit` bytes.
@@ -548,19 +575,23 @@ pub(crate) fn fetch(
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let hosts = base.hosts(trust);
     let listed = trust.list.as_ref().and_then(|list| list.tag(&tag));
-    let (bytes, index) = first(&hosts, |host| {
-        let bytes = match listed {
+    let (bytes, index, proof) = first(&hosts, |host| {
+        let (bytes, proof) = match listed {
             Some(entry) => {
                 let pin = entry.file(sdk::INDEX).ok_or_else(|| {
                     format!("{tag}: Horizon's releases list pins no {}", sdk::INDEX)
                 })?;
-                host.read_pinned(&tag, pin)?
+                (host.read_pinned(&tag, pin)?, None)
             }
-            None => by_name(host, trust, build, &tag)?,
+            None => {
+                let (bytes, sums, signature) = by_name(host, trust, build, &tag)?;
+                (bytes, Some((sums, signature)))
+            }
         };
         let index = Index::read(&bytes, build).map_err(|e| format!("{tag}: {e}"))?;
-        Ok((bytes, index))
+        Ok((bytes, index, proof))
     })?;
+    agrees(listed, &index, SURFACE)?;
     let surface = first(&hosts, |host| {
         let size = index
             .asset(SURFACE)
@@ -577,28 +608,50 @@ pub(crate) fn fetch(
     };
     write(SURFACE, &surface)?;
     if api {
+        agrees(listed, &index, API_SOURCE)?;
         unpack(&hosts, &index, API_SOURCE, dir, "api", API_LIMIT)?;
+    }
+    if let Some((sums, signature)) = proof {
+        // Kept so a later download for this SDK checks it again under the roles of that day.
+        write(horizon_release_sign::SUMS, &sums)?;
+        write(horizon_release_sign::SIGNATURE, &signature)?;
     }
     write(sdk::INDEX, &bytes)?;
     write(STAMP, build.as_bytes())?;
     Ok(pinned(&index, dir))
 }
 
-/// An unlisted SDK's `sdk.json` from `host`: the file its `SHA256SUMS` lists, signed for its tag
-/// with the current roles' release keys.
-fn by_name(host: &Host, trust: &Trust, build: &str, tag: &str) -> Result<Vec<u8>, String> {
+/// An unlisted SDK's `sdk.json` from `host`, with the `SHA256SUMS` and signature that vouch for it.
+fn by_name(
+    host: &Host,
+    trust: &Trust,
+    build: &str,
+    tag: &str,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
     let sums = host
         .read(tag, horizon_release_sign::SUMS, MAX_SUMS)
         .map_err(|e| format!("game build {build} has no signed SDK (release {tag}): {e}"))?;
     let signature = host.read(tag, horizon_release_sign::SIGNATURE, MAX_SUMS)?;
-    let listed = horizon_release_sign::verify(
-        tag,
-        &sums,
-        &String::from_utf8_lossy(&signature),
-        &trust.keys,
-    )?;
     let bytes = host.read(tag, sdk::INDEX, SMALL)?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    signed_index(trust, tag, &sums, &signature, &bytes)?;
+    Ok((bytes, sums, signature))
+}
+
+/// Whether `bytes` is the `sdk.json` that `sums` lists, signed for `tag` with the current roles'
+/// release keys.
+fn signed_index(
+    trust: &Trust,
+    tag: &str,
+    sums: &[u8],
+    signature: &[u8],
+    bytes: &[u8],
+) -> Result<(), String> {
+    if trust.keys.is_empty() {
+        return Err("Horizon's signed lists haven't been fetched yet: run once without HORIZON_SDK_BASE to fetch them".into());
+    }
+    let listed =
+        horizon_release_sign::verify(tag, sums, &String::from_utf8_lossy(signature), &trust.keys)?;
+    let digest = format!("{:x}", Sha256::digest(bytes));
     if !listed
         .iter()
         .any(|(name, sha)| name == sdk::INDEX && *sha == digest)
@@ -609,7 +662,28 @@ fn by_name(host: &Host, trust: &Trust, build: &str, tag: &str) -> Result<Vec<u8>
             horizon_release_sign::SUMS
         ));
     }
-    Ok(bytes)
+    Ok(())
+}
+
+/// Whether the SDK cached in `dir` (its `sdk.json`, `bytes`) is still trusted today: by the
+/// releases list's pin when the list offers it, else by its kept `SHA256SUMS` and signature under
+/// the current roles' release keys.
+fn still_trusted(trust: &Trust, build: &str, dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tag = format!("sdk-{build}");
+    if let Some(entry) = trust.list.as_ref().and_then(|list| list.tag(&tag)) {
+        let pin = entry
+            .file(sdk::INDEX)
+            .ok_or_else(|| format!("{tag}: Horizon's releases list pins no {}", sdk::INDEX))?;
+        return matches_pin(&tag, pin, bytes);
+    }
+    let read = |name: &str| fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+    signed_index(
+        trust,
+        &tag,
+        &read(horizon_release_sign::SUMS)?,
+        &read(horizon_release_sign::SIGNATURE)?,
+        bytes,
+    )
 }
 
 /// Downloads the archive `name` that `index` lists into `dir`, and unpacks it, verified, into
@@ -710,9 +784,25 @@ fn build_data_from(
         return Ok(into);
     }
     let dir = project.join(CACHE).join(build);
+    let read = || fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{}: {e}", dir.display()));
     fetch(base, trust, build, &dir, false)?;
-    let bytes = fs::read(dir.join(sdk::INDEX)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut bytes = read()?;
+    // A cached `sdk.json` authorizes no new download by itself: one the roles or the releases list
+    // no longer vouch for is fetched again, and checked as any fetch is.
+    if still_trusted(trust, build, &dir, &bytes).is_err() {
+        fs::remove_file(dir.join(STAMP)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fetch(base, trust, build, &dir, false)?;
+        bytes = read()?;
+    }
     let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
+    agrees(
+        trust
+            .list
+            .as_ref()
+            .and_then(|list| list.tag(&format!("sdk-{build}"))),
+        &index,
+        build_data::ARCHIVE,
+    )?;
     unpack(
         &base.hosts(trust),
         &index,

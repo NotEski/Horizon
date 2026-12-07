@@ -199,3 +199,73 @@ fn the_hosts_are_the_lists_bases_once_there_is_one() {
     trust.list = Some(list);
     assert_eq!(urls(&trust), ["https://moved.to/t/f"]);
 }
+
+/// A cached SDK authorizes no new download by itself: once the roles no longer hold the key that
+/// signed it, its missing build data is refused, and under that key it is still fetched.
+#[test]
+fn a_cached_sdk_is_checked_again_before_it_authorizes_a_download() {
+    let (base, key) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(CACHE).join(BUILD);
+    fetch(&source, &trusting(key), BUILD, &dir, false).unwrap();
+    let rotated = release_in(tempfile::tempdir().unwrap().path(), BUILD, None);
+    let error = build_data_from(&source, &trusting(rotated), project.path(), BUILD).unwrap_err();
+    assert!(error.contains("signature doesn't match"), "{error}");
+    assert!(!dir.join(BUILD_DATA).exists());
+    build_data_from(&source, &trusting(key), project.path(), BUILD).unwrap();
+    assert!(dir.join(BUILD_DATA).is_dir());
+}
+
+/// A listed SDK's surface, API source and build data must be the files the releases list pins,
+/// not only the ones its `sdk.json` pins.
+#[test]
+fn a_listed_sdk_file_must_be_the_one_the_list_pins() {
+    let (base, _) = release(None);
+    let source = Base::Folder(base.path().to_owned());
+    let tag = format!("sdk-{BUILD}");
+    for name in [SURFACE, API_SOURCE, build_data::ARCHIVE] {
+        let mut list = listing(base.path(), &[&tag]);
+        let pin = list.tags[0]
+            .files
+            .iter_mut()
+            .find(|f| f.name == name)
+            .unwrap();
+        pin.sha256 = "00".repeat(32);
+        let trust = Trust {
+            keys: Vec::new(),
+            list: Some(list),
+        };
+        let project = tempfile::tempdir().unwrap();
+        let error = if name == build_data::ARCHIVE {
+            build_data_from(&source, &trust, project.path(), BUILD).unwrap_err()
+        } else {
+            fetch(&source, &trust, BUILD, &project.path().join(DIR), true).unwrap_err()
+        };
+        assert!(
+            error.contains(&format!("pin different {name} files")),
+            "{name}: {error}"
+        );
+    }
+}
+
+/// On Horizon's hosts only the signed releases list names a Nightly: with none, `nightly` is
+/// refused rather than read from an unsigned pointer.
+#[test]
+fn a_nightly_needs_the_signed_list_on_horizons_hosts() {
+    let base = Base::Dist {
+        bases: vec!["http://127.0.0.1:9/{tag}/{file}".into()],
+        records: PathBuf::new(),
+    };
+    let trust = Trust {
+        keys: Vec::new(),
+        list: None,
+    };
+    for text in ["nightly", "nightly-2026-12-06"] {
+        let error = resolve(&base, &trust, text).unwrap_err();
+        assert!(
+            error.contains("only Horizon's signed releases list names"),
+            "{error}"
+        );
+    }
+}

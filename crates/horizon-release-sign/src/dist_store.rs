@@ -74,11 +74,17 @@ impl Anchor<'_> {
     }
 }
 
-/// Makes `dir`, a consumer's records folder, ready to hold its state: created if missing, and on
-/// Unix private to this account (mode 0700). An existing `dir` that another account could write
-/// (group- or world-writable, or owned by another user) is refused, since whoever can write it can
-/// replace the roles checkpoint. Its parents are the consumer's to keep.
-pub fn private_dir(dir: &Path) -> Result<(), String> {
+/// Makes `dir`, a consumer's records folder, and the anchor's state folder in it ready to hold its
+/// state: created if missing, and on Unix private to this account (mode 0700). An existing one that
+/// another account could write (group- or world-writable, owned by another user, or a link) is
+/// refused, since whoever can write it can replace the roles checkpoint. Its parents are the
+/// consumer's to keep.
+pub fn private_dir(dir: &Path, anchor: &Anchor) -> Result<(), String> {
+    private(dir)?;
+    private(&state_dir(dir, anchor))
+}
+
+fn private(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};

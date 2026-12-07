@@ -110,8 +110,10 @@ fn main() -> ExitCode {
         Some("update") => {
             flag(&args[1..], "--horizon")
                 .and_then(|horizon| {
-                    sdk_cmds::update_report(entry, Path::new("."), horizon)
-                        .and_then(|()| update(Path::new("."), horizon))
+                    // The build reported is the one pinned, however the list moves meanwhile.
+                    sdk_cmds::update_report(entry, Path::new("."), horizon).and_then(|reported| {
+                        update(Path::new("."), reported.as_deref().or(horizon))
+                    })
                 })
                 .map(|()| println!("Run `cargo horizon-mod check`."))
         }
