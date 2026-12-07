@@ -414,9 +414,14 @@ mod tests {
             "api={package='horizon-mod-api',path='../../../.horizon/sdk/api/crates/horizon-mod-api',optional=true}\n[features]\nwith-api=['dep:api']",
         );
         let error = rewrite("src/crates/helper").0.unwrap_err();
+        // The crate's path as written, joined to `Cargo.toml` with the platform's separator.
+        let manifest = Path::new("src/crates/helper").join("Cargo.toml");
         assert_eq!(
             error,
-            "src/crates/helper/Cargo.toml: api can't be optional; the build always supplies the mod API"
+            format!(
+                "{}: api can't be optional; the build always supplies the mod API",
+                manifest.display()
+            )
         );
         assert_eq!(stage(&bundle, output.path()).unwrap_err(), error);
         write_helper("itoa='1'");
