@@ -959,7 +959,10 @@ impl Environment {
             pack_root: packs.root.clone(),
             colormaps: packs.colormaps.clone(),
         };
-        let mut dimension_map = AttributeMap::parse(&json["attributes"])?;
+        let mut dimension_map = match json.get("attributes").filter(|a| !a.is_null()) {
+            Some(a) => AttributeMap::parse(a)?,
+            None => AttributeMap::default(),
+        };
         let (mut rain, mut thunder) = horizon_world::environment_system::weather_maps();
         let mut dimension_post = AttributeMap::default();
         for m in &mine {
@@ -1006,12 +1009,15 @@ impl Environment {
                     }
                 };
                 let name = format!("{namespace}:{path}");
-                let mut map = match AttributeMap::parse(&biome["attributes"]) {
-                    Ok(map) => map,
-                    Err(e) => {
-                        log::warn!("biome {}: {e}", file);
-                        continue;
-                    }
+                let mut map = match biome.get("attributes").filter(|a| !a.is_null()) {
+                    Some(a) => match AttributeMap::parse(a) {
+                        Ok(map) => map,
+                        Err(e) => {
+                            log::warn!("biome {}: {e}", file);
+                            continue;
+                        }
+                    },
+                    None => AttributeMap::default(),
                 };
                 let mut post_map = AttributeMap::default();
                 for m in &packs.biomes {

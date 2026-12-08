@@ -6,8 +6,8 @@
 //!   initializer gives;
 //! - an array declared with a `const int`'s size takes the constant's expression.
 
-/// The longest shader rewritten (vanilla's, includes expanded, are a few KiB).
-const MAX_LEN: usize = 64 * 1024;
+/// The longest shader rewritten (matching `MAX_EXPANDED` = 1 MiB).
+const MAX_LEN: usize = 1024 * 1024;
 
 /// The bytes the rewrite may scan for calls (the whole text per call it rewrites): thousands of
 /// calls leave the text as it was rather than freeze a load.
@@ -394,13 +394,17 @@ fn specialize_sampler_params(original: &str) -> String {
     // Bytes scanned for calls so far, against [`SCAN_BUDGET`].
     let scanned = std::cell::Cell::new(0usize);
     let spent = || scanned.get() > SCAN_BUDGET;
+    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _ in 0..16 {
         let functions = sampler_functions(&text);
         // From the outside in: no call inside another function still to be copied.
         let inside_another = |f: &SamplerFn, at: usize| {
-            functions
-                .iter()
-                .any(|g| g.name != f.name && g.body.is_some() && (g.start..g.end).contains(&at))
+            functions.iter().any(|g| {
+                g.name != f.name
+                    && g.body.is_some()
+                    && !skipped.contains(&g.name)
+                    && (g.start..g.end).contains(&at)
+            })
         };
         let spans_of = |f: &SamplerFn| -> Vec<(usize, usize)> {
             functions
@@ -411,6 +415,7 @@ fn specialize_sampler_params(original: &str) -> String {
         };
         let Some(f) = functions.iter().find(|f| {
             f.body.is_some()
+                && !skipped.contains(&f.name)
                 && !spent()
                 && calls(&scanned, &text, &f.name, &spans_of(f))
                     .iter()
@@ -451,8 +456,12 @@ fn specialize_sampler_params(original: &str) -> String {
                 .map(|s| s.0)
                 .eq(f.samplers.iter().map(|s| s.0))
         });
-        if !followable || !same_places || spent() {
+        if spent() {
             break;
+        }
+        if !followable || !same_places {
+            skipped.insert(f.name.clone());
+            continue;
         }
         // A body may call another overload of itself with its own sampler (vanilla's
         // `sampleNearest` calls the six-argument one): once its sampler parameters read a
@@ -514,8 +523,12 @@ fn specialize_sampler_params(original: &str) -> String {
             next += 1;
             followable &= variants.len() <= 64 && !spent();
         }
-        if !followable {
+        if spent() {
             break;
+        }
+        if !followable {
+            skipped.insert(f.name.clone());
+            continue;
         }
         // One copy of an overload per set of samplers its callers pass, keeping its other
         // parameters; a prototype becomes the copies' prototypes.
@@ -562,6 +575,7 @@ fn specialize_sampler_params(original: &str) -> String {
         let mut edits: Vec<(usize, Option<(usize, String)>)> =
             call_starts.into_iter().map(|at| (at, None)).collect();
         let (mut moved, mut move_to) = (String::new(), None);
+        let mut emitted_moved: std::collections::HashSet<String> = std::collections::HashSet::new();
         for g in &same {
             match (
                 &g.body,
@@ -569,7 +583,13 @@ fn specialize_sampler_params(original: &str) -> String {
             ) {
                 (Some(_), Some(end)) => {
                     edits.push((g.start, Some((g.end, String::new()))));
-                    moved.push_str(&copies_of(g));
+                    for chosen in &variants {
+                        let sig = signature(g, chosen);
+                        if emitted_moved.insert(sig.clone()) {
+                            let body = specialize(g, chosen).map(|(b, _)| b).unwrap_or_default();
+                            moved.push_str(&format!("{sig} {body}\n"));
+                        }
+                    }
                     move_to = Some(end);
                 }
                 _ => edits.push((g.start, Some((g.end, copies_of(g))))),
