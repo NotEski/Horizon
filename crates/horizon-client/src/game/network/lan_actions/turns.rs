@@ -33,6 +33,10 @@ impl Game<'_> {
         outer_dimension: Dim,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TurnRefused> {
+        // What the guest's action changes is theirs (`block_changed_by`).
+        let player = horizon_world::level::change_cause::active()
+            .then(|| self.lan.as_ref()?.hub.guest(conn).map(|g| g.uuid))
+            .flatten();
         let swap = self.enter_guest_at(gi, conn, outer_dimension)?;
         Ok(self.in_entered_turn(swap, |game| {
             crate::game::dedicated::crash_fixture("guest", || {
@@ -42,7 +46,13 @@ impl Game<'_> {
             });
             let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
                 .then_some(game.dim.id());
-            let result = horizon_client::block_contact::in_level(dimension, || f(game));
+            let result = horizon_client::block_contact::in_level(dimension, || match player {
+                Some(uuid) => horizon_world::level::change_cause::scope(
+                    || horizon_world::level::change_cause::ChangeCause::Player(uuid),
+                    || f(game),
+                ),
+                None => f(game),
+            });
             game.drain_entity_inside();
             result
         }))

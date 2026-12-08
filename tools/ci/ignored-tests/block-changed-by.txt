@@ -1,0 +1,3 @@
+# block_changed_by: the cause each source names and a rollback's restore; real LAN guests need the prepared resources.
+horizon-client game::native_block_changed_by_tests::block_changed_by_names_the_player_the_command_the_explosion_and_the_mod lib daily resources
+horizon-client game::native_block_changed_by_tests::a_rollback_restores_a_chest_and_a_sign_from_what_block_changed_by_kept lib daily resources
