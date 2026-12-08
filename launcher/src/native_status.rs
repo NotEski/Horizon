@@ -928,10 +928,24 @@ capabilities = ['registries']
             "[[native.mixin]]\nid = 'turn-handler'\ntarget = 'game::Game::tick'\nkind = 'OVERWRITE'\nhelper = 'src/lib.rs'\n",
         );
         java::set_enabled(home.path(), "aerobatica", true).unwrap();
-        let built = [("aerobatica".to_owned(), "1.0".to_owned(), None)];
+        let on = enabled(home.path());
+        let digest = on.first().and_then(|m| m.2.clone());
+        assert!(digest.is_some(), "{on:?}");
+        let built = [("aerobatica".to_owned(), "1.0".to_owned(), digest)];
+        assert_eq!(state(&on, Some(built.as_slice())), State::UpToDate);
+        let undigested = [("aerobatica".to_owned(), "1.0".to_owned(), None)];
+        assert_eq!(state(&on, Some(undigested.as_slice())), State::UpToDate);
+
+        // Other files at the same version are another mod than the one built.
+        write_hmod_rows(
+            home.path(),
+            "aerobatica",
+            "'aerobatica'",
+            "[[native.mixin]]\nid = 'turn-handler-2'\ntarget = 'game::Game::tick'\nkind = 'OVERWRITE'\nhelper = 'src/lib.rs'\n",
+        );
         assert_eq!(
             state(&enabled(home.path()), Some(built.as_slice())),
-            State::UpToDate
+            State::Outdated
         );
     }
 

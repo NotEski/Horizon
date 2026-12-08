@@ -809,10 +809,9 @@ pub(crate) fn part_problem(part: &str) -> Option<&'static str> {
 }
 
 /// Which of this program's rules a manifest is read under.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rules {
     /// A mod written, installed or staged for a new build: every rule.
-    #[default]
     Current,
     /// A mod already compiled into a native build, read to identify it or to prepare that
     /// build's launch. A build-input rule added after the build was made (an OVERWRITE mixin's
