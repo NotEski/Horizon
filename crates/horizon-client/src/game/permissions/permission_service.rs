@@ -80,6 +80,19 @@ pub(crate) trait PermissionHandler: Send {
 
 type NodeKey = (String, PermissionValueType);
 
+/// Who decides the command usages that ask a permission node, as the service stands after its
+/// setup. Side: server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodePolicy {
+    /// The built-in handler answers: a usage with a node keeps its operator level.
+    Levels,
+    /// A handler a mod provides answers: the node decides and its level is not asked.
+    Handler,
+    /// The setup failed (a node or a handler declared twice) or `permission-handler` names a
+    /// handler no mod provides: a usage with a node is refused, never run at its level.
+    Refused,
+}
+
 /// Declared nodes, gathered handler factories and the selected handler of one server. A server
 /// owns one, created when it starts and dropped when it closes.
 pub(crate) struct PermissionService {
@@ -87,6 +100,9 @@ pub(crate) struct PermissionService {
     factories: BTreeMap<String, HandlerFactory>,
     levels: Option<LevelSource>,
     handler: Option<Box<dyn PermissionHandler>>,
+    custom_handler: bool,
+    /// A duplicate node or handler failed the setup: the service stays uninitialized.
+    setup_failed: bool,
 }
 
 impl Default for PermissionService {
@@ -103,7 +119,23 @@ impl PermissionService {
             factories: BTreeMap::new(),
             levels: None,
             handler: None,
+            custom_handler: false,
+            setup_failed: false,
         }
+    }
+
+    /// A service whose setup failed. It stays uninitialized, so it refuses every query, and
+    /// `node_policy` is `Refused`: an uninitialized service that merely has not gathered yet is
+    /// a different state.
+    pub(crate) fn failed() -> Self {
+        let mut service = Self::new();
+        service.mark_setup_failed();
+        service
+    }
+
+    /// Records that gathering failed (a node or a handler declared twice).
+    pub(crate) fn mark_setup_failed(&mut self) {
+        self.setup_failed = true;
     }
 
     /// Whether gathering has finished, so queries are answered.
@@ -160,8 +192,8 @@ impl PermissionService {
 
     /// Ends gathering: selects the configured factory, or the built-in handler when none is
     /// configured, builds the handler from the declared nodes and starts answering. A configured
-    /// id no mod gathered is logged by name, and the built-in handler answers. A second call does
-    /// nothing.
+    /// id no mod gathered answers nothing and marks the setup failed, so node usages are refused
+    /// (`gather_handlers` refuses that case first). A second call does nothing.
     pub(crate) fn finish_gathering(&mut self, configured_handler: Option<&str>) {
         if self.is_initialized() {
             return;
@@ -174,11 +206,13 @@ impl PermissionService {
                 None => {
                     log::error!("permission handler {id:?} was not gathered; answering nothing");
                     self.factories.clear();
+                    self.mark_setup_failed();
                     return;
                 }
             },
         };
         self.factories.clear();
+        let selected_custom = selected.is_some();
         let handler: Box<dyn PermissionHandler> = match selected {
             Some(factory) => factory(&nodes),
             None => Box::new(DefaultHandler {
@@ -190,7 +224,22 @@ impl PermissionService {
                 levels: self.levels.clone(),
             }),
         };
+        self.custom_handler = selected_custom;
         self.handler = Some(handler);
+    }
+
+    /// Who decides the command usages that ask a node: the built-in handler's levels, a mod's
+    /// handler, or nobody (`Refused`). A failed setup (a duplicate id or node, or a configured
+    /// handler no mod provided) is `Refused`; a service that has not gathered yet is `Levels`, as before there was a
+    /// service. Side: server.
+    pub(crate) fn node_policy(&self) -> NodePolicy {
+        if self.setup_failed {
+            NodePolicy::Refused
+        } else if self.custom_handler {
+            NodePolicy::Handler
+        } else {
+            NodePolicy::Levels
+        }
     }
 
     /// Answers `node` for `uuid`. `online` is the UUID when the player is on this server; an

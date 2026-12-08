@@ -554,7 +554,7 @@ for the exact formula and platform limitations.
 provides for permission nodes. Empty, the default, keeps the operator-level answers. A name no mod
 provides (a typo, or the mod missing, disabled or failed to load) is logged as an error naming it, and
 the server fails closed: every permission query is refused, so no node is granted, until the setting
-or the mod is fixed. A handler that fails refuses the
+or the mod is fixed; mod commands that ask a permission node are refused too. A handler that fails refuses the
 query; it never grants.
 
 ```toml

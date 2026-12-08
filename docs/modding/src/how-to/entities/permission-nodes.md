@@ -40,7 +40,7 @@ registration errors, and the server then answers no permission query.
 The dedicated server's `permission-handler` setting names the handler to use. With no setting (or `default`) the
 default handler is used. An id no mod provided is logged by name as an error and fails closed like a duplicate id: a handler was
 configured and none could be selected, so the server answers no permission query (nothing is granted),
-not with the default handler.
+not with the default handler. Command usages that ask a node are refused too (see "Commands that use a node").
 
 A handler can answer independently of operator levels. Its failures are never a grant: an error, a trap or a
 recursive query is an explicit `PermissionError`, and the protected action must treat it as a refusal. Integer,
@@ -66,8 +66,42 @@ means exactly what it spells.
 
 Put the check at the server-side point where the action happens, and refuse the action on any error.
 
+## Commands that use a node
+
+A mod command path may declare a Boolean node: push `Command::new(usage).with_node(&node)` in
+`register_node_commands`. `register_commands` keeps its payload (a `Command` carries no node), so a mod built
+before nodes that registers commands loads as before; both hooks fill one command tree. A usage with a node is
+decided in this order:
+
+1. The configured handler's answer decides.
+2. With the built-in handler (no `permission-handler`, or `default`), the usage's operator level decides, as in
+   vanilla.
+3. A handler error denies the path and is logged. It never falls back to the operator level.
+4. A run a player submitted (their own command, or a function or `execute` chain they started) asks the node for
+   that player, whatever the command's origin: `/function ns:x` does not let an operator the handler denies run
+   the path. A source with no player behind it (the console, RCON, a command block, a command-block minecart, or
+   a function one of those or the server started) has no UUID to ask about: it runs the path when its
+   permission level meets the usage's level, as it did before nodes. A path two usages name takes the lower of
+   their levels.
+5. When the permission service could not be set up (two mods declared one node or one handler id), or
+   `permission-handler` names a handler no mod provides (a typo, or the handler mod missing or disabled), the
+   usage is left out of the command tree and logged. It never runs at an operator level. A mod's own
+   `permission_query` calls are not changed by this.
+
+A path whose check fails is left out of the command tree sent to that player (its nodes are not in the packet at
+all) and of the completions the server answers them, and typing it answers as an unknown command. An argument the
+server cannot parse on such a path still answers with that parse error, because the line is parsed before its node
+is asked. Commands without a node keep their operator level, and vanilla's commands are unchanged.
+
+What a player's tree leaves out is decided from answers the game keeps per player and node: each node is asked
+once for a player, however many paths it gates, and the answer is kept until that player's tree is resent
+(a join, a respawn, a dimension change) or an operator level changes. Players of
+one level whose trees leave out the same paths are sent one tree, built once per sending pass. A run of a gated
+path always asks the handler again, so a kept answer never lets a player run what the handler now refuses.
+
 ## What a node does not do
 
 - A node does not change `/op`, the operator list, or any vanilla command or command-block check.
-- `permission_query` keeps nothing: each query asks the handler again.
+- `permission_query` keeps nothing: each query asks the handler again. Only a player's command tree uses kept
+  answers.
 - A handler cannot be chained with another handler; one answers each node.

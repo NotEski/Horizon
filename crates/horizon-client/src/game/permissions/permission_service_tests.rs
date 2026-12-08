@@ -2,7 +2,7 @@
 //! contexts, online and offline UUIDs, initialization, handler selection and failures.
 
 use super::permission_service::{
-    HandlerFactory, LevelSource, ModAnswers, PermissionHandler, PermissionService,
+    HandlerFactory, LevelSource, ModAnswers, NodePolicy, PermissionHandler, PermissionService,
 };
 use mod_api::{
     NodeDefault, PermissionContext, PermissionError, PermissionLevel, PermissionNode,
@@ -341,6 +341,20 @@ fn a_configured_handler_answers_and_an_unknown_one_answers_nothing() {
         Err(PermissionError::NotInitialized)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(unknown.node_policy(), NodePolicy::Refused);
+
+    let mut selected = PermissionService::new();
+    selected
+        .register_handler_factory(
+            "policy",
+            fixed(
+                Ok(PermissionValue::Boolean(true)),
+                Arc::new(AtomicU32::new(0)),
+            ),
+        )
+        .unwrap();
+    selected.finish_gathering(Some("policy"));
+    assert_eq!(selected.node_policy(), NodePolicy::Handler);
 }
 
 #[test]
@@ -645,5 +659,20 @@ fn nobody_is_only_a_default_for_boolean_nodes() {
     assert_eq!(
         service.register_node(boolean("a.exempt"), NodeDefault::Nobody),
         Ok(())
+    );
+}
+
+#[test]
+fn a_failed_setup_is_refused_and_a_service_not_yet_gathered_is_not() {
+    let pending = PermissionService::new();
+    assert_eq!(pending.node_policy(), NodePolicy::Levels);
+
+    let mut failed = PermissionService::failed();
+    assert_eq!(failed.node_policy(), NodePolicy::Refused);
+    // It stays uninitialized: every query is refused too.
+    assert!(!failed.is_initialized());
+    assert_eq!(
+        failed.query_bool(&boolean("a.flag"), None, CAROL),
+        Err(PermissionError::NotInitialized)
     );
 }
