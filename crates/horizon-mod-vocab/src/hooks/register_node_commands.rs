@@ -11,6 +11,11 @@ pub trait Hooks {
     /// the handler's answer for the node decides who sees and who runs the usage, and a handler
     /// error refuses the run: the usage's level is not asked. With the built-in handler the usage
     /// keeps its level, as a plain command does. A node that is not Boolean refuses the usage. Side: server.
-    #[hook(side = "server", contract = "collect", out = "commands")]
+    #[hook(
+        side = "server",
+        contract = "collect",
+        out = "commands",
+        collect_validator = "crate::command::owners::own_node_usages"
+    )]
     fn register_node_commands();
 }

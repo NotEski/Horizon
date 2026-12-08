@@ -108,6 +108,7 @@ impl Game<'_> {
         let owners = mod_api::__private::take_usage_owners();
         let mut with_nodes = Vec::new();
         self.native_register_node_commands(&mut with_nodes);
+        let node_owners = mod_api::__private::take_node_usage_owners();
         // Only a dedicated server's mods take vanilla roots over; LAN and single player keep them.
         let mut claims = Vec::new();
         if self.options.dedicated.is_some() {
@@ -126,8 +127,9 @@ impl Game<'_> {
         for conflict in &conflicts {
             log::error!("Horizon: {conflict}");
         }
-        // A taken root keeps only its owner's plain usages.
+        // A taken root keeps only its owner's usages, plain or gated by a node.
         let registered = owned_usages(registered, &owners, &taken, |c| &c.usage);
+        let with_nodes = owned_usages(with_nodes, &node_owners, &taken, |c| &c.command.usage);
         let policy = self.permission_service.node_policy();
         let arguments = command_arguments();
         let (usages, mut gate, gate_problems) =

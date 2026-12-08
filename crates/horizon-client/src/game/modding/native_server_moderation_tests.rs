@@ -342,3 +342,79 @@ fn a_mod_writes_the_ban_screen_of_a_refused_login() {
         });
     });
 }
+
+/// Registers `kick <target:player>` at `level`, gated by a node (`register_node_commands`), claims
+/// vanilla's `kick`, and runs it by noting its id.
+struct NodeKicker {
+    id: &'static str,
+    level: u8,
+    ran: Ran,
+}
+
+#[mod_api::__subscriptions]
+impl Hooks for NodeKicker {
+    fn register_node_commands(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::RegisterNodeCommandsEvent<'_>,
+    ) {
+        let node = mod_api::PermissionNode {
+            name: format!("{}.kick", self.id),
+            value_type: mod_api::PermissionValueType::Boolean,
+        };
+        event
+            .commands
+            .push(mod_api::Command::op("kick <target:player>", self.level).with_node(&node));
+    }
+    fn replace_vanilla_commands(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::ReplaceVanillaCommandsEvent<'_>,
+    ) {
+        event.roots.push("kick".to_owned());
+    }
+    fn run_mod_command(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::RunModCommandEvent<'_>,
+    ) -> Flow {
+        if event.command.literals.first().map(String::as_str) != Some("kick") {
+            return Flow::Continue;
+        }
+        self.ran.lock().unwrap().push(self.id);
+        Flow::Cancel
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_taken_root_keeps_only_its_owners_node_gated_usages() {
+    let ran = Ran::default();
+    let entry = |id, level| {
+        ModEntry::new(
+            id,
+            Box::new(NodeKicker {
+                id,
+                level,
+                ran: ran.clone(),
+            }),
+        )
+    };
+    let mods: mod_api::Mods = vec![entry("loser", 1), entry("punish", 3)].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            game.build_registries();
+            game.options.dedicated = Some(Vec::new());
+            game.native_commands.overrides =
+                HashMap::from([("kick".to_owned(), "punish".to_owned())]);
+            rebuild(game);
+            assert_eq!(game.native_commands.taken("kick"), Some("punish"));
+            // The owner's usage is in the tree (level 3), the other claimant's level-1 usage is
+            // not, and a run reaches only the owner.
+            assert_eq!(game.native_commands.level("kick"), Some(3));
+            assert!(game.native_run_command("kick guest13"));
+            assert_eq!(*ran.lock().unwrap(), ["punish"]);
+            assert!(!pending(game, 13));
+        });
+    });
+}

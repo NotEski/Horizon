@@ -7,3 +7,4 @@ horizon-client game::native_server_moderation_tests::a_mod_bans_and_unbans_playe
 horizon-client game::native_server_moderation_tests::a_mod_writes_the_ban_screen_of_a_refused_login lib daily resources
 horizon-client game::native_server_moderation_tests::an_address_ban_is_found_by_any_spelling_of_the_address lib daily resources
 horizon-client game::lan::tests::chat_read_before_a_kick_goes_nowhere lib daily resources
+horizon-client game::native_server_moderation_tests::a_taken_root_keeps_only_its_owners_node_gated_usages lib daily resources

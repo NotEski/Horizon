@@ -7,6 +7,8 @@ use std::cell::{Cell, RefCell};
 thread_local! {
     /// The `[mod] id` of each entry of the `register_commands` output being collected, by index.
     static USAGE_OWNERS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    /// The same for the `register_node_commands` output.
+    static NODE_USAGE_OWNERS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     /// The one mod `run_mod_command` is dispatched to, while the game runs a taken root.
     static RUN_OWNER: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
@@ -30,6 +32,26 @@ pub(crate) fn own_usages(
 /// cleared. Shorter than the output when an entry was added outside any listener.
 pub(crate) fn take_usage_owners() -> Vec<&'static str> {
     USAGE_OWNERS.with(|owners| std::mem::take(&mut *owners.borrow_mut()))
+}
+
+/// `register_node_commands`' per-listener validator, as [`own_usages`] for usages gated by a node:
+/// a taken root keeps only its owner's usages of either kind.
+pub(crate) fn own_node_usages(
+    owner: &'static str,
+    previous: &[crate::NodeCommand],
+    commands: &mut [crate::NodeCommand],
+) {
+    NODE_USAGE_OWNERS.with(|owners| {
+        let mut owners = owners.borrow_mut();
+        owners.truncate(previous.len().min(commands.len()));
+        owners.resize(commands.len(), owner);
+    });
+}
+
+/// The owners [`own_node_usages`] recorded for the last `register_node_commands` dispatch, by
+/// index, and cleared.
+pub(crate) fn take_node_usage_owners() -> Vec<&'static str> {
+    NODE_USAGE_OWNERS.with(|owners| std::mem::take(&mut *owners.borrow_mut()))
 }
 
 /// Runs `f` with `run_mod_command` dispatched only to `owner` (all mods with `None`).
