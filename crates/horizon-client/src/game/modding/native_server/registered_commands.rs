@@ -5,8 +5,7 @@
 
 use super::permission_gate::{self, NodeGate};
 use super::{
-    CommandArguments, Game, command_arguments, command_tree, command_tree_accepting,
-    register_dispatcher,
+    CommandArguments, Game, command_arguments, command_tree_accepting, register_dispatcher,
 };
 use serde_json::Value;
 use std::{
@@ -425,6 +424,7 @@ fn vanilla_command_info(
 
 #[cfg(test)]
 mod tests {
+    use super::super::command_tree;
     use super::*;
 
     #[test]
