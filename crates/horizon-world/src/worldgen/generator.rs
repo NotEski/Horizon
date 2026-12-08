@@ -262,6 +262,27 @@ impl ProtoChunk {
     pub fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         self.terrain.block(x, y, z)
     }
+    /// Move this chunk `dx` chunks along X with everything it holds at absolute positions
+    /// (ticks, block entity data, entities): on a periodic level, a stored chunk stands in for its
+    /// copy across the seam while a neighbour decorates, then moves back.
+    pub fn shift_x_chunks(&mut self, dx: i32) {
+        if dx == 0 {
+            return;
+        }
+        self.terrain.shift_x_chunks(dx);
+        Arc::make_mut(&mut self.biomes).shift_x_chunks(dx);
+        let blocks = dx * 16;
+        for (pos, _) in &mut self.block_entities {
+            pos[0] += blocks;
+        }
+        for entity in &mut self.entities {
+            if let Some(horizon_core::nbt::Tag::List(pos)) = entity.get_mut(&"Pos".into())
+                && let Some(horizon_core::nbt::Tag::Double(bits)) = pos.first_mut()
+            {
+                *bits = (f64::from_bits(*bits) + f64::from(blocks)).to_bits();
+            }
+        }
+    }
     pub fn block_name(&self, x: i32, y: i32, z: i32) -> &str {
         &self
             .data
@@ -309,6 +330,18 @@ impl ProtoChunk {
     /// Also restores a saved proto chunk that was decorated before it was saved.
     pub fn set_decorated(&mut self) {
         self.decorated = true;
+    }
+    /// Undoes [`Self::set_decorated`] after a structures-only pass, so the full decoration still
+    /// runs (a seam chunk's pass for the starts across the seam).
+    pub fn clear_decorated(&mut self) {
+        self.decorated = false;
+    }
+    /// Puts `starts` in place of the starts referencing this chunk, returning the old ones.
+    pub fn replace_structure_starts(
+        &mut self,
+        starts: Vec<Arc<super::structure::start::StructureStart>>,
+    ) -> Vec<Arc<super::structure::start::StructureStart>> {
+        std::mem::replace(&mut self.structure_starts, starts)
     }
     /// Whether this stands for a full chunk in a decoration region ([`Self::set_full`]).
     pub fn is_full(&self) -> bool {
@@ -1113,24 +1146,38 @@ where
         )
         .map_err(stage("noise"))?;
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
-        let (references, own_starts) = match &self.structures {
+        let (references, own_starts, across) = match &self.structures {
             Some(structures)
                 if self
                     .mod_terrain
                     .as_ref()
                     .is_none_or(|terrain| terrain.stages_at(pos).structures) =>
             {
+                let period = worker.period_chunks;
                 let mut queries = StructureQueries {
                     pipeline: self,
                     worker,
                     valid: BTreeSet::new(),
                 };
+                // On a periodic level a chunk next to the seam is also reached by the starts of
+                // its copy a period away (placed there across the seam), which shape its terrain.
+                let across = match period {
+                    p if p > 0 && pos.x < 8 => Some(p),
+                    p if p > 0 && pos.x >= p - 8 => Some(-p),
+                    _ => None,
+                }
+                .map(|dx| {
+                    let copy = ChunkPos::new(pos.x + dx, pos.z);
+                    (structures.references(&mut queries, copy), dx * 16)
+                })
+                .unwrap_or_default();
                 (
                     structures.references(&mut queries, pos),
                     structures.starts_at(&mut queries, pos),
+                    across,
                 )
             }
-            _ => (Vec::new(), Starts::default()),
+            _ => (Vec::new(), Starts::default(), Default::default()),
         };
         // `FlatLevelSource.buildTerrain`: the layers, and nothing else (no noise, surface or carvers).
         if let Some(flat) = &self.flat {
@@ -1189,7 +1236,7 @@ where
         let beard = self
             .structures
             .as_ref()
-            .and_then(|s| s.beardifier(&references, pos));
+            .and_then(|s| s.beardifier(&references, &across.0, across.1, pos));
         if beard.is_some() || !blender.is_empty() {
             let mut fields = horizon_core::density::WorldFields::default();
             if let Some(beard) = beard {
@@ -1640,6 +1687,9 @@ impl<R: RandomSource + 'static> super::structure::start::StartContext for Struct
 where
     R::Positional: Clone + Send + Sync,
 {
+    fn period_chunks(&self) -> i32 {
+        self.worker.period_chunks
+    }
     fn is_old_chunk(&self, chunk: ChunkPos) -> bool {
         self.pipeline
             .old_world
@@ -2078,6 +2128,8 @@ pub(super) struct WorkerState {
     heights: FxHashMap<(i32, i32, u8), i32>,
     /// Decorate with structure pieces only (for structure parity checks).
     pub(super) structures_only: bool,
+    /// The level's period along X in chunks, 0 for none (`StartContext::period_chunks`).
+    pub(super) period_chunks: i32,
     pub(super) structure_mobs: Option<Arc<dyn StructureMobs>>,
     /// The world's surface rule compiled once for this worker's chunks: a
     /// `CompiledSurfaceRule` of the pipeline's random.
@@ -2154,6 +2206,12 @@ trait SeededPipeline: Send + Sync {
         approximate: bool,
     ) -> Result<Vec<LodColumn>, GeneratorError>;
     fn structure_starts(
+        &self,
+        worker: &mut WorkerState,
+        pos: ChunkPos,
+    ) -> Vec<Arc<super::structure::start::StructureStart>>;
+    /// The starts whose pieces reach chunk `pos` (STRUCTURE_REFERENCES).
+    fn structure_references(
         &self,
         worker: &mut WorkerState,
         pos: ChunkPos,
@@ -2316,6 +2374,23 @@ where
     }
     fn level(&self) -> (i32, i32) {
         (self.settings.level_min_y, self.settings.level_height)
+    }
+    fn structure_references(
+        &self,
+        worker: &mut WorkerState,
+        pos: ChunkPos,
+    ) -> Vec<Arc<super::structure::start::StructureStart>> {
+        match &self.structures {
+            Some(structures) => structures.references(
+                &mut StructureQueries {
+                    pipeline: self,
+                    worker,
+                    valid: BTreeSet::new(),
+                },
+                pos,
+            ),
+            None => Vec::new(),
+        }
     }
     fn structure_starts(
         &self,
@@ -3280,6 +3355,7 @@ impl OverworldGenerator {
                 structure_biomes: FxHashMap::default(),
                 timings: StageTimings::default(),
                 structures_only: false,
+                period_chunks: 0,
                 structure_mobs: None,
                 heights: FxHashMap::default(),
                 surface_rule: None,
@@ -3447,6 +3523,19 @@ impl GeneratorWorker {
     /// (for structure placement parity checks).
     pub fn set_structures_only(&mut self, only: bool) {
         self.state.structures_only = only;
+    }
+    /// The level's period along X in chunks (0: none): only stored chunks own structure starts.
+    pub fn set_period_chunks(&mut self, period: i32) {
+        self.state.period_chunks = period.max(0);
+    }
+    /// The structure starts whose pieces reach chunk `pos`, as its proto chunk keeps them: on a
+    /// periodic level, of the stored chunks only, so a seam chunk asks again at its copy's
+    /// position (`pos` a period over) for the starts across the seam.
+    pub fn structure_references(
+        &mut self,
+        pos: ChunkPos,
+    ) -> Vec<Arc<super::structure::start::StructureStart>> {
+        self.pipeline.structure_references(&mut self.state, pos)
     }
     pub fn set_structure_mobs(&mut self, mobs: Arc<dyn StructureMobs>) {
         self.state.structure_mobs = Some(mobs);

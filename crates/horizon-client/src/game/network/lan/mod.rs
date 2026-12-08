@@ -3118,6 +3118,7 @@ impl Game<'_> {
         self.tick_server_travel();
         self.lan_swings();
         self.lan_update_streaming();
+        self.rebase_periodic_entities();
         self.lan_guest_poses();
         self.lan_update_waypoints();
         self.lan_sync_scoreboard();
@@ -3705,6 +3706,35 @@ impl Game<'_> {
 
     /// Keep the chunks around every guest loaded.
     pub(super) fn lan_update_streaming(&mut self) {
+        let period = self.world.chunks.period_x().unwrap_or(0);
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.period_x = period;
+            // Where each player of a periodic level stands, for its connection's chart. A player
+            // that went half a period or more since the last tick (a teleport by a lap) is in
+            // another copy: what it tracks was sent in the old one, so it is paired again.
+            if period != 0 {
+                let mut jumped = Vec::new();
+                let mut seen = Vec::new();
+                for (i, g) in host.hub.guests.simulation_indexed_iter() {
+                    if !host.hub.watches(g) {
+                        continue;
+                    }
+                    let x = g.position[0].floor() as i32;
+                    if let Some(&last) = host.hub.period_last_x.get(&g.conn)
+                        && (i64::from(x) - i64::from(last)).abs() >= i64::from(period * 8)
+                    {
+                        jumped.push(i);
+                    }
+                    seen.push((g.conn, x));
+                    g.sender.chart.set_viewer(x);
+                }
+                host.hub.period_last_x.clear();
+                host.hub.period_last_x.extend(seen);
+                for i in jumped {
+                    host.hub.track_again(i);
+                }
+            }
+        }
         let Some(host) = self.lan.as_ref() else {
             return;
         };

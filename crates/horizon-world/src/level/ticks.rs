@@ -52,6 +52,13 @@ pub struct Ticks {
     /// Worldgen shape updates collect the ticks they schedule here, for the
     /// proto chunks of their region, instead of scheduling them.
     pub(crate) capture: Option<Vec<CapturedTick>>,
+    /// A periodic level's period along X in blocks (0: none): a tick or block event at any copy
+    /// of a position is kept at its stored copy (`0 <= x < period`), with that chunk's ticks.
+    period_x: i32,
+    /// Where a periodic level's players stand along X: a due tick runs at the copy of its
+    /// position nearest them, so what it looks for around itself (an entity on a pressure plate)
+    /// is in the copy they are in, not a period away.
+    viewers_x: Vec<f64>,
     /// How deep the level is in code vanilla runs with no entity (`onPlace`,
     /// `affectNeighborsAfterRemoval`, `Level.destroyBlock(pos, drop)`,
     /// `TntBlock.prime(level, pos)`): a game event posted there has no source
@@ -92,6 +99,8 @@ impl Ticks {
             block_event_keys: Default::default(),
             handling_tick: 0,
             capture: None,
+            period_x: 0,
+            viewers_x: Vec::new(),
             sourceless: 0,
         }
     }
@@ -199,7 +208,8 @@ impl Ticks {
     }
     /// `ServerLevel.blockEvent`'s dedupe: queue `event` at the back unless the
     /// same event is already queued. Returns whether it was queued.
-    pub fn queue_block_event(&mut self, event: super::pistons::BlockEventData) -> bool {
+    pub fn queue_block_event(&mut self, mut event: super::pistons::BlockEventData) -> bool {
+        event.pos = self.stored(event.pos);
         if self.block_event_keys.insert(event) {
             self.block_events.push_back(event);
             true
@@ -228,6 +238,42 @@ impl Ticks {
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> (Option<ChunkTicks>, Option<ChunkTicks>) {
         (self.blocks.remove_chunk(pos), self.fluids.remove_chunk(pos))
     }
+    /// Make these a periodic level's ticks, `period` in blocks (`None`: not periodic).
+    pub fn set_period_x(&mut self, period: Option<i32>) {
+        self.period_x = period.unwrap_or(0);
+    }
+    /// Where the level's players stand along X (`viewers_x`).
+    pub fn set_viewers_x(&mut self, xs: impl IntoIterator<Item = f64>) {
+        self.viewers_x.clear();
+        self.viewers_x.extend(xs);
+    }
+    /// `pos` at the copy nearest the nearest player on a periodic level.
+    pub fn in_view(&self, mut pos: BlockPos) -> BlockPos {
+        if self.period_x == 0 {
+            return pos;
+        }
+        let period = f64::from(self.period_x);
+        let x = f64::from(pos.x) + 0.5;
+        let shift = self
+            .viewers_x
+            .iter()
+            .map(|px| {
+                let s = ((px - x) / period).round() * period;
+                (s, (x + s - px).abs())
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(0.0, |(s, _)| s);
+        pos.x += shift as i32;
+        pos
+    }
+    /// The stored copy of `pos` on a periodic level.
+    #[inline(always)]
+    fn stored(&self, mut pos: BlockPos) -> BlockPos {
+        if self.period_x != 0 {
+            pos.x = pos.x.rem_euclid(self.period_x);
+        }
+        pos
+    }
     /// `ServerLevel.nextSubTickCount`, shared by block and fluid ticks.
     pub fn next_sub_tick(&mut self) -> i64 {
         let value = self.sub_tick;
@@ -242,6 +288,7 @@ impl Ticks {
         delay: i32,
         priority: TickPriority,
     ) -> ScheduleResult {
+        let pos = self.stored(pos);
         if let Some(captured) = &mut self.capture {
             captured.push(CapturedTick {
                 fluid: false,
@@ -267,6 +314,7 @@ impl Ticks {
         fluid: FluidKind,
         delay: i32,
     ) -> ScheduleResult {
+        let pos = self.stored(pos);
         if let Some(captured) = &mut self.capture {
             captured.push(CapturedTick {
                 fluid: true,
@@ -286,10 +334,12 @@ impl Ticks {
         self.fluids.schedule(tick)
     }
     pub fn has_block_tick(&self, pos: BlockPos, block: BlockId) -> bool {
+        let pos = self.stored(pos);
         self.blocks
             .has_scheduled(pos, TickTypeId(u32::from(block.0)))
     }
     pub fn will_block_tick_this_tick(&mut self, pos: BlockPos, block: BlockId) -> bool {
+        let pos = self.stored(pos);
         self.blocks
             .will_tick_this_tick(pos, TickTypeId(u32::from(block.0)))
     }
@@ -439,6 +489,17 @@ mod tests {
                 "pos {i}"
             );
         }
+    }
+
+    /// A due tick stored at x 61 on a 64-block period runs beside a player at x 2, at x -3.
+    #[test]
+    fn a_due_tick_runs_in_the_copy_its_players_are_in() {
+        let mut ticks = Ticks::new(0);
+        assert_eq!(ticks.in_view(BlockPos::new(61, 5, 1)).x, 61);
+        ticks.set_period_x(Some(64));
+        ticks.set_viewers_x([2.0]);
+        assert_eq!(ticks.in_view(BlockPos::new(61, 5, 1)).x, -3);
+        assert_eq!(ticks.in_view(BlockPos::new(10, 5, 1)).x, 10);
     }
 
     #[test]

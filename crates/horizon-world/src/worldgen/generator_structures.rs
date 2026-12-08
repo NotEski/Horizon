@@ -9,7 +9,7 @@ use super::{
         jigsaw::PoolPiece,
         start::{
             Piece, Rings, StartContext, StructureDef, StructureKind, StructureRegistry,
-            StructureStart, beardifier, create_starts, create_starts_with_saved, may_start,
+            StructureStart, beardifier_across, create_starts, create_starts_with_saved, may_start,
             try_generate,
         },
         stronghold::RingSearch,
@@ -880,6 +880,47 @@ impl StructureState {
         radius: i32,
         skip: &dyn Fn(&str, ChunkPos) -> bool,
     ) -> Option<(String, [i32; 3])> {
+        let period = context.period_chunks();
+        if period <= 0 {
+            return self.locate_in(context, names, from, radius, skip, 0);
+        }
+        // On a periodic level only stored chunks own starts: the search runs from the stored
+        // copy of `from` and a period either side of it (for what lies across the seam), and
+        // the nearest find is told at its copy nearest `from`.
+        let blocks = period * 16;
+        let stored = from[0].rem_euclid(blocks);
+        let mut best: Option<(i64, String, [i32; 3])> = None;
+        for image in [stored - blocks, stored, stored + blocks] {
+            let Some((name, mut at)) = self.locate_in(
+                context,
+                names,
+                [image, from[1], from[2]],
+                radius,
+                skip,
+                period,
+            ) else {
+                continue;
+            };
+            at[0] += (from[0] - at[0] + blocks / 2).div_euclid(blocks) * blocks;
+            let (dx, dz) = (i64::from(at[0] - from[0]), i64::from(at[2] - from[2]));
+            let d = dx * dx + dz * dz;
+            if best.as_ref().is_none_or(|(b, ..)| d < *b) {
+                best = Some((d, name, at));
+            }
+        }
+        best.map(|(_, name, at)| (name, at))
+    }
+    /// [`Self::locate`] from `from` as it is, taking starts only from stored chunks when
+    /// `period` (chunks) is set.
+    fn locate_in<C: super::structure::start::StartContext>(
+        &self,
+        context: &mut C,
+        names: &[String],
+        from: [i32; 3],
+        radius: i32,
+        skip: &dyn Fn(&str, ChunkPos) -> bool,
+        period: i32,
+    ) -> Option<(String, [i32; 3])> {
         let seed = context.seed();
         let rings = self.rings(context).clone();
         let wanted = |s: usize| names.iter().any(|n| *n == self.registry.structures[s].name);
@@ -892,6 +933,9 @@ impl StructureState {
             .filter(|&s| wanted(s))
             .collect();
         let found_at = |this: &Self, context: &mut C, chunk: ChunkPos| -> Option<String> {
+            if period > 0 && !(0..period).contains(&chunk.x) {
+                return None;
+            }
             // StructureCheck.checkStart: a chunk with no starts built or saved yet is first
             // asked whether a wanted structure could start there (canCreateStructure, a
             // jigsaw's start piece and its biome), and only then are all its starts built,
@@ -1024,9 +1068,17 @@ impl StructureState {
         let mut busy_count = 0usize;
         let mut deferred: [Option<Starts>; 289] = [const { None }; 289];
         let mut idx = 0usize;
+        // On a periodic level only stored chunks own starts: one past the period is a copy of a
+        // stored chunk, whose starts built at the copy's position (a different seed) put a second
+        // structure across the seam from the first.
+        let period = context.period_chunks();
         for sx in chunk.x - 8..=chunk.x + 8 {
             for sz in chunk.z - 8..=chunk.z + 8 {
                 let at = ChunkPos::new(sx, sz);
+                if period > 0 && !(0..period).contains(&sx) {
+                    idx += 1;
+                    continue;
+                }
                 match self.build_starts(context, at, false) {
                     Some(starts) if !starts.is_empty() => {
                         if busy_count == 0 {
@@ -1086,12 +1138,15 @@ impl StructureState {
         }
         out
     }
+    /// `across`: starts of this chunk's copy `shift` blocks along X on a periodic level.
     pub(super) fn beardifier(
         &self,
         references: &[Arc<StructureStart>],
+        across: &[Arc<StructureStart>],
+        shift: i32,
         chunk: ChunkPos,
     ) -> Option<Beardifier> {
-        beardifier(&self.registry, references, chunk)
+        beardifier_across(&self.registry, references, across, shift, chunk)
     }
 }
 

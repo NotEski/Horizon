@@ -721,10 +721,11 @@ impl DecorationWait<'_> {
     }
 
     fn waits_for(&self, x: i32, z: i32) -> bool {
+        let x = self.ranges.stored(x);
         self.wants(x, z)
             && (-1..=1).all(|dz| {
                 (-1..=1).all(|dx| {
-                    let n = (x + dx, z + dz);
+                    let n = (self.ranges.stored(x + dx), z + dz);
                     if self.world.chunks.contains_key(&n) {
                         self.saves_beside_final
                     } else {
@@ -939,6 +940,11 @@ pub struct Streaming {
     mesh_jobs_scratch: Vec<Queued>,
     sequence: u64,
     pub center: (i32, i32),
+    /// The level's period along X in chunks (0: none), taken from its chunk map at each
+    /// update: the areas are then moved to their stored columns (`ChunkMap::canonical`).
+    period_x: i32,
+    /// `period_x` for far terrain (`lod_source`), whose samplers read it from their own threads.
+    lod_period: Arc<std::sync::atomic::AtomicI32>,
     /// The view distance around `center`; below 0, no area there (a dedicated
     /// server nobody is on).
     pub radius: i32,
@@ -1182,6 +1188,7 @@ impl GenerationScan {
                     x1 = x1.max(next_x1);
                 }
                 for x in x0..=x1 {
+                    let x = input.ranges.stored(x);
                     if !input.ranges.requested(x, z, input.decorates)
                         || input.world.chunks.contains_key(&(x, z))
                         || input.generating.contains(&(x, z))
@@ -1204,7 +1211,7 @@ impl GenerationScan {
             for &(fx, fz) in input.ranges.forced {
                 for dz in -reach..=reach {
                     for dx in -reach..=reach {
-                        let (x, z) = (fx + dx, fz + dz);
+                        let (x, z) = (input.ranges.stored(fx + dx), fz + dz);
                         if input.world.chunks.contains_key(&(x, z))
                             || input.generating.contains(&(x, z))
                             || input.protos.contains_key(&(x, z))
@@ -1224,6 +1231,7 @@ impl GenerationScan {
                 cover: input.ranges.cover,
                 forced_cover: None,
                 band: input.ranges.band,
+                period: input.ranges.period,
             };
             self.remember(ranges, input.world);
             if wanted.is_empty() {
@@ -1481,6 +1489,7 @@ mod forced_cover;
 mod forced_ring;
 pub mod immediate_mesh;
 mod mesh_job;
+mod periodic_lod;
 mod regenerate;
 mod relight_now;
 mod viewed_meshing;
@@ -1582,6 +1591,8 @@ impl Streaming {
             mesh_jobs_scratch: Vec::new(),
             sequence: 0,
             center: (0, 0),
+            period_x: 0,
+            lod_period: Arc::default(),
             radius: 8,
             forced: HashSet::new(),
             commanded: HashSet::new(),
@@ -1625,8 +1636,13 @@ impl Streaming {
         }
     }
     /// Shares generation resources, but gives distant work its own worker state.
+    /// Far terrain from this level's generator and saves; on a periodic level, asked of each
+    /// column's stored copy (`periodic_lod`).
     pub fn lod_source(&self) -> Arc<dyn LodSource> {
-        self.saves.clone()
+        Arc::new(periodic_lod::PeriodicLodSource {
+            inner: self.saves.clone(),
+            period: self.lod_period.clone(),
+        })
     }
     /// Resource packs reloaded (`LevelExtractor.allChanged`): mesh with the new
     /// models and sprites, and rebuild every loaded section. Meshes in flight
@@ -1671,7 +1687,7 @@ impl Streaming {
         let mask = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let n = (key.0 + dx, key.1 + dz);
+                let n = world.chunks.canonical((key.0 + dx, key.1 + dz));
                 if n == key || world.chunks.contains_key(&n) {
                     world.dirty_sections.insert_column_mask(n, mask);
                 }
@@ -1812,8 +1828,11 @@ impl Streaming {
         self.generation_scan.exhausted = false;
         self.decorating -= 1;
         for i in &finals {
-            self.decorating_finals
-                .remove(&(x + (i % 3) as i32 - 1, z + (i / 3) as i32 - 1));
+            let key = (
+                self.stored_x(x + (i % 3) as i32 - 1),
+                z + (i / 3) as i32 - 1,
+            );
+            self.decorating_finals.remove(&key);
         }
         self.decorated.insert((x, z));
         for (i, proto) in region.into_iter().enumerate() {
@@ -1822,7 +1841,10 @@ impl Streaming {
             if finals.contains(&i) {
                 continue;
             }
-            let key = (x + (i % 3) as i32 - 1, z + (i / 3) as i32 - 1);
+            let key = (
+                self.stored_x(x + (i % 3) as i32 - 1),
+                z + (i / 3) as i32 - 1,
+            );
             self.light_views.remove(&key);
             self.protos.insert(key, Some(proto));
             self.written.insert(key);
@@ -1916,7 +1938,7 @@ impl Streaming {
         }
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let n = (key.0 + dx, key.1 + dz);
+                let n = world.chunks.canonical((key.0 + dx, key.1 + dz));
                 if !loaded || world.chunks.get(&n).is_some_and(|c| !c.light_loaded) {
                     world.dirty_light.insert(n);
                 }
@@ -1943,7 +1965,9 @@ impl Streaming {
         let mut complete = true;
         for dz in 0..3 {
             for dx in 0..3 {
-                let n = (x + dx as i32 - 1, z + dz as i32 - 1);
+                let n = world
+                    .chunks
+                    .canonical((x + dx as i32 - 1, z + dz as i32 - 1));
                 region[dz][dx] = match world.chunks.get(&n) {
                     Some(chunk) => Some(chunk.clone()),
                     None if !self.in_range(n.0, n.1, 1) && self.decorated.contains(&n) => {
@@ -2001,13 +2025,23 @@ impl Streaming {
         }
         Some(Arc::new(region))
     }
+    /// The stored column of column `x` on a periodic level (`ChunkMap::canonical`): the columns
+    /// this keeps are stored ones, whatever copy a caller names.
+    fn stored_x(&self, x: i32) -> i32 {
+        if self.period_x == 0 {
+            x
+        } else {
+            x.rem_euclid(self.period_x)
+        }
+    }
     pub fn is_lit(&self, x: i32, z: i32) -> bool {
-        self.lit.contains(&(x, z))
+        self.lit.contains(&(self.stored_x(x), z))
     }
     /// The non-air sections of a column that is a decorated proto chunk
     /// here (vanilla's INITIALIZE_LIGHT and on), if it is one: a level
     /// chunk's light layers count them (#4294).
     pub fn proto_sections(&self, x: i32, z: i32) -> Option<SectionMask> {
+        let x = self.stored_x(x);
         if !self.decorated.contains(&(x, z)) {
             return None;
         }
@@ -2022,7 +2056,7 @@ impl Streaming {
         z: i32,
     ) -> Option<crate::level_loading::Status> {
         use crate::level_loading::Status;
-        let key = (x, z);
+        let key = (self.stored_x(x), z);
         Some(if self.lit.contains(&key) {
             Status::Full
         } else if world.chunks.contains_key(&key) {
@@ -2145,6 +2179,9 @@ impl Streaming {
 
     /// Start planning, yielding before any late-generated column is saved.
     pub fn begin_plan_update(&mut self, world: &mut World) -> PlanStep {
+        self.period_x = world.chunks.period_x().unwrap_or(0);
+        self.lod_period
+            .store(self.period_x, std::sync::atomic::Ordering::Relaxed);
         let mut hz_laps = crate::spans::laps();
         if self.paused {
             return PlanStep::Ready(StreamingUpdate {
@@ -2153,6 +2190,13 @@ impl Streaming {
                 far: Vec::new(),
                 paused: true,
             });
+        }
+        if self.period_x != 0 {
+            let p = self.period_x;
+            self.center.0 = self.center.0.rem_euclid(p);
+            for (centre, _) in &mut self.extra {
+                centre.0 = centre.0.rem_euclid(p);
+            }
         }
         ExtraCover::refresh(&mut self.cover, &self.extra);
         if self.forced.is_empty() {
@@ -2338,13 +2382,17 @@ impl Streaming {
                     .protos
                     .iter()
                     .filter(|&(&(x, z), p)| {
+                        // Far at every copy (a periodic level's areas sit at stored columns).
                         p.is_some()
-                            && (self.radius < 0
-                                || i64::from(x - center.0).pow(2) + i64::from(z - center.1).pow(2)
-                                    > r4 * r4)
-                            && !ranges.in_extra(x, z, 4)
-                            && !ranges.in_band(x, z, 4)
-                            && !ranges.forced_within(x, z, FORCED_TERRAIN_RING)
+                            && ranges.images(x).all(|x| {
+                                (self.radius < 0
+                                    || i64::from(x - center.0).pow(2)
+                                        + i64::from(z - center.1).pow(2)
+                                        > r4 * r4)
+                                    && !ranges.in_extra(x, z, 4)
+                                    && !ranges.in_band(x, z, 4)
+                                    && !ranges.forced_within(x, z, FORCED_TERRAIN_RING)
+                            })
                     })
                     .map(|(k, _)| *k)
                     .collect();
@@ -2426,7 +2474,8 @@ impl Streaming {
                     }
                     let ready = (-1..=1).all(|dz| {
                         (-1..=1).all(|dx| {
-                            self.decorated.contains(&(x + dx, z + dz))
+                            self.decorated
+                                .contains(&world.chunks.canonical((x + dx, z + dz)))
                                 || world.chunks.contains_key(&(x + dx, z + dz))
                         })
                     });
@@ -2478,6 +2527,7 @@ impl Streaming {
                 cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                 forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                 band: self.band.as_ref(),
+                period: self.period_x,
             };
             retain_decoration_order(&mut self.decoration_order, &ranges, &self.protos);
         }
@@ -2508,6 +2558,7 @@ impl Streaming {
                     cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                     forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                     band: self.band.as_ref(),
+                    period: self.period_x,
                 };
                 decoration_queue(
                     &mut order,
@@ -2535,18 +2586,28 @@ impl Streaming {
                     if self.decorating >= workers * 2 * scale {
                         break;
                     }
-                    if self.decoration_order.blocked(x, z, |nx, nz| {
-                        if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
-                            return known;
-                        }
-                        let known = waits_for(self, nx, nz);
-                        waiting.borrow_mut().insert((nx, nz), known);
-                        known
-                    }) {
+                    let period = self.period_x;
+                    let stored = move |x: i32| if period == 0 { x } else { x.rem_euclid(period) };
+                    if self
+                        .decoration_order
+                        .blocked_stored(x, z, stored, |nx, nz| {
+                            if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
+                                return known;
+                            }
+                            let known = waits_for(self, nx, nz);
+                            waiting.borrow_mut().insert((nx, nz), known);
+                            known
+                        })
+                    {
                         continue;
                     }
-                    let keys: [(i32, i32); 9] =
-                        std::array::from_fn(|i| (x + (i as i32 % 3) - 1, z + (i as i32 / 3) - 1));
+                    // On a periodic level a neighbour across the seam is its stored column:
+                    // the region's slots hold it where its copy lies.
+                    let keys: [(i32, i32); 9] = std::array::from_fn(|i| {
+                        world
+                            .chunks
+                            .canonical((x + (i as i32 % 3) - 1, z + (i as i32 / 3) - 1))
+                    });
                     // A final neighbour cannot be generated again: a generator that
                     // can decorates beside it (a chunk of an older world), writing
                     // into it as vanilla's features do; the others skip decoration
@@ -2663,6 +2724,7 @@ impl Streaming {
                     cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                     forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                     band: self.band.as_ref(),
+                    period: self.period_x,
                 };
                 self.waiting.retain(|&(x, sy, z)| {
                     let back = ranges.in_view(x, z);
@@ -2697,6 +2759,7 @@ impl Streaming {
                 cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                 forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                 band: self.band.as_ref(),
+                period: self.period_x,
             };
             for ((x, z), sections) in columns.iter().copied() {
                 if !world.chunks.contains_key(&(x, z)) {
@@ -2718,7 +2781,7 @@ impl Streaming {
                 // back.
                 let ready = (-1..=1).all(|dz| {
                     (-1..=1).all(|dx| {
-                        let n = (x + dx, z + dz);
+                        let n = world.chunks.canonical((x + dx, z + dz));
                         self.lit.contains(&n) && !self.lighting.contains_key(&n)
                     })
                 });
@@ -2776,6 +2839,7 @@ impl Streaming {
                 cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                 forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                 band: self.band.as_ref(),
+                period: self.period_x,
             },
             world,
             generating: &self.generating,
@@ -2914,6 +2978,7 @@ impl Streaming {
             cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
             forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
             band: self.band.as_ref(),
+            period: self.period_x,
         }
     }
     fn near_finished(&self, x: i32, z: i32, reach: i32) -> bool {
@@ -3083,7 +3148,8 @@ impl Streaming {
     pub fn rank_full_task(&mut self, x: i32, z: i32) {
         for dx in -1..=1 {
             for dz in -1..=1 {
-                self.decoration_order.rank_or_append(x + dx, z + dz);
+                self.decoration_order
+                    .rank_or_append(self.stored_x(x + dx), z + dz);
             }
         }
     }
@@ -3105,6 +3171,7 @@ impl Streaming {
     /// Update one saved forced ticket without waiting for generation. An add
     /// ranks decoration; gameplay uses `set_forced_loaded` for the load barrier.
     pub fn set_forced(&mut self, x: i32, z: i32, forced: bool) -> bool {
+        let x = self.stored_x(x);
         let mut changed = false;
         self.set_forced_area((x, z), (x, z), forced, |_, _, c| changed = c);
         changed
@@ -3112,6 +3179,7 @@ impl Streaming {
     /// `ServerLevel.setChunkForced`: a newly forced column is present before
     /// returning. Repeated adds and removals only report the set change.
     pub fn set_forced_loaded(&mut self, world: &mut World, x: i32, z: i32, forced: bool) -> bool {
+        let x = self.stored_x(x);
         let changed = self.set_forced(x, z, forced);
         if forced && changed {
             self.wait_for_full_chunk(world, (x, z));
@@ -3398,6 +3466,9 @@ const FORCED_FEATURES_RING: i32 = 3;
 const FORCED_TERRAIN_RING: i32 = 4;
 /// The areas kept loaded: circles around the player and `extra`, and forced chunks.
 struct Ranges<'a> {
+    /// A periodic level's period along X in chunks (0: none). The areas are given at stored
+    /// columns (`0 <= x < period`), and a column counts as near one when any copy of it is.
+    period: i32,
     center: (i32, i32),
     radius: i32,
     extra: &'a [((i32, i32), i32)],
@@ -3734,6 +3805,24 @@ impl Ranges<'_> {
     /// circles, so a fixed margin alone misses the corners of those squares
     /// (render distance 2 never finished the chunks next to the player).
     fn near_finished(&self, x: i32, z: i32, reach: i32) -> bool {
+        self.images(x).any(|x| self.near_finished_flat(x, z, reach))
+    }
+    /// The copies of column `x` an area at a stored column can be near: itself, and on a
+    /// periodic level the ones a period either side (every area is narrower than half one).
+    /// The stored column of column `x`: itself, or on a periodic level its image in `0..period`.
+    fn stored(&self, x: i32) -> i32 {
+        if self.period == 0 {
+            x
+        } else {
+            x.rem_euclid(self.period)
+        }
+    }
+    fn images(&self, x: i32) -> impl Iterator<Item = i32> {
+        let p = self.period;
+        let n = if p == 0 { 1 } else { 3 };
+        [x, x - p, x + p].into_iter().take(n)
+    }
+    fn near_finished_flat(&self, x: i32, z: i32, reach: i32) -> bool {
         let gap = |d: i32| i64::from((d.abs() - reach).max(0));
         let (dx, dz) = (gap(x - self.center.0), gap(z - self.center.1));
         let r = i64::from(self.radius + 1);
@@ -3743,6 +3832,9 @@ impl Ranges<'_> {
             || self.in_band(x, z, 1 + reach)
     }
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
+        self.images(x).any(|x| self.in_range_flat(x, z, margin))
+    }
+    fn in_range_flat(&self, x: i32, z: i32, margin: i32) -> bool {
         self.in_main_range(x, z, margin)
             || self.in_extra(x, z, margin)
             || self.in_band(x, z, margin)
@@ -3766,7 +3858,9 @@ impl Ranges<'_> {
     /// The columns meshed for drawing: those vanilla draws around the
     /// player (`in_view_distance`), and forced ones.
     fn in_view(&self, x: i32, z: i32) -> bool {
-        in_view_distance(self.center, self.radius, x, z) || self.forced.contains(&(x, z))
+        self.images(x).any(|x| {
+            in_view_distance(self.center, self.radius, x, z) || self.forced.contains(&(x, z))
+        })
     }
     fn in_main_range(&self, x: i32, z: i32, margin: i32) -> bool {
         let r = i64::from(self.radius + margin);
@@ -3916,7 +4010,9 @@ fn take_resent_column(
     if relight {
         for dz in -1..=1 {
             for dx in -1..=1 {
-                world.dirty_light.insert((key.0 + dx, key.1 + dz));
+                world
+                    .dirty_light
+                    .insert(world.chunks.canonical((key.0 + dx, key.1 + dz)));
             }
         }
     }
@@ -4197,6 +4293,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            period: 0,
         };
         retain_decoration_order(&mut order, &spawn_ranges, &empty_protos);
         for (x, z) in [(0, 0), (-1, 0), (0, -1), (1, 0)] {
@@ -4251,6 +4348,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: Some(&band),
+            period: 0,
         };
         let mut order = DecorationOrder::default();
         for z in band.z0 - 4..=band.z1 + 4 {
@@ -5418,6 +5516,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            period: 0,
         };
         let generate = |x, z, priority, order| Queued {
             priority,
@@ -5658,6 +5757,7 @@ mod tests {
                     cover: None,
                     forced_cover: None,
                     band: None,
+                    period: 0,
                 },
                 world: &self.world,
                 generating: &self.generating,
@@ -6041,6 +6141,7 @@ mod tests {
                     cover: None,
                     forced_cover: None,
                     band: None,
+                    period: 0,
                 };
                 let square = |x: i32, z: i32, n: i32| {
                     (-n..=n).flat_map(move |dz| (-n..=n).map(move |dx| (x + dx, z + dz)))
@@ -6098,6 +6199,7 @@ mod tests {
                     cover: None,
                     forced_cover: None,
                     band: None,
+                    period: 0,
                 };
                 let span = radius * 3 + 20;
                 for x in -span..=span {
@@ -6135,6 +6237,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            period: 0,
         };
         for x in -5i32..=15 {
             for z in -13i32..=7 {
@@ -6169,6 +6272,7 @@ mod tests {
                 cover: None,
                 forced_cover: None,
                 band: None,
+                period: 0,
             };
             let level = |x: i32, z: i32| 31 + ((x - 40).abs().max((z + 9).abs()) - view).max(0);
             for x in 40 - view - 8..=40 + view + 8 {
@@ -6224,6 +6328,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            period: 0,
         };
         let level = |x: i32, z: i32| 31 + (x - 40).abs().max((z + 40).abs());
         for x in 40 - 6..=40 + 6 {
@@ -6365,6 +6470,7 @@ mod cover_tests {
                 cover,
                 forced_cover: None,
                 band: None,
+                period: 0,
             };
             let (scan, grid) = (ranges(None), ranges(Some(&cover)));
             let span = [4, 30, 120][case % 3] + 40;
@@ -6409,6 +6515,7 @@ mod cover_tests {
                 cover,
                 forced_cover: None,
                 band: None,
+                period: 0,
             };
             let (scan, buckets) = (ranges(None), ranges(Some(&cover)));
             // Around each area, and on a coarse lattice over the whole spread. A debug build
@@ -6485,6 +6592,7 @@ mod cover_tests {
                 cover,
                 forced_cover: None,
                 band: None,
+                period: 0,
             };
             // The columns streaming asks about: everything kept, and the
             // generation scan's ring past it.

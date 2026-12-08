@@ -483,6 +483,12 @@ impl Game<'_> {
                 pos: [s.x.floor() as i32, s.y.floor() as i32, s.z.floor() as i32],
             }),
             runs_normally: true,
+            // The client's own world knows its period only when it is the server's; a client
+            // of this process's server (singleplayer, the LAN host) reads the server's table.
+            period_x: self.world.chunks.period_x().map_or_else(
+                || horizon_protocol::chart::level_period(dimension),
+                |chunks| chunks * 16,
+            ),
         }
     }
     /// The local player as `ItemOwner`; `stack` is the stack drawn, to tell
