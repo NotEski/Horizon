@@ -45,6 +45,103 @@ impl Game<'_> {
         self.teleport_stops(t);
         true
     }
+    /// Moves the entity `offset` whole blocks with what it is tied to: what rides it, the blocks it
+    /// remembers (a mob's home, bed and meeting bell, a bee's hive and flower, ...) and the
+    /// knot its leash is tied to, so nothing it holds breaks. Its motion is kept and its path given up.
+    /// False for a player, a rider (move its vehicle), wall-mounted entities and dragon parts, a
+    /// destination outside the world's bounds, a stale handle, or on a client.
+    pub(super) fn entity_move_by(&mut self, entity: EntityRef, offset: [i32; 3]) -> bool {
+        let Some(t) = self.native_entity_target(entity) else {
+            return false;
+        };
+        if matches!(
+            t,
+            Target::Player
+                | Target::Guest(_)
+                | Target::Frame(_)
+                | Target::Painting(_)
+                | Target::DragonPart(_)
+        ) {
+            return false;
+        }
+        if let Target::Mob(id) = t
+            && self
+                .mobs
+                .iter()
+                .any(|m| m.id == id && m.extra.mount.is_some())
+        {
+            return false;
+        }
+        let Some(pos) = self.target_position(t) else {
+            return false;
+        };
+        let to = [0, 1, 2].map(|i| pos[i] + f64::from(offset[i]));
+        if !in_bounds(to) {
+            return false;
+        }
+        // The mobs that move: this one, if it is a mob, and every mob riding it, however deep.
+        let root = super::native_entities::target_id(t);
+        let moved: Vec<u32> = self
+            .mobs
+            .iter()
+            .filter(|m| {
+                let mut at = Some(m.id);
+                for _ in 0..16 {
+                    if at.is_none() || at == root {
+                        break;
+                    }
+                    at = self
+                        .mobs
+                        .iter()
+                        .find(|r| Some(r.id) == at)
+                        .and_then(|r| r.extra.mount);
+                }
+                at.is_some() && at == root
+            })
+            .map(|m| m.id)
+            .collect();
+        // A teleport in the entity's own level takes its passengers along and keeps its motion.
+        let motion = self.transition_motion(t);
+        self.teleport_to(t, to, None, false);
+        if let Some(motion) = motion {
+            self.restore_transition_motion(t, motion);
+        }
+        let mut knots = Vec::new();
+        for mob in self.mobs.iter_mut().filter(|m| moved.contains(&m.id)) {
+            mob.ai.nav.stop();
+            shift_remembered(mob, offset);
+            if let Some(horizon_client::mobs::leash::Holder::Knot(fence)) = mob.extra.leash {
+                knots.push(fence);
+            }
+        }
+        for fence in knots {
+            self.move_knot(fence, offset);
+        }
+        true
+    }
+    /// Moves the leash knot on the fence at `fence` `offset` blocks, with every leash tied to it.
+    fn move_knot(&mut self, fence: [i32; 3], offset: [i32; 3]) {
+        let moved = |at: &mut [i32; 3]| {
+            if *at == fence {
+                for i in 0..3 {
+                    at[i] += offset[i];
+                }
+            }
+        };
+        self.resident_entities
+            .knots
+            .for_each_mut(|knot| moved(&mut knot.fence));
+        for mob in self.mobs.iter_mut() {
+            if let Some(horizon_client::mobs::leash::Holder::Knot(at)) = &mut mob.extra.leash {
+                moved(at);
+            }
+        }
+        self.boats.for_each_mut(|boat| {
+            if let Some(horizon_client::mobs::leash::Holder::Knot(at)) = &mut boat.leash {
+                moved(at);
+            }
+        });
+    }
     /// Sends the entity to `pos` in the level `dimension` (`Entity.teleport`
     /// with a portal's transition, `TeleportMotion::Keep`): the level opens if
     /// it isn't, the entity keeps its motion, a player arrives after the
@@ -312,6 +409,40 @@ impl Game<'_> {
     }
 }
 
+/// The blocks `mob` remembers, moved `offset` with it: its home, claimed bed and meeting bell, a
+/// copper golem's opened chest, the jukebox it dances to, the repellent it shuns, a bee's hive and
+/// flower, the bed a villager lies in and an allay's jukebox.
+fn shift_remembered(mob: &mut horizon_client::mobs::Mob, offset: [i32; 3]) {
+    let moved = |pos: &mut Option<[i32; 3]>| {
+        if let Some(pos) = pos {
+            for i in 0..3 {
+                pos[i] += offset[i];
+            }
+        }
+    };
+    let extra = &mut mob.extra;
+    for pos in [
+        &mut extra.home,
+        &mut extra.opened_chest,
+        &mut extra.bed,
+        &mut extra.meeting,
+        &mut extra.party_jukebox,
+        &mut extra.repellent,
+    ] {
+        moved(pos);
+    }
+    if let Some(bee) = extra.bee.as_mut() {
+        moved(&mut bee.hive);
+        moved(&mut bee.flower);
+    }
+    if let Some(villager) = extra.villager.as_mut() {
+        moved(&mut villager.sleeping_pos);
+    }
+    if let Some(allay) = extra.allay.as_mut() {
+        moved(&mut allay.jukebox);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -408,6 +539,56 @@ mod tests {
             let painting = game.entity(15).unwrap();
             assert!(!painting.teleport_to(game, [1.0, 64.0, 0.0], None));
             assert!(!painting.set_rotation(game, 30.0, 10.0));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_move_by_takes_the_riders_the_leash_knot_and_what_the_mob_remembers() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::mobs::{Mob, leash::Holder};
+        use horizon_core::geometry::Vec3;
+
+        with_game(|game| {
+            let kind =
+                |game: &super::Game<'_>, id: &str| game.res.mob_types().get(id).unwrap().clone();
+            let mut horse = Mob::new(
+                20,
+                kind(game, "minecraft:horse"),
+                Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            horse.extra.home = Some([2, 64, 2]);
+            horse.extra.leash = Some(Holder::Knot([3, 64, 3]));
+            let mut rider = Mob::new(
+                21,
+                kind(game, "minecraft:zombie"),
+                Vec3::new(0.5, 65.0, 0.5),
+                0.0,
+            );
+            rider.extra.mount = Some(20);
+            rider.extra.passenger = true;
+            game.mobs.push(horse);
+            game.mobs.push(rider);
+            let horse = game.entity(20).unwrap();
+            let rider = game.entity(21).unwrap();
+
+            assert!(
+                !game.entity_move_by(rider, [16, 0, 0]),
+                "a rider moves with its vehicle"
+            );
+            assert!(game.entity_move_by(horse, [16, 0, -32]));
+            assert_eq!(horse.position(game), Some([16.5, 64.0, -31.5]));
+            let horse = game.mobs.iter().find(|m| m.id == 20).unwrap();
+            assert_eq!(horse.extra.home, Some([18, 64, -30]));
+            assert!(matches!(
+                horse.extra.leash,
+                Some(Holder::Knot([19, 64, -29]))
+            ));
+            let rider = game.mobs.iter().find(|m| m.id == 21).unwrap();
+            assert_eq!(rider.extra.mount, Some(20));
+            assert!(game.entity_move_by(game.entity(20).unwrap(), [0, 0, 0]));
+            assert!(!game.entity_move_by(game.entity(20).unwrap(), [40_000_000, 0, 0]));
         });
     }
 
