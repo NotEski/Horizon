@@ -1,10 +1,202 @@
 use crate::mobs::spawner::SpawnDataExt;
 
+#[test]
+fn dedicated_startup_refuses_incomplete_native_worlds_before_creation() {
+    use super::*;
+    let temp = tempfile::tempdir().unwrap();
+    let orphan = temp.path().join("orphan");
+    let incomplete = temp.path().join("incomplete");
+    let store_path = |world: &Path| dimension_dir(world, "minecraft:overworld").join(NATIVE_STORE);
+    assert!(dedicated_world_needs_creation(&orphan).unwrap());
+    fs::create_dir_all(store_path(&orphan)).unwrap();
+    assert!(dedicated_world_needs_creation(&orphan).is_err());
+
+    Level::default().write_new_native(&incomplete).unwrap();
+    assert!(dedicated_world_needs_creation(&incomplete).is_err());
+    let store = store_path(&incomplete);
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::write(&store, b"not a directory").unwrap();
+    assert!(dedicated_world_needs_creation(&incomplete).is_err());
+    fs::remove_file(&store).unwrap();
+    fs::create_dir(&store).unwrap();
+    assert!(!dedicated_world_needs_creation(&incomplete).unwrap());
+    fs::write(incomplete.join(NATIVE_LEVEL), b"not NBT").unwrap();
+    assert!(dedicated_world_needs_creation(&incomplete).is_err());
+    fs::remove_file(incomplete.join(NATIVE_LEVEL)).unwrap();
+    fs::remove_dir_all(incomplete.join("dimensions")).unwrap();
+    assert!(
+        dedicated_world_needs_creation(&incomplete).is_err(),
+        "orphaned guard"
+    );
+}
+
+#[test]
+fn dedicated_startup_ignores_converter_backup_and_staging_native_stores() {
+    use super::*;
+    let temp = tempfile::tempdir().unwrap();
+
+    // Anvil world converted back from native (keeping chunks.horizon.backup) and with a kept staging dir.
+    let anvil = temp.path().join("anvil");
+    Level::default().write(&anvil).unwrap();
+    let overworld = dimension_dir(&anvil, "minecraft:overworld");
+    let nested = dimension_dir(&anvil, "pack:nested/level");
+    fs::create_dir_all(overworld.join("chunks.horizon.backup").join(NATIVE_STORE)).unwrap();
+    fs::create_dir_all(
+        overworld
+            .join(".chunk-convert-staging-kept")
+            .join(NATIVE_STORE),
+    )
+    .unwrap();
+    fs::create_dir_all(nested.join("chunks.horizon.backup").join(NATIVE_STORE)).unwrap();
+    assert!(!dedicated_world_needs_creation(&anvil).unwrap());
+
+    // Dangling level.horizon.dat with only backup, staging, or non-dimension stores must be refused.
+    let dangling = temp.path().join("dangling");
+    Level::default().write_new_native(&dangling).unwrap();
+    let dangling_overworld = dimension_dir(&dangling, "minecraft:overworld");
+    fs::create_dir_all(
+        dangling_overworld
+            .join("chunks.horizon.backup")
+            .join(NATIVE_STORE),
+    )
+    .unwrap();
+    fs::create_dir_all(
+        dangling_overworld
+            .join(".chunk-convert-staging-kept")
+            .join(NATIVE_STORE),
+    )
+    .unwrap();
+    fs::create_dir_all(dangling.join("dimensions").join(NATIVE_STORE)).unwrap();
+    fs::create_dir_all(dangling.join("dimensions/minecraft").join(NATIVE_STORE)).unwrap();
+    assert!(dedicated_world_needs_creation(&dangling).is_err());
+
+    // Once a real dimension store exists, dedicated startup accepts the native world.
+    fs::create_dir_all(dimension_dir(&dangling, "pack:nested/level").join(NATIVE_STORE)).unwrap();
+    assert!(!dedicated_world_needs_creation(&dangling).unwrap());
+}
+
+#[test]
+fn native_world_guard_precedes_metadata_and_refuses_legacy_open() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    let path = world.path();
+    let obstruction = path.join("level.horizon.dat_new");
+    fs::create_dir(&obstruction).unwrap();
+    assert!(Level::default().write_new_native(path).is_err());
+    assert!(!path.join(NATIVE_LEVEL).exists());
+    let guard = path.join("level.dat");
+    assert!(fs::read(&guard).unwrap().starts_with(&[0x1f, 0x8b]));
+    let placeholder = read_dat(&guard).unwrap();
+    let data = placeholder.get("Data").unwrap();
+    assert_eq!(data.get("version"), Some(&Tag::Int(0)));
+    assert_eq!(
+        data.get("DataVersion"),
+        Some(&Tag::Int(horizon_core::version::DATA_VERSION))
+    );
+    assert_eq!(
+        incompatible_version(path).as_deref(),
+        Some("Horizon native chunk storage")
+    );
+    assert!(Level::read(path).is_none());
+    assert!(Level::default().write(path).is_err());
+    assert!(!path.join("level.dat_old").exists());
+}
+
+#[test]
+fn native_world_missing_guard_or_old_candidate_refuses_recovery() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    let path = world.path();
+    let mut level = Level::default();
+    level.write_new_native(path).unwrap();
+    let guard = fs::read(path.join("level.dat")).unwrap();
+    assert!(level_data_needs_recovery(path).is_none());
+    fs::copy(path.join(NATIVE_LEVEL), path.join("level.dat_old")).unwrap();
+    assert!(level_data_needs_recovery(path).is_some());
+    assert!(!fall_back_to_level_dat_old(path));
+    assert!(!restore_level_data_from_old(path));
+    assert_eq!(fs::read(path.join("level.dat")).unwrap(), guard);
+    fs::remove_file(path.join("level.dat_old")).unwrap();
+    fs::remove_file(path.join("level.dat")).unwrap();
+    assert!(level_data_needs_recovery(path).is_some());
+    assert!(level.write(path).is_err());
+    assert!(!path.join("level.dat").exists());
+}
+
 /// A bare file name lives in the working directory: syncing its folder syncs `.`, not the
 /// empty path, so a durable write there that renamed its file into place also succeeds.
 #[test]
 fn a_bare_file_name_syncs_the_working_directory() {
     super::sync_folder(std::path::Path::new("level-not-written.json")).unwrap();
+}
+
+#[test]
+fn anvil_record_is_decoded_without_the_region_lock() {
+    use super::*;
+    let directory = tempfile::tempdir().unwrap();
+    let position = ChunkPos::new(0, 0);
+    let tag = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("marker", Tag::Int(7))]),
+    };
+    let record = ChunkRecord::from_nbt(&tag, Compression::Zlib, 0, Limits::saved()).unwrap();
+    let mut file = RegionFile::open_writable(directory.path().join("r.0.0.mca"), true).unwrap();
+    file.write(position, &record).unwrap();
+    file.sync().unwrap();
+    let region = Mutex::new(file);
+
+    let loaded = read_anvil_record(&region, position, |record| {
+        assert!(region.try_lock().is_ok());
+        record.nbt(Limits::saved())
+    })
+    .unwrap();
+    assert_eq!(loaded, Some(tag));
+}
+
+#[test]
+fn strict_import_accepts_only_known_unpacked_entities_discarded_at_non_entity_blocks() {
+    use super::*;
+    let directory = tempfile::tempdir().unwrap();
+    let biomes = directory.path().join("data/minecraft/worldgen/biome");
+    fs::create_dir_all(&biomes).unwrap();
+    fs::write(biomes.join("plains.json"), "{}").unwrap();
+    let biomes = Biomes::load_for_server(
+        &horizon_assets::resource_source::ResourceRoot::directory(directory.path().to_owned()),
+    )
+    .unwrap();
+    let (registry, _) = BlockRegistry::from_facts_json_bytes(
+        br#"{"states":[["minecraft:air",true,false,"",{"id":"minecraft:air"}]],"defaults":{"minecraft:air":0}}"#,
+    )
+    .unwrap();
+    let mut tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[(
+        true, false, false, false,
+    )]));
+    tables.block_entity = vec![false];
+    let context = BackendContext {
+        registry: &registry,
+        biomes: &biomes,
+        tables: Some(&tables),
+        shape: LevelShape::OVERWORLD,
+    };
+    for (id, packed, valid) in [
+        ("minecraft:comparator", 0, true),
+        ("minecraft:comparator", 1, false),
+        ("test:unknown", 0, false),
+    ] {
+        let tag = horizon_core::nbt::parse_snbt(&format!(
+            r#"{{xPos:0,zPos:0,sections:[],block_entities:[{{id:"{id}",x:1,y:2,z:3,keepPacked:{packed}b,OutputSignal:0}}]}}"#,
+        ))
+        .unwrap()
+        .0;
+        let result = decode_saved_full_strict(
+            &NamedTag {
+                name: "".into(),
+                tag,
+            },
+            &context,
+        );
+        assert_eq!(result.is_ok(), valid, "{id}, keepPacked={packed}");
+    }
 }
 
 #[test]
