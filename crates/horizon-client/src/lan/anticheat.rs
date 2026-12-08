@@ -655,11 +655,15 @@ mod tests {
 
     #[test]
     fn a_failed_strike_save_keeps_the_last_complete_history() {
+        // Ground bans at its second kick here (none bans by default), so each strike below shows
+        // whether the count before it was kept.
+        let mut banning = Config::default();
+        banning.ground.ban_after = 2;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("strikes.json");
         let config = Config {
             strikes: path.to_str().unwrap().to_owned(),
-            ..Config::default()
+            ..banning.clone()
         };
 
         let mut first = Anticheat::new(config.clone());
@@ -672,7 +676,7 @@ mod tests {
         std::fs::create_dir(&unreadable_dir).unwrap();
         let mut unreadable = Anticheat::new(Config {
             strikes: unreadable_dir.to_str().unwrap().to_owned(),
-            ..Config::default()
+            ..banning.clone()
         });
         assert_eq!(unreadable.strike(1, Check::Ground), (1, false));
         assert_eq!(unreadable.strike(1, Check::Ground), (2, true));
@@ -683,7 +687,7 @@ mod tests {
         std::fs::write(&corrupt, b"{not json").unwrap();
         let mut invalid = Anticheat::new(Config {
             strikes: corrupt.to_str().unwrap().to_owned(),
-            ..Config::default()
+            ..banning.clone()
         });
         assert_eq!(invalid.strike(1, Check::Ground), (1, false));
         assert_eq!(invalid.strike(1, Check::Ground), (2, true));
@@ -700,7 +704,7 @@ mod tests {
             std::fs::write(&locked_path, &before).unwrap();
             let locked_config = Config {
                 strikes: locked_path.to_str().unwrap().to_owned(),
-                ..Config::default()
+                ..banning.clone()
             };
             let mut restarted = Anticheat::new(locked_config.clone());
             std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -729,7 +733,7 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             let mut linked = Anticheat::new(Config {
                 strikes: link.to_str().unwrap().to_owned(),
-                ..Config::default()
+                ..banning.clone()
             });
             assert_eq!(linked.strike(1, Check::Ground), (2, true));
             assert!(
