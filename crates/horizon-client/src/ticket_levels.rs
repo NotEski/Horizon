@@ -610,10 +610,10 @@ impl ChunkTickets {
         let (old_imaged, new_imaged) = (with_images(old, period), with_images(&new, period));
         self.fields.apply(&old_imaged, &new_imaged);
         self.fields.propagate();
-        if let Some(map) = self
-            .fields
-            .fit(self.levels.0.as_deref(), source_box(&new_imaged, self.recording))
-        {
+        if let Some(map) = self.fields.fit(
+            self.levels.0.as_deref(),
+            source_box(&new_imaged, self.recording),
+        ) {
             self.levels.0 = Some(Arc::new(map));
         }
         // No copy of the levels outlives the tick that took it, so this writes in place.

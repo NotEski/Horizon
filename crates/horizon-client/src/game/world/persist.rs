@@ -1929,7 +1929,9 @@ impl Game<'_> {
         }
         for o in &self.others {
             // EntityType.noSave: Entity.getEncodeId is null, so the chunk never stores it.
-            if keys.contains(&self.world.chunks.canonical(chunk_of(o.position))) && o.kind.as_str() != "minecraft:leash_knot" {
+            if keys.contains(&self.world.chunks.canonical(chunk_of(o.position)))
+                && o.kind.as_str() != "minecraft:leash_knot"
+            {
                 let uuid = self
                     .persist
                     .uuids
@@ -2227,7 +2229,12 @@ impl Game<'_> {
                 .is_none_or(|v| self.boat_object(v).is_none() && self.cart_object(v).is_none())
             && keys.contains(&self.world.chunks.canonical(chunk_of(m.position)))
             && !m.removed;
-        saves.then(|| (self.world.chunks.canonical(chunk_of(self.mobs[i].position)), self.mob_tree_nbt(i)))
+        saves.then(|| {
+            (
+                self.world.chunks.canonical(chunk_of(self.mobs[i].position)),
+                self.mob_tree_nbt(i),
+            )
+        })
     }
     pub(super) fn save_item(
         &mut self,
@@ -2235,18 +2242,19 @@ impl Game<'_> {
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
         let at = self.dropped[i].position;
-        keys.contains(&self.world.chunks.canonical(chunk_of(at))).then(|| {
-            let id = self.dropped[i].id;
-            let uuid = self.uuid_for(id);
-            let mut tag = entity_nbt::item_entity_to_nbt_with_items(
-                &self.dropped[i],
-                uuid,
-                self.persist.raw.get(&id),
-                self.items(),
-            );
-            self.save_portal_cooldown(id, &mut tag);
-            (self.world.chunks.canonical(chunk_of(at)), tag)
-        })
+        keys.contains(&self.world.chunks.canonical(chunk_of(at)))
+            .then(|| {
+                let id = self.dropped[i].id;
+                let uuid = self.uuid_for(id);
+                let mut tag = entity_nbt::item_entity_to_nbt_with_items(
+                    &self.dropped[i],
+                    uuid,
+                    self.persist.raw.get(&id),
+                    self.items(),
+                );
+                self.save_portal_cooldown(id, &mut tag);
+                (self.world.chunks.canonical(chunk_of(at)), tag)
+            })
     }
     pub(super) fn save_orb(
         &mut self,
@@ -2254,16 +2262,17 @@ impl Game<'_> {
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
         let o = &self.orbs[i];
-        keys.contains(&self.world.chunks.canonical(chunk_of(o.position))).then(|| {
-            let raw = anon_raw(&self.persist, "minecraft:experience_orb", o.position);
-            let uuid = saved_uuid(&self.persist, o.id);
-            let mut tag = with_raw(
-                with_raw(entity_nbt::orb_to_nbt(o, uuid), raw.as_ref()),
-                self.persist.raw.get(&o.id),
-            );
-            self.save_portal_cooldown(o.id, &mut tag);
-            (self.world.chunks.canonical(chunk_of(o.position)), tag)
-        })
+        keys.contains(&self.world.chunks.canonical(chunk_of(o.position)))
+            .then(|| {
+                let raw = anon_raw(&self.persist, "minecraft:experience_orb", o.position);
+                let uuid = saved_uuid(&self.persist, o.id);
+                let mut tag = with_raw(
+                    with_raw(entity_nbt::orb_to_nbt(o, uuid), raw.as_ref()),
+                    self.persist.raw.get(&o.id),
+                );
+                self.save_portal_cooldown(o.id, &mut tag);
+                (self.world.chunks.canonical(chunk_of(o.position)), tag)
+            })
     }
     /// `Projectile.addAdditionalSaveData`'s `Owner`: the reference the projectile was loaded
     /// with, else the UUID of the mob that shot it (a shulker's bullet), which the mob keeps
@@ -2282,7 +2291,9 @@ impl Game<'_> {
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
         let p = &self.creatures.projectiles[i];
-        if !keys.contains(&self.world.chunks.canonical(chunk_of(p.position))) || !entity_nbt::saved_with_chunk(p) {
+        if !keys.contains(&self.world.chunks.canonical(chunk_of(p.position)))
+            || !entity_nbt::saved_with_chunk(p)
+        {
             return None;
         }
         let owner = self.projectile_owner_uuid(i);
@@ -2362,12 +2373,13 @@ impl Game<'_> {
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
         let (id, at) = (self.rockets[i].id, self.rockets[i].position);
-        keys.contains(&self.world.chunks.canonical(chunk_of(at))).then(|| {
-            let uuid = self.uuid_for(id);
-            let tag =
-                self.rockets[i].to_nbt(uuid, self.level.player_uuid, self.persist.raw.get(&id));
-            (self.world.chunks.canonical(chunk_of(at)), tag)
-        })
+        keys.contains(&self.world.chunks.canonical(chunk_of(at)))
+            .then(|| {
+                let uuid = self.uuid_for(id);
+                let tag =
+                    self.rockets[i].to_nbt(uuid, self.level.player_uuid, self.persist.raw.get(&id));
+                (self.world.chunks.canonical(chunk_of(at)), tag)
+            })
     }
     pub(super) fn save_trident(
         &mut self,
@@ -2375,11 +2387,12 @@ impl Game<'_> {
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
         let (id, at) = (self.tridents[i].id, self.tridents[i].position);
-        keys.contains(&self.world.chunks.canonical(chunk_of(at))).then(|| {
-            let (uuid, reg) = (self.uuid_for(id), self.pack.assets.registry);
-            let tag = self.tridents[i].to_nbt(uuid, reg, self.persist.raw.get(&id));
-            (self.world.chunks.canonical(chunk_of(at)), tag)
-        })
+        keys.contains(&self.world.chunks.canonical(chunk_of(at)))
+            .then(|| {
+                let (uuid, reg) = (self.uuid_for(id), self.pack.assets.registry);
+                let tag = self.tridents[i].to_nbt(uuid, reg, self.persist.raw.get(&id));
+                (self.world.chunks.canonical(chunk_of(at)), tag)
+            })
     }
     pub(super) fn save_tnt(
         &mut self,
@@ -2429,12 +2442,13 @@ impl Game<'_> {
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
         let a = &self.armor_stands[i];
-        keys.contains(&self.world.chunks.canonical(chunk_of(a.position))).then(|| {
-            let uuid = self.saved_uuid_or_random(a.id);
-            let mut tag = entity_nbt::armor_stand_to_nbt(a, uuid, self.persist.raw.get(&a.id));
-            self.save_portal_cooldown(a.id, &mut tag);
-            (self.world.chunks.canonical(chunk_of(a.position)), tag)
-        })
+        keys.contains(&self.world.chunks.canonical(chunk_of(a.position)))
+            .then(|| {
+                let uuid = self.saved_uuid_or_random(a.id);
+                let mut tag = entity_nbt::armor_stand_to_nbt(a, uuid, self.persist.raw.get(&a.id));
+                self.save_portal_cooldown(a.id, &mut tag);
+                (self.world.chunks.canonical(chunk_of(a.position)), tag)
+            })
     }
     /// The UUID kept for `id`, or a new one that is not remembered (what a
     /// saved vehicle or stand gets when it never had one).

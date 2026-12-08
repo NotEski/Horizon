@@ -584,19 +584,24 @@ impl Game<'_> {
                 let (found, from) = match self.world.chunks.get(&(sx, z)) {
                     Some(c) => (c.blocks_where(is_portal), c.x),
                     None => (
-                        self.save.saved_portal_blocks(
-                            sx,
-                            z,
-                            self.pack.assets.registry,
-                            world_biomes!(self),
-                            is_portal,
-                        )
-                        .to_vec(),
+                        self.save
+                            .saved_portal_blocks(
+                                sx,
+                                z,
+                                self.pack.assets.registry,
+                                world_biomes!(self),
+                                is_portal,
+                            )
+                            .to_vec(),
                         sx,
                     ),
                 };
                 let shift = (x - from) * 16;
-                out.extend(found.into_iter().map(|p| BlockPos::new(p.x + shift, p.y, p.z)));
+                out.extend(
+                    found
+                        .into_iter()
+                        .map(|p| BlockPos::new(p.x + shift, p.y, p.z)),
+                );
             }
         }
         out

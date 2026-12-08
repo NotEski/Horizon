@@ -1144,7 +1144,9 @@ mod tests {
         extras.pending_loot.insert(stored, loot.clone());
         let mut tag = Compound::new();
         tag.insert("horizon:stack_limit".into(), Tag::Int(10));
-        extras.block_entity_sources.push((stored, Tag::Compound(tag)));
+        extras
+            .block_entity_sources
+            .push((stored, Tag::Compound(tag)));
         let mut chunk = Chunk::empty(0, 0);
         chunk.saved = Some(Arc::new(extras));
         let mut world = World::new(BlockStateId(0), 0);
@@ -1153,7 +1155,11 @@ mod tests {
         world.chunks.insert((0, 0), Arc::new(chunk));
         for x in [3, 67, -61] {
             let at = (x, 70, 4);
-            assert_eq!(world.block_entity_extras(at).pending_loot, Some(loot.clone()), "x {x}");
+            assert_eq!(
+                world.block_entity_extras(at).pending_loot,
+                Some(loot.clone()),
+                "x {x}"
+            );
             assert_eq!(world.container_stack_limit(at), Some(10), "x {x}");
         }
     }
