@@ -1,37 +1,25 @@
-# Mutes
+# Mutes and temporary bans
 
-A dedicated server can mute players: a muted player's chat and message commands (`/msg`, `/tell`, `/w`,
-`/me`, `/say`, `/teammsg`, `/tm`) reach nobody, and they read in red how long the mute lasts and why. Vanilla
-has no mutes. LAN worlds and single player have none.
+Horizon has no mutes and no `/tempban`: vanilla has neither, and on a dedicated server they come from the
+`punishments` server mod in [horizon-mods](https://github.com/horizon-rust/horizon-mods), a native mod built
+into the server ([native server export](hosting.md#native-server-export)). LAN worlds and single player have
+neither.
 
-## The commands
+## Data from the built-in commands
 
-Operators of level 3 (`/ban`'s level) run them; the console takes the same words without the slash. They are
-in the command tree of operators of level 3 and above, so their clients complete them; other players don't see
-them.
+Horizon used to have `/mute`, `/tempmute`, `/mutelist`, `/unmute`, `/tempban` and `/tempbanlist`. What they
+wrote stays in the server folder for `punishments` to import:
 
-- `/mute <player> [duration] [reason]`: muted until `/unmute`, or for the duration when the word after the name
-  is one (`/mute Steve 1h spam`).
-- `/tempmute <player> <duration> [reason]`: muted for a duration such as `30s`, `10m`, `2h`, `1d` or `1w`.
-- `/mutelist`: every mute in force, with who muted, how long is left and why.
-- `/unmute <player>`: lifts it.
+- `chat-filter-mutes.json`, beside `server.properties`: the mutes. Nobody in it is muted without the mod.
+- `banned-players.json`: temporary bans are ordinary vanilla entries with `expires` set. They still keep their
+  players out and end on time without the mod, `banlist` shows them and `pardon` lifts them.
 
-A player who is online is told at once. The player may be offline if the server has seen them.
+While either is there and the mod isn't installed, the server warns about it at each start.
 
-Server mods mute too, with `player_mute_until`, and ask with `player_muted`. A mod never shortens a mute that
-already lasts as long.
+## Server mods
 
-## The file
-
-Mutes are kept in `chat-filter-mutes.json` beside `server.properties` and survive a restart (the name is from
-the built-in filter that first wrote it):
-
-```json
-{"mutes": [{"uuid": "…", "name": "Steve", "until": 1795000000000, "by": "Alex", "reason": "spam"}]}
-```
-
-`until` is in milliseconds since 1970, `null` for until `/unmute`. `by` is the operator's name, `Server` (the
-console) or a mod's id.
+A server mod can ban a player for a time with `player_ban_until`, which writes such an entry under the mod's
+id. The event stream (`GET /api/v1/events`) gets a `ban` event with `reason`, `by` and `until`.
 
 If the file can't be read (not valid JSON, say), the server starts with no mutes: it logs a warning, renames the
 file to `chat-filter-mutes.json.broken` so the next mute doesn't write over it, and you can repair it and put it

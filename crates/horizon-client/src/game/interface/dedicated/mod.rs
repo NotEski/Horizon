@@ -429,26 +429,39 @@ fn warn_removed_filter() {
     }
 }
 
-/// The server folder's mutes (docs/mutes.md). An unreadable file is logged, moved aside to
-/// `<file>.broken` so the next mute doesn't write over it, and read as empty.
-fn load_mutes() -> horizon_server_files::mutes::MuteList {
-    let mut mutes =
-        horizon_server_files::mutes::MuteList::new(horizon_server_files::mutes::MUTES_FILE);
-    if let Err(e) = mutes.load() {
-        let aside = mutes.file.with_extension("json.broken");
-        let kept = match std::fs::rename(&mutes.file, &aside) {
-            Ok(()) => format!("; kept as {}", aside.display()),
-            Err(_) => String::new(),
-        };
-        log(
-            "WARN",
-            &format!(
-                "Couldn't load {}: {e}{kept}; running with no mutes",
-                mutes.file.display()
-            ),
-        );
+/// Mutes and `/tempban` are the `punishments` server mod's now. What a server without it says at each
+/// start while it still has their data, which stays where it is for the mod to import: the mutes file,
+/// or temporary bans still running. A ban an installed mod made names that mod, and is its own.
+fn removed_moderation_warning(
+    mutes_file: &std::path::Path,
+    bans: &BanList,
+    now: i64,
+    installed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if installed("punishments") {
+        return None;
     }
-    mutes
+    let mut found = Vec::new();
+    if mutes_file.exists() {
+        found.push("chat-filter-mutes.json (its players are not muted without the mod)".to_owned());
+    }
+    let timed = bans
+        .entries()
+        .iter()
+        .filter(|ban| ban.expires.is_some_and(|end| end > now) && !installed(&ban.source))
+        .count();
+    if timed > 0 {
+        found.push(format!(
+            "{timed} temporary ban(s) in banned-players.json (they still hold and end on time)"
+        ));
+    }
+    (!found.is_empty()).then(|| {
+        format!(
+            "Mutes and /tempban are no longer built into Horizon: install the punishments server mod \
+             from horizon-mods, which imports the old data (docs/mutes.md). Left in place for it: {}",
+            found.join("; ")
+        )
+    })
 }
 
 /// `server.toml`'s `[combat]` (docs/pvp.md): `legacy = true` resolves melee hits by 1.8.9's rules. Off without
@@ -1660,7 +1673,14 @@ impl Game<'_> {
             }
             host.hub.set_anticheat(anticheat);
             warn_removed_filter();
-            host.hub.mutes = Some(load_mutes());
+            if let Some(warning) = removed_moderation_warning(
+                std::path::Path::new("chat-filter-mutes.json"),
+                &lists.lock().unwrap().bans,
+                horizon_server_files::duration::now_millis(),
+                |id| mod_api::__private::loaded_mods().get(id).is_some(),
+            ) {
+                log("WARN", &warning);
+            }
             // The viewed areas' chunk caps (arismoko/horizon#3716): server.toml's `max_viewed_*` settings.
             let (caps, clamped) = viewed::ViewedCaps::from_properties(|key| props.raw.get(key));
             if let Some(asked) = clamped {
@@ -2321,31 +2341,6 @@ impl Game<'_> {
                     }
                     Ok(report::Command::Record { .. }) => {
                         log("INFO", "A performance report is already being recorded")
-                    }
-                }
-            }
-            // Horizon's mutes (game/administration/mutes.rs), as an operator's `/mute`.
-            command
-                if super::mutes::MUTE_COMMANDS.contains(&command)
-                    && self.lan.as_ref().is_some_and(|h| h.hub.mutes.is_some()) =>
-            {
-                let words: Vec<&str> = [command].into_iter().chain(rest).collect();
-                let replies =
-                    self.with_lan_lifted(|game, host| game.mute_command(host, &words, "Server"));
-                if let Some(replies) = replies {
-                    for reply in replies {
-                        self.console_reply(reply.text());
-                    }
-                }
-            }
-            // Horizon's temporary ban (game/administration/tempban.rs), as an operator's `/tempban`.
-            command if super::tempban::TEMPBAN_COMMANDS.contains(&command) => {
-                let words: Vec<&str> = [command].into_iter().chain(rest).collect();
-                let replies =
-                    self.with_lan_lifted(|game, host| game.tempban_command(host, &words, "Server"));
-                if let Some(replies) = replies {
-                    for reply in replies {
-                        self.console_reply(reply.text());
                     }
                 }
             }
@@ -3394,7 +3389,60 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A temporary ban (`/tempban`, a mod's) keeps the player out and says when it ends;
+    #[test]
+    fn old_mutes_and_temporary_bans_are_reported_until_punishments_is_installed() {
+        use super::{BanEntry, BanList, NameAndId, removed_moderation_warning};
+        let dir = std::env::temp_dir().join(format!("horizon-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mutes = dir.join("chat-filter-mutes.json");
+        let mut bans = BanList::new(dir.join("banned-players.json"));
+        let now = 1_800_000_000_000;
+        let mut ban = |id: u128, by: &str, expires: Option<i64>| {
+            let user = NameAndId {
+                id,
+                name: format!("p{id}"),
+            };
+            bans.add(BanEntry::new(user, Some(by.into()), expires, None));
+        };
+        // Neither a permanent ban, an ended one nor an installed mod's own is old data.
+        ban(1, "Alex", None);
+        ban(2, "Alex", Some(now - 1));
+        ban(3, "chat-guard", Some(now + 60_000));
+        let installed = |id: &str| id == "chat-guard";
+        assert_eq!(
+            removed_moderation_warning(&mutes, &bans, now, installed),
+            None
+        );
+
+        fs::write(&mutes, r#"{"mutes":[]}"#).unwrap();
+        let warning = removed_moderation_warning(&mutes, &bans, now, installed).unwrap();
+        assert!(warning.contains("punishments"), "{warning}");
+        assert!(warning.contains("chat-filter-mutes.json"), "{warning}");
+        assert!(!warning.contains("temporary ban"), "{warning}");
+
+        bans.add(BanEntry::new(
+            NameAndId {
+                id: 4,
+                name: "p4".into(),
+            },
+            Some("Server".into()),
+            Some(now + 60_000),
+            None,
+        ));
+        let warning = removed_moderation_warning(&mutes, &bans, now, installed).unwrap();
+        assert!(warning.contains("1 temporary ban(s)"), "{warning}");
+        let installed = |id: &str| id == "punishments";
+        assert_eq!(
+            removed_moderation_warning(&mutes, &bans, now, installed),
+            None
+        );
+        // The data stays for the mod to import.
+        assert!(mutes.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A temporary ban (a mod's `player_ban_until`) keeps the player out and says when it ends;
     /// once it has ended, or after `/pardon`, they come in.
     #[test]
     fn a_temporarily_banned_player_is_refused_with_the_end_until_it_has_passed() {

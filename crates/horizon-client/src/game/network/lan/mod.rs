@@ -2240,23 +2240,22 @@ impl Game<'_> {
                     name,
                 } => {
                     let host = self.lan.as_ref()?;
-                    let Some((i, id, conn)) = host
+                    // A line read before an earlier one of the same batch kicked or banned
+                    // its sender goes nowhere.
+                    let Some((id, conn)) = host
                         .hub
                         .guests
                         .iter()
-                        .enumerate()
-                        .find(|(_, g)| {
-                            g.placed && g.participates_online() && g.uuid == message.sender
+                        .find(|g| {
+                            g.placed
+                                && g.participates_online()
+                                && !g.disconnect_pending
+                                && g.uuid == message.sender
                         })
-                        .map(|(i, g)| (i, g.entity_id, g.conn))
+                        .map(|g| (g.entity_id, g.conn))
                     else {
                         continue;
                     };
-                    // Read before an earlier line of the same batch muted, kicked or banned
-                    // them: it goes nowhere. They were told once, when it happened.
-                    if host.hub.guests[i].disconnect_pending || host.hub.is_guest_muted(i) {
-                        continue;
-                    }
                     let mut message = *message;
                     let sender = message.sender;
                     let raw = message.content.clone();
@@ -4990,21 +4989,20 @@ mod tests {
         });
     }
 
-    /// A line read before an earlier one of the same batch got its sender muted goes nowhere:
+    /// A line read before an earlier one of the same batch got its sender kicked goes nowhere:
     /// `server_chat` hears only the first.
     #[test]
     #[ignore = "daily"]
-    fn chat_read_before_a_mute_goes_nowhere() {
+    fn chat_read_before_a_kick_goes_nowhere() {
         use horizon_client::lan::hub::{HostEvent, chat::ChatMessage};
         use horizon_protocol::packets::play;
-        use horizon_server_files::{duration::now_millis, mutes::MuteList};
         use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
         use std::sync::{Arc, Mutex};
 
-        /// Keeps what it hears and mutes whoever says "slur".
-        struct Muter(Arc<Mutex<Vec<String>>>);
+        /// Keeps what it hears and kicks whoever says "slur".
+        struct Kicker(Arc<Mutex<Vec<String>>>);
         #[mod_api::__subscriptions]
-        impl Hooks for Muter {
+        impl Hooks for Kicker {
             fn server_chat(
                 &self,
                 host: &mut dyn ServerHost,
@@ -5013,7 +5011,10 @@ mod tests {
                 self.0.lock().unwrap().push(event.raw_text.to_owned());
                 if event.raw_text == "slur" {
                     let player = host.player(event.player).unwrap();
-                    assert!(player.mute_until(host, now_millis() + 600_000, "slurs"));
+                    assert_eq!(
+                        player.disconnect(host, mod_api::Text::literal("slurs")),
+                        Ok(true)
+                    );
                     return Flow::Cancel;
                 }
                 Flow::Continue
@@ -5021,16 +5022,12 @@ mod tests {
         }
         let heard = Arc::new(Mutex::new(Vec::new()));
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
-            "muter",
-            Box::new(Muter(heard.clone())),
+            "kicker",
+            Box::new(Kicker(heard.clone())),
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_guest_turn_tests::with_guests(|game| {
-                let dir = std::env::temp_dir()
-                    .join(format!("horizon-queued-mute-{}", std::process::id()));
-                std::fs::create_dir_all(&dir).unwrap();
-                game.lan.as_mut().unwrap().hub.mutes = Some(MuteList::new(dir.join("mutes.json")));
                 let said = |content: &str| HostEvent::ChatSubmitted {
                     message: Box::new(ChatMessage {
                         sender: 12,
@@ -5057,7 +5054,6 @@ mod tests {
                     [0.5, 64.0, 0.5],
                 );
                 assert_eq!(*heard.lock().unwrap(), ["slur"]);
-                std::fs::remove_dir_all(dir).unwrap();
             });
         });
     }
