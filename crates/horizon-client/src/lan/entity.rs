@@ -107,6 +107,9 @@ pub struct EntityState {
     /// A player a native mod hid (`native_hide_player`): only clients whose
     /// player has at least this permission level track it.
     pub hidden: Option<u8>,
+    /// The player is being sent again (`Hub::refresh_player`): `hidden` is then everyone's, even
+    /// the viewers a permission node grants the player, so they get the removal and the respawn.
+    pub refreshing: bool,
 }
 
 impl EntityState {
@@ -142,6 +145,7 @@ impl EntityState {
         self.spectator = false;
         self.watching = false;
         self.hidden = None;
+        self.refreshing = false;
     }
 }
 
@@ -313,6 +317,8 @@ struct ServerEntity {
     watching: bool,
     /// Likewise for a player a native mod hid.
     hidden: Option<u8>,
+    /// Likewise for a player being sent again.
+    refreshing: bool,
 }
 
 /// SectionPos.of(entity).
@@ -416,6 +422,7 @@ impl ServerEntity {
             spectator: e.spectator,
             watching: e.watching,
             hidden: e.hidden,
+            refreshing: e.refreshing,
         }
     }
 
@@ -855,9 +862,22 @@ pub struct Tracker {
     /// Entities (by UUID) a native mod hid from this client alone
     /// (`entity_set_visible_to`): never paired with it, whatever the other rules say.
     hidden: crate::fast_hash::FxHashSet<u128>,
+    /// Players hidden by a permission node (`Hub::hidden` at `u8::MAX`, the game's
+    /// `player_hide_node`) whom this client's player is granted to see: the game sets it.
+    sees_hidden: crate::fast_hash::FxHashSet<u128>,
 }
 
 impl Tracker {
+    /// Sets the node-hidden players this client's player may see; true when that changed.
+    pub fn set_sees_hidden(&mut self, players: crate::fast_hash::FxHashSet<u128>) -> bool {
+        let changed = self.sees_hidden != players;
+        self.sees_hidden = players;
+        changed
+    }
+    /// Whether this client's player may see `uuid`, a player hidden by a permission node.
+    pub fn sees_hidden(&self, uuid: u128) -> bool {
+        self.sees_hidden.contains(&uuid)
+    }
     /// Hides the entity `uuid` from this client (`false`: it already was), or shows it
     /// again (`false`: it was not hidden). The next sweep pairs or unpairs it.
     pub fn set_entity_hidden(&mut self, uuid: u128, hidden: bool) -> bool {
@@ -964,6 +984,7 @@ struct Probe {
     spectator: bool,
     watching: bool,
     hidden: Option<u8>,
+    refreshing: bool,
 }
 
 /// One level's tracked entities (ChunkMap.entityMap).
@@ -1131,6 +1152,7 @@ impl Entities {
                 spectator: e.spectator,
                 watching: e.watching,
                 hidden: e.hidden,
+                refreshing: e.refreshing,
             };
             let chunks = [(
                 (e.position[0].floor() as i32) >> 4,
@@ -1294,11 +1316,13 @@ impl Entities {
                 || e.spectator != s.spectator
                 || e.watching != s.watching
                 || e.hidden != s.hidden
+                || e.refreshing != s.refreshing
             {
                 s.section = section;
                 s.spectator = e.spectator;
                 s.watching = e.watching;
                 s.hidden = e.hidden;
+                s.refreshing = e.refreshing;
                 self.moved.push(index);
                 self.is_moved[index] = true;
             }
@@ -1329,6 +1353,7 @@ impl Entities {
                 spectator: e.spectator,
                 watching: e.watching,
                 hidden: e.hidden,
+                refreshing: e.refreshing,
             });
         }
         self.states.end();
@@ -1808,6 +1833,7 @@ mod tests {
             spectator: false,
             watching: false,
             hidden: None,
+            refreshing: false,
         }
     }
 
@@ -3087,6 +3113,34 @@ mod tests {
         c.moved = [true, false];
         c.tick(&mut level, &[&op]);
         assert!(c.trackers[0].is_tracking(9) && !c.trackers[1].is_tracking(9));
+    }
+
+    /// A player a permission node hid stays tracked by the viewers the node grants, except while
+    /// the player is sent again: then those viewers lose it and get it back after.
+    #[test]
+    fn a_node_hidden_player_is_dropped_by_its_viewers_while_it_is_sent_again() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut hidden = state(0.0);
+        (hidden.id, hidden.uuid, hidden.kind) = (9, 9, "minecraft:player".into());
+        hidden.hidden = Some(u8::MAX);
+        let mut granted = crate::fast_hash::FxHashSet::default();
+        granted.insert(9);
+        c.trackers[0].set_sees_hidden(granted);
+        c.tick(&mut level, &[&hidden]);
+        c.tick(&mut level, &[&hidden]);
+        assert!(c.trackers[0].is_tracking(9), "the node's viewer sees it");
+        assert!(!c.trackers[1].is_tracking(9));
+        hidden.refreshing = true;
+        c.tick(&mut level, &[&hidden]);
+        assert!(
+            !c.trackers[0].is_tracking(9),
+            "removed for the profile update"
+        );
+        hidden.refreshing = false;
+        c.tick(&mut level, &[&hidden]);
+        assert!(c.trackers[0].is_tracking(9), "and respawned after");
+        assert!(!c.trackers[1].is_tracking(9));
     }
 
     /// `entity_set_visible_to`: an entity hidden from one client is tracked by the other and

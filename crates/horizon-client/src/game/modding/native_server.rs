@@ -1765,6 +1765,10 @@ impl Game<'_> {
             Some(level) => host.hub.hidden.insert(uuid, level),
             None => host.hub.hidden.remove(&uuid),
         };
+        // A level replaces a hide by a permission node (`player_hide_node`).
+        if self.node_hidden.remove(&uuid).is_some() {
+            self.refresh_node_sight();
+        }
         true
     }
     /// Shows `nickname` in place of that player's name in chat (their
@@ -2093,6 +2097,25 @@ impl Game<'_> {
     /// which sends the trees without what the mods took out: for `only`, or
     /// for every placed player.
     pub(super) fn native_filter_commands(&mut self, only: Option<u32>) {
+        // `player_commands_sent` can call `player_resend_command_tree`, which comes back here:
+        // asked again meanwhile, the running pass is the one that answers and sends.
+        if std::mem::replace(&mut self.native_commands.filtering, true) {
+            log::warn!(
+                "Horizon: player_commands_sent resent a command tree while it was asked; the running pass sends it"
+            );
+            return;
+        }
+        // A mod's panic unwinds through here: the flag must not stay set for later passes.
+        let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.filter_commands_pass(only);
+        }));
+        self.native_commands.filtering = false;
+        if let Err(payload) = passed {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn filter_commands_pass(&mut self, only: Option<u32>) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -2163,6 +2186,8 @@ impl Game<'_> {
             self.forget_node_answers(Some(uuid));
         }
         self.native_refresh_node_paths(conn);
+        // A newcomer, or a player in a new level, sees the node-hidden players its answers allow.
+        self.refresh_node_sight();
         if let Some(host) = self.lan.as_ref()
             && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
         {
@@ -2220,6 +2245,7 @@ impl Game<'_> {
         // A level changed: every kept node answer may have too.
         self.forget_node_answers(None);
         self.native_filter_commands(None);
+        self.refresh_node_sight();
         if let Some(host) = self.lan.as_mut() {
             host.hub.resend_commands();
         }

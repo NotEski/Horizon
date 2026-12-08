@@ -1436,6 +1436,18 @@ impl Hub {
         });
     }
 
+    /// [`Hub::sees`] for the viewer `viewer`: a player hidden by a permission node is seen by the
+    /// viewers the game found it grants (`Tracker::sees_hidden`).
+    pub fn sees_from(&self, viewer: &Guest, uuid: u128) -> bool {
+        self.sees(viewer.permission, uuid)
+            || (viewer.tracker.sees_hidden(uuid) && !self.is_refreshing(uuid))
+    }
+
+    /// Whether the player `uuid` is being sent again (`refresh_player`), out of everyone's sight.
+    pub fn is_refreshing(&self, uuid: u128) -> bool {
+        self.refreshing.iter().any(|r| r.0 == uuid)
+    }
+
     /// Whether a player of `permission` sees the player `uuid`: not one a
     /// native mod hid from players below a higher level.
     pub fn sees(&self, permission: u8, uuid: u128) -> bool {
@@ -1507,7 +1519,7 @@ impl Hub {
                 if i == j {
                     continue;
                 }
-                let hide = !self.sees(viewer.permission, other.uuid);
+                let hide = !self.sees_from(viewer, other.uuid);
                 if hide == viewer.tab_hidden.contains(&other.uuid) {
                     continue;
                 }
@@ -1709,7 +1721,7 @@ impl Hub {
                 .iter()
                 .filter(|g| g.placed && g.conn != conn && g.participates_online())
             {
-                if self.sees(g.permission, uuid) {
+                if self.sees_from(g, uuid) {
                     g.sender.send(joined.clone());
                 }
             }
@@ -1728,14 +1740,13 @@ impl Hub {
         let mut entries = Vec::new();
         // Players a native mod hid from the newcomer stay out of its list,
         // and a hidden newcomer out of theirs.
-        let permission = self.guests[i].permission;
         let mut hidden = Vec::new();
         for o in self
             .guests
             .iter()
             .filter(|o| o.conn != conn && o.placed && o.participates_online())
         {
-            if !self.sees(permission, o.uuid) {
+            if !self.sees_from(&self.guests[i], o.uuid) {
                 hidden.push(o.uuid);
                 continue;
             }
@@ -1763,7 +1774,7 @@ impl Hub {
             // adds a player only with its list entry).
             self.guests.update_all(|g| {
                 if (g.placed || g.held) && g.participates_online() {
-                    if level.is_some_and(|l| g.permission < l) {
+                    if level.is_some_and(|l| g.permission < l && !g.tracker.sees_hidden(uuid)) {
                         g.tab_hidden.insert(uuid);
                     } else {
                         g.sender.send(newcomer.clone());
@@ -1848,7 +1859,6 @@ impl Hub {
         // The login sent the book of this server's file; the import may have brought another
         // (`ServerRecipeBook.sendInitialRecipeBook` replaces what the client has).
         self.send_initial_recipe_book(i);
-        let permission = self.guests[i].permission;
         let entries: Vec<_> = self
             .guests
             .iter()
@@ -1856,7 +1866,7 @@ impl Hub {
                 o.conn != conn
                     && o.placed
                     && o.participates_online()
-                    && self.sees(permission, o.uuid)
+                    && self.sees_from(&self.guests[i], o.uuid)
             })
             .map(|o| {
                 self.player_info(
@@ -1894,7 +1904,7 @@ impl Hub {
                 .iter()
                 .filter(|g| g.placed && g.participates_online() && g.conn != conn)
             {
-                if self.sees(g.permission, uuid) {
+                if self.sees_from(g, uuid) {
                     g.sender.send(joined.clone());
                 }
             }
@@ -1917,7 +1927,7 @@ impl Hub {
         let level = self.hidden.get(&uuid).copied();
         self.guests.update_all(|g| {
             if g.participates_online() && (g.placed || g.held) {
-                if level.is_some_and(|l| g.permission < l) {
+                if level.is_some_and(|l| g.permission < l && !g.tracker.sees_hidden(uuid)) {
                     g.tab_hidden.insert(uuid);
                 } else {
                     g.sender.send(newcomer.clone());
@@ -3690,6 +3700,7 @@ impl Hub {
                 state.spectator = g.spectator();
                 state.watching = g.watching;
                 state.hidden = self.tracker_hidden(g.uuid);
+                state.refreshing = self.is_refreshing(g.uuid);
                 stuck_meta(&mut state.meta, &mut state.defaults, g.stuck);
                 frozen_meta(&mut state, g.motion.as_ref().map_or(0, |m| m.ticks_frozen));
                 // Entity.getDeltaMovement: the server copy's, which a glide sends.
@@ -5290,7 +5301,7 @@ impl Hub {
                 g.participates_online()
                     && (g.placed || g.held)
                     && (g.uuid == uuid
-                        || (self.sees(g.permission, uuid) && !g.tab_hidden.contains(&uuid)))
+                        || (self.sees_from(g, uuid) && !g.tab_hidden.contains(&uuid)))
             }),
         );
     }

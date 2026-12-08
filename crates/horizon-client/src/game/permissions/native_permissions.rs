@@ -310,6 +310,7 @@ impl Game<'_> {
         self.permission_service = PermissionService::new();
         self.permission_query_state = QueryState::default();
         self.node_answers.clear();
+        self.node_hidden.clear();
     }
 
     /// Answers `node` for `uuid` through this server's selected handler. Online and offline UUIDs
