@@ -11905,7 +11905,10 @@ pub(crate) fn run_with(
 ) -> Result<()> {
     let mut options = Options::read(options)?;
     options.mods.native = Arc::new(native);
+    // `convert --server` takes the dedicated server's mod side but runs no server: no EULA or
+    // server.properties step.
     if options.execution_role == execution_role::ExecutionRole::DedicatedServer
+        && options.convert.is_none()
         && !dedicated::preflight(&mut options)?
     {
         return Ok(());
@@ -11923,8 +11926,11 @@ pub(crate) fn run_with(
     }
     // A dedicated server too: vanilla's "Server Shutdown Thread" (`DedicatedServer.initServer`'s
     // shutdown hook) halts the server and saves its players and levels on SIGTERM, SIGINT or SIGHUP.
-    if options.execution_role.is_client()
-        || options.execution_role == execution_role::ExecutionRole::DedicatedServer
+    // `convert` never polls for a stop request: Ctrl-C must end it as usual (a conversion is
+    // crash-safe and resumes on the next run).
+    if options.convert.is_none()
+        && (options.execution_role.is_client()
+            || options.execution_role == execution_role::ExecutionRole::DedicatedServer)
     {
         horizon_threads::catch_stop_signals();
     }
@@ -11964,7 +11970,7 @@ pub(crate) fn run_with(
     // (`gfx::safe_start`); held in memory too, for a hold its settings file didn't keep.
     let marker_dir = Game::options_path()
         .parent()
-        .filter(|_| owns_device_loss_marker(&options))
+        .filter(|_| options.convert.is_none() && owns_device_loss_marker(&options))
         .map(std::path::Path::to_path_buf);
     if let Some(dir) = &marker_dir {
         horizon_client::gfx::safe_start::arm_watchdog_dir(dir);
@@ -12038,6 +12044,9 @@ pub(crate) fn run_with(
     mods::register_particles(options.execution_role);
     mods::freeze_declarations()?;
     mod_phase.advance(mod_api::__private::ModPhase::Setup)?;
+    if let Some(convert) = options.convert.as_ref() {
+        return world_convert::run(&vanilla_root, &options, convert);
+    }
     // Minecraft.<init>: read the last start's flag, then mark this one as not
     // finished until onGameLoadFinished. A dedicated server has no options.txt.
     if options.execution_role.is_client() {

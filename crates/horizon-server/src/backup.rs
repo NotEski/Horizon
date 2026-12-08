@@ -111,6 +111,8 @@ pub fn create(dir: &Path, config: &Config, file_name: &str) -> Result<PathBuf, S
     let backups = dir.join(DIR);
     std::fs::create_dir_all(&backups).map_err(|e| format!("{}: {e}", backups.display()))?;
     let world = dir.join(&config.world.name);
+    horizon_platform::world::world_storage::require_no_conversion_journal(&world)
+        .map_err(|e| e.to_string())?;
     if world.is_dir() {
         let source = world
             .canonicalize()
@@ -348,6 +350,16 @@ pub fn restore_dimension(
     let result = (|| {
         let file = File::open(&zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
         let mut zip = ZipArchive::new(file).map_err(|e| format!("{name}: {e}"))?;
+        use horizon_platform::world::world_storage::{
+            NATIVE_LEVEL, is_native, require_no_conversion_journal,
+        };
+        require_no_conversion_journal(&dir.join(world)).map_err(|e| e.to_string())?;
+        let native_backup = zip
+            .index_for_name(&format!("{world}/{NATIVE_LEVEL}"))
+            .is_some();
+        if native_backup != is_native(&dir.join(world)) {
+            return Err("Cannot restore one dimension across chunk formats; restore the whole world instead".into());
+        }
         let mut files = 0;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| format!("{name}: {e}"))?;

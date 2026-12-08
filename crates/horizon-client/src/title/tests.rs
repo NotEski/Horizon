@@ -3132,3 +3132,86 @@ fn create_world_reads_the_seed_as_java_does() {
         assert_eq!(seed, Some(expected), "{typed:?}");
     }
 }
+
+#[test]
+fn native_world_list_and_rename_use_real_metadata() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("native");
+    let mut level = crate::save::Level {
+        name: "Native save".into(),
+        ..Default::default()
+    };
+    level.write_new_native(&world).unwrap();
+    let guard = std::fs::read(world.join("level.dat")).unwrap();
+    let worlds = super::list_worlds(saves.path());
+    assert_eq!(worlds.len(), 1);
+    assert_eq!(worlds[0].name, "Native save");
+    assert!(!worlds[0].corrupted);
+    assert!(worlds[0].can_play());
+    super::world_management::rename(saves.path(), "native", "Renamed").unwrap();
+    assert_eq!(super::list_worlds(saves.path())[0].name, "Renamed");
+    assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), guard);
+    assert!(!world.join("level.dat_old").exists());
+}
+
+#[test]
+fn native_world_conversion_journal_refuses_title_open() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("converting");
+    let mut level = crate::save::Level {
+        name: "Converting world".into(),
+        ..Default::default()
+    };
+    level.write(&world).unwrap();
+    std::fs::write(world.join(crate::save::CONVERT_JOURNAL), b"native\n").unwrap();
+
+    let mut title = super::Title::new(saves.path().to_path_buf(), saves.path(), "");
+    assert!(title.open_recover("converting"));
+    assert!(matches!(
+        &title.mode,
+        super::Mode::Error { message, .. } if message.contains("re-run the conversion")
+    ));
+
+    let entry = super::list_worlds(saves.path()).pop().unwrap();
+    let action = title.play(entry);
+    assert!(matches!(action, super::Action::None));
+    assert!(matches!(
+        &title.mode,
+        super::Mode::Error { message, .. } if message.contains("re-run the conversion")
+    ));
+}
+
+#[test]
+fn conversion_journal_refuses_world_backup_rename_and_icon_reset() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("converting");
+    let mut level = crate::save::Level {
+        name: "Converting world".into(),
+        ..Default::default()
+    };
+    level.write(&world).unwrap();
+    let before_level = std::fs::read(world.join("level.dat")).unwrap();
+    std::fs::write(world.join("icon.png"), b"png").unwrap();
+    std::fs::write(world.join(crate::save::CONVERT_JOURNAL), b"native\n").unwrap();
+
+    let backup_err = super::world_management::backup(saves.path(), "converting")
+        .unwrap_err()
+        .to_string();
+    assert!(backup_err.contains("re-run the conversion"), "{backup_err}");
+    assert!(!super::world_management::backups_path(saves.path()).exists());
+
+    let rename_err = super::world_management::rename(saves.path(), "converting", "Renamed")
+        .unwrap_err()
+        .to_string();
+    assert!(rename_err.contains("re-run the conversion"), "{rename_err}");
+    assert_eq!(
+        std::fs::read(world.join("level.dat")).unwrap(),
+        before_level
+    );
+
+    let icon_err = super::world_management::reset_icon(saves.path(), "converting")
+        .unwrap_err()
+        .to_string();
+    assert!(icon_err.contains("re-run the conversion"), "{icon_err}");
+    assert_eq!(std::fs::read(world.join("icon.png")).unwrap(), b"png");
+}

@@ -143,12 +143,19 @@ impl WorldRequest {
         // openWorldLoadLevelData: level data that does not read is RecoverWorldDataScreen's to
         // handle (the title screen shows it); a world opened another way must not become a
         // new one with a random seed under the same name.
+        horizon_client::save::require_no_conversion_journal(&save_root)?;
         fall_back_to_level_dat_old_without_asking(options.execution_role, &save_root, &folder);
         if let Some(issue) = horizon_client::save::level_data_needs_recovery(&save_root) {
             let why = match issue {
                 horizon_client::save::DatIssue::Missing => "level.dat is missing".to_owned(),
                 horizon_client::save::DatIssue::Unreadable(why) => why,
             };
+            if horizon_client::save::is_native_world(&save_root) {
+                return Err(format!(
+                    "Failed to load native world \"{folder}\": {why}. Restore a whole-world backup."
+                )
+                .into());
+            }
             return Err(format!(
                 "Failed to load world \"{folder}\": its level data does not read ({why}). \
                  Open it from the world list to try restoring level.dat_old."
@@ -321,6 +328,12 @@ impl WorldRequest {
             &level.enabled_features,
             &pack.additional_data,
         );
+        horizon_client::save::prepare_world_storage(
+            &save_root,
+            &mut level,
+            created,
+            std::env::var("HORIZON_NATIVE_CHUNKS").is_ok_and(|value| value == "1"),
+        )?;
         let (mut streaming, save, locator) = make_streaming(
             res,
             pack,
@@ -363,7 +376,7 @@ impl WorldRequest {
         }
 
         // Persist new metadata on the worker too, before publishing the world.
-        if !save_root.join("level.dat").exists() {
+        if !horizon_client::save::level_dat_path(&save_root).exists() {
             level.write(&save_root)?;
         }
         Ok(PreparedWorld {
@@ -601,6 +614,9 @@ pub(super) fn preload_launch_world(
         return;
     };
     let world_root = dir.join("saves").join(folder);
+    if horizon_client::save::has_conversion_journal(&world_root) {
+        return;
+    }
     let resources = resources.to_owned();
     let data_source = data_source.clone();
     let additional = additional.to_vec();
@@ -1112,6 +1128,21 @@ fn keep_structure_references(
     }));
 }
 
+/// Build the component-aware [`horizon_client::save::SaveTables`] shared by world opening and
+/// offline world conversion.
+pub(super) fn build_save_tables(
+    assets: &Assets,
+    resources: &std::path::Path,
+    item_data: &ItemData,
+    keep_export: bool,
+) -> Option<horizon_client::save::SaveTables> {
+    let registry = super::chat::command_export(resources, keep_export)?;
+    let pack_items = item_data.defaults().entries().keys().cloned();
+    Some(
+        horizon_client::save::SaveTables::new(assets).with_component_registry(registry, pack_items),
+    )
+}
+
 pub(super) fn make_streaming(
     res: &Resources,
     pack: &PackResources,
@@ -1126,19 +1157,16 @@ pub(super) fn make_streaming(
     runtime: Option<&super::runtime_levels::Generate>,
     same_world: Option<&SaveDir>,
 ) -> Result<(Streaming, Arc<SaveDir>, Option<Arc<VanillaTerrain>>)> {
-    let mut save = SaveDir::new(
-        horizon_client::save::dimension_dir(world_root, dim.id()),
-        shape,
-    );
+    let mut save = SaveDir::for_world(world_root, dim.id(), shape)?;
     save.enable_trusted_fluid_load();
     if let Some(tables) = same_world.and_then(|open| open.tables.get()) {
         let _ = save.tables.set(Arc::clone(tables));
-    } else if let Some(registry) =
-        super::chat::command_export(&options.resources, options.dedicated.is_none())
-    {
-        let pack_items = res.core.item_data.defaults().entries().keys().cloned();
-        let tables = horizon_client::save::SaveTables::new(&pack.assets)
-            .with_component_registry(registry, pack_items);
+    } else if let Some(tables) = build_save_tables(
+        &pack.assets,
+        &options.resources,
+        &res.core.item_data,
+        options.dedicated.is_none(),
+    ) {
         let _ = save.tables.set(Arc::new(tables));
     }
     // One section palette budget per world, not one per level.
