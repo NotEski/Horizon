@@ -1231,6 +1231,38 @@ pub(crate) fn create_starts_with_saved(
     starts.extend(saved);
     starts
 }
+/// `starts` with the pieces `keeps` refuses left out (`ChunkShaper::keeps_piece`), and without
+/// the starts whose first piece it refuses; a trimmed start's box is its kept pieces'.
+pub(crate) fn trim_starts(
+    registry: &StructureRegistry,
+    starts: Vec<StructureStart>,
+    keeps: &dyn Fn(&BoundingBox) -> bool,
+) -> Vec<StructureStart> {
+    starts
+        .into_iter()
+        .filter_map(|start| {
+            let kept = |piece: &Piece| keeps(&piece.bounding_box());
+            if start.pieces.iter().all(kept) {
+                return Some(start);
+            }
+            if !start.pieces.first().is_some_and(kept) {
+                return None;
+            }
+            let StructureStart {
+                structure,
+                chunk,
+                references,
+                pieces,
+                ..
+            } = start;
+            let pieces: Vec<Piece> = pieces.into_iter().filter(kept).collect();
+            let mut trimmed =
+                StructureStart::new(structure, &registry.structures[structure], chunk, pieces);
+            trimmed.references = references;
+            Some(trimmed)
+        })
+        .collect()
+}
 // StructureSet uses a list of positive-int entries, not WeightedList: vanilla
 // does not reject oversized totals in its codec. Keep vanilla's int draw below
 // the limit; above it use one unsigned nextLong modulo the i64 total, just as

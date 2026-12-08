@@ -1011,10 +1011,17 @@ impl ChunkGenerator for VanillaTerrain {
             std::sync::atomic::Ordering::Relaxed,
         );
         match worker.generate_proto(ChunkPos::new(x, z)) {
-            Ok(chunk) => Box::new(VanillaProto::Ready(Box::new(ResidentProto {
-                terrain_chunk: chunk,
-                saved_biomes: None,
-            }))),
+            Ok(mut chunk) => {
+                // A mod's shape goes on the terrain before anything reads it (far terrain samples
+                // proto chunks) or decorates it; `finish` lays it again over what features wrote.
+                if let Some(shaper) = self.generator.chunk_shaper() {
+                    chunk.shape(&**shaper);
+                }
+                Box::new(VanillaProto::Ready(Box::new(ResidentProto {
+                    terrain_chunk: chunk,
+                    saved_biomes: None,
+                })))
+            }
             Err(e) => {
                 log::warn!("Horizon: generating chunk {x} {z} failed: {e}");
                 Box::new(VanillaProto::Failed(x, z))
@@ -1313,6 +1320,10 @@ impl ChunkGenerator for VanillaTerrain {
             VanillaProto::Ready(c) => c,
             VanillaProto::Failed(x, z) => return Chunk::with_layout(x, z, self.layout()),
         };
+        // A mod's shape goes on before the chunk is lit, saved or sent: nobody sees it without.
+        if let Some(shaper) = self.generator.chunk_shaper() {
+            chunk.shape(&**shaper);
+        }
         let mut out = chunk.column(self);
         let (block_entities, pending_loot) = crate::structure_blocks::block_entities(&chunk);
         out.block_entities = block_entities;
