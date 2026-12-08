@@ -28,11 +28,23 @@ no late registration: a node added after that is refused.
   (`ops.json`, or a LAN or single-player world's operators), else 0. `player_permission_level` takes a
   connected player only.
 
-## The handler
+## Handlers
 
 Exactly one handler answers every node on a server. The built-in default handler answers from each node's
-default. Its failures are never a grant: an error is an explicit `PermissionError`, and the protected action must
-treat it as a refusal. Integer, string and component errors must not be read as a Boolean denial.
+default. A mod can provide its own handler with `permission_gather_handler`, which pushes the handler's id. The server
+then asks that mod through `permission_handler_query` for each query. The hook is called on the providing mod
+alone (its `provider` argument): no other mod is called, so none sees the player's UUID or the contexts. No answer,
+an answer from another mod or an answer of the wrong type is an error. Duplicate or empty handler ids are
+registration errors, and the server then answers no permission query.
+
+The dedicated server's `permission-handler` setting names the handler to use. With no setting (or `default`) the
+default handler is used. An id no mod provided is logged by name as an error and fails closed like a duplicate id: a handler was
+configured and none could be selected, so the server answers no permission query (nothing is granted),
+not with the default handler.
+
+A handler can answer independently of operator levels. Its failures are never a grant: an error, a trap or a
+recursive query is an explicit `PermissionError`, and the protected action must treat it as a refusal. Integer,
+string and component errors must not be read as a Boolean denial.
 
 ## Querying
 
@@ -44,7 +56,9 @@ treat it as a refusal. Integer, string and component errors must not be read as 
 `PermissionError` names each refusal: `NotInitialized` (a query before the service is ready), `Unregistered`
 (an unknown node, never an implicit registration), `DuplicateNode`, `DuplicateHandler`, `WrongType`,
 `UnknownPlayer`, `HandlerFailed`, `Recursive` (a handler that queries inside its own query fails both queries)
-and `InvalidInput`. A failed query changes nothing and grants nothing.
+and `InvalidInput`. In `permission_handler_query`, `online` is the player's UUID when the player is on this
+server and `None` for an offline UUID; ask `host.player(uuid)` for the handle. `default` is the `NodeDefault` the node was declared with, so a handler with no rule of its own for a node
+can answer from it: a `Level` against the player's operator level, a `Value` as it is. A failed query changes nothing and grants nothing.
 
 Queries keep no answer and write nothing. A node decision does not fire `permissions_changed`, and that hook
 does not report node decisions. There are no wildcards, no hierarchy and no namespace ownership: a node name
@@ -56,3 +70,4 @@ Put the check at the server-side point where the action happens, and refuse the 
 
 - A node does not change `/op`, the operator list, or any vanilla command or command-block check.
 - `permission_query` keeps nothing: each query asks the handler again.
+- A handler cannot be chained with another handler; one answers each node.

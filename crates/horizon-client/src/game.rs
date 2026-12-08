@@ -2074,7 +2074,7 @@ struct Game<'a> {
     /// The permission nodes and handler of the open server: gathered when it starts, dropped when it stops.
     permission_service: permission_service::PermissionService,
     /// The live and world operator levels the built-in permission handler reads for the player a
-    /// query asks about. This layer does not guard against nested queries.
+    /// query asks about, and the guard that refuses a query asked again while one is answered.
     permission_query_state: native_permissions::QueryState,
     /// State of `/spectate`, `/posteffect`, `/debug`, `/waypoint` and friends.
     cmds: commands::extra::CommandExtras,

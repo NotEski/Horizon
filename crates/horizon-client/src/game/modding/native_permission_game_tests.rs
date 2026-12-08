@@ -83,7 +83,7 @@ fn the_world_owner_has_a_level_and_an_offline_world_op_is_granted_by_it() {
                 NodeDefault::Level(PermissionLevel::Gamemasters),
             )
             .unwrap();
-        game.permission_service.finish_gathering();
+        game.permission_service.finish_gathering(None);
         game.lan.as_mut().unwrap().hub.ops.insert(0xb0b, 3);
         assert_eq!(
             game.permission_query(&node, 0xb0b, &[]),
