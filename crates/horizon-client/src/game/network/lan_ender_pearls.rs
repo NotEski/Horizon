@@ -5,6 +5,7 @@
 //! (`ServerPlayer.loadAndSpawnEnderPearls`). So a stasis chamber's pearl stays out of
 //! reach while its owner is away, and it is still there when they come back.
 use super::{Dim, Game};
+use crate::game::region_tasks::SERVER;
 use horizon_client::{
     entity_nbt,
     lan::{guest::Guest, playerdata},
@@ -55,7 +56,25 @@ impl Game<'_> {
         if !guest.placed || !guest.participates_in_player_simulation() {
             return;
         }
-        let owner = playerdata::uuid_ints(guest.uuid);
+        let saved = self.take_pearls_of(playerdata::uuid_ints(guest.uuid));
+        // `saveEnderPearls` writes the list only when the player has a pearl.
+        if saved.is_empty() {
+            if let Some(Tag::Compound(file)) = &mut guest.saved {
+                file.remove(&PEARLS.into());
+            }
+            return;
+        }
+        let file = guest
+            .saved
+            .get_or_insert_with(|| Tag::Compound(Default::default()));
+        if let Tag::Compound(file) = file {
+            file.insert(PEARLS.into(), Tag::List(saved));
+        }
+    }
+
+    /// The pearls `owner` threw that this game holds, in every level it has open and still waiting for their
+    /// chunks, saved as [`Self::take_ender_pearls`] does, and out of the world.
+    fn take_pearls_of(&mut self, owner: [i32; 4]) -> Vec<Tag> {
         let mut saved = Vec::new();
         if let Some(host) = self.lan.as_mut() {
             let (theirs, others) = std::mem::take(&mut host.ender_pearls)
@@ -85,19 +104,67 @@ impl Game<'_> {
         {
             log::error!("could not reopen {}: {e}", back.id());
         }
-        // `saveEnderPearls` writes the list only when the player has a pearl.
-        if saved.is_empty() {
-            if let Some(Tag::Compound(file)) = &mut guest.saved {
-                file.remove(&PEARLS.into());
-            }
+        saved
+    }
+
+    /// With regions out, the pearls a leaving player threw may be held by any game of the server: each of the
+    /// others is asked, once the player's file is written, to put the ones it holds into it
+    /// ([`Self::file_pearls_of`]) and take them out of its level.
+    pub(super) fn ask_other_games_for_pearls(&self, uuid: u128) {
+        let tasks = std::sync::Arc::clone(&self.regions.tasks);
+        let me = self.regions.link.as_ref().map_or(SERVER, |l| l.id);
+        let mut games = tasks.live();
+        if !games.contains(&SERVER) {
+            games.push(SERVER);
+        }
+        for game in games.into_iter().filter(|&g| g != me) {
+            tasks.region(game, move |w| w.file_pearls_of(uuid));
+        }
+    }
+
+    /// The pearls of the player `uuid`, who has left, that this game holds go into the end of the `ender_pearls`
+    /// of their file and out of the world. A file that does not read keeps them in it.
+    fn file_pearls_of(&mut self, uuid: u128) {
+        static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let owner = playerdata::uuid_ints(uuid);
+        let held = self
+            .lan
+            .as_ref()
+            .is_some_and(|h| h.ender_pearls.iter().any(|w| w.owner == owner))
+            || self.holds_pearl_of(&thrown_by(owner));
+        if !held {
             return;
         }
-        let file = guest
-            .saved
-            .get_or_insert_with(|| Tag::Compound(Default::default()));
-        if let Tag::Compound(file) = file {
-            file.insert(PEARLS.into(), Tag::List(saved));
+        // Games take turns: each reads the file the one before wrote.
+        let _turn = FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = playerdata::path(&self.world_root, uuid);
+        let Some(mut tag) = horizon_client::save::read_dat(&file) else {
+            log::warn!(
+                "{} does not read: its pearls stay in the world",
+                file.display()
+            );
+            return;
+        };
+        let mut saved = self.take_pearls_of(owner);
+        if let Tag::Compound(map) = &mut tag {
+            match map.get_mut(&PEARLS.into()) {
+                Some(Tag::List(list)) => list.append(&mut saved),
+                _ => {
+                    map.insert(PEARLS.into(), Tag::List(std::mem::take(&mut saved)));
+                }
+            }
         }
+        if let Err(e) = horizon_client::save::write_dat(&file, tag) {
+            log::warn!("Horizon: {} is not saved: {e}", file.display());
+        }
+    }
+
+    /// Whether a pearl `theirs` matches is in a level this game has open.
+    fn holds_pearl_of(&self, theirs: &impl Fn(&Projectile) -> bool) -> bool {
+        self.creatures.projectiles.iter().any(theirs)
+            || !self.parked_levels_with_projectile(theirs).is_empty()
     }
 
     /// The pearls `theirs` matches in the level in place, saved with their level
@@ -185,11 +252,29 @@ impl Game<'_> {
             log::warn!("Trying to load ender pearl without level ({id}) being loaded, skipping");
             return;
         }
-        let Some(at) = entity_nbt::position(&tag) else {
+        if entity_nbt::position(&tag).is_none() {
             log::warn!("Failed to spawn player ender pearl in level ({id}), skipping");
             return;
+        }
+        self.place_ender_pearl(owner, Dim::from_id(&id), tag);
+    }
+
+    /// The pearl `tag` of the player `owner` joins level `dim` in the game that owns its chunk
+    /// (`tasks.owner`): with regions on, a region's ground is its game's, and this game is not always it.
+    fn place_ender_pearl(&mut self, owner: [i32; 4], dim: Dim, tag: Tag) {
+        let Some(at) = entity_nbt::position(&tag) else {
+            return;
         };
-        let dim = Dim::from_id(&id);
+        let chunk = Self::chunk_of(at);
+        let owns = self.regions.tasks.owner(dim, chunk);
+        let me = self.regions.link.as_ref().map_or(SERVER, |l| l.id);
+        if owns != me {
+            self.regions
+                .tasks
+                .region(owns, move |w| w.place_ender_pearl(owner, dim, tag));
+            return;
+        }
+        let id = dim.id();
         let back = self.dim;
         if dim != back
             && let Err(e) = self.enter_level(dim)
@@ -198,9 +283,8 @@ impl Game<'_> {
             return;
         }
         if self.dim == dim {
-            let chunk = Self::chunk_of(at);
             if self.world.chunks.contains_key(&chunk) {
-                if self.spawn_saved_ender_pearl(chunk, tag, &id) {
+                if self.spawn_saved_ender_pearl(chunk, tag, id) {
                     self.tickets.add_ender_pearl(chunk);
                 }
             } else {
@@ -236,8 +320,30 @@ impl Game<'_> {
             .into_iter()
             .partition::<Vec<_>, _>(|w| w.dim == dim && chunks.contains_key(&w.chunk));
         host.ender_pearls = waiting;
+        // A pearl whose chunk went to another game (its region split) waits there.
+        let me = self.regions.link.as_ref().map_or(SERVER, |l| l.id);
+        let (kept, moved) = std::mem::take(&mut host.ender_pearls)
+            .into_iter()
+            .partition::<Vec<_>, _>(|w| self.regions.tasks.owner(w.dim, w.chunk) == me);
+        if let Some(host) = self.lan.as_mut() {
+            host.ender_pearls = kept;
+        }
+        for w in moved {
+            let owns = self.regions.tasks.owner(w.dim, w.chunk);
+            self.regions
+                .tasks
+                .region(owns, move |g| g.wait_for_ender_pearl(w));
+        }
         for w in ready {
             self.spawn_saved_ender_pearl(w.chunk, w.tag, dim.id());
+        }
+    }
+
+    /// A pearl another game waited with, handed over: it waits here for its chunk, with its ticket.
+    fn wait_for_ender_pearl(&mut self, pearl: WaitingPearl) {
+        self.tickets.add_ender_pearl(pearl.chunk);
+        if let Some(host) = self.lan.as_mut() {
+            host.ender_pearls.push(pearl);
         }
     }
 

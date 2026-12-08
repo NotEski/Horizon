@@ -135,6 +135,11 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize = true
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
+
+# Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
+# (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
+# [regions]
+# enabled = true
 "##;
 
 /// Each typed setting: its section, its name, and the vanilla key it writes.
@@ -244,10 +249,36 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
+    #[serde(default, skip_serializing_if = "Regions::is_default")]
+    pub regions: Regions,
     /// `[proxy]` (docs/hosting.md): the supervisor owns the public port and the game listens behind it;
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
     pub proxy: Proxy,
+}
+
+/// `[regions]`: `enabled = true` ticks the world by resident regions on threads of their own (the game's
+/// `game/runtime/regions.rs`): players in separate areas of a level are ticked in parallel. Off by default; with it off the
+/// tick is vanilla's serial one. A region stays on its own thread, ticks on its own schedule and splits and merges by
+/// itself: `resident_ticks`, the ticks before it came home, and `deadline_ms`, how long a tick waited for its
+/// regions, are gone, and a file that still has them loads and ignores them. `[engine] parallel_tick` alone never turns it on. The
+/// environment variables `HORIZON_REGIONS=0`, `HORIZON_PARALLEL_TICK=0` and `HORIZON_REGION_THREADS=0` still override it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Regions {
+    pub enabled: bool,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub deadline_ms: Option<u32>,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub resident_ticks: Option<u32>,
+}
+impl Regions {
+    fn is_default(&self) -> bool {
+        self.enabled == Self::default().enabled
+    }
 }
 
 /// `[proxy]`: the supervisor listens on `server.port` and signs players in itself (proxy/mod.rs), and the
@@ -1110,6 +1141,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "regions",
         "proxy",
     ] {
         if let Some(settings) = table.get(section) {

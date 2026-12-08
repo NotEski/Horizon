@@ -1392,6 +1392,22 @@ fn held_network_guests_keep_level_updates_without_including_fake_actors() {
 }
 
 #[test]
+fn a_player_a_region_holds_counts_as_online_until_they_leave() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.placed = true);
+    hub.publish_guest(&hub.guests[0]);
+    let conn = hub.guests[0].conn;
+    // A resident region takes the player: the server's hub holds no guest for them, and waits for their packets.
+    hub.guests.remove(0);
+    hub.away.insert(conn);
+    assert_eq!(hub.online_count(), 0);
+    assert_eq!(hub.online_or_away_count(), 1);
+    // They leave in the region: the roster drops them, and the server is empty.
+    hub.lan.shared.roster_remove(conn);
+    assert_eq!(hub.online_or_away_count(), 0);
+}
+
+#[test]
 fn fake_is_not_advertised_in_player_latency_updates() {
     let (mut hub, rx) = hub_with_a_guest();
     let (tx, _fake_rx) = std::sync::mpsc::channel();

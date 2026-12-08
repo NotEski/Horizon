@@ -237,6 +237,7 @@ impl Game<'_> {
                     }
                     if keys.is_empty() {
                         self.spawn_loaded_entities();
+                        self.unique_entity_uuids();
                         save.stage = Stage::Entities(self.world.chunks.keys().copied().collect());
                     }
                     Ok(false)
@@ -452,10 +453,26 @@ impl Game<'_> {
     /// the writer's, and nothing else would wait for it before the level goes). With `durable`,
     /// the writer is waited for too: the level's chunks, entities and attachments are on disk
     /// when this returns.
-    fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+    ///
+    /// With resident regions, none is brought home: each saves its own part on its own thread
+    /// (region_saves.rs), and this writes what this game holds. A region's game writes its
+    /// chunks and entities only; the level's own files are the server's.
+    pub(super) fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+        let region = self.regions.worker;
+        if region || self.regions_hold_levels() {
+            self.regions.entities_before_save = Some(self.live_entity_ids().len());
+            if !region {
+                self.ask_regions_to_save(durable);
+            }
+        } else {
+            self.regions.entities_before_save = self.entities_with_residents();
+            self.land_residents();
+        }
         self.admit_level_save()?;
-        self.save_border();
-        self.save_chunk_tickets()?;
+        if !region {
+            self.save_border();
+            self.save_chunk_tickets()?;
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match self
@@ -475,7 +492,10 @@ impl Game<'_> {
             }
         }
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
-        self.save.save_attachments(&self.world.attachments)?;
+        // The level's attachments stay with the server's game (`World::lend` leaves them).
+        if !region {
+            self.save.save_attachments(&self.world.attachments)?;
+        }
         for key in &keys {
             self.world.modified.remove(key);
         }
@@ -488,11 +508,13 @@ impl Game<'_> {
             self.world.modified.autosaved(&keys, Instant::now());
         }
         self.save_entities(false)?;
-        self.save_raids();
+        if !region {
+            self.save_raids();
+        }
         if durable {
             self.save.flush()?;
         }
-        if mod_api::__private::listened(mod_api::HookId::LevelSave) {
+        if !region && mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(self.dim.id());
         }
         Ok(())

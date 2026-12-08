@@ -172,6 +172,13 @@ impl InboxItem {
     }
 }
 
+/// What a player's game does for them once it holds them where they stand ([`Guest::after_arrival`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterArrival {
+    /// A respawn at the world spawn: find the free column once the chunks around it are lit.
+    WorldSpawnTrip,
+}
+
 pub struct Guest {
     /// Identity generation and journal binding travel with the actual player record.
     pub residency: crate::join_seq::residency::member::Member,
@@ -430,6 +437,8 @@ pub struct Guest {
     pub carried_ticks: Option<i32>,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
+    /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
+    pub saved_vehicle_waited: u32,
     /// The hurt and attack logs of the body it had before it respawned,
     /// until the new body takes them over (the control socket's `hurtlog`
     /// reads across a death).
@@ -544,6 +553,10 @@ pub struct Guest {
     pub dead: bool,
     /// A cancelled die at non-positive health belongs to this body, across full restores.
     pub death_canceled: bool,
+    /// What the game that owns the ground the player stands on does at the start of its next tick: a respawn
+    /// that waits for the world spawn's chunks is set up there, in whichever region ends up holding the player
+    /// (a split, a merge or a hand-off may move them before then).
+    pub after_arrival: Option<AfterArrival>,
     /// `LivingEntity.deathTime`: ticks since the guest died.
     pub death_time: u32,
     /// The player record is materialized for gameplay and handle lookup.
@@ -903,6 +916,7 @@ impl Guest {
             carried_hit: None,
             carried_ticks: None,
             saved_vehicle: None,
+            saved_vehicle_waited: 0,
             logs_kept: None,
             inventory: vec![None; 36],
             armor: [None, None, None, None],
@@ -956,6 +970,7 @@ impl Guest {
             known_movement: [0.0; 3],
             dead: false,
             death_canceled: false,
+            after_arrival: None,
             death_time: 0,
             placed: false,
             handover: None,

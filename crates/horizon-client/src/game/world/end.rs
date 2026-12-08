@@ -759,11 +759,14 @@ impl Game<'_> {
     /// the yaw it faces there: the platform below the End's spawn point,
     /// facing west, or the top of the Overworld's spawn column.
     /// None while a candidate of the world spawn's search loads (`finder`
-    /// keeps it, see `search_spawn`).
+    /// keeps it, see `search_spawn`). `own_point`: out of the End a player's
+    /// bed or anchor puts them down; a rider (`false`) goes where their
+    /// vehicle does, to the world spawn.
     pub(super) fn end_arrival(
         &mut self,
         target: Vec3,
         finder: &mut Option<PlayerSpawnFinder>,
+        own_point: bool,
     ) -> Result<Option<(Vec3, Option<f32>)>> {
         if self.dim == Dim::End {
             // EndPlatformFeature.createEndPlatform below the spawn point.
@@ -799,7 +802,7 @@ impl Game<'_> {
         // ServerPlayer.findRespawnPositionAndUseSpawnBlock: where the bed or
         // anchor puts the player, facing it; else onto the spawn column.
         let mut target = target;
-        if let Some(c) = self.respawn_config.filter(|c| c.dim == self.dim) {
+        if let Some(c) = self.respawn_config.filter(|c| own_point && c.dim == self.dim) {
             // This existing owner transition adapter carries yaw only; its pitch path remains open.
             if let Some((at, yaw, _pitch)) = self.find_respawn_and_use(c, false)? {
                 return Ok(Some((at, Some(yaw))));
