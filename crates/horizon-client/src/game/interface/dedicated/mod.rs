@@ -1264,7 +1264,7 @@ impl Game<'_> {
         // Main's WorldLoader: a new world's dimensions come from
         // server.properties before the server starts.
         let world_dir = std::env::current_dir()?.join(&universe).join(&level_name);
-        let new_world = !world_dir.join("level.dat").exists();
+        let new_world = horizon_client::save::dedicated_world_needs_creation(&world_dir)?;
         if new_world {
             self.write_world_gen(&world_dir, &props, bonus_chest)?;
         } else {
@@ -1668,8 +1668,9 @@ impl Game<'_> {
             ),
         );
         // DedicatedServer.initServer ends with saveEverything(false, true, true).
-        self.save_game()?;
-        self.log_saved_levels();
+        if self.save_game_if_storage_healthy(true)? {
+            self.log_saved_levels();
+        }
         if let Some(host) = self.lan.as_mut() {
             host.hub.entity_range_percent = props.entity_broadcast_range_percentage;
         }
@@ -1783,7 +1784,7 @@ impl Game<'_> {
                         state.pause_when_empty_seconds
                     ),
                 );
-                self.save_game()?;
+                self.save_game_if_storage_healthy(true)?;
             }
             if !paused && !auto_save(&state) {
                 // `MinecraftServer.autoSave` keeps its schedule while every level's
@@ -2713,8 +2714,9 @@ impl Game<'_> {
         }
         std::thread::sleep(Duration::from_millis(100));
         log("INFO", "Saving worlds");
+        let save = self.save.clone();
         let result = self.finish_server_save(crashed);
-        if result.is_ok() {
+        if result.is_ok() && save.storage_failure().is_none() {
             self.log_saved_levels();
         }
         result
@@ -2857,8 +2859,9 @@ impl Game<'_> {
         self.award_leave_game_to_all();
         self.save_leaving_guests();
         log("INFO", "Saving worlds");
-        self.save_game()?;
-        self.log_saved_levels();
+        if self.save_game_if_storage_healthy(true)? {
+            self.log_saved_levels();
+        }
         self.native_lifecycle_world_closed();
         self.friends_lan_closed();
         self.lan_disconnect(false);
