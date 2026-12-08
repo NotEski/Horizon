@@ -656,6 +656,7 @@ mod frame_gen;
 pub use frame_export::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT};
 pub(crate) mod frame_targets;
 mod frustum;
+mod god_rays;
 mod gpu_culling;
 mod hdr;
 mod hdr_icc;
@@ -965,6 +966,37 @@ struct MirrorTarget {
     size: [u32; 2],
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
+}
+/// The built-in shader effects this renderer runs: the registry's effects that are on,
+/// resolved from the graphics settings. Rebuilt when the settings change, not per frame.
+#[derive(Default)]
+struct BuiltinState {
+    cfg: crate::builtin::BuiltinConfig,
+    /// Effects whose setup failed: off until the next rebuild (a settings change or a new
+    /// renderer), so a transient allocation failure does not stay forever.
+    failed: Vec<&'static str>,
+    /// God rays' pass, made on the first frame the effect draws.
+    god_rays: Option<god_rays::GodRays>,
+}
+impl BuiltinState {
+    fn rebuild(&mut self, cfg: crate::builtin::BuiltinConfig) {
+        self.cfg = cfg;
+        self.failed.clear();
+        if let Some(rays) = &mut self.god_rays {
+            rays.retry();
+        }
+    }
+    /// Whether effect `id` is switched on.
+    fn on(&self, id: &str) -> bool {
+        match id {
+            "bloom" => self.cfg.bloom.enabled,
+            "god_rays" => self.cfg.god_rays.enabled,
+            _ => false,
+        }
+    }
+    fn failed(&self, id: &str) -> bool {
+        self.failed.contains(&id)
+    }
 }
 struct SectionGpu {
     /// Arena page and first vertex of its solid quads, and after them its
@@ -2207,6 +2239,12 @@ pub struct Renderer {
     pack_post: Option<(i32, Option<pack_post::PackPost>)>,
     /// A `shaders/` pack whose pipelines build on a thread of their own (`load_shader_pack`).
     pack_loading: Option<PackLoading>,
+    /// The built-in shader effects' settings and the ones that failed to set up
+    /// (`set_builtin`); off by default.
+    builtin: BuiltinState,
+    /// Bloom's GPU state, made on the first frame it draws (`draw_builtin`); `None` while
+    /// it is off.
+    bloom: Option<crate::builtin::bloom::BloomPass>,
     /// Horizon's own shader pack building on a background worker thread (`load_native_shader_pack`).
     native_pack_loader: native_pack_async::NativePackLoader,
     /// The manifest of the Horizon pack `external` runs, as the game reads it.
@@ -5363,6 +5401,8 @@ impl Renderer {
             hdr_driver,
             pack_post: None,
             pack_loading: None,
+            builtin: BuiltinState::default(),
+            bloom: None,
             native_pack_loader: native_pack_async::NativePackLoader::default(),
             pack_metadata: None,
             executor: None,
@@ -7317,6 +7357,18 @@ impl Renderer {
             self.frame_gen.stop();
         }
         self.frame_gen.on = on;
+    }
+    /// Applies the built-in shader effects' settings; off by default. Rebuilds the state only
+    /// when something changed, which also retries an effect that failed to set up.
+    pub fn set_builtin(&mut self, cfg: crate::builtin::BuiltinConfig) {
+        if self.builtin.cfg != cfg {
+            self.builtin.rebuild(cfg);
+            if !cfg.bloom.enabled {
+                self.bloom = None;
+            } else if let Some(bloom) = &mut self.bloom {
+                bloom.retry();
+            }
+        }
     }
     /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
     /// `sharpness`: how much TAA's upscaled picture is sharpened, 0..=1.
@@ -13992,6 +14044,7 @@ impl Renderer {
                 timing.as_mut(),
             );
         }
+        self.draw_builtin_effects(encoder, frame, target_texture, view_target, overlay);
         // The layered frame's light eases into the peak, before the camera overlays draw on it,
         // unless a 0.2 pack's own `[tonemap]` did.
         let pack_tonemap = self.executor.is_some_and(|c| c.tone_curve);
@@ -14170,6 +14223,150 @@ impl Renderer {
             self.own_timing = timing;
         }
         readback
+    }
+    /// Runs the built-in shader effects over the finished world picture, before HDR's tone
+    /// curve and the HUD. Off by default; every effect also has to pass its requirements.
+    fn draw_builtin_effects(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+        target_texture: &wgpu::Texture,
+        view_target: &wgpu::TextureView,
+        overlay: &Overlay,
+    ) {
+        if !crate::builtin::runs(overlay.real, frame.title, frame.gui_only)
+            || !self.builtin.cfg.any_enabled()
+        {
+            return;
+        }
+        let ctx = crate::builtin::GateCtx {
+            float_frame: target_texture.format() == wgpu::TextureFormat::Rgba16Float,
+            // No TFR in this renderer yet: TFR's integration sets this false on a synthetic
+            // frame, whose depth target still holds the previous real frame.
+            world_depth_current: true,
+            pack_owns_post: self.pack_post.as_ref().is_some_and(|p| p.1.is_some())
+                || self.executor.is_some(),
+            title: frame.title,
+        };
+        let mut effects: Vec<&'static crate::builtin::BuiltinEffect> = crate::builtin::EFFECTS
+            .iter()
+            .filter(|e| self.builtin.on(e.id))
+            .collect();
+        effects.sort_by_key(|e| e.order);
+        for e in effects {
+            if self.builtin.failed(e.id) {
+                continue;
+            }
+            match crate::builtin::unmet(e.requires, ctx) {
+                Some(req) => log::debug!("builtin {} skipped: {}", e.id, req.reason()),
+                None => {
+                    // The world depth the post chain would read: the window's, or 4x MSAA's
+                    // resolved one where it drew at the window's size.
+                    let window = [self.config.width, self.config.height];
+                    // Cloned: the views are refcounted handles, and the draw needs &mut self.
+                    // The world target's depth is single-sampled, so unlike the post chain's
+                    // request it needs no MSAA resolve to be readable.
+                    let depth = if overlay.world_depth {
+                        self.depth.clone()
+                    } else {
+                        self.world_post.depth_at(window).cloned()
+                    };
+                    self.draw_builtin(
+                        encoder,
+                        e.id,
+                        view_target,
+                        target_texture,
+                        frame,
+                        depth.as_ref(),
+                    )
+                }
+            }
+        }
+    }
+    /// Draws one built-in effect; its pass is built on its first frame and, if that fails,
+    /// the effect is off until the next settings change.
+    fn draw_builtin(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        id: &'static str,
+        view: &wgpu::TextureView,
+        target: &wgpu::Texture,
+        frame: &Frame,
+        depth: Option<&wgpu::TextureView>,
+    ) {
+        log::trace!("builtin {id} drawn into {:?}", target.format());
+        if id == "bloom" {
+            if self.bloom.is_none() {
+                match crate::builtin::bloom::BloomPass::new(
+                    &self.device,
+                    target.format().remove_srgb_suffix(),
+                ) {
+                    Some(bloom) => self.bloom = Some(bloom),
+                    None => {
+                        log::warn!("builtin bloom: no pipeline; off until the settings change");
+                        self.builtin.failed.push(id);
+                        return;
+                    }
+                }
+            }
+            let Some(bloom) = &mut self.bloom else {
+                return;
+            };
+            let size = [target.width(), target.height()];
+            if !bloom.draw(
+                &self.device,
+                encoder,
+                target,
+                view,
+                size,
+                self.builtin.cfg.bloom,
+            ) {
+                log::warn!("builtin bloom: draw failed; off until the settings change");
+                self.builtin.failed.push(id);
+            }
+        }
+        if id == "god_rays" {
+            let Some(depth) = depth else { return };
+            let size = [self.config.width, self.config.height];
+            let view_proj = self
+                .views(frame)
+                .primary()
+                .view_proj(frame.bob * frame.spin);
+            let sun = god_rays::body_direction(frame.sky.sun_angle);
+            // The sun above the horizon, else the moon at its own angle.
+            let light = if sun.y >= 0.0 {
+                sun
+            } else {
+                god_rays::body_direction(frame.sky.moon_angle)
+            };
+            let cfg = self.builtin.cfg.god_rays;
+            if self.builtin.god_rays.is_none() {
+                self.builtin.god_rays = god_rays::GodRays::new(&self.device, target.format(), size);
+            }
+            let drawn = match self.builtin.god_rays.as_mut() {
+                Some(rays) => {
+                    rays.resize(size);
+                    rays.draw(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        target,
+                        view,
+                        depth,
+                        view_proj,
+                        light,
+                        NEAR_PLANE,
+                        frame.depth_far,
+                        cfg,
+                    )
+                }
+                None => false,
+            };
+            if !drawn {
+                log::warn!("builtin god rays: the pass could not be made");
+                self.builtin.failed.push(id);
+            }
+        }
     }
 }
 /// Window frames are drawn only once their depth is made (`remake_depth`).
