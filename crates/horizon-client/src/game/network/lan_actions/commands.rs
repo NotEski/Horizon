@@ -55,17 +55,6 @@ impl Game<'_> {
             );
             return;
         }
-        // Horizon's mute commands (game/administration/mutes.rs), on dedicated servers.
-        if crate::game::mutes::MUTE_COMMANDS.contains(&words[0]) && host.hub.mutes.is_some() {
-            self.with_lan_lifted(|game, host| game.guest_mute_command(host, conn, &words));
-            return;
-        }
-        // Horizon's `/tempban` (game/administration/tempban.rs), on dedicated servers.
-        if crate::game::tempban::TEMPBAN_COMMANDS.contains(&words[0]) && self.server_lists.is_some()
-        {
-            self.with_lan_lifted(|game, host| game.guest_tempban_command(host, conn, &words));
-            return;
-        }
         // A native mod's command, for every player its level allows,
         // whether the world allows commands or not (game/modding/native_server.rs).
         let allowed = self.options.dedicated.is_some() || self.allow_commands();

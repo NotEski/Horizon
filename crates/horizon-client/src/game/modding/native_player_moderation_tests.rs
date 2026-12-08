@@ -1,11 +1,10 @@
-//! A server mod's ban and mute (`native_player_moderation`), the mute's enforcement, and the text
-//! `player_edit_book_text` hands a mod, against real LAN guests.
+//! A server mod's ban (`native_player_moderation`) and the text `player_edit_book_text` hands a
+//! mod, against real LAN guests.
 
 use super::native_guest_turn_tests::with_guests;
 use horizon_client::items::ItemStack;
 use horizon_protocol::packets::play::EditBook;
 use horizon_server_files::duration::now_millis;
-use horizon_server_files::mutes::MuteList;
 use horizon_server_files::user_lists::{BanList, IpBanList, NameAndId, OpList, WhiteList};
 use mod_api::{Flow, Hooks, ModEntry, PlayerEditBookTextEvent, ServerHost, prelude::*};
 use std::sync::{Arc, Mutex};
@@ -15,41 +14,6 @@ fn scratch(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_mod_mute_refuses_chat_and_message_commands_and_never_shortens_a_longer_one() {
-    with_guests(|game| {
-        let a = game.players().server_players()[0];
-        let until = now_millis() + 600_000;
-        // No mutes list: not a dedicated server.
-        assert!(!a.mute_until(game, until, "spam"));
-        let dir = scratch("mod-mute");
-        game.lan.as_mut().unwrap().hub.mutes = Some(MuteList::new(dir.join("mutes.json")));
-        assert!(!a.muted(game));
-        assert!(!a.mute_until(game, now_millis() - 1, "spam"));
-
-        assert!(a.mute_until(game, until, "spam"));
-        assert!(a.muted(game));
-        assert!(!game.players().server_players()[1].muted(game));
-        let hub = &game.lan.as_ref().unwrap().hub;
-        assert!(hub.refuse_muted(0));
-        assert!(!hub.refuse_muted(1));
-        // A message command is refused with the chat; a command without a message is not.
-        assert!(!game.command_allowed_if_muted(0, "msg guest13 hi"));
-        assert!(game.command_allowed_if_muted(0, "list"));
-        assert!(game.command_allowed_if_muted(1, "msg guest12 hi"));
-
-        assert!(a.mute_until(game, now_millis() + 60_000, "shorter"));
-        let mute = game.lan.as_ref().unwrap().hub.mutes.as_ref().unwrap();
-        let mute = mute.get(a.uuid(), now_millis()).unwrap();
-        assert_eq!(
-            (mute.until, mute.reason.as_deref()),
-            (Some(until), Some("spam"))
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    });
 }
 
 #[test]

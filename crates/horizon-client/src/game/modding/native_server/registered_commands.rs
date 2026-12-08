@@ -19,7 +19,7 @@ pub(in crate::game) struct NativeCommands {
     /// The mods' tree, without Horizon's moderation commands.
     pub(super) tree: Value,
     pub(super) arguments: CommandArguments,
-    /// The usages the mods registered, for the hub's tree with the moderation commands.
+    /// The usages the mods registered, for `command_info`.
     usages: Vec<mod_api::Command>,
     /// The vanilla roots a dedicated server's mods took over (`replace_vanilla_commands`), each
     /// with the mod that has it.
@@ -139,9 +139,8 @@ impl Game<'_> {
         self.restore_native_commands();
     }
 
-    /// Gives the hub the session's mod commands, with Horizon's moderation commands, when it
-    /// lacks them; first asks the mods again when one asked (`native_refresh_commands`), and then
-    /// sends every player their tree.
+    /// Gives the hub the session's mod commands when it lacks them; first asks the mods again
+    /// when one asked (`native_refresh_commands`), and then sends every player their tree.
     pub(in crate::game) fn register_native_commands(&mut self) {
         let refresh = std::mem::take(&mut self.native_commands.refresh);
         let Some(host) = self.lan.as_ref() else {
@@ -156,16 +155,7 @@ impl Game<'_> {
         else {
             return;
         };
-        // Horizon's own moderation commands go in the same tree, so operators' clients complete
-        // them instead of showing them as unknown; the game still runs them itself
-        // (`run_guest_command`). A mod's command of the same name wins.
-        let extras = super::super::tempban::moderation_commands(self.server_lists.is_some());
-        let usages = [commands.usages.as_slice(), &extras].concat();
-        let (tree, _, _) = command_tree(
-            &usages,
-            |name| !commands.taken.contains_key(name) && host.hub.vanilla_command(name),
-            &commands.arguments,
-        );
+        let tree = commands.tree.clone();
         let replacing = host.native_commands_sent.is_some();
         host.native_commands_sent = Some(self.native_commands.generation);
         host.hub

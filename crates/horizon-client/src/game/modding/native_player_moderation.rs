@@ -1,17 +1,37 @@
-//! `player_ban_until`, `player_mute_until` and `player_muted`: a server mod bans and mutes with the
-//! dedicated server's own lists (`game/administration/tempban.rs`, `mutes.rs`). `ban_player`,
-//! `ban_ip`, their unbans and the list reads work on `banned-players.json` and `banned-ips.json` as
-//! the console's `/ban`, `/ban-ip`, `/pardon`, `/pardon-ip` and `/banlist` do.
+//! `player_ban_until`: a server mod bans with the dedicated server's own ban list. The entry has
+//! `expires` set, so the login check, `/banlist` and vanilla's `/pardon` treat it as they treat any
+//! ban, and it survives a restart. `ban_player`, `ban_ip`, their unbans and the list reads work on
+//! `banned-players.json` and `banned-ips.json` as the console's `/ban`, `/ban-ip`, `/pardon`,
+//! `/pardon-ip` and `/banlist` do.
 
-use super::{Game, dedicated, tempban};
+use super::{Game, dedicated};
 use horizon_protocol::text::translatable;
 use horizon_server_files::duration::{MAX_DURATION, duration_text, now_millis};
-use horizon_server_files::user_lists::{self, NameAndId};
+use horizon_server_files::user_lists::{self, BanEntry, BanList, NameAndId, format_date};
 use mod_api::{BanRefusal, PlayerRef};
 
-/// Who a mod's ban or mute is by: the mod's id.
+/// Who a mod's ban is by: the mod's id.
 fn by() -> &'static str {
     mod_api::content::crash::current_native_mod().unwrap_or("Server")
+}
+
+/// Puts a ban ending `millis` after `now` on the list, which saves it; `None` when the player is
+/// already banned (as vanilla's `/ban`, it never replaces a ban). A ban that has ended is no ban.
+fn add_ban(
+    bans: &mut BanList,
+    user: NameAndId,
+    by: &str,
+    now: i64,
+    millis: i64,
+    reason: Option<String>,
+) -> Option<BanEntry<NameAndId>> {
+    if bans.get(&user).is_some() {
+        return None;
+    }
+    let mut ban = BanEntry::new(user, Some(by.to_owned()), Some(now + millis), reason);
+    ban.created = now;
+    bans.add(ban.clone());
+    Some(ban)
 }
 
 impl Game<'_> {
@@ -29,7 +49,7 @@ impl Game<'_> {
         })
     }
 
-    /// A temporary ban in `banned-players.json`, as `/tempban`'s, and the kick.
+    /// A temporary ban in `banned-players.json`, and the kick.
     pub(super) fn player_ban_until(&mut self, player: PlayerRef, until: i64, reason: &str) -> bool {
         let now = now_millis();
         let millis = until.saturating_sub(now);
@@ -43,63 +63,84 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
-        let reason = (!reason.is_empty()).then(|| reason.to_owned());
-        tempban::ban_and_kick(&lists, &mut host.hub, user, by(), now, millis, reason).is_some()
-    }
-
-    /// A mute until `until`; one that already lasts as long stays as it is.
-    pub(super) fn player_mute_until(
-        &mut self,
-        player: PlayerRef,
-        until: i64,
-        reason: &str,
-    ) -> bool {
-        let now = now_millis();
-        let millis = until.saturating_sub(now);
-        if !(1..=MAX_DURATION).contains(&millis) {
-            return false;
-        }
-        let Some(user) = self.moderation_target(player) else {
-            return false;
-        };
-        let Some(host) = self.lan.as_mut() else {
-            return false;
-        };
-        let Some(mutes) = host.hub.mutes.as_ref() else {
-            return false;
-        };
-        if mutes
-            .get(user.id, now)
-            .is_some_and(|m| m.until.is_none_or(|u| u >= until))
-        {
-            return true;
-        }
         let by = by();
-        let why = if reason.is_empty() {
-            String::new()
-        } else {
-            format!(": {reason}")
-        };
-        super::dedicated::log(
-            "INFO",
-            &format!(
-                "[mute] {by} muted {} for {}{why}",
-                user.name,
-                duration_text(millis)
-            ),
-        );
         let reason = (!reason.is_empty()).then(|| reason.to_owned());
-        host.hub.mute(user.id, &user.name, Some(until), by, reason)
-    }
-
-    pub(super) fn player_muted(&self, player: PlayerRef) -> bool {
-        let Some(user) = self.moderation_target(player) else {
+        let Some(ban) = add_ban(
+            &mut lists.lock().unwrap().bans,
+            user.clone(),
+            by,
+            now,
+            millis,
+            reason.clone(),
+        ) else {
             return false;
         };
-        self.lan
-            .as_ref()
-            .and_then(|host| host.hub.mutes.as_ref())
-            .is_some_and(|m| m.get(user.id, now_millis()).is_some())
+        let what = duration_text(millis);
+        let why = reason
+            .as_deref()
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        dedicated::log(
+            "INFO",
+            &format!("[tempban] {by} banned {} for {what}{why}", user.name),
+        );
+        let kick = dedicated::ban_message(&ban);
+        let conns: Vec<u32> = host
+            .hub
+            .guests
+            .iter()
+            .filter(|g| g.uuid == user.id)
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            host.hub.kick(conn, kick.clone());
+        }
+        dedicated::events::record(
+            "ban",
+            &user.name,
+            user.id,
+            serde_json::json!({
+                "reason": reason,
+                "by": by,
+                "until": ban.expires.map(format_date),
+            }),
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(id: u128, name: &str) -> NameAndId {
+        NameAndId {
+            id,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn a_ban_in_force_is_not_replaced_but_an_ended_one_is() {
+        let file =
+            std::env::temp_dir().join(format!("horizon-mod-ban-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut bans = BanList::new(&file);
+        let now = now_millis();
+        assert!(add_ban(&mut bans, user(1, "A"), "Op", now, 3_600_000, None).is_some());
+        assert!(add_ban(&mut bans, user(1, "A"), "Op", now, 60_000, None).is_none());
+        // Permanent ban: not replaced by a shorter one.
+        assert!(bans.add(BanEntry::new(user(2, "B"), Some("Op".into()), None, None)));
+        assert!(add_ban(&mut bans, user(2, "B"), "Op", now, 60_000, None).is_none());
+        // An ended ban is dropped when asked about, so a new one can be made.
+        assert!(bans.add(BanEntry::new(
+            user(3, "C"),
+            Some("Op".into()),
+            Some(now - 1),
+            None
+        )));
+        assert!(add_ban(&mut bans, user(3, "C"), "Op", now, 60_000, None).is_some());
+        let _ = std::fs::remove_file(&file);
     }
 }
 
