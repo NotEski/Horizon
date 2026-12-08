@@ -3171,9 +3171,9 @@ impl crate::Adapter for super::Adapter {
                 wgt::TextureSampleType::Float { .. } => limits
                     .framebuffer_color_sample_counts
                     .min(limits.sampled_image_color_sample_counts),
-                wgt::TextureSampleType::Sint | wgt::TextureSampleType::Uint => {
-                    limits.sampled_image_integer_sample_counts
-                }
+                wgt::TextureSampleType::Sint | wgt::TextureSampleType::Uint => limits
+                    .sampled_image_integer_sample_counts
+                    .min(limits.framebuffer_color_sample_counts),
                 _ => unreachable!(),
             }
         };
