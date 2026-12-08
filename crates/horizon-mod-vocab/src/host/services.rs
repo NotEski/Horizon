@@ -299,9 +299,8 @@ pub trait Levels {
 /// The messages service, reached through its host.
 pub trait Messages {
     /// Side: server.
-    /// Whether the server's chat filter (`server.toml` `[chat_filter]`)
-    /// lets `text` through: true without a filter, None inside a player's
-    /// hook (where the server is out of reach).
+    /// Always `Some(true)`: Horizon has no text filter of its own. A mod that
+    /// shows a player's text elsewhere checks it itself.
     fn text_allowed(&self, text: &str) -> Option<bool> {
         crate::world::phase::unprovided(
             "Messages::text_allowed",

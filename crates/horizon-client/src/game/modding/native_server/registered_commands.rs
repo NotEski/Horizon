@@ -123,10 +123,7 @@ impl Game<'_> {
         // Horizon's own moderation commands go in the same tree, so operators' clients complete
         // them instead of showing them as unknown; the game still runs them itself
         // (`run_guest_command`). A mod's command of the same name wins.
-        let extras = super::super::tempban::moderation_commands(
-            host.hub.chat_filter_on(),
-            self.server_lists.is_some(),
-        );
+        let extras = super::super::tempban::moderation_commands(self.server_lists.is_some());
         let usages = [commands.usages.as_slice(), &extras].concat();
         let (tree, _, _) = command_tree(
             &usages,

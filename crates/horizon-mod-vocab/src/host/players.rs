@@ -634,6 +634,12 @@ pub trait PlayersBackend {
     /// have none. The outer None is a stale or offline player, or no server list.
     #[access(WorldOnly)]
     fn player_nickname(&self, player: PlayerRef) -> Option<Option<String>>;
+    /// Side: server.
+    /// Whether that player is muted now: by `/mute`, `/tempmute` or a mod's `player_mute_until`.
+    /// False too where there are no mutes (anywhere but a dedicated server) and for a stale or
+    /// unavailable player.
+    #[access(WorldOnly)]
+    fn player_muted(&self, player: PlayerRef) -> bool;
     /// Side: both.
     /// `Player.hasCorrectToolForDrops(state)`: true when `state` needs no tool, else whether
     /// the stack in the player's selected hotbar slot is a correct tool for it
@@ -746,6 +752,26 @@ pub trait PlayersBackendMut {
     fn player_disconnect(&mut self, player: PlayerRef, reason: Text)
     -> Result<bool, TextFormError>;
     /// Side: server.
+    /// Bans that player until `until` (milliseconds since the Unix epoch), as `/tempban` does:
+    /// an entry with that expiry in `banned-players.json`, by the calling mod's id, with `reason`
+    /// (empty: vanilla's default), and the ban's disconnect screen. The connection closes when
+    /// the server next polls it, so the calling hook finishes first. Bans are a dedicated
+    /// server's: false elsewhere, for `until` not in the future, for a player already banned
+    /// (the first ban stands), for a stale or unavailable player and for a fake player. To kick
+    /// without a ban use `player_disconnect`.
+    #[access(WorldOnly)]
+    fn player_ban_until(&mut self, player: PlayerRef, until: i64, reason: &str) -> bool;
+    /// Side: server.
+    /// Mutes that player until `until` (milliseconds since the Unix epoch), as `/tempmute` does:
+    /// the server refuses their chat and message commands, tells them how long and `reason` (write
+    /// it without a final period; empty: no reason) now and at each refused message, keeps the mute
+    /// across restarts, and `/mutelist` and `/unmute` manage it. A mute that already lasts at least
+    /// that long stays as it is, so a mod never shortens an operator's: true then too. Mutes are a
+    /// dedicated server's: false elsewhere, for `until` not in the future, for a stale or
+    /// unavailable player and for a fake player.
+    #[access(WorldOnly)]
+    fn player_mute_until(&mut self, player: PlayerRef, until: i64, reason: &str) -> bool;
+    /// Side: server.
     /// Whether that player counts for `players_sleeping_percentage`: an
     /// ignored player who isn't in bed is left out of the players the night
     /// needs asleep, as a spectator is (an away-from-keyboard mod). Kept
@@ -780,8 +806,8 @@ pub trait PlayersBackendMut {
     /// again. Hovering the shown name gives the real one, which stays in the
     /// log, commands, selectors and the server's events. Kept until a mod
     /// sets it again or the server stops (also if they leave and come back).
-    /// Plain text: the mod checks it (`Messages::text_allowed`, its length,
-    /// other players' names). False when the server list is unavailable,
+    /// Plain text: the mod checks it (its length, offensive words, other
+    /// players' names). False when the server list is unavailable,
     /// the handle is stale or the player isn't online.
     #[access(WorldOnly)]
     fn player_set_nickname(&mut self, player: PlayerRef, nickname: Option<&str>) -> bool;

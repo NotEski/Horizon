@@ -1799,16 +1799,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "horizon-chat-filter"
-version = "0.1.0"
-dependencies = [
- "horizon-server-files",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
 name = "horizon-client"
 version = "0.1.0"
 dependencies = [
@@ -1825,7 +1815,6 @@ dependencies = [
  "horizon-anticheat",
  "horizon-assets",
  "horizon-bench",
- "horizon-chat-filter",
  "horizon-client-core",
  "horizon-client-gameplay",
  "horizon-client-input",
@@ -2729,7 +2718,6 @@ dependencies = [
  "getrandom 0.3.4",
  "horizon-addresses",
  "horizon-anticheat",
- "horizon-chat-filter",
  "horizon-mcp",
  "horizon-platform",
  "horizon-release-sign",
@@ -2761,6 +2749,7 @@ dependencies = [
  "horizon-world",
  "log",
  "serde",
+ "serde_json",
  "ureq",
  "windows-sys 0.61.2",
 ]
@@ -2771,7 +2760,6 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "horizon-anticheat",
- "horizon-chat-filter",
  "horizon-core",
  "horizon-platform",
  "horizon-server-files",

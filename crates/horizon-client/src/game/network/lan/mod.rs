@@ -2231,14 +2231,6 @@ impl Game<'_> {
                     self.lan_log_event(event);
                 }
                 HostEvent::Ban { uuid, name, reason } => self.anticheat_ban(uuid, &name, &reason),
-                HostEvent::ChatFiltered {
-                    sender,
-                    name,
-                    place,
-                    text,
-                    count,
-                    action,
-                } => self.chat_filtered(sender, &name, place, &text, count, action),
                 HostEvent::PlayerChat { sender, text } => {
                     self.lan_player_chatted(sender, &text);
                 }
@@ -2248,15 +2240,23 @@ impl Game<'_> {
                     name,
                 } => {
                     let host = self.lan.as_ref()?;
-                    let Some((id, conn)) = host
+                    let Some((i, id, conn)) = host
                         .hub
                         .guests
                         .iter()
-                        .find(|g| g.placed && g.participates_online() && g.uuid == message.sender)
-                        .map(|g| (g.entity_id, g.conn))
+                        .enumerate()
+                        .find(|(_, g)| {
+                            g.placed && g.participates_online() && g.uuid == message.sender
+                        })
+                        .map(|(i, g)| (i, g.entity_id, g.conn))
                     else {
                         continue;
                     };
+                    // Read before an earlier line of the same batch muted, kicked or banned
+                    // them: it goes nowhere. They were told once, when it happened.
+                    if host.hub.guests[i].disconnect_pending || host.hub.is_guest_muted(i) {
+                        continue;
+                    }
                     let mut message = *message;
                     let sender = message.sender;
                     let raw = message.content.clone();
@@ -2324,8 +2324,11 @@ impl Game<'_> {
                             Some(horizon_client::lan::data::component_nbt(&text.component()));
                         line = format!("<{name}> {}", text.plain());
                     }
-                    self.lan_broadcast_chat(&message, &bound, line, &name, &text.plain())?;
-                    self.lan_player_chatted(sender, &raw);
+                    let said = text.plain();
+                    self.lan_broadcast_chat(&message, &bound, line, &name, &said)?;
+                    // The event stream and its bridges record what players saw, a mod's
+                    // rewrite included.
+                    self.lan_player_chatted(sender, if text != original { &said } else { &raw });
                 }
                 HostEvent::ChatSessionStarted(update) => {
                     let host = self.lan.as_mut()?;
@@ -4983,6 +4986,78 @@ mod tests {
                 say(game, "hello");
                 assert_eq!(received(&sender), ["system heard hello", "player"]);
                 assert_eq!(received(&other), ["player"]);
+            });
+        });
+    }
+
+    /// A line read before an earlier one of the same batch got its sender muted goes nowhere:
+    /// `server_chat` hears only the first.
+    #[test]
+    #[ignore = "daily"]
+    fn chat_read_before_a_mute_goes_nowhere() {
+        use horizon_client::lan::hub::{HostEvent, chat::ChatMessage};
+        use horizon_protocol::packets::play;
+        use horizon_server_files::{duration::now_millis, mutes::MuteList};
+        use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        /// Keeps what it hears and mutes whoever says "slur".
+        struct Muter(Arc<Mutex<Vec<String>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Muter {
+            fn server_chat(
+                &self,
+                host: &mut dyn ServerHost,
+                event: &mut ServerChatEvent<'_>,
+            ) -> Flow {
+                self.0.lock().unwrap().push(event.raw_text.to_owned());
+                if event.raw_text == "slur" {
+                    let player = host.player(event.player).unwrap();
+                    assert!(player.mute_until(host, now_millis() + 600_000, "slurs"));
+                    return Flow::Cancel;
+                }
+                Flow::Continue
+            }
+        }
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "muter",
+            Box::new(Muter(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let dir = std::env::temp_dir()
+                    .join(format!("horizon-queued-mute-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                game.lan.as_mut().unwrap().hub.mutes = Some(MuteList::new(dir.join("mutes.json")));
+                let said = |content: &str| HostEvent::ChatSubmitted {
+                    message: Box::new(ChatMessage {
+                        sender: 12,
+                        index: 0,
+                        signature: None,
+                        content: content.to_owned(),
+                        timestamp: 0,
+                        salt: 0,
+                        last_seen: Vec::new(),
+                        unsigned_content: None,
+                    }),
+                    bound: Box::new(play::ChatTypeBound {
+                        chat_type: 0,
+                        name: horizon_core::nbt::Tag::String("guest12".into()),
+                        target: None,
+                    }),
+                    name: "guest12".into(),
+                };
+                let host = game.lan.take().unwrap();
+                game.lan = game.lan_process_events(
+                    host,
+                    [said("slur"), said("hello")],
+                    &[],
+                    [0.5, 64.0, 0.5],
+                );
+                assert_eq!(*heard.lock().unwrap(), ["slur"]);
+                std::fs::remove_dir_all(dir).unwrap();
             });
         });
     }

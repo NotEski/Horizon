@@ -417,15 +417,38 @@ fn load_anticheat() -> horizon_anticheat::Config {
     }
 }
 
-/// `server.toml`'s `[chat_filter]` (docs/chat-filter.md), through the filter the executable installed
-/// (`horizon_server_files::chat_guard`): none without one.
-fn load_chat_filter() -> Option<Box<dyn horizon_server_files::chat_guard::ChatGuard>> {
+/// The built-in chat filter is gone: a `server.toml` that still sets it up is told once, at the start.
+fn warn_removed_filter() {
     let text = std::fs::read_to_string("server.toml").unwrap_or_default();
-    let loaded = horizon_server_files::chat_guard::load(&text, std::path::Path::new("."));
-    for (level, line) in &loaded.log {
-        log(level, line);
+    if toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("chat_filter")) {
+        log(
+            "WARN",
+            "server.toml: [chat_filter] does nothing any more; the built-in filter was removed. \
+             To filter chat, signs and books, install the chat-guard server mod (docs/mutes.md)",
+        );
     }
-    loaded.guard
+}
+
+/// The server folder's mutes (docs/mutes.md). An unreadable file is logged, moved aside to
+/// `<file>.broken` so the next mute doesn't write over it, and read as empty.
+fn load_mutes() -> horizon_server_files::mutes::MuteList {
+    let mut mutes =
+        horizon_server_files::mutes::MuteList::new(horizon_server_files::mutes::MUTES_FILE);
+    if let Err(e) = mutes.load() {
+        let aside = mutes.file.with_extension("json.broken");
+        let kept = match std::fs::rename(&mutes.file, &aside) {
+            Ok(()) => format!("; kept as {}", aside.display()),
+            Err(_) => String::new(),
+        };
+        log(
+            "WARN",
+            &format!(
+                "Couldn't load {}: {e}{kept}; running with no mutes",
+                mutes.file.display()
+            ),
+        );
+    }
+    mutes
 }
 
 /// `server.toml`'s `[combat]` (docs/pvp.md): `legacy = true` resolves melee hits by 1.8.9's rules. Off without
@@ -1616,7 +1639,6 @@ impl Game<'_> {
         self.sync_ops(&lists);
         let anticheat = load_anticheat();
         let anticheat_on = anticheat.enabled;
-        let chat_filter = load_chat_filter();
         self.set_pvp_legacy_rules(load_combat());
         self.read_runtime_level_cap(|key| props.raw.get(key));
         load_entities();
@@ -1637,7 +1659,8 @@ impl Game<'_> {
                 );
             }
             host.hub.set_anticheat(anticheat);
-            host.hub.set_chat_filter(chat_filter);
+            warn_removed_filter();
+            host.hub.mutes = Some(load_mutes());
             // The viewed areas' chunk caps (arismoko/horizon#3716): server.toml's `max_viewed_*` settings.
             let (caps, clamped) = viewed::ViewedCaps::from_properties(|key| props.raw.get(key));
             if let Some(asked) = clamped {
@@ -2301,10 +2324,10 @@ impl Game<'_> {
                     }
                 }
             }
-            // The chat filter's (game/interface/chat_filter.rs), on servers that filter.
+            // Horizon's mutes (game/administration/mutes.rs), as an operator's `/mute`.
             command
-                if super::chat_filter::MUTE_COMMANDS.contains(&command)
-                    && self.lan.as_ref().is_some_and(|h| h.hub.chat_filter_on()) =>
+                if super::mutes::MUTE_COMMANDS.contains(&command)
+                    && self.lan.as_ref().is_some_and(|h| h.hub.mutes.is_some()) =>
             {
                 let words: Vec<&str> = [command].into_iter().chain(rest).collect();
                 let replies =
@@ -3371,7 +3394,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A temporary ban (`/tempban`, the chat filter's) keeps the player out and says when it ends;
+    /// A temporary ban (`/tempban`, a mod's) keeps the player out and says when it ends;
     /// once it has ended, or after `/pardon`, they come in.
     #[test]
     fn a_temporarily_banned_player_is_refused_with_the_end_until_it_has_passed() {

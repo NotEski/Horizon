@@ -45,7 +45,6 @@
     "horizon-world": "engine",
     "cargo-horizon-mod": "tool",
     "horizon-anticheat": "platform",
-    "horizon-chat-filter": "platform",
     "horizon-dualsense": "platform",
     "horizon-hdr": "platform",
     "horizon-mcp": "platform",
@@ -145,7 +144,6 @@
   ],
   "allowed": [
     "horizon-client -> horizon-anticheat",
-    "horizon-client -> horizon-chat-filter",
     "horizon-client -> horizon-dualsense",
     "horizon-client -> horizon-friends",
     "horizon-client -> horizon-hdr",
