@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::game) mod ban_screen;
 mod biome_regions;
 mod missing_mods;
 mod safe_mode;
@@ -945,14 +946,28 @@ impl Lists {
             .any(|p| id.starts_with(p.as_str()))
     }
     /// PlayerList.canPlayerLogin before the player count.
+    #[cfg(test)]
     fn can_login(&mut self, address: std::net::SocketAddr, user: &NameAndId) -> Option<Tag> {
+        self.login_refusal(address, user).map(|(text, _)| text)
+    }
+
+    /// PlayerList.canPlayerLogin before the player count: vanilla's text, and the ban when a ban
+    /// refused the login (`player_login_refused` may change its text).
+    fn login_refusal(
+        &mut self,
+        address: std::net::SocketAddr,
+        user: &NameAndId,
+    ) -> Option<(Tag, Option<ban_screen::Ban>)> {
         if self.bans.contains(user)
             && let Some(ban) = self.bans.get(user).cloned()
         {
-            return Some(ban_message(&ban));
+            return Some((ban_message(&ban), Some(ban_screen::Ban::Player(ban))));
         }
         if !self.whitelisted(user) {
-            return Some(translatable("multiplayer.disconnect.not_whitelisted", &[]));
+            return Some((
+                translatable("multiplayer.disconnect.not_whitelisted", &[]),
+                None,
+            ));
         }
         let entries = self.ip_bans.entries();
         let key =
@@ -973,7 +988,7 @@ impl Lists {
                     ),
                 );
             }
-            return Some(reason);
+            return Some((reason, Some(ban_screen::Ban::Ip(ban))));
         }
         None
     }
@@ -982,7 +997,7 @@ impl Lists {
 /// The `banned-ips.json` key that bans `ip`: its own text or another spelling of the same address, as a
 /// file written by vanilla has it (Java writes `::1` as `0:0:0:0:0:0:0:1`) or an IPv4 address in its
 /// `::ffff:` form. Keys that are not addresses never match.
-fn ip_ban_key<'a>(
+pub(super) fn ip_ban_key<'a>(
     keys: impl IntoIterator<Item = &'a str>,
     ip: std::net::IpAddr,
 ) -> Option<&'a str> {
@@ -1284,6 +1299,8 @@ impl Game<'_> {
             .get()
             .and_then(|m| m.lock().unwrap().take())
             .ok_or("dedicated server not prepared")?;
+        // Who gets a vanilla root two mods take over, before the world's commands are built.
+        self.native_commands.overrides = crate::game::native_server::command_overrides(&props.raw);
         // Main's WorldLoader: a new world's dimensions come from
         // server.properties before the server starts.
         let world_dir = std::env::current_dir()?.join(&universe).join(&level_name);
@@ -1448,6 +1465,11 @@ impl Game<'_> {
         // `finish_open_world` loads the data packs, which admits the reloadable registries (WorldLoader)
         // before the server listens or reports Ready.
         self.finish_open_world(prepared)?;
+        // Two mods take over one vanilla root and no `command-override` line picks one.
+        let conflicts = self.native_commands.conflicts();
+        if !conflicts.is_empty() {
+            return Err(conflicts.join("; ").into());
+        }
         // Main.main's `access.saveDataTag`: the packs loaded, so their selection is the world's.
         if let Some(safe_mode) = safe_mode {
             safe_mode.keep(self.fns.enabled());
@@ -1495,7 +1517,15 @@ impl Game<'_> {
                 id: uuid,
                 name: name.to_owned(),
             };
-            gate_lists.lock().unwrap().can_login(address, &user)
+            let refusal = gate_lists.lock().unwrap().login_refusal(address, &user);
+            let (text, ban) = refusal?;
+            // The lists are free again: a mod's `player_login_refused` may read them.
+            Some(match ban {
+                Some(ban) => {
+                    ban_screen::BAN_SCREEN.text(&user, address.ip(), ban, text, ban_screen::WAIT)
+                }
+                None => text,
+            })
         });
         let bypass_lists = lists.clone();
         // DedicatedServer's constructor: `enable-code-of-conduct` reads the
@@ -2053,7 +2083,7 @@ impl Game<'_> {
     }
 
     /// Network players `BanIpCommands` and the management service disconnect for an address.
-    fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
+    pub(super) fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
         self.lan.as_ref().map_or_else(Vec::new, |h| {
             h.hub
                 .guests
@@ -2247,6 +2277,13 @@ impl Game<'_> {
             return;
         };
         let rest: Vec<&str> = words.collect();
+        // A vanilla root a mod took over (`replace_vanilla_commands`) skips the console's own
+        // commands below and goes to the dispatcher, where the mod's command is.
+        let command = if self.native_commands.taken(command).is_some() {
+            ""
+        } else {
+            command
+        };
         let lit = |s: &str| Text::literal(s.to_owned());
         #[cfg(feature = "state-digest")]
         if command == "digest-sync" {

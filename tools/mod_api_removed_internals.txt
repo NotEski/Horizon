@@ -106,3 +106,4 @@ horizon_server_files::chat_guard::Action  #21255
 horizon_server_files::chat_guard::ChatGuard  #21255
 horizon_server_files::chat_guard::Mute  #21255
 horizon_server_files::chat_guard::Place  #21255
+horizon_client::game::dedicated::Lists::can_login  #21259

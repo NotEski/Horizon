@@ -147,6 +147,73 @@ pub trait PlayersServerHost {
     /// [`Profiles::resolve_name`](crate::Profiles).
     #[access(WorldOnly)]
     fn profile_by_name(&self, name: &str) -> Option<GameProfile>;
+    /// Side: server.
+    /// Bans the player with this UUID, online or not, as `/ban` does: an entry in
+    /// `banned-players.json` naming them `name`, made by `source` (empty: the calling mod's
+    /// id), with `reason` (None: vanilla's default reason) until `until` (milliseconds since the
+    /// Unix epoch; None: for good). An online player is then disconnected with vanilla's
+    /// `multiplayer.disconnect.banned`; the connection closes when the server next polls it.
+    /// The entry written comes back. Refuses with nothing written: `NotDedicated` anywhere but a
+    /// dedicated server, `AlreadyBanned` for a player with a ban that hasn't ended (the first
+    /// stands; `unban_player` first to replace it), `Expired` for an `until` not in the future.
+    #[access(WorldOnly)]
+    fn ban_player(
+        &mut self,
+        uuid: u128,
+        name: &str,
+        reason: Option<&str>,
+        source: &str,
+        until: Option<i64>,
+    ) -> Result<BanEntry, BanRefusal>;
+    /// Side: server.
+    /// Takes the player with this UUID off `banned-players.json`, as `/pardon` does: whether
+    /// they had a ban that hadn't ended (an ended one is dropped, and answers false). False
+    /// anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn unban_player(&mut self, uuid: u128) -> bool;
+    /// Side: server.
+    /// Bans an IP address as `/ban-ip` does: an entry in `banned-ips.json` made by `source`
+    /// (empty: the calling mod's id), with `reason` (None: vanilla's default) until `until`
+    /// (milliseconds since the Unix epoch; None: for good). Every online player connected from
+    /// that address is disconnected with vanilla's `multiplayer.disconnect.ip_banned`; their
+    /// UUIDs come back. Refuses with nothing written: `NotDedicated` anywhere but a dedicated
+    /// server, `InvalidAddress` for text that isn't an IP address, `AlreadyBanned` for an address
+    /// with a ban that hasn't ended, `Expired` for an `until` not in the future.
+    #[access(WorldOnly)]
+    fn ban_ip(
+        &mut self,
+        address: &str,
+        reason: Option<&str>,
+        source: &str,
+        until: Option<i64>,
+    ) -> Result<Vec<u128>, BanRefusal>;
+    /// Side: server.
+    /// Takes an address off `banned-ips.json`, as `/pardon-ip` does, whichever way the file spells
+    /// it (`::1` finds `0:0:0:0:0:0:0:1`), every row of it: whether it was on it. False
+    /// anywhere but a dedicated server and for text that isn't an IP address.
+    #[access(WorldOnly)]
+    fn unban_ip(&mut self, address: &str) -> bool;
+    /// Side: server.
+    /// The bans of `banned-players.json` that haven't ended, as `/banlist players` lists them.
+    /// Empty anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn bans(&self) -> Vec<BanEntry>;
+    /// Side: server.
+    /// The bans of `banned-ips.json` that haven't ended, as `/banlist ips` lists them. Empty
+    /// anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn ip_bans(&self) -> Vec<IpBanEntry>;
+    /// Side: server.
+    /// The ban of the player with this UUID, if they have one that hasn't ended. None anywhere
+    /// but a dedicated server.
+    #[access(WorldOnly)]
+    fn ban_entry(&self, uuid: u128) -> Option<BanEntry>;
+    /// Side: server.
+    /// The ban of an IP address, if it has one that hasn't ended: the entry the login check
+    /// would refuse that address with (another spelling of the same address, as `::1` and
+    /// `0:0:0:0:0:0:0:1`, matches). None anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn ip_ban_entry(&self, address: &str) -> Option<IpBanEntry>;
 }
 /// The client host's methods of the `players` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
