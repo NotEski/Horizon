@@ -1027,6 +1027,8 @@ impl Game<'_> {
         }
         let prepared = self.prepare_early_game_rules(opening.world?)?;
         self.native_server_about_to_start(false);
+        // An integrated server has no server.properties: the built-in handler answers.
+        self.gather_permission_nodes("");
         self.native_server_starting(false);
         self.native_lifecycle_open_started();
         // `load_world`, with the world `serve` started preparing.
@@ -1422,6 +1424,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
+        let mut resend = false;
         match pending {
             Publish::Open(listener, settings) => {
                 if let Err(e) = host.hub.lan.listen_on(listener, true) {
@@ -1431,7 +1434,7 @@ impl Game<'_> {
                 host.hub.config.force_game_mode = settings.force_game_mode;
                 // IntegratedServer.setGuestCommandAccess, then updatePermissions.
                 host.hub.config.guest_commands = settings.guest_commands && allow_commands;
-                host.hub.resend_commands();
+                resend = true;
             }
             Publish::Close => {
                 host.hub.lan.stop_listening();
@@ -1453,6 +1456,9 @@ impl Game<'_> {
                     );
                 }
             }
+        }
+        if resend {
+            self.resend_commands_filtered();
         }
     }
     /// The world options screen's state, read on the server.
@@ -1499,6 +1505,7 @@ impl Game<'_> {
             return;
         };
         let published = self.published_port().is_some();
+        let resend = self.lan.is_some();
         if let Some(host) = self.lan.as_mut() {
             let level = if allow { 4 } else { 0 };
             host.hub.ops.insert(owner, level);
@@ -1509,7 +1516,9 @@ impl Game<'_> {
             if published {
                 host.hub.config.guest_commands = allow && host.settings.guest_commands;
             }
-            host.hub.resend_commands();
+        }
+        if resend {
+            self.resend_commands_filtered();
         }
     }
 }

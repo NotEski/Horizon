@@ -214,6 +214,41 @@ pub trait PlayersServerHost {
     /// `0:0:0:0:0:0:0:1`, matches). None anywhere but a dedicated server.
     #[access(WorldOnly)]
     fn ip_ban_entry(&self, address: &str) -> Option<IpBanEntry>;
+    /// Side: server.
+    /// Sends `player` their command tree again, as vanilla does on join, respawn, dimension
+    /// change and an operator change: the tree their permission level may use, with the mods' say
+    /// on it (a command whose check fails for them is left out). Only that player's client is sent
+    /// a packet. Call it when a mod's answers for that player change: the permission node answers
+    /// the server kept for that player (for their tree and `player_hide_node`) are asked again. The
+    /// server asks every run of a gated command afresh, so a stale tree affects suggestions only. Refuses, sending nothing, with
+    /// `PlayerWorldRefusal`: `Client`, `Stale` (no such player in the server's list, or a handle of
+    /// an earlier open of the world) and `NoConnection` (a fake player).
+    #[access(WorldOnly)]
+    fn player_resend_command_tree(&mut self, player: PlayerRef) -> Result<(), PlayerWorldRefusal>;
+
+    /// Answers the permission node `node` for the player `uuid` through the one selected handler.
+    /// The built-in handler answers from the node's default, a custom one from its own policy.
+    /// Online and offline UUIDs are both accepted. Refuses with `Unregistered` for a node that is
+    /// not declared, `NotInitialized` before the server has gathered its nodes, and `InvalidInput`
+    /// for too many contexts or a badly named one. A handler's failure is `HandlerFailed`, never a
+    /// grant. Writes nothing, changes no operator level and does not fire
+    /// `permissions_changed`.
+    #[access(WorldOnly)]
+    fn permission_query(
+        &mut self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionValue, PermissionError>;
+
+    /// Side: server.
+    /// The operator level, 0 to 4, of the player `uuid`, online or offline: an online player's
+    /// live level (as `player_permission_level` reads it), else the level the operator list
+    /// (`ops.json` on a dedicated server, the world's operators on a LAN or single-player one)
+    /// gives that UUID, else 0. A permission handler that grants by role or operator level reads
+    /// it for players who are not online. None on a client.
+    #[access(WorldOnly)]
+    fn operator_level(&self, uuid: u128) -> Option<u8>;
 }
 /// The client host's methods of the `players` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -936,6 +971,20 @@ pub trait PlayersBackendMut {
     /// world epoch and on a client.
     #[access(WorldOnly)]
     fn player_hide(&mut self, player: PlayerRef, level: Option<u8>) -> bool;
+    /// Side: server.
+    /// `player_hide` by a permission node: hides that player from every player the Boolean node
+    /// `node` does not grant (through the selected permission handler), or shows them again
+    /// (None); showing them again clears only a node hide, a level set by `player_hide` stays.
+    /// Players the node grants see them in the Tab list and the world, as players of the
+    /// level do for `player_hide`; a player the hidden player is not shown to does not read their
+    /// joining or leaving. Answers are asked once per viewer and kept until that viewer's
+    /// `player_resend_command_tree` (or an operator change), so call it for a viewer whose answer
+    /// changed. A failed answer hides. Replaces a `player_hide` level and is replaced by one;
+    /// `player_hidden` reads it as level 255 (nobody by level). Kept by UUID until a mod sets it
+    /// again or the server stops. False for a node that is not Boolean, a stale world epoch and
+    /// on a client.
+    #[access(WorldOnly)]
+    fn player_hide_node(&mut self, player: PlayerRef, node: Option<&PermissionNode>) -> bool;
     /// Side: server.
     /// Sends one viewer different data for an entity than everyone else has
     /// (`ClientboundSetEntityDataPacket` to that player alone): a custom name, whether it shows

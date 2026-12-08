@@ -2071,6 +2071,16 @@ struct Game<'a> {
     /// A dedicated server's operator, whitelist and ban lists, for `/op`,
     /// `/ban` and friends (`DedicatedPlayerList`).
     server_lists: Option<std::sync::Arc<std::sync::Mutex<dedicated::Lists>>>,
+    /// The permission nodes and handler of the open server: gathered when it starts, dropped when it stops.
+    permission_service: permission_service::PermissionService,
+    /// The live and world operator levels the built-in permission handler reads for the player a
+    /// query asks about, and the guard that refuses a query asked again while one is answered.
+    permission_query_state: native_permissions::QueryState,
+    /// Boolean node answers kept per player for their command tree and what they see of players
+    /// hidden by a node, until a resend or an operator change drops them.
+    node_answers: node_answers::NodeAnswerCache,
+    /// Players `player_hide_node` hid, by UUID, and the node that lets a viewer see them.
+    node_hidden: std::collections::HashMap<u128, mod_api::PermissionNode>,
     /// State of `/spectate`, `/posteffect`, `/debug`, `/waypoint` and friends.
     cmds: commands::extra::CommandExtras,
     /// The retained server reload listeners of the last successful reload.
@@ -11816,6 +11826,10 @@ impl<'a> Game<'a> {
             console_broadcast: None,
             rcon_source: false,
             server_lists: None,
+            permission_service: Default::default(),
+            permission_query_state: Default::default(),
+            node_answers: Default::default(),
+            node_hidden: Default::default(),
             world_tables: None,
             server_loot: Default::default(),
             server_items: None,

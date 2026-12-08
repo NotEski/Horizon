@@ -995,8 +995,18 @@ impl Game<'_> {
         // Entity.handlePortal set before the teleport.
         if let Some(host) = self.lan.as_mut() {
             host.hub
-                .change_level(i, at, yaw, None, true, PLAYER_DELAY, &ctx);
+                .change_level_with(i, at, yaw, None, true, PLAYER_DELAY, &ctx, false);
         }
+        // The permission nodes are asked with the player in the new level, then its tree is sent.
+        self.send_tree_with_fresh_nodes(conn);
+        // A handler may have changed the guest list: the guest's index is found again.
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         if credits_respawn && let Some(host) = self.lan.as_mut() {
             host.hub.guests.update(i, |g| {
                 g.load_timeout = horizon_client::lan::guest::CLIENT_LOADED_TIMEOUT;
@@ -1650,7 +1660,7 @@ impl Game<'_> {
             let ctx = server_ctx!(self);
             if let Some(host) = self.lan.as_mut() {
                 host.hub
-                    .change_level(i, t.at, yaw, Some(pitch), false, cooldown, &ctx);
+                    .change_level_with(i, t.at, yaw, Some(pitch), false, cooldown, &ctx, false);
                 host.hub.guests.update(i, |g| {
                     g.vehicle = t.vehicle;
                     if let Some(mut body) = passenger_body {
@@ -1659,6 +1669,8 @@ impl Game<'_> {
                     }
                 });
             }
+            // The permission nodes are asked with the player in the new level, then its tree is sent.
+            self.send_tree_with_fresh_nodes(t.conn);
             self.bind_player_attachments(t.conn, false);
             self.as_guest(t.conn, |g| {
                 g.trigger_dimension(source, t.dim, origin);

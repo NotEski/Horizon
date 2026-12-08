@@ -197,7 +197,15 @@ impl Server {
         let events = self.hub.tick(&mut ctx);
         for event in events {
             match event {
-                HostEvent::Joined(conn) => self.hub.place_new_player(conn, &mut ctx),
+                HostEvent::Joined(conn) => {
+                    self.hub.place_new_player(conn, &mut ctx);
+                    // The join no longer sends the tree itself: the game does, after the mods'
+                    // nodes answered (`Game::send_tree_with_fresh_nodes`). With no mods, the plain
+                    // tree is what it sends.
+                    if let Some(i) = self.hub.guests.iter().position(|g| g.conn == conn) {
+                        self.hub.send_commands(i);
+                    }
+                }
                 HostEvent::Packet(conn, packet) => {
                     self.packets.push((*packet).clone());
                     if let S::UseItemOn(p) = *packet {
@@ -1106,6 +1114,7 @@ fn guests_see_each_other_and_the_world_entities() {
         spectator: false,
         watching: false,
         hidden: None,
+        refreshing: false,
     };
     let first = thread::spawn(move || {
         let mut bot = connect(port, "Alex", false)?;
