@@ -18,6 +18,7 @@ mod body;
 pub mod border;
 pub mod chunk_watch;
 pub mod chunks;
+pub mod clientbound_rewriter;
 pub mod code_of_conduct;
 mod command_order;
 pub mod command_suggestions;

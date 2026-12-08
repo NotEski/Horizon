@@ -2444,7 +2444,10 @@ fn play(
         session.closed();
         return;
     }
-    let (socket, reader, writer) = c.detach();
+    let (socket, reader, mut writer) = c.detach();
+    if let Some(rewriter) = super::clientbound_rewriter::clientbound_rewriter_for(parts.uuid) {
+        writer.set_rewriter(rewriter);
+    }
     io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
 }
 
@@ -2878,8 +2881,8 @@ pub(super) fn frame_body(
 ) -> horizon_protocol::Result<()> {
     // Renumbered first for a client of an older release; one with no such packet gets nothing, and what a packet
     // brought with it (a boat's wood, an experience orb's value) follows it.
-    // A client of this release takes the body as it is: no allocation per packet.
-    if !writer.serves_older_client() {
+    // A client of this release no mod rewrites for takes the body as it is: no allocation per packet.
+    if writer.for_client_is_plain() {
         return frame_one(writer, body, out);
     }
     for body in writer.for_client(body)? {

@@ -124,6 +124,16 @@ impl Closer {
     }
 }
 
+/// What a server-side mod changes in one connection's outgoing play packets: a per-player view of the
+/// level, a filter. It runs on the connection's network thread, as each packet is framed; the places a
+/// packet names are in reach through [`crate::places::places_mut`].
+pub trait ClientboundRewriter: Send + Sync {
+    /// Whether this rewriter looks at play packets of type `id` at all: only those are decoded.
+    fn wants(&self, id: i32) -> bool;
+    /// Change `packet` in place; false drops it, so the client never hears of it.
+    fn rewrite(&self, packet: &mut crate::packets::play::Clientbound) -> bool;
+}
+
 pub struct ConnWriter {
     memory: bool,
     stream: Stream,
@@ -134,6 +144,8 @@ pub struct ConnWriter {
     adapter: Option<Arc<crate::adapter::Session>>,
     /// Set on a server for a client of an older release: what is sent is renumbered.
     older_client: Option<Arc<crate::adapter::ClientSession>>,
+    /// Set on a server by a mod (`ClientboundRewriter`): what is sent is rewritten or dropped first.
+    rewriter: Option<Arc<dyn ClientboundRewriter>>,
 }
 /// `InetAddress.getByName` under Java's default `java.net.preferIPv6Addresses=false`: IPv4
 /// addresses first, whatever order the system resolver gives (macOS lists IPv6 first). Vanilla
@@ -302,6 +314,7 @@ impl Connection {
                 counters,
                 adapter: None,
                 older_client: None,
+                rewriter: None,
             },
         })
     }
@@ -679,6 +692,7 @@ impl ConnWriter {
             counters: self.counters.clone(),
             adapter: None,
             older_client: None,
+            rewriter: None,
         };
         std::mem::replace(self, placeholder)
     }
@@ -741,22 +755,49 @@ impl ConnWriter {
     /// older release ([`Connection::serve_older`]), none when it has no such packet, and what the packet brought
     /// with it (a boat's wood, an experience orb's value) after it; the body itself otherwise.
     pub fn for_client<'a>(&self, body: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
+        let Some(body) = self.rewritten(body)? else {
+            return Ok(Vec::new());
+        };
         match &self.older_client {
-            None => Ok(vec![std::borrow::Cow::Borrowed(body)]),
+            None => Ok(vec![body]),
             Some(client) => Ok(client
-                .clientbound_all(body)?
+                .clientbound_all(&body)?
                 .into_iter()
                 .map(std::borrow::Cow::Owned)
                 .collect()),
         }
     }
-    /// The client is of this release: its bodies go out as they are ([`Self::for_client`]).
+    /// The client is of this release and no mod rewrites what it is sent: its bodies go out as they are
+    /// ([`Self::for_client`]).
     pub fn for_client_is_plain(&self) -> bool {
-        self.older_client.is_none()
+        self.older_client.is_none() && self.rewriter.is_none()
+    }
+    /// Rewrite what this connection sends with `rewriter` from now on (a server's play connection).
+    pub fn set_rewriter(&mut self, rewriter: Arc<dyn ClientboundRewriter>) {
+        self.rewriter = Some(rewriter);
+    }
+    /// `body` as the rewriter leaves it: itself when there is none or it doesn't want the packet, `None`
+    /// when it drops it.
+    fn rewritten<'a>(&self, body: &'a [u8]) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+        let Some(rewriter) = &self.rewriter else {
+            return Ok(Some(std::borrow::Cow::Borrowed(body)));
+        };
+        let mut reader = crate::buf::Reader::new(body);
+        let id = reader.varint()?;
+        if !rewriter.wants(id) {
+            return Ok(Some(std::borrow::Cow::Borrowed(body)));
+        }
+        let mut packet = crate::packets::play::Clientbound::decode(
+            id,
+            &body[body.len() - reader.remaining()..],
+        )?;
+        Ok(rewriter
+            .rewrite(&mut packet)
+            .then(|| std::borrow::Cow::Owned(packet.encode())))
     }
     /// Send one packet body (VarInt id + payload).
     pub fn send(&mut self, body: &[u8]) -> Result<()> {
-        if self.older_client.is_some() {
+        if !self.for_client_is_plain() {
             for body in self.for_client(body)? {
                 self.send_contents(&self.contents(&body)?)?;
             }
@@ -873,6 +914,61 @@ mod tests {
         );
     }
 
+    /// Moves every place a block update or a chunk forget names one chunk along X, and drops sounds.
+    struct EastAndQuiet;
+    impl ClientboundRewriter for EastAndQuiet {
+        fn wants(&self, id: i32) -> bool {
+            use crate::ids::play::clientbound::*;
+            [BLOCK_UPDATE, FORGET_LEVEL_CHUNK, SOUND].contains(&id)
+        }
+        fn rewrite(&self, packet: &mut crate::packets::play::Clientbound) -> bool {
+            if matches!(packet, crate::packets::play::Clientbound::Sound(_)) {
+                return false;
+            }
+            crate::places::places_mut(packet, |place| match place {
+                crate::places::Place::Block(p) => p[0] += 16,
+                crate::places::Place::Chunk { x, .. } => *x += 1,
+                _ => {}
+            });
+            true
+        }
+    }
+
+    #[test]
+    fn a_rewriter_changes_or_drops_what_it_wants_and_leaves_the_rest() {
+        use crate::packets::play::{BlockUpdate, Clientbound, SetChunkCacheCenter, Sound};
+        let mut w = writer(false);
+        let center = Clientbound::SetChunkCacheCenter(SetChunkCacheCenter { x: 2, z: 3 }).encode();
+        assert!(w.for_client_is_plain());
+        w.set_rewriter(Arc::new(EastAndQuiet));
+        assert!(!w.for_client_is_plain());
+        let block = Clientbound::BlockUpdate(BlockUpdate {
+            pos: [6, 64, 2],
+            state: 1,
+        })
+        .encode();
+        let out = w.for_client(&block).unwrap();
+        let mut r = crate::buf::Reader::new(&out[0]);
+        let id = r.varint().unwrap();
+        let moved = Clientbound::decode(id, &out[0][out[0].len() - r.remaining()..]).unwrap();
+        assert!(matches!(moved, Clientbound::BlockUpdate(b) if b.pos == [22, 64, 2]));
+        // Not wanted: the same bytes, not decoded again.
+        let out = w.for_client(&center).unwrap();
+        assert!(matches!(&out[..], [std::borrow::Cow::Borrowed(b)] if *b == &center[..]));
+        let sound = Clientbound::Sound(Sound {
+            sound: (1, None),
+            source: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+        })
+        .encode();
+        assert!(w.for_client(&sound).unwrap().is_empty());
+    }
+
     fn writer(encrypted: bool) -> ConnWriter {
         ConnWriter {
             memory: false,
@@ -882,6 +978,7 @@ mod tests {
             counters: Arc::default(),
             adapter: None,
             older_client: None,
+            rewriter: None,
         }
     }
 
